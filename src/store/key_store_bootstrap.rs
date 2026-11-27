@@ -697,31 +697,22 @@ impl KeyStore {
         // strict migration baseline check so warm upgrades remain online.
         Self::ensure_observability_sidecar_derived_schema_in_pool(&store.pool).await?;
         #[cfg(test)]
-        {
+        instrument_db_operation(
+            "sqlite startup initialize schema",
+            Some(startup_context.as_str()),
+            store.initialize_schema(),
+        )
+        .await?;
+        #[cfg(not(test))]
+        if store.main_table_exists("meta").await? {
+            store.run_warm_schema_semantic_maintenance().await?;
+        } else {
             instrument_db_operation(
                 "sqlite startup initialize schema",
                 Some(startup_context.as_str()),
                 store.initialize_schema(),
             )
             .await?;
-            if store.prepare_versioned_schema().await? {
-                store.finish_new_database_schema_migrations().await?;
-            }
-        }
-        #[cfg(not(test))]
-        {
-            let full_bootstrap = store.prepare_versioned_schema().await?;
-            if full_bootstrap {
-                instrument_db_operation(
-                    "sqlite startup initialize schema",
-                    Some(startup_context.as_str()),
-                    store.initialize_schema(),
-                )
-                .await?;
-                store.finish_new_database_schema_migrations().await?;
-            } else {
-                store.run_warm_schema_semantic_maintenance().await?;
-            }
         }
         store.reset_dashboard_rollup_integrity_pending_work_on_startup().await?;
         log_slow_db_operation(
@@ -2747,6 +2738,45 @@ impl KeyStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Warm-start semantic maintenance that used to hang off the deleted versioned
+    /// SQLite schema stack. It is not schema creation, so it stays.
+    #[cfg(not(test))]
+    async fn run_warm_schema_semantic_maintenance(&self) -> Result<(), ProxyError> {
+        let suppression_present = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM ha_outbox_suppression WHERE id = 'local')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if suppression_present != 0 {
+            sqlx::query("DELETE FROM ha_outbox_suppression WHERE id = 'local'")
+                .execute(&self.pool)
+                .await?;
+        }
+        self.seed_linuxdo_system_tags().await?;
+        self.sync_linuxdo_system_tag_default_deltas_with_env().await?;
+        self.backfill_linuxdo_user_tag_bindings().await?;
+        self.sync_account_quota_limits_with_defaults().await?;
+        match maybe_rebase_current_month_business_quota_with_pool(
+            &self.pool,
+            || self.backend_time.now_utc(),
+            META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
+            true,
+        )
+        .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_invalid_current_month_billing_subject_error(&err) => {
+                tracing::debug!(
+                    component = "schema_migration",
+                    event = "semantic_maintenance_skipped",
+                    reason = "invalid_current_month_billing_subject",
+                );
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn ensure_ha_schema(&self) -> Result<(), ProxyError> {
