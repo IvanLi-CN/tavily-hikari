@@ -68,6 +68,13 @@
 - 1 个是 `key_store_dashboard_window_metrics`，四个函数都有 `_pg` 双胞胎，调用方
   `key_store_dashboard_month_series` 已按方言选路，无需分派。
 
+按同一规则在 2026-11-28 复核（`src/store` 生产模块，排除 `*_tests.rs`、`*_pg.rs` 与待删清单）：
+真正缺乏 PG 分派的只有 `key_store_admin_privacy_read`（52 处 SQL，调用方
+`proxy_quota_sync_and_jobs` 已按 `has_postgres()` 选路）与 `key_store_dashboard_window_metrics`
+（5 处 SQL，调用方 `key_store_dashboard_month_series` 已选路），两者都不是待移植项。
+也就是说，**已无待移植的 Store 模块**；剩余工作量集中在 W3，也就是删掉 SQLite 运行时与
+测试替身，而不是继续搬运模块。
+
 已完成入口（均带 `pg-write-paths` 跨后端对拍测试）：
 
 - `PgReadSession`：`REPEATABLE READ, READ ONLY` 单事务，替代 SQLite 读会话的一致性职责；
