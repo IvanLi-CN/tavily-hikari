@@ -96,7 +96,7 @@ impl KeyStore {
             sqlx::query("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)")
                 .bind(META_KEY_UPSTREAM_PROJECT_ID_HMAC_SECRET_V1)
                 .bind(encoded)
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             let stored = self
                 .get_meta_string(META_KEY_UPSTREAM_PROJECT_ID_HMAC_SECRET_V1)
@@ -138,7 +138,7 @@ impl KeyStore {
         record_meta_select();
         sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key = ? LIMIT 1")
             .bind(key)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.sqlite_pool()?)
             .await
             .map_err(ProxyError::Database)
     }
@@ -194,7 +194,7 @@ impl KeyStore {
         record_meta_select();
         let rows = query
             .build_query_as::<(String, String)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await
             .map_err(ProxyError::Database)?;
         Ok(rows.into_iter().collect())
@@ -241,7 +241,7 @@ impl KeyStore {
         )
         .bind(key)
         .bind(value)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }

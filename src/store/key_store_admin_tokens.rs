@@ -105,7 +105,7 @@ impl KeyStore {
         Self::push_admin_token_filters(&mut count_builder, filters, search_like.as_deref());
         let total: i64 = count_builder
             .build_query_scalar()
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
 
         let mut rows_builder = QueryBuilder::<Sqlite>::new(
@@ -129,7 +129,7 @@ impl KeyStore {
                 i64,
                 Option<i64>,
             )>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         Ok((
             rows.into_iter().map(Self::auth_token_from_row).collect(),
@@ -221,7 +221,7 @@ impl KeyStore {
                 i64,
                 Option<i64>,
             )>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         Ok(rows.into_iter().map(Self::auth_token_from_row).collect())
     }
@@ -294,7 +294,7 @@ impl KeyStore {
             separated.push_bind(id);
         }
         separated.push_unseparated(")");
-        let result = builder.build().execute(&self.pool).await?;
+        let result = builder.build().execute(self.sqlite_pool()?).await?;
         Ok(AdminTokenBatchMutationResult {
             updated: result.rows_affected() as i64,
             missing,
@@ -379,7 +379,7 @@ impl KeyStore {
             separated.push_bind(id);
         }
         separated.push_unseparated(")");
-        let result = builder.build().execute(&self.pool).await?;
+        let result = builder.build().execute(self.sqlite_pool()?).await?;
         Ok(AdminTokenBatchMutationResult {
             updated: result.rows_affected() as i64,
             missing,
@@ -445,7 +445,7 @@ impl KeyStore {
         separated.push_unseparated(")");
         let existing = builder
             .build_query_scalar::<String>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         Ok(ids
             .iter()

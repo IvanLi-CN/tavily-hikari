@@ -25,7 +25,7 @@ async fn dashboard_quota_recovery_store_with_time(
     )
     .bind(DASHBOARD_QUOTA_RECOVERY_TEST_KEY_ID)
     .bind("tvly-dashboard-quota-recovery-key")
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert quota recovery key");
 
@@ -74,7 +74,7 @@ async fn insert_dashboard_quota_recovery_sample_for_key(
     .bind(key_id)
     .bind(quota_remaining)
     .bind(captured_at)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert quota sample");
 }
@@ -88,7 +88,7 @@ async fn insert_dashboard_quota_recovery_key(store: &KeyStore, key_id: &str) {
     )
     .bind(key_id)
     .bind(format!("tvly-{key_id}"))
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert quota recovery key");
 }
@@ -104,9 +104,7 @@ async fn seed_dashboard_quota_recovery_samples(store: &KeyStore, sample_count: i
 async fn dashboard_quota_recovery_resumes_a_private_draft_after_native_deadline() {
     let (_temp_dir, store, bounds) = dashboard_quota_recovery_store().await;
     seed_dashboard_quota_recovery_samples(&store, 65).await;
-    store
-        .sqlite_runtime
-        .force_cooperative_query_deadline_after_reads_for_test(2);
+    store.sqlite_runtime().expect("sqlite runtime").force_cooperative_query_deadline_after_reads_for_test(2);
 
     let select_trace = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let recovered = with_dashboard_quota_recovery_select_trace(
@@ -471,7 +469,7 @@ async fn explain_dashboard_quota_recovery_window_query(store: &KeyStore) -> Stri
     .bind(1_000_i64)
     .bind(2_i64)
     .bind(32_i64)
-    .fetch_all(&store.pool)
+    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("explain quota recovery window query")
     .iter()
@@ -509,7 +507,7 @@ async fn explain_dashboard_quota_recovery_window_cursor_query(store: &KeyStore) 
     .bind(DASHBOARD_QUOTA_RECOVERY_TEST_KEY_ID)
     .bind(1_i64)
     .bind(32_i64)
-    .fetch_all(&store.pool)
+    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("explain quota recovery window cursor query")
     .iter()
@@ -533,7 +531,7 @@ async fn explain_dashboard_quota_recovery_baseline_timestamp_query(store: &KeySt
     .bind(500_i64)
     .bind(2_i64)
     .bind(1_i64)
-    .fetch_all(&store.pool)
+    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("explain quota recovery baseline timestamp query")
     .iter()
@@ -558,7 +556,7 @@ async fn explain_dashboard_quota_recovery_baseline_page_query(store: &KeyStore) 
     .bind(0_i64)
     .bind(1_i64)
     .bind(32_i64)
-    .fetch_all(&store.pool)
+    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("explain quota recovery baseline page query")
     .iter()
@@ -579,7 +577,7 @@ async fn explain_dashboard_quota_recovery_source_id_query(store: &KeyStore) -> S
         "#,
     )
     .bind(32_i64)
-    .fetch_all(&store.pool)
+    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("explain quota recovery source id query")
     .iter()
@@ -601,7 +599,7 @@ async fn explain_dashboard_quota_recovery_source_timestamp_query(store: &KeyStor
     )
     .bind(1_000_i64)
     .bind(1_i64)
-    .fetch_all(&store.pool)
+    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("explain quota recovery source timestamp query")
     .iter()

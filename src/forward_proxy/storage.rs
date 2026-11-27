@@ -801,7 +801,7 @@ pub async fn sync_manager_runtime_to_store(
     let deadline = key_store.backend_time.deadline_after(Duration::from_secs(10));
     let mut retry_attempt = 0usize;
     loop {
-        match persist_forward_proxy_runtime_snapshot(&key_store.pool, snapshot.clone()).await {
+        match persist_forward_proxy_runtime_snapshot(key_store.sqlite_pool()?, snapshot.clone()).await {
             Ok(()) => return Ok(()),
             Err(err) => {
                 if crate::store::sleep_before_sqlite_transient_write_retry(

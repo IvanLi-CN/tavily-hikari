@@ -185,7 +185,7 @@ impl KeyStore {
         Ok(sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'announcements')",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?
             != 0)
     }
@@ -199,7 +199,7 @@ impl KeyStore {
         sqlx::query_scalar::<_, String>(
             "SELECT name FROM pragma_table_info('announcements', 'main')",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await
         .map(|rows| rows.into_iter().collect())
         .map_err(ProxyError::Database)
@@ -220,7 +220,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -295,7 +295,7 @@ impl KeyStore {
             "NULL".to_string()
         };
 
-        let mut conn = ImmediateSqliteTransaction::begin(self.pool.acquire().await?).await?;
+        let mut conn = ImmediateSqliteTransaction::begin(self.sqlite_pool()?.acquire().await?).await?;
         let rebuild_result: Result<_, ProxyError> = async {
             sqlx::query("DROP TABLE IF EXISTS announcements_new")
                 .execute(&mut *conn)
@@ -377,13 +377,13 @@ impl KeyStore {
             r#"CREATE INDEX IF NOT EXISTS idx_announcements_status_updated
                ON announcements(status, updated_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_announcements_user_display_time
                ON announcements(display_kind, status, published_at DESC, updated_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -456,7 +456,7 @@ impl KeyStore {
             .bind(now)
             .bind(now)
             .bind(published_at)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await;
 
             match res {
@@ -531,7 +531,7 @@ impl KeyStore {
             "#,
         )
         .try_map(|row| announcement_from_row(&row))
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         Ok(rows)
     }
@@ -548,7 +548,7 @@ impl KeyStore {
                 .update_announcement_pg(id, input, now)
                 .await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let existing = sqlx::query(
             r#"
             SELECT id, content, display_kind, status, created_at, updated_at, published_at, archived_at
@@ -915,7 +915,7 @@ impl KeyStore {
                 }
             }
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let existing = sqlx::query(
             r#"
             SELECT id, content, display_kind, status, created_at, updated_at, published_at, archived_at
@@ -1036,7 +1036,7 @@ impl KeyStore {
         .bind(now)
         .bind(id)
         .bind(ANNOUNCEMENT_STATUS_ARCHIVED)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?
         .rows_affected();
 
@@ -1073,7 +1073,7 @@ impl KeyStore {
         )
         .bind(id)
         .try_map(|row| announcement_from_row(&row))
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::Database)
     }
@@ -1118,7 +1118,7 @@ impl KeyStore {
             .bind(ANNOUNCEMENT_STATUS_PUBLISHED)
             .bind(display_kind)
             .try_map(|row| announcement_from_row(&row))
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.sqlite_pool()?)
             .await?
             {
                 out.push(item);
@@ -1171,7 +1171,7 @@ impl KeyStore {
         .bind(ANNOUNCEMENT_STATUS_ARCHIVED)
         .bind(ANNOUNCEMENT_STATUS_ARCHIVED)
         .try_map(|row| announcement_from_row(&row))
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::Database)
     }

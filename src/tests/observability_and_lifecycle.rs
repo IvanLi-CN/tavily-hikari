@@ -170,13 +170,18 @@ async fn large_legacy_single_db_request_logs_stay_in_core_database_for_startup()
 
     let first_pool_connection = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("acquire first large-legacy pool connection");
     let second_pool_connection = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        proxy.key_store.pool.acquire(),
+        proxy
+            .key_store
+            .sqlite_pool()
+            .expect("sqlite pool")
+            .acquire(),
     )
     .await
     .expect("large legacy compatibility should keep the default sqlite pool capacity")
@@ -185,7 +190,7 @@ async fn large_legacy_single_db_request_logs_stay_in_core_database_for_startup()
     let main_request_logs_exists = sqlx::query_scalar::<_, i64>(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'request_logs' LIMIT 1",
     )
-    .fetch_optional(&proxy.key_store.pool)
+    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("check main request_logs")
     .is_some();
@@ -195,7 +200,7 @@ async fn large_legacy_single_db_request_logs_stay_in_core_database_for_startup()
     );
 
     let observed_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM observability.request_logs")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("count observable request logs");
     assert_eq!(observed_rows, 1);
@@ -355,7 +360,7 @@ async fn legacy_request_logs_backfill_uses_main_schema_when_sidecar_table_alread
         LIMIT 1
         "#,
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fetch migrated request log");
     assert_eq!(migrated_row.0, "k1");
@@ -368,7 +373,7 @@ async fn legacy_request_logs_backfill_uses_main_schema_when_sidecar_table_alread
     let main_request_logs_exists = sqlx::query_scalar::<_, i64>(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'request_logs' LIMIT 1",
     )
-    .fetch_optional(&proxy.key_store.pool)
+    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("check main request_logs after preseeded migration")
     .is_some();
@@ -476,7 +481,7 @@ async fn small_legacy_sidecar_migration_rebuilds_partial_derived_tables() {
     let main_request_logs_exists: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'request_logs' LIMIT 1",
     )
-    .fetch_optional(&proxy.key_store.pool)
+    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("check main request_logs");
     assert!(main_request_logs_exists.is_none());
@@ -484,7 +489,7 @@ async fn small_legacy_sidecar_migration_rebuilds_partial_derived_tables() {
     let main_api_key_usage_exists: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'api_key_usage_buckets' LIMIT 1",
     )
-    .fetch_optional(&proxy.key_store.pool)
+    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("check main partial legacy derived table");
     assert!(main_api_key_usage_exists.is_none());
@@ -492,14 +497,14 @@ async fn small_legacy_sidecar_migration_rebuilds_partial_derived_tables() {
     let sidecar_api_key_usage_exists: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM observability.sqlite_master WHERE type = 'table' AND name = 'api_key_usage_buckets' LIMIT 1",
     )
-    .fetch_optional(&proxy.key_store.pool)
+    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("check sidecar api key usage table");
     assert_eq!(sidecar_api_key_usage_exists, Some(1));
 
     let api_key_usage_rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM observability.api_key_usage_buckets")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("count rebuilt api key usage rows");
     assert_eq!(api_key_usage_rows, 1);
@@ -691,7 +696,7 @@ async fn observability_sidecar_migrate_resumes_copy_from_preseeded_sidecar_gaps(
         .expect("reopen migrated db");
     let ids =
         sqlx::query_scalar::<_, i64>("SELECT id FROM observability.request_logs ORDER BY id ASC")
-            .fetch_all(&reopened.key_store.pool)
+            .fetch_all(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("fetch migrated ids");
     assert_eq!(ids, vec![1, 2, 4]);
@@ -1650,14 +1655,14 @@ async fn heal_orphan_auth_tokens_from_logs_creates_soft_deleted_token() {
         "#,
     )
     .bind(orphan_token_id)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert orphan log");
 
     // Clear healer meta key so that we can invoke the healer path again for this test.
     sqlx::query("DELETE FROM meta WHERE key = ?")
         .bind(META_KEY_HEAL_ORPHAN_TOKENS_V1)
-        .execute(&store.pool)
+        .execute(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("delete meta gate");
 
@@ -1671,7 +1676,7 @@ async fn heal_orphan_auth_tokens_from_logs_creates_soft_deleted_token() {
     let (enabled, total_requests, deleted_at): (i64, i64, Option<i64>) =
         sqlx::query_as("SELECT enabled, total_requests, deleted_at FROM auth_tokens WHERE id = ?")
             .bind(orphan_token_id)
-            .fetch_one(&store.pool)
+            .fetch_one(store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("restored token row");
 
@@ -1876,7 +1881,7 @@ async fn active_announcements_use_insert_order_for_same_second_ties() {
     .bind(same_second)
     .bind(same_second)
     .bind(same_second)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert same-second announcements");
 
@@ -1982,7 +1987,7 @@ async fn announcements_migrate_legacy_title_body_rows_into_content_only_markdown
 
     let columns: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('announcements')")
-            .fetch_all(&store.pool)
+            .fetch_all(store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("list announcement columns");
     assert!(columns.iter().any(|name| name == "content"));
@@ -2158,7 +2163,7 @@ async fn request_stats_coalescer_waits_for_window_before_background_flush() {
         "#,
     )
     .bind(&key_id)
-    .fetch_optional(&proxy.key_store.pool)
+    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("query usage buckets before flush window");
     assert!(
@@ -2178,7 +2183,7 @@ async fn request_stats_coalescer_waits_for_window_before_background_flush() {
         "#,
     )
     .bind(&key_id)
-    .fetch_optional(&proxy.key_store.pool)
+    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("query usage buckets after flush window");
     assert_eq!(stored_total, Some(1));

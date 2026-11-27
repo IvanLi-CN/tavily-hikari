@@ -353,7 +353,7 @@ async fn canonical_groups_snapshot_migration_invalidates_v33_active_generation()
         "UPDATE observability.admin_alert_canonical_groups_state \
          SET active_generation = 7 WHERE singleton = 1",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed legacy active generation");
     for generation in [6_i64, 7] {
@@ -367,13 +367,13 @@ async fn canonical_groups_snapshot_migration_invalidates_v33_active_generation()
             .bind(position)
             .bind(position)
             .bind(format!("legacy-{generation}-group-{position}"))
-            .execute(&proxy.key_store.pool)
+            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("seed legacy canonical group row");
         }
     }
     sqlx::query("DELETE FROM schema_migrations WHERE version = 34")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate a v33 ledger without snapshot state");
 
@@ -387,7 +387,7 @@ async fn canonical_groups_snapshot_migration_invalidates_v33_active_generation()
     );
     let v31_checksum: String =
         sqlx::query_scalar("SELECT checksum FROM schema_migrations WHERE version = 31")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read preserved v31 checksum");
     assert_eq!(
@@ -398,7 +398,7 @@ async fn canonical_groups_snapshot_migration_invalidates_v33_active_generation()
         "SELECT active_generation, active_row_count, active_projection_revision \
          FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read invalidated v33 active generation");
     assert_eq!(
@@ -408,7 +408,7 @@ async fn canonical_groups_snapshot_migration_invalidates_v33_active_generation()
     );
     let v34_recorded: i64 =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 34)")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read v34 ledger record");
     assert_eq!(v34_recorded, 1);
@@ -416,7 +416,7 @@ async fn canonical_groups_snapshot_migration_invalidates_v33_active_generation()
         "UPDATE observability.admin_alert_canonical_groups_state \
          SET active_generation = 7, active_row_count = 26 WHERE singleton = 1",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("restore legacy rows as retired-generation reclaim input");
     for (name, query) in [
@@ -442,7 +442,7 @@ async fn canonical_groups_snapshot_migration_invalidates_v33_active_generation()
         ),
     ] {
         let plan_rows = sqlx::query_as::<_, (i64, i64, i64, String)>(query)
-            .fetch_all(&proxy.key_store.pool)
+            .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("explain bounded canonical groups reclaim");
         let plan = plan_rows
@@ -462,12 +462,18 @@ async fn canonical_groups_snapshot_migration_invalidates_v33_active_generation()
     let mut held_connections = vec![
         proxy
             .key_store
-            .pool
+            .sqlite_pool()
+            .expect("sqlite pool")
             .acquire()
             .await
             .expect("hold a canonical groups reclaimer pool connection"),
     ];
-    while let Some(connection) = proxy.key_store.pool.try_acquire() {
+    while let Some(connection) = proxy
+        .key_store
+        .sqlite_pool()
+        .expect("sqlite pool")
+        .try_acquire()
+    {
         held_connections.push(connection);
     }
     assert_eq!(
@@ -506,7 +512,7 @@ async fn canonical_groups_snapshot_migration_invalidates_v33_active_generation()
         "SELECT COUNT(*) FROM observability.admin_alert_canonical_groups \
          WHERE build_generation = 6",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count retired legacy rows");
     assert_eq!(retired_legacy_rows, 0);
@@ -514,7 +520,7 @@ async fn canonical_groups_snapshot_migration_invalidates_v33_active_generation()
         "SELECT COUNT(*) FROM observability.admin_alert_canonical_groups \
          WHERE build_generation = 7",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count active legacy rows");
     assert_eq!(active_legacy_rows, 26);
@@ -524,14 +530,14 @@ async fn canonical_groups_snapshot_migration_invalidates_v33_active_generation()
          (build_generation, position, last_seen, total_count, alert_type, group_id, payload_json) \
          VALUES (1, 1, 100, 1, 'current', 'current-group', '{}')",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed first reusable slot");
     sqlx::query(
         "UPDATE observability.admin_alert_canonical_groups_state \
          SET active_generation = 1, active_row_count = 1 WHERE singleton = 1",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("simulate the first reusable-slot publish");
     assert!(
@@ -554,7 +560,7 @@ async fn canonical_groups_snapshot_migration_invalidates_v33_active_generation()
         "SELECT COUNT(*) FROM observability.admin_alert_canonical_groups \
          WHERE build_generation = 7",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count retired legacy rows");
     assert_eq!(legacy_rows, 0);
@@ -614,11 +620,11 @@ async fn canonical_groups_finalize_cursor_migration_recovers_after_interrupted_l
          SET active_generation = 1, active_row_count = 1, build_generation = 2, \
              build_phase = 'aggregating' WHERE singleton = 1",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed in-flight derived state");
     sqlx::query("DELETE FROM schema_migrations WHERE version = 36")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate interruption after finalization-cursor DDL");
 
@@ -634,13 +640,13 @@ async fn canonical_groups_finalize_cursor_migration_recovers_after_interrupted_l
         "SELECT active_generation, build_generation, build_phase \
          FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read invalidated derived state");
     assert_eq!(state, (1, 0, "idle".to_string()));
     let v36_recorded: i64 =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 36)")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read v36 ledger record");
     assert_eq!(v36_recorded, 1);
@@ -675,18 +681,18 @@ async fn canonical_payload_resume_migration_reopens_legacy_payload_stops() {
         "UPDATE observability.admin_alert_canonical_groups_state \
          SET build_generation = 2, build_phase = 'payload_budget_exceeded' WHERE singleton = 1",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed legacy Groups payload stop");
     sqlx::query(
         "INSERT INTO observability.admin_alert_canonical_catalog_payloads \
          (build_generation, facet_kind, payload_status) VALUES (2, 'token', 'payload_budget_exceeded')",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed legacy catalog payload stop");
     sqlx::query("DELETE FROM schema_migrations WHERE version = 37")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate interruption before v37 ledger write");
 
@@ -701,7 +707,7 @@ async fn canonical_payload_resume_migration_reopens_legacy_payload_stops() {
     let groups_phase: String = sqlx::query_scalar(
         "SELECT build_phase FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read resumed Groups phase");
     assert_eq!(groups_phase, "aggregating");
@@ -709,7 +715,7 @@ async fn canonical_payload_resume_migration_reopens_legacy_payload_stops() {
         "SELECT payload_status FROM observability.admin_alert_canonical_catalog_payloads \
          WHERE build_generation = 2 AND facet_kind = 'token'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read resumed catalog status");
     assert_eq!(catalog_status, "building");
@@ -737,7 +743,7 @@ async fn canonical_staged_output_migration_reopens_slots_without_backfill() {
          SET active_generation = 1, active_row_count = 1, build_generation = 2 \
          WHERE singleton = 1",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed a pre-v38 Groups slot");
     sqlx::query(
@@ -745,7 +751,7 @@ async fn canonical_staged_output_migration_reopens_slots_without_backfill() {
          (build_generation, facet_kind, facet_value, facet_label, item_count) \
          VALUES (1, 'token', 'token-1', 'Token 1', 1)",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed a stale catalog output row");
     sqlx::query(
@@ -753,11 +759,11 @@ async fn canonical_staged_output_migration_reopens_slots_without_backfill() {
          (build_generation, position, chunk_position, payload_chunk) \
          VALUES (1, 1, 0, '{}')",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed a stale Group output chunk");
     sqlx::query("DELETE FROM schema_migrations WHERE version = 38")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate interruption before v38 ledger write");
 
@@ -773,26 +779,26 @@ async fn canonical_staged_output_migration_reopens_slots_without_backfill() {
         "SELECT active_generation, build_generation \
          FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read reopened Groups state");
     assert_eq!(groups_state, (0, 0));
     let catalog_generation: i64 = sqlx::query_scalar(
         "SELECT build_generation FROM observability.admin_alert_canonical_catalog_state WHERE singleton = 1",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read reopened catalog state");
     assert_eq!(catalog_generation, 0);
     let source_rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM observability.dashboard_alert_projection_events")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("verify no source projection scan or mutation");
     assert_eq!(source_rows, 0);
     let ledger_rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 38")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read v38 ledger record");
     assert_eq!(ledger_rows, 1);
@@ -820,7 +826,7 @@ async fn canonical_catalog_labels_and_streamed_reduction_migrations_retry_withou
          SET active_generation = 1, active_row_count = 1, build_generation = 2, \
              build_phase = 'aggregating' WHERE singleton = 1",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed an active local Groups slot");
     sqlx::query(
@@ -828,11 +834,11 @@ async fn canonical_catalog_labels_and_streamed_reduction_migrations_retry_withou
          (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
          VALUES ('schema-test', 'v40-source', 1, 'v40-source', '{}', 1)",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed an immutable source row");
     sqlx::query("DELETE FROM schema_migrations WHERE version IN (39, 40)")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate an interrupted v39/v40 ledger write");
 
@@ -848,7 +854,7 @@ async fn canonical_catalog_labels_and_streamed_reduction_migrations_retry_withou
         "SELECT active_generation, build_generation, build_phase \
          FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read reopened local Groups state");
     assert_eq!(groups_state, (0, 0, "idle".to_string()));
@@ -856,13 +862,13 @@ async fn canonical_catalog_labels_and_streamed_reduction_migrations_retry_withou
         "SELECT COUNT(*) FROM observability.dashboard_alert_projection_events \
          WHERE source_id = 'v40-source'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("verify migrations left source rows untouched");
     assert_eq!(source_rows, 1);
     let migration_rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version IN (39, 40)")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read v39/v40 ledger records");
     assert_eq!(migration_rows, 2);
@@ -874,11 +880,11 @@ async fn canonical_catalog_labels_and_streamed_reduction_migrations_retry_withou
          SET active_generation = 1, active_row_count = 1, build_generation = 2,
              build_phase = 'aggregating' WHERE singleton = 1",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed an old-order active and staged slot");
     sqlx::query("DELETE FROM schema_migrations WHERE version = 41")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate an interrupted v41 ledger write");
     assert!(
@@ -893,13 +899,13 @@ async fn canonical_catalog_labels_and_streamed_reduction_migrations_retry_withou
         "SELECT active_generation, build_generation, build_phase \
          FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read v41 reopened Groups state");
     assert_eq!(reopened_state, (0, 0, "idle".to_string()));
     let v41_recorded: i64 =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 41)")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read v41 ledger record");
     assert_eq!(v41_recorded, 1);
@@ -912,11 +918,11 @@ async fn canonical_catalog_labels_and_streamed_reduction_migrations_retry_withou
              payload_read_chunk_position = 7, payload_read_json = 'partial' \
          WHERE singleton = 1",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed an interrupted payload read checkpoint");
     sqlx::query("DELETE FROM schema_migrations WHERE version = 42")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate an interrupted v42 ledger write");
     assert!(
@@ -932,18 +938,18 @@ async fn canonical_catalog_labels_and_streamed_reduction_migrations_retry_withou
                 payload_read_chunk_position, payload_read_json \
            FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read reset payload-read checkpoint");
     assert_eq!(payload_read_state, (0, 0, 0, String::new()));
     let v42_recorded: i64 =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 42)")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read v42 ledger record");
     assert_eq!(v42_recorded, 1);
     sqlx::query("DELETE FROM schema_migrations WHERE version = 43")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate an interrupted v43 ledger write");
     assert!(
@@ -958,12 +964,12 @@ async fn canonical_catalog_labels_and_streamed_reduction_migrations_retry_withou
         "SELECT EXISTS(SELECT 1 FROM observability.sqlite_master WHERE type = 'table' \
          AND name = 'admin_alert_canonical_group_payload_read_chunks')",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read v43 payload chunk table");
     assert_eq!(payload_chunk_table, 1);
     sqlx::query("DELETE FROM schema_migrations WHERE version = 44")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate an interrupted v44 ledger write");
     assert!(
@@ -978,7 +984,7 @@ async fn canonical_catalog_labels_and_streamed_reduction_migrations_retry_withou
         "SELECT EXISTS(SELECT 1 FROM observability.sqlite_master WHERE type = 'table' \
          AND name = 'admin_alert_canonical_group_payload_read_chunks_v2')",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read v44 payload owner table");
     assert_eq!(payload_owner_table, 1);
@@ -986,7 +992,7 @@ async fn canonical_catalog_labels_and_streamed_reduction_migrations_retry_withou
         "SELECT sql FROM observability.sqlite_master WHERE type = 'table' \
          AND name = 'admin_alert_canonical_group_payload_read_chunks_v2'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read v44 payload owner schema");
     for column in [
@@ -1014,7 +1020,7 @@ async fn canonical_catalog_labels_and_streamed_reduction_migrations_retry_withou
     // index disappears; silently accepting the ledger would reintroduce an
     // unbounded reduction read on the next warm build.
     sqlx::query("DROP INDEX observability.idx_admin_alert_canonical_group_reduction_events_child")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("drop v40 child-event index for fail-closed check");
     let validation_error = proxy
@@ -1064,7 +1070,7 @@ async fn reconciliation_identity_fence_migration_preserves_v28_ledger_contract()
     .expect("upgrade an existing v28 database");
     let v28_checksum: String =
         sqlx::query_scalar("SELECT checksum FROM schema_migrations WHERE version = 28")
-            .fetch_one(&reopened.key_store.pool)
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read preserved v28 checksum");
     assert_eq!(
@@ -1073,7 +1079,7 @@ async fn reconciliation_identity_fence_migration_preserves_v28_ledger_contract()
     );
     let v29_recorded: i64 =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 29)")
-            .fetch_one(&reopened.key_store.pool)
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read v29 ledger record");
     assert_eq!(v29_recorded, 1);
@@ -1081,7 +1087,7 @@ async fn reconciliation_identity_fence_migration_preserves_v28_ledger_contract()
         "SELECT identity_repair_generation FROM upstream_reconciliation_projection_state \
          WHERE id = 'local'",
     )
-    .fetch_one(&reopened.key_store.pool)
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read preserved v28 repair generation");
     assert_eq!(fence_generation, 1);
@@ -1107,7 +1113,7 @@ async fn canonical_groups_payload_owner_migration_validates_required_index() {
     sqlx::query(
         "DROP INDEX observability.idx_admin_alert_canonical_group_payload_read_chunks_v2_lookup",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("drop v44 lookup index for validation");
     let validation_error = proxy
@@ -1143,33 +1149,33 @@ async fn reconciliation_transport_observation_migration_is_additive_and_warm_saf
     sqlx::query(
         "INSERT INTO upstream_reconciliation_work (token_id, period_code, project_id, billing_subject, settlement_mode, period_start, period_end, scheduling_key_id, updated_at) VALUES ('transport-migration-token', '2026-08-18/S1', 'transport-migration-project', 'token:transport-migration-token', 'shadow', 1, 2, 'transport-migration-key', 2)",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed durable reconciliation work");
     sqlx::query(
         "ALTER TABLE upstream_reconciliation_run_observation DROP COLUMN last_transport_kind",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("shape v17 observation table");
     sqlx::query(
         "ALTER TABLE upstream_reconciliation_run_observation DROP COLUMN last_transport_kind_at",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("shape v18 transport state table");
     sqlx::query(
         "ALTER TABLE upstream_reconciliation_run_observation DROP COLUMN last_retryable_outcome",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("shape v18 retryable state table");
     sqlx::query("DELETE FROM schema_migrations WHERE version = 18")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove v18 ledger record");
     sqlx::query("DELETE FROM schema_migrations WHERE version = 19")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove v19 ledger record");
 
@@ -1184,13 +1190,13 @@ async fn reconciliation_transport_observation_migration_is_additive_and_warm_saf
     let column_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info('upstream_reconciliation_run_observation') WHERE name = 'last_transport_kind'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read re-added transport column");
     let work_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM upstream_reconciliation_work WHERE token_id = 'transport-migration-token'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("verify migration did not scan or rewrite durable work");
     assert_eq!(column_count, 1);
@@ -1198,7 +1204,7 @@ async fn reconciliation_transport_observation_migration_is_additive_and_warm_saf
     let transport_state_columns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info('upstream_reconciliation_run_observation') WHERE name IN ('last_transport_kind_at', 'last_retryable_outcome')",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read re-added transport state columns");
     assert_eq!(transport_state_columns, 2);
@@ -1231,7 +1237,8 @@ async fn reconciliation_current_source_identity_repair_migration_resumes_stale_v
 
     let mut transaction = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .begin()
         .await
         .expect("begin v26 migration fixture");
@@ -1331,7 +1338,7 @@ async fn reconciliation_current_source_identity_repair_migration_resumes_stale_v
         .bind(billing_subject)
         .bind(period_start)
         .bind(period_end)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert v26 reconciliation source");
     }
@@ -1340,14 +1347,14 @@ async fn reconciliation_current_source_identity_repair_migration_resumes_stale_v
         "UPDATE upstream_reconciliation_usage SET token_id = 'source-identity-v27-token' \
          WHERE token_id = 'source-identity-v26-token' AND key_id = 'source-identity-key-a'",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("create a stale v26 work identity before upgrade");
     let stale_generation: i64 = sqlx::query_scalar(
         "SELECT work_generation FROM upstream_reconciliation_work \
          WHERE token_id = 'source-identity-v26-token' AND period_code = '2026-07-15/S1'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read stale v26 work generation");
     sqlx::query(
@@ -1357,7 +1364,7 @@ async fn reconciliation_current_source_identity_repair_migration_resumes_stale_v
                      'source-identity-key-m', 17, 300)"#,
     )
     .bind(stale_generation)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("record partial observation for stale generation");
     for index in 0..24 {
@@ -1371,7 +1378,7 @@ async fn reconciliation_current_source_identity_repair_migration_resumes_stale_v
         )
         .bind(format!("source-identity-z-{index:02}"))
         .bind(format!("source-identity-filler-key-{index:02}"))
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert resumable identity-repair filler");
     }
@@ -1386,13 +1393,13 @@ async fn reconciliation_current_source_identity_repair_migration_resumes_stale_v
     );
     let v28_recorded: i64 =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 28)")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read v28 ledger record");
     assert_eq!(v28_recorded, 1);
     let v29_recorded: i64 =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 29)")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read v29 ledger record");
     assert_eq!(v29_recorded, 1);
@@ -1400,7 +1407,7 @@ async fn reconciliation_current_source_identity_repair_migration_resumes_stale_v
         "SELECT cursor_token_id, cursor_key_id, cursor_period_code, completed, last_defer_reason \
          FROM upstream_reconciliation_projection_state WHERE id = 'local'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read identity-repair projection state");
     assert_eq!(
@@ -1420,7 +1427,7 @@ async fn reconciliation_current_source_identity_repair_migration_resumes_stale_v
          FROM upstream_reconciliation_work \
          WHERE token_id = 'source-identity-v26-token' AND period_code = '2026-07-15/S1'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read rederived old work group");
     assert_eq!(
@@ -1453,7 +1460,7 @@ async fn reconciliation_current_source_identity_repair_migration_resumes_stale_v
          FROM upstream_reconciliation_work \
          WHERE token_id = 'source-identity-v26-token' AND period_code = '2026-07-15/S1'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read repaired old work group");
     assert_eq!(
@@ -1474,7 +1481,7 @@ async fn reconciliation_current_source_identity_repair_migration_resumes_stale_v
            AND work_generation = ? AND key_id = 'source-identity-key-m'",
     )
     .bind(stale_generation)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read preserved stale-generation observation");
     assert_eq!(preserved_observation, 1);
@@ -1484,7 +1491,7 @@ async fn reconciliation_current_source_identity_repair_migration_resumes_stale_v
            AND work_generation = ?",
     )
     .bind(stale_generation + 1)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read fenced replacement-generation observations");
     assert_eq!(current_generation_observation, 0);
@@ -1495,7 +1502,7 @@ async fn reconciliation_current_source_identity_repair_migration_resumes_stale_v
          FROM upstream_reconciliation_work \
          WHERE token_id = 'source-identity-v27-token' AND period_code = '2026-07-15/S1'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read rederived current work group");
     assert_eq!(
@@ -1545,7 +1552,7 @@ async fn reconciliation_current_source_identity_repair_migration_resumes_stale_v
         "SELECT work_generation FROM upstream_reconciliation_work \
          WHERE token_id = 'source-identity-v26-token' AND period_code = '2026-07-15/S1'",
     )
-    .fetch_one(&reopened.key_store.pool)
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read repaired generation after restart");
     assert_eq!(repaired_generation, stale_generation + 1);
@@ -1584,7 +1591,7 @@ async fn reconciliation_engine_state_migration_resumes_an_incomplete_legacy_proj
         "DELETE FROM schema_migrations WHERE version BETWEEN 9 AND 29",
     ] {
         sqlx::query(statement)
-            .execute(&proxy.key_store.pool)
+            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .unwrap_or_else(|err| panic!("apply legacy fixture statement {statement}: {err}"));
     }
@@ -1602,7 +1609,7 @@ async fn reconciliation_engine_state_migration_resumes_an_incomplete_legacy_proj
         .bind(&token_id)
         .bind(&period_code)
         .bind(format!("token:{token_id}"))
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert historical shadow usage");
         sqlx::query(
@@ -1618,7 +1625,7 @@ async fn reconciliation_engine_state_migration_resumes_an_incomplete_legacy_proj
         .bind(&period_code)
         .bind(format!("token:{token_id}"))
         .bind(delta_credits)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert historical shadow settlement");
         sqlx::query(
@@ -1626,7 +1633,7 @@ async fn reconciliation_engine_state_migration_resumes_an_incomplete_legacy_proj
         )
         .bind(&token_id)
         .bind(&period_code)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("shape legacy terminal outcome");
     }
@@ -1655,20 +1662,20 @@ async fn reconciliation_engine_state_migration_resumes_an_incomplete_legacy_proj
     let state: (String, String, String, i64) = sqlx::query_as(
         "SELECT cursor_token_id, cursor_key_id, cursor_period_code, completed FROM upstream_reconciliation_projection_state WHERE id = 'local'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read migrated stable projection cursor");
     assert_eq!(state, (String::new(), String::new(), String::new(), 0));
     let controller: (String, i64, Option<String>) = sqlx::query_as(
         "SELECT mode, legacy_active, activation_period_code FROM upstream_reconciliation_control_state WHERE id = 'local'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("adopt legacy active reconciliation controller");
     assert_eq!(controller, ("active".to_string(), 1, None));
     let recorded_v9_checksum: String =
         sqlx::query_scalar("SELECT checksum FROM schema_migrations WHERE version = 9")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read the immutable v9 migration identity");
     assert_eq!(
@@ -1678,7 +1685,7 @@ async fn reconciliation_engine_state_migration_resumes_an_incomplete_legacy_proj
     let startup_outcomes: Vec<String> = sqlx::query_scalar(
         "SELECT last_outcome FROM upstream_reconciliation_work WHERE token_id LIKE 'migration-shadow-%' ORDER BY token_id",
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("startup migration must not scan and repair historical work");
     assert_eq!(startup_outcomes, vec!["settled", "settled"]);
@@ -1701,7 +1708,7 @@ async fn reconciliation_engine_state_migration_resumes_an_incomplete_legacy_proj
     let repaired_outcomes: Vec<(String, String)> = sqlx::query_as(
         "SELECT token_id, last_outcome FROM upstream_reconciliation_work WHERE token_id LIKE 'migration-shadow-%' ORDER BY token_id",
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read repaired shadow outcomes");
     assert_eq!(
@@ -1734,7 +1741,7 @@ async fn reconciliation_engine_state_migration_resumes_an_incomplete_legacy_proj
     .bind("2026-07-15/nonzero")
     .bind("migration-shadow-zero")
     .bind("2026-07-15/zero")
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("explain bounded terminal repair");
     assert!(
@@ -1757,7 +1764,7 @@ async fn reconciliation_engine_state_migration_resumes_an_incomplete_legacy_proj
         "CREATE TRIGGER trg_upstream_reconciliation_work_failure_reset_update AFTER UPDATE ON upstream_reconciliation_usage BEGIN SELECT 1; END",
     ] {
         sqlx::query(statement)
-            .execute(&proxy.key_store.pool)
+            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .unwrap_or_else(|err| panic!("apply v9 drift fixture statement {statement}: {err}"));
     }
@@ -1790,15 +1797,15 @@ async fn warm_schema_migration_adds_the_per_channel_legacy_cursor() {
         "UPDATE ha_outbox_gc_state SET last_legacy_control_seq = 101, \
          last_legacy_billing_seq = 202, last_legacy_runtime_seq = 303 WHERE id = 'local'",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed pre-v8 shared cursor state");
     sqlx::query("DELETE FROM schema_migrations WHERE version = 8")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate an existing database before v8");
     sqlx::query("ALTER TABLE ha_outbox_gc_channel_state DROP COLUMN legacy_cursor_seq")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate the pre-v8 channel state");
 
@@ -1813,7 +1820,7 @@ async fn warm_schema_migration_adds_the_per_channel_legacy_cursor() {
     let cursors: Vec<(String, i64)> = sqlx::query_as(
         "SELECT channel, legacy_cursor_seq FROM ha_outbox_gc_channel_state ORDER BY channel",
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read migrated per-channel cursors");
     assert_eq!(
@@ -1826,7 +1833,7 @@ async fn warm_schema_migration_adds_the_per_channel_legacy_cursor() {
     );
     let v8_recorded: i64 =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 8)")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read v8 migration ledger record");
     assert_eq!(v8_recorded, 1);
@@ -1979,7 +1986,7 @@ async fn terminal_outcome_migration_reopens_same_second_usage_update_after_prior
     .bind(now - 900)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert usage row");
     sqlx::query(
@@ -1998,18 +2005,18 @@ async fn terminal_outcome_migration_reopens_same_second_usage_update_after_prior
     .bind(now - 900)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert prior terminal settlement");
     sqlx::query(
         "UPDATE upstream_reconciliation_work SET work_generation = 1, completed_generation = 0, last_outcome = NULL WHERE token_id = 'migration-reopen-token'",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("shape pre-v4 work row");
     let recorded_v5_checksum: String =
         sqlx::query_scalar("SELECT checksum FROM schema_migrations WHERE version = 5")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read immutable v5 checksum");
     assert_eq!(
@@ -2017,7 +2024,7 @@ async fn terminal_outcome_migration_reopens_same_second_usage_update_after_prior
         "sha256:8e4f4cc3f832d24d4f7d7dc3d6f2a8c1"
     );
     sqlx::query("DELETE FROM schema_migrations WHERE version = 6")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove same-second repair migration record");
 
@@ -2029,7 +2036,7 @@ async fn terminal_outcome_migration_reopens_same_second_usage_update_after_prior
     let reopened: (i64, i64, Option<String>) = sqlx::query_as(
         "SELECT work_generation, completed_generation, last_outcome FROM upstream_reconciliation_work WHERE token_id = 'migration-reopen-token'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read reopened work row");
     assert_eq!(reopened, (1, 0, None));
@@ -2052,7 +2059,7 @@ async fn warm_schema_verification_rejects_missing_backfill_time_index() {
     .await
     .expect("create migrated database");
     sqlx::query("DROP INDEX observability.idx_request_logs_time")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove backfill index");
 
@@ -2087,7 +2094,7 @@ async fn versioned_schema_migrations_reject_unknown_future_versions() {
     sqlx::query(
         "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (99, 'future', 'sha256:future', 1)",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("record a future migration");
 
@@ -2116,15 +2123,15 @@ async fn missing_meta_with_domain_data_fails_closed() {
     .await
     .expect("create production-shaped database");
     sqlx::query("INSERT INTO announcements (id, content, display_kind, status, created_at, updated_at) VALUES ('migration-meta-announcement', 'durable data', 'info', 'active', 1, 1)")
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert domain row");
     sqlx::query("DROP TABLE schema_migrations")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("isolate non-ledger domain classification");
     sqlx::query("DROP TABLE meta")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove schema identity table");
 
@@ -2141,7 +2148,7 @@ async fn missing_meta_with_domain_data_fails_closed() {
     let meta_exists: i64 = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("check meta remains absent");
     assert_eq!(
@@ -2167,7 +2174,7 @@ async fn missing_meta_with_migration_ledger_fails_closed() {
     .await
     .expect("create migrated database");
     sqlx::query("DROP TABLE meta")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove schema identity table");
 
@@ -2200,21 +2207,21 @@ async fn interrupted_new_database_bootstrap_retries_with_seed_rows() {
     .await
     .expect("create migrated database");
     sqlx::query("DROP TABLE schema_migrations")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove migration ledger");
     sqlx::query("DROP TABLE meta")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove schema identity table");
     sqlx::query("CREATE TABLE schema_bootstrap_state (marker TEXT PRIMARY KEY NOT NULL)")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("create bootstrap marker table");
     sqlx::query(
         "INSERT INTO schema_bootstrap_state (marker) VALUES ('tavily-hikari-schema-bootstrap-v1')",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("record bootstrap marker");
 
@@ -2279,7 +2286,7 @@ async fn baseline_adoption_records_compatible_existing_schema_without_full_boots
     .await
     .expect("create compatible database");
     sqlx::query("DROP TABLE schema_migrations")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate a pre-ledger production database");
 
@@ -2298,7 +2305,7 @@ async fn baseline_adoption_records_compatible_existing_schema_without_full_boots
         .expect("record compatible schema baseline");
     let versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
-            .fetch_all(&proxy.key_store.pool)
+            .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read adopted ledger");
     assert_eq!(
@@ -2333,12 +2340,12 @@ async fn alert_projection_source_indexes_upgrade_and_validate_existing_database(
         "idx_scheduled_jobs_alert_time",
     ] {
         sqlx::query(&format!("DROP INDEX IF EXISTS {index_name}"))
-            .execute(&proxy.key_store.pool)
+            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("drop alert projection source index");
     }
     sqlx::query("DELETE FROM schema_migrations WHERE version = 45")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate an interrupted v45 ledger write");
     assert!(
@@ -2355,13 +2362,13 @@ async fn alert_projection_source_indexes_upgrade_and_validate_existing_database(
          'idx_api_key_maintenance_records_alert_time', \
          'idx_scheduled_jobs_alert_time')",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read repaired alert projection source indexes");
     assert_eq!(repaired_indexes, 3);
     let v45_checksum: String =
         sqlx::query_scalar("SELECT checksum FROM schema_migrations WHERE version = 45")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read v45 migration checksum");
     assert_eq!(
@@ -2370,7 +2377,7 @@ async fn alert_projection_source_indexes_upgrade_and_validate_existing_database(
     );
 
     sqlx::query("DROP INDEX idx_scheduled_jobs_alert_time")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("drop v45 scheduled-job index for validation");
     let validation_error = proxy
@@ -2466,7 +2473,7 @@ async fn blocked_range_index_missing_on_warm_reopen_fails_closed_and_preserves_s
     .bind(7_i64)
     .bind(3_i64)
     .bind(1_750_000_000_i64)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed blocked range state");
     drop(proxy);
@@ -2530,17 +2537,17 @@ async fn baseline_adoption_rejects_runtime_schema_drift() {
     .await
     .expect("create baseline database");
     sqlx::query("DROP TABLE schema_migrations")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate a pre-ledger production database");
     sqlx::query(
         "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL)",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("simulate interruption after ledger creation but before baseline record");
     sqlx::query("ALTER TABLE users DROP COLUMN debug_info_shared")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove a runtime-required historical column");
 
@@ -2555,7 +2562,7 @@ async fn baseline_adoption_rejects_runtime_schema_drift() {
             .contains("missing main.users.debug_info_shared")
     );
     let recorded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("check interrupted ledger");
     assert_eq!(recorded, 0, "rejected drift must not record a baseline");
@@ -2578,11 +2585,11 @@ async fn baseline_adoption_rejects_missing_source_schema_before_recording() {
     .await
     .expect("create baseline database");
     sqlx::query("DROP TABLE schema_migrations")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("simulate a pre-ledger production database");
     sqlx::query("ALTER TABLE billing_ledger RENAME TO billing_ledger_missing")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove an irreplaceable source table");
 
@@ -2599,7 +2606,7 @@ async fn baseline_adoption_rejects_missing_source_schema_before_recording() {
     let ledger_exists: i64 = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("check migration ledger absence");
     assert_eq!(
@@ -2650,7 +2657,7 @@ async fn warm_schema_verification_is_read_only_and_rejects_runtime_column_drift(
     lock_pool.close().await;
 
     sqlx::query("ALTER TABLE users DROP COLUMN debug_info_shared")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("corrupt a required runtime column");
     let error = proxy
@@ -2669,7 +2676,7 @@ async fn warm_schema_verification_is_read_only_and_rejects_runtime_column_drift(
         .await
         .expect("repair the user column before checking request log drift");
     sqlx::query("ALTER TABLE observability.request_logs DROP COLUMN forwarded_headers")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("corrupt a request-log write column");
     let error = proxy

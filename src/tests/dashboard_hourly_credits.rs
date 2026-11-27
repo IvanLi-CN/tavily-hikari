@@ -28,7 +28,7 @@ async fn dashboard_hourly_request_window_reports_local_and_sampled_upstream_cred
             ('credit-key-3', 'tvly-dashboard-credit-3', 'active', 1)
         "#,
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert additional credit test keys");
 
@@ -73,7 +73,7 @@ async fn dashboard_hourly_request_window_reports_local_and_sampled_upstream_cred
     .bind(current_bucket_start - 600 + 40)
     .bind(current_bucket_start - 600 + 40)
     .bind(current_bucket_start - 900 + 30)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert quota samples for hourly credits");
 

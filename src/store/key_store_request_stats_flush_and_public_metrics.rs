@@ -176,9 +176,7 @@ impl KeyStore {
     pub(crate) async fn flush_request_stats_writes_in_background(
         &self,
     ) -> Result<RequestStatsBackgroundFlushOutcome, ProxyError> {
-        let permit = match self
-            .sqlite_runtime
-            .try_admit_maintenance_bulk(SqliteOperation::RequestStatsFlush)
+        let permit = match self.sqlite_runtime()?.try_admit_maintenance_bulk(SqliteOperation::RequestStatsFlush)
         {
             Ok(permit) => permit,
             Err(reason) => return Ok(RequestStatsBackgroundFlushOutcome::Deferred(reason)),
@@ -204,10 +202,8 @@ impl KeyStore {
                 ),
             ),
             Err(err) if is_request_stats_flush_wait_budget_exhausted(&err) => {
-                self.sqlite_runtime.record_deferred(
-                    SqliteOperation::RequestStatsFlush,
-                    SqliteAdmissionDeferReason::RecentContention,
-                );
+                self.sqlite_runtime()?.record_deferred(SqliteOperation::RequestStatsFlush,
+                SqliteAdmissionDeferReason::RecentContention,);
                 Ok(RequestStatsBackgroundFlushOutcome::Deferred(
                     SqliteAdmissionDeferReason::RecentContention,
                 ))
@@ -308,7 +304,7 @@ impl KeyStore {
             Self::flush_request_stats_writes_drained_batch(
                 self.request_stats_coalescer.clone(),
                 self.backend_time.clone(),
-                self.sqlite_runtime.clone(),
+                self.sqlite_runtime()?.clone(),
                 retry_budget,
                 drained,
                 log_transient_exhaustion,
@@ -400,7 +396,7 @@ impl KeyStore {
                 self.request_stats_coalescer.clone(),
                 self.backend_time.clone(),
                 self.pg()?.clone(),
-                self.sqlite_runtime.clone(),
+                self.sqlite_runtime()?.clone(),
                 retry_budget,
                 drained,
                 log_transient_exhaustion,
@@ -851,7 +847,7 @@ impl KeyStore {
             )
             .bind(bucket_start_at_least)
             .bind(bucket_start_before)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await
             .map_err(ProxyError::Database)
         } else {
@@ -864,7 +860,7 @@ impl KeyStore {
                 "#,
             )
             .bind(bucket_start_at_least)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await
             .map_err(ProxyError::Database)
         }
@@ -1008,7 +1004,7 @@ impl KeyStore {
                     Some(last_gap_bucket_end),
                 )
                 .await?;
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.sqlite_pool()?.begin().await?;
             let retained_tail_success = Self::fetch_visible_request_log_success_count_tx(
                 &mut tx,
                 gap_end,

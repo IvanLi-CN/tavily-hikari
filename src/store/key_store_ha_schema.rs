@@ -12,7 +12,7 @@ impl KeyStore {
                 last_foreground_rps INTEGER NOT NULL DEFAULT 0
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         for (column, definition) in [
             ("last_legacy_control_seq", "INTEGER NOT NULL DEFAULT 0"),
@@ -27,7 +27,7 @@ impl KeyStore {
                 sqlx::query(&format!(
                     "ALTER TABLE ha_outbox_gc_state ADD COLUMN {column} {definition}"
                 ))
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             }
         }
@@ -36,7 +36,7 @@ impl KeyStore {
                 (id, next_channel, pending_channel_mask, updated_at)
             VALUES ('local', 'control', 7, 0)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.ensure_ha_outbox_gc_channel_state().await
     }
@@ -69,7 +69,7 @@ impl KeyStore {
                 legacy_cursor_seq INTEGER NOT NULL DEFAULT 0
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         for (column, definition) in [
             ("last_observed_at", "INTEGER"),
@@ -95,7 +95,7 @@ impl KeyStore {
                 sqlx::query(&format!(
                     "ALTER TABLE ha_outbox_gc_channel_state ADD COLUMN {column} {definition}"
                 ))
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             }
         }
@@ -104,7 +104,7 @@ impl KeyStore {
                 "INSERT OR IGNORE INTO ha_outbox_gc_channel_state (channel) VALUES (?)",
             )
             .bind(channel)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         // New workers keep each bounded legacy scan with the channel that owns
@@ -122,7 +122,7 @@ impl KeyStore {
              WHERE legacy_cursor_seq = 0
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }

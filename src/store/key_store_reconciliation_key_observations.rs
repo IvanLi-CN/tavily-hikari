@@ -58,9 +58,7 @@ impl KeyStore {
                 .reconciliation_key_observations_pg(candidate, work_generation, key_ids)
                 .await;
         }
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(ReconciliationReadKind::CandidateHydrate)
+        let mut session = self.sqlite_runtime()?.begin_reconciliation_read(ReconciliationReadKind::CandidateHydrate)
             .await?;
         let source_rows_result = self
             .reconciliation_key_observation_source_rows(&mut session, candidate)
@@ -115,11 +113,8 @@ impl KeyStore {
                 matching
             },
         );
-        self.sqlite_runtime
-            .record_reconciliation_key_observation_identity(
-                matching.len() as u64,
-                key_ids.len().saturating_sub(matching.len()) as u64,
-            );
+        self.sqlite_runtime()?.record_reconciliation_key_observation_identity(matching.len() as u64,
+        key_ids.len().saturating_sub(matching.len()) as u64,);
         Ok(matching)
     }
 
@@ -219,9 +214,7 @@ impl KeyStore {
         let source_identity = self
             .reconciliation_key_observation_source_identity(candidate)
             .await?;
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ReconciliationProjection)
+        let mut tx = self.sqlite_runtime()?.begin_immediate(SqliteOperation::ReconciliationProjection)
             .await?;
 
         match self
@@ -397,9 +390,7 @@ impl KeyStore {
         &self,
         candidate: &UpstreamReconciliationCandidate,
     ) -> Result<ReconciliationKeyObservationSourceIdentity, ProxyError> {
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(ReconciliationReadKind::CandidateHydrate)
+        let mut session = self.sqlite_runtime()?.begin_reconciliation_read(ReconciliationReadKind::CandidateHydrate)
             .await?;
         let rows_result = self
             .reconciliation_key_observation_source_rows(&mut session, candidate)

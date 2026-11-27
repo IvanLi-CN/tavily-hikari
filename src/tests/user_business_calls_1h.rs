@@ -55,7 +55,7 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
     )
     .bind(&user.user_id)
     .bind(now - 10 * 60)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert success request log");
     let request_log_success = request_log_success.last_insert_rowid();
@@ -104,7 +104,7 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
     )
     .bind(&user.user_id)
     .bind(now - 5 * 60)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert failure request log");
     let request_log_failure = request_log_failure.last_insert_rowid();
@@ -153,7 +153,7 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
     )
     .bind(&user.user_id)
     .bind(now - 2 * 60)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert quota exhausted request log");
     let request_log_quota_exhausted = request_log_quota_exhausted.last_insert_rowid();
@@ -202,7 +202,7 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
     )
     .bind(&user.user_id)
     .bind(now - 60)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert pre-upstream request log");
     let request_log_pre_upstream = request_log_pre_upstream.last_insert_rowid();
@@ -333,7 +333,7 @@ async fn user_business_calls_1h_backfill_rehydrates_recent_request_logs() {
     .bind(now - 3 * 60)
     .bind(&user.user_id)
     .bind(now - 26 * SECS_PER_HOUR)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed request logs for backfill");
     drop(proxy);
@@ -513,7 +513,7 @@ async fn user_business_calls_1h_sqlite_bridge_returns_applied_receipt() {
         "SELECT request_log_id FROM auth_token_logs WHERE token_id = ? ORDER BY id DESC LIMIT 1",
     )
     .bind(&token.id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("load token log bridge source");
     assert_eq!(stored_request_log_id, Some(request_log_id));
@@ -576,7 +576,7 @@ async fn user_business_calls_1h_backfill_pages_same_timestamp_without_gaps() {
     )
     .bind(&user.user_id)
     .bind(now - 20 * SECS_PER_MINUTE)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed one full page plus one same-timestamp row");
     sqlx::query(
@@ -591,7 +591,7 @@ async fn user_business_calls_1h_backfill_pages_same_timestamp_without_gaps() {
     )
     .bind(&user.user_id)
     .bind(now - 20 * SECS_PER_MINUTE)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed same-timestamp second page row");
     drop(proxy);
@@ -672,7 +672,7 @@ async fn user_business_calls_1h_backfill_preserves_live_events_after_snapshot_up
     )
     .bind(&user.user_id)
     .bind(now - 20 * 60)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert historical request log");
     let historical_request_log_id = historical_request_log_id.last_insert_rowid();
@@ -721,7 +721,7 @@ async fn user_business_calls_1h_backfill_preserves_live_events_after_snapshot_up
     )
     .bind(&user.user_id)
     .bind(now - 5 * 60)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert live request log");
     let live_request_log_id = live_request_log_id.last_insert_rowid();
@@ -834,7 +834,7 @@ async fn user_business_calls_1h_backfill_dedupes_same_request_log_event() {
     )
     .bind(&user.user_id)
     .bind(now - 6 * 60)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert request log");
     let request_log_id = request_log_id.last_insert_rowid();

@@ -917,7 +917,7 @@ async fn successful_request_logs_do_not_backfill_failure_kind() {
     .expect("proxy created");
 
     let key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("fetch key id");
 
@@ -966,7 +966,12 @@ async fn successful_request_logs_do_not_backfill_failure_kind() {
     assert_eq!(row.1, None);
 
     read_pool.close().await;
-    proxy.key_store.pool.close().await;
+    proxy
+        .key_store
+        .sqlite_pool()
+        .expect("sqlite pool")
+        .close()
+        .await;
     let _ = std::fs::remove_file(db_path);
 }
 
@@ -1455,7 +1460,7 @@ async fn token_log_filters_and_options_use_backfilled_request_kind_columns() {
     )
     .bind(&token.id)
     .bind(Utc::now().timestamp() + 1)
-    .execute(&repaired.key_store.pool)
+    .execute(repaired.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert legacy neutral control-plane row");
 
@@ -1514,7 +1519,7 @@ async fn token_log_filters_and_options_use_backfilled_request_kind_columns() {
     )
     .bind(&token.id)
     .bind(Utc::now().timestamp())
-    .execute(&repaired.key_store.pool)
+    .execute(repaired.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert mismatched duplicate option row");
 
@@ -1541,7 +1546,7 @@ async fn token_log_filters_and_options_use_backfilled_request_kind_columns() {
     )
     .bind(&token.id)
     .bind(Utc::now().timestamp() + 1)
-    .execute(&repaired.key_store.pool)
+    .execute(repaired.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert failed billable raw root option row");
 
@@ -1566,7 +1571,7 @@ async fn token_log_filters_and_options_use_backfilled_request_kind_columns() {
     )
     .bind(&token.id)
     .bind(Utc::now().timestamp() + 2)
-    .execute(&repaired.key_store.pool)
+    .execute(repaired.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert failed api search option row");
 
@@ -1591,7 +1596,7 @@ async fn token_log_filters_and_options_use_backfilled_request_kind_columns() {
     )
     .bind(&token.id)
     .bind(Utc::now().timestamp() + 3)
-    .execute(&repaired.key_store.pool)
+    .execute(repaired.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert non-billable mcp batch option row");
 
@@ -1616,7 +1621,7 @@ async fn token_log_filters_and_options_use_backfilled_request_kind_columns() {
     )
     .bind(&token.id)
     .bind(Utc::now().timestamp() + 4)
-    .execute(&repaired.key_store.pool)
+    .execute(repaired.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert billable mcp batch option row");
 
@@ -1676,7 +1681,7 @@ async fn startup_blocks_on_request_kind_database_migration() {
     .bind(Option::<String>::None)
     .bind(&token.id)
     .bind(Utc::now().timestamp())
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert legacy request log before migration");
 
@@ -1707,14 +1712,14 @@ async fn startup_blocks_on_request_kind_database_migration() {
     .bind(&token.id)
     .bind(Option::<String>::None)
     .bind(Utc::now().timestamp() + 1)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert legacy token log before migration");
 
     sqlx::query("DELETE FROM meta WHERE key IN (?, ?)")
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_DONE)
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request-kind migration markers");
 
@@ -1735,7 +1740,7 @@ async fn startup_blocks_on_request_kind_database_migration() {
         "#,
     )
     .bind(request_log_id)
-    .fetch_one(&reopened.key_store.pool)
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("request row after database migration");
     assert_eq!(
@@ -1769,7 +1774,7 @@ async fn startup_blocks_on_request_kind_database_migration() {
         "#,
     )
     .bind(token_log_id)
-    .fetch_one(&reopened.key_store.pool)
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("token row after database migration");
     assert_eq!(
@@ -1809,13 +1814,13 @@ async fn startup_blocks_on_request_kind_database_migration() {
     let request_cursor: i64 =
         sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ? LIMIT 1")
             .bind(META_KEY_REQUEST_KIND_CANONICAL_BACKFILL_REQUEST_LOGS_CURSOR_V1)
-            .fetch_one(&reopened.key_store.pool)
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("request cursor after database migration");
     let token_cursor: i64 =
         sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ? LIMIT 1")
             .bind(META_KEY_REQUEST_KIND_CANONICAL_BACKFILL_AUTH_TOKEN_LOGS_CURSOR_V1)
-            .fetch_one(&reopened.key_store.pool)
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("token cursor after database migration");
     assert!(request_cursor >= request_log_id);
@@ -1824,20 +1829,20 @@ async fn startup_blocks_on_request_kind_database_migration() {
     let migration_done_at: i64 =
         sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ? LIMIT 1")
             .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_DONE)
-            .fetch_one(&reopened.key_store.pool)
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("request-kind migration done marker");
     assert!(migration_done_at > 0);
     let request_upper_bound: i64 =
         sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ? LIMIT 1")
             .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_REQUEST_LOGS_UPPER_BOUND)
-            .fetch_one(&reopened.key_store.pool)
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("request-kind request log upper bound");
     let token_upper_bound: i64 =
         sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ? LIMIT 1")
             .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_AUTH_TOKEN_LOGS_UPPER_BOUND)
-            .fetch_one(&reopened.key_store.pool)
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("request-kind token log upper bound");
     assert!(request_upper_bound >= request_log_id);
@@ -1845,7 +1850,7 @@ async fn startup_blocks_on_request_kind_database_migration() {
     let migration_state: String =
         sqlx::query_scalar("SELECT value FROM meta WHERE key = ? LIMIT 1")
             .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
-            .fetch_one(&reopened.key_store.pool)
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("request-kind migration state marker");
     assert_eq!(migration_state, format!("done:{migration_done_at}"));
@@ -1896,11 +1901,16 @@ async fn startup_reruns_request_kind_migration_after_request_log_self_heal() {
     .bind(Option::<String>::None)
     .bind(&token.id)
     .bind(Utc::now().timestamp())
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert legacy request log before self-heal");
 
-    proxy.key_store.pool.close().await;
+    proxy
+        .key_store
+        .sqlite_pool()
+        .expect("sqlite pool")
+        .close()
+        .await;
     drop(proxy);
 
     let mut conn =
@@ -2025,7 +2035,7 @@ async fn startup_reruns_request_kind_migration_after_request_log_self_heal() {
         "#,
     )
     .bind(request_log_id)
-    .fetch_one(&reopened.key_store.pool)
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("request row after self-heal migration");
     assert_eq!(
@@ -2060,7 +2070,7 @@ async fn startup_reruns_request_kind_migration_after_request_log_self_heal() {
     let request_cursor: i64 =
         sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ? LIMIT 1")
             .bind(META_KEY_REQUEST_KIND_CANONICAL_BACKFILL_REQUEST_LOGS_CURSOR_V1)
-            .fetch_one(&reopened.key_store.pool)
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("request cursor after self-heal migration");
     assert!(
@@ -2083,7 +2093,7 @@ async fn request_kind_database_migration_state_blocks_reentry() {
     sqlx::query("DELETE FROM meta WHERE key IN (?, ?)")
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_DONE)
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request-kind migration meta");
 
@@ -2096,20 +2106,20 @@ async fn request_kind_database_migration_state_blocks_reentry() {
 
     let running_state: String = sqlx::query_scalar("SELECT value FROM meta WHERE key = ? LIMIT 1")
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("running state recorded");
     assert_eq!(running_state, format!("running:100:{}", std::process::id()));
     let request_upper_bound: i64 =
         sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ? LIMIT 1")
             .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_REQUEST_LOGS_UPPER_BOUND)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("request-kind request log upper bound");
     let token_upper_bound: i64 =
         sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ? LIMIT 1")
             .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_AUTH_TOKEN_LOGS_UPPER_BOUND)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("request-kind token log upper bound");
     assert_eq!(request_upper_bound, 0);
@@ -2150,7 +2160,7 @@ async fn request_kind_database_migration_state_blocks_reentry() {
 
     let done_state: String = sqlx::query_scalar("SELECT value FROM meta WHERE key = ? LIMIT 1")
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("done state recorded");
     assert_eq!(done_state, "done:102");
@@ -2170,7 +2180,7 @@ async fn request_kind_database_migration_claim_reads_state_without_write_lock() 
     sqlx::query("DELETE FROM meta WHERE key IN (?, ?)")
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_DONE)
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request-kind migration meta");
     sqlx::query(
@@ -2182,13 +2192,14 @@ async fn request_kind_database_migration_claim_reads_state_without_write_lock() 
     )
     .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
     .bind(format!("running:100:{}", std::process::id()))
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed running state");
 
     let mut conn = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("acquire write-lock connection");
@@ -2231,7 +2242,7 @@ async fn request_kind_database_migration_reclaims_dead_running_owner_immediately
     sqlx::query("DELETE FROM meta WHERE key IN (?, ?)")
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_DONE)
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request-kind migration meta");
     sqlx::query(
@@ -2246,7 +2257,7 @@ async fn request_kind_database_migration_reclaims_dead_running_owner_immediately
         "running:100:{}",
         dead_request_kind_migration_owner_pid()
     ))
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed dead running state");
 
@@ -2259,7 +2270,7 @@ async fn request_kind_database_migration_reclaims_dead_running_owner_immediately
 
     let running_state: String = sqlx::query_scalar("SELECT value FROM meta WHERE key = ? LIMIT 1")
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("running state recorded");
     assert_eq!(running_state, format!("running:101:{}", std::process::id()));
@@ -2280,10 +2291,15 @@ async fn request_kind_database_migration_retries_after_transient_write_lock() {
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_REQUEST_LOGS_UPPER_BOUND)
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_AUTH_TOKEN_LOGS_UPPER_BOUND)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request-kind migration markers");
-    proxy.key_store.pool.close().await;
+    proxy
+        .key_store
+        .sqlite_pool()
+        .expect("sqlite pool")
+        .close()
+        .await;
     drop(proxy);
 
     let pool = connect_sqlite_test_pool(&db_str).await;
@@ -2291,8 +2307,8 @@ async fn request_kind_database_migration_retries_after_transient_write_lock() {
         database_path: db_path.to_string_lossy().into_owned(),
         observability_database_path: sqlite_test_layout(&db_str).observability_database_path,
         _observability_lock: None,
-        sqlite_runtime: SqliteRuntime::new(pool.clone()),
-        pool,
+        sqlite_runtime: Some(SqliteRuntime::new(pool.clone())),
+        pool: Some(pool),
         pg_pool: None,
         backend_time: BackendTime::system(),
         token_binding_cache: RwLock::new(std::collections::HashMap::new()),
@@ -2384,7 +2400,7 @@ async fn request_kind_backfill_batch_retries_after_transient_write_lock() {
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
         .bind(META_KEY_REQUEST_KIND_CANONICAL_BACKFILL_REQUEST_LOGS_CURSOR_V1)
         .bind(META_KEY_REQUEST_KIND_CANONICAL_BACKFILL_AUTH_TOKEN_LOGS_CURSOR_V1)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request-kind migration markers");
 
@@ -2418,7 +2434,7 @@ async fn request_kind_backfill_batch_retries_after_transient_write_lock() {
     .bind(Option::<String>::None)
     .bind(&token.id)
     .bind(Utc::now().timestamp())
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert bounded request log");
 
@@ -2432,13 +2448,13 @@ async fn request_kind_backfill_batch_retries_after_transient_write_lock() {
     let request_upper_bound: i64 =
         sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ? LIMIT 1")
             .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_REQUEST_LOGS_UPPER_BOUND)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("request-kind request log upper bound");
     let token_upper_bound: i64 =
         sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ? LIMIT 1")
             .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_AUTH_TOKEN_LOGS_UPPER_BOUND)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("request-kind token log upper bound");
     assert_eq!(request_upper_bound, request_log_id);
@@ -2468,7 +2484,7 @@ async fn request_kind_backfill_batch_retries_after_transient_write_lock() {
     });
 
     let report = run_request_kind_canonical_backfill_with_pool(
-        &proxy.key_store.pool,
+        proxy.key_store.sqlite_pool().expect("sqlite pool"),
         128,
         false,
         Some(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE),
@@ -2486,7 +2502,7 @@ async fn request_kind_backfill_batch_retries_after_transient_write_lock() {
     let canonical_request_kind: String =
         sqlx::query_scalar("SELECT request_kind_key FROM request_logs WHERE id = ?")
             .bind(request_log_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("request log canonicalized");
     assert_eq!(canonical_request_kind, "mcp:unsupported-path");
@@ -2512,7 +2528,7 @@ async fn request_kind_database_migration_uses_persisted_upper_bounds() {
         .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
         .bind(META_KEY_REQUEST_KIND_CANONICAL_BACKFILL_REQUEST_LOGS_CURSOR_V1)
         .bind(META_KEY_REQUEST_KIND_CANONICAL_BACKFILL_AUTH_TOKEN_LOGS_CURSOR_V1)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request-kind migration markers");
 
@@ -2546,7 +2562,7 @@ async fn request_kind_database_migration_uses_persisted_upper_bounds() {
     .bind(Option::<String>::None)
     .bind(&token.id)
     .bind(Utc::now().timestamp())
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert bounded request log");
 
@@ -2577,7 +2593,7 @@ async fn request_kind_database_migration_uses_persisted_upper_bounds() {
     .bind(&token.id)
     .bind(Option::<String>::None)
     .bind(Utc::now().timestamp() + 1)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert bounded token log");
 
@@ -2611,7 +2627,7 @@ async fn request_kind_database_migration_uses_persisted_upper_bounds() {
     .bind(Option::<String>::None)
     .bind(&token.id)
     .bind(Utc::now().timestamp() + 2)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert late request log");
 
@@ -2642,12 +2658,12 @@ async fn request_kind_database_migration_uses_persisted_upper_bounds() {
     .bind(&token.id)
     .bind(Option::<String>::None)
     .bind(Utc::now().timestamp() + 3)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert late token log");
 
     let report = run_request_kind_canonical_backfill_with_pool(
-        &proxy.key_store.pool,
+        proxy.key_store.sqlite_pool().expect("sqlite pool"),
         128,
         false,
         Some(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE),
@@ -2666,13 +2682,13 @@ async fn request_kind_database_migration_uses_persisted_upper_bounds() {
     let canonical_request_kind: String =
         sqlx::query_scalar("SELECT request_kind_key FROM request_logs WHERE id = ?")
             .bind(request_log_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("bounded request log canonicalized");
     let late_request_kind: String =
         sqlx::query_scalar("SELECT request_kind_key FROM request_logs WHERE id = ?")
             .bind(late_request_log_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("late request log canonicalized by write-path trigger");
     assert_eq!(canonical_request_kind, "mcp:unsupported-path");
@@ -2681,13 +2697,13 @@ async fn request_kind_database_migration_uses_persisted_upper_bounds() {
     let canonical_token_kind: String =
         sqlx::query_scalar("SELECT request_kind_key FROM auth_token_logs WHERE id = ?")
             .bind(token_log_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("bounded token log canonicalized");
     let late_token_kind: String =
         sqlx::query_scalar("SELECT request_kind_key FROM auth_token_logs WHERE id = ?")
             .bind(late_token_log_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("late token log untouched");
     assert_eq!(canonical_token_kind, "mcp:third-party-tool");

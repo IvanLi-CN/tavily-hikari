@@ -1335,7 +1335,7 @@ impl KeyStore {
         mark_explicit_cutover: bool,
     ) -> Result<ObservabilitySidecarDerivedRebuildReport, ProxyError> {
         self.ensure_meta_schema().await?;
-        Self::ensure_observability_sidecar_derived_schema_in_pool(&self.pool).await?;
+        Self::ensure_observability_sidecar_derived_schema_in_pool(self.sqlite_pool()?).await?;
         let started = Instant::now();
         let temp_request_logs = "__observability_sidecar_legacy_request_logs";
         let temp_api_key_usage = "__observability_sidecar_legacy_api_key_usage_buckets";
@@ -1343,22 +1343,22 @@ impl KeyStore {
         let temp_catalog = "__observability_sidecar_legacy_request_log_catalog_rollups";
 
         let request_logs_renamed =
-            Self::rename_main_table_if_exists_in_pool(&self.pool, "request_logs", temp_request_logs)
+            Self::rename_main_table_if_exists_in_pool(self.sqlite_pool()?, "request_logs", temp_request_logs)
                 .await?;
         let api_key_usage_renamed = Self::rename_main_table_if_exists_in_pool(
-            &self.pool,
+            self.sqlite_pool()?,
             "api_key_usage_buckets",
             temp_api_key_usage,
         )
         .await?;
         let dashboard_renamed = Self::rename_main_table_if_exists_in_pool(
-            &self.pool,
+            self.sqlite_pool()?,
             "dashboard_request_rollup_buckets",
             temp_dashboard,
         )
         .await?;
         let catalog_renamed = Self::rename_main_table_if_exists_in_pool(
-            &self.pool,
+            self.sqlite_pool()?,
             "request_log_catalog_rollups",
             temp_catalog,
         )
@@ -1366,12 +1366,12 @@ impl KeyStore {
 
         let rebuild_result = async {
             Self::rebuild_observability_sidecar_api_key_usage_buckets_sql(
-                &self.pool,
+                self.sqlite_pool()?,
                 self.backend_time.now_ts(),
             )
             .await?;
             Self::rebuild_observability_sidecar_dashboard_request_rollup_buckets_sql(
-                &self.pool,
+                self.sqlite_pool()?,
                 self.backend_time.now_ts(),
             )
             .await?;
@@ -1389,28 +1389,28 @@ impl KeyStore {
 
         if let Err(err) = rebuild_result {
             let _ = Self::restore_renamed_main_table_if_needed_in_pool(
-                &self.pool,
+                self.sqlite_pool()?,
                 "request_log_catalog_rollups",
                 temp_catalog,
                 catalog_renamed,
             )
             .await;
             let _ = Self::restore_renamed_main_table_if_needed_in_pool(
-                &self.pool,
+                self.sqlite_pool()?,
                 "dashboard_request_rollup_buckets",
                 temp_dashboard,
                 dashboard_renamed,
             )
             .await;
             let _ = Self::restore_renamed_main_table_if_needed_in_pool(
-                &self.pool,
+                self.sqlite_pool()?,
                 "api_key_usage_buckets",
                 temp_api_key_usage,
                 api_key_usage_renamed,
             )
             .await;
             let _ = Self::restore_renamed_main_table_if_needed_in_pool(
-                &self.pool,
+                self.sqlite_pool()?,
                 "request_logs",
                 temp_request_logs,
                 request_logs_renamed,
@@ -1420,16 +1420,16 @@ impl KeyStore {
         }
 
         let dropped_main_request_logs =
-            Self::drop_renamed_main_table_if_needed_in_pool(&self.pool, temp_request_logs, request_logs_renamed)
+            Self::drop_renamed_main_table_if_needed_in_pool(self.sqlite_pool()?, temp_request_logs, request_logs_renamed)
                 .await?;
         let dropped_legacy_api_key_usage_buckets =
-            Self::drop_renamed_main_table_if_needed_in_pool(&self.pool, temp_api_key_usage, api_key_usage_renamed)
+            Self::drop_renamed_main_table_if_needed_in_pool(self.sqlite_pool()?, temp_api_key_usage, api_key_usage_renamed)
                 .await?;
         let dropped_legacy_dashboard_request_rollup_buckets =
-            Self::drop_renamed_main_table_if_needed_in_pool(&self.pool, temp_dashboard, dashboard_renamed)
+            Self::drop_renamed_main_table_if_needed_in_pool(self.sqlite_pool()?, temp_dashboard, dashboard_renamed)
                 .await?;
         let dropped_legacy_request_log_catalog_rollups =
-            Self::drop_renamed_main_table_if_needed_in_pool(&self.pool, temp_catalog, catalog_renamed)
+            Self::drop_renamed_main_table_if_needed_in_pool(self.sqlite_pool()?, temp_catalog, catalog_renamed)
                 .await?;
 
         let request_log_catalog_rollup_retention_days = self
@@ -1438,7 +1438,7 @@ impl KeyStore {
             .request_log_retention
             .max_log_retention_days;
         Self::mark_observability_sidecar_derived_meta_complete_in_pool(
-            &self.pool,
+            self.sqlite_pool()?,
             request_log_catalog_rollup_retention_days,
             mark_explicit_cutover,
         )
@@ -1483,7 +1483,7 @@ impl KeyStore {
         let sidecar_has_request_logs = sqlx::query_scalar::<_, i64>(
             "SELECT 1 FROM observability.sqlite_master WHERE type = 'table' AND name = 'request_logs' LIMIT 1",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         .is_some();
         if !sidecar_has_request_logs {
@@ -1498,7 +1498,7 @@ impl KeyStore {
         }
         let sidecar_request_log_rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM observability.request_logs")
-                .fetch_one(&self.pool)
+                .fetch_one(self.sqlite_pool()?)
                 .await?;
         if sidecar_request_log_rows == 0 {
             return Ok(());
@@ -1548,7 +1548,7 @@ impl KeyStore {
         let sidecar_has_request_logs = sqlx::query_scalar::<_, i64>(
             "SELECT 1 FROM observability.sqlite_master WHERE type = 'table' AND name = 'request_logs' LIMIT 1",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         .is_some();
         if !sidecar_has_request_logs {
@@ -1556,7 +1556,7 @@ impl KeyStore {
         }
         let sidecar_request_log_rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM observability.request_logs")
-                .fetch_one(&self.pool)
+                .fetch_one(self.sqlite_pool()?)
                 .await?;
         Ok(sidecar_request_log_rows > 0)
     }
@@ -1747,8 +1747,8 @@ impl KeyStore {
             observability_database_path,
             _observability_lock: None,
             pg_pool: None,
-            sqlite_runtime: SqliteRuntime::new(pool.clone()),
-            pool,
+            sqlite_runtime: Some(SqliteRuntime::new(pool.clone())),
+            pool: Some(pool),
             backend_time: BackendTime::system(),
             token_binding_cache: RwLock::new(HashMap::new()),
             account_quota_resolution_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -1772,13 +1772,11 @@ impl KeyStore {
             admin_privacy_read_pause: Arc::new(Mutex::new(None)),
             forced_quota_subject_lock_loss_subjects: std::sync::Mutex::new(HashSet::new()),
         };
-        store.sqlite_runtime.configure_file_state_sampling(
-            &store.database_path,
-            store.observability_database_path.as_deref(),
-        );
+        store.sqlite_runtime()?.configure_file_state_sampling(&store.database_path,
+        store.observability_database_path.as_deref(),);
         store.ensure_meta_schema().await?;
-        Self::ensure_request_logs_schema_in_pool(&store.pool).await?;
-        Self::ensure_observability_sidecar_derived_schema_in_pool(&store.pool).await?;
+        Self::ensure_request_logs_schema_in_pool(store.sqlite_pool()?).await?;
+        Self::ensure_observability_sidecar_derived_schema_in_pool(store.sqlite_pool()?).await?;
         store.upgrade_request_logs_schema().await?;
         store.ensure_request_logs_gc_support_indexes().await?;
         Ok(store)
@@ -1950,7 +1948,7 @@ impl KeyStore {
                     .unwrap_or_else(|| layout.core_database_path.clone());
                 migration_state.sidecar_request_log_rows_before =
                     sqlx::query_scalar("SELECT COUNT(*) FROM observability.request_logs")
-                        .fetch_one(&store.pool)
+                        .fetch_one(store.sqlite_pool()?)
                         .await?;
 
                 if already_migrated {
@@ -1959,7 +1957,7 @@ impl KeyStore {
                         .await?;
                     migration_state.sidecar_request_log_rows_after =
                         sqlx::query_scalar("SELECT COUNT(*) FROM observability.request_logs")
-                            .fetch_one(&store.pool)
+                            .fetch_one(store.sqlite_pool()?)
                             .await?;
                     migration_state.startup_reopen_verified = true;
                     migration_state.child_reference_checks_passed = true;
@@ -1971,7 +1969,7 @@ impl KeyStore {
                             .await?;
                         let (copied, copied_batches) =
                             Self::copy_legacy_request_logs_into_observability_batched_in_pool(
-                                &store.pool,
+                                store.sqlite_pool()?,
                                 batch_size,
                             )
                             .await?;
@@ -1979,7 +1977,7 @@ impl KeyStore {
                         migration_state.batches = copied_batches;
                     }
                     Self::ensure_request_logs_rebuild_references_valid_in_pool(
-                        &store.pool,
+                        store.sqlite_pool()?,
                         "request_logs schema migration produced invalid preserved references",
                     )
                     .await?;
@@ -1991,7 +1989,7 @@ impl KeyStore {
 
                         migration_state.sidecar_request_log_rows_after =
                             sqlx::query_scalar("SELECT COUNT(*) FROM observability.request_logs")
-                                .fetch_one(&store.pool)
+                                .fetch_one(store.sqlite_pool()?)
                                 .await?;
                     migration_state.dropped_main_request_logs =
                         derived_report.dropped_main_request_logs;
@@ -2019,7 +2017,9 @@ impl KeyStore {
                 }
             }
             .await;
-            store.pool.close().await;
+            if let Some(pool) = store.pool.as_ref() {
+                pool.close().await;
+            }
             drop(_offline_guard);
             if result.is_ok() && !already_migrated {
                 crate::verify_observability_sidecar_reopen(&layout.core_database_path).await?;
@@ -2145,7 +2145,7 @@ impl KeyStore {
             self.rebuild_request_log_soft_reference_tables_if_needed()
                 .await?;
             self.copy_legacy_request_logs_into_observability().await?;
-            let mut conn = self.pool.acquire().await?;
+            let mut conn = self.sqlite_pool()?.acquire().await?;
             self.ensure_request_logs_rebuild_references_valid(
                 &mut conn,
                 "request_logs schema migration produced invalid preserved references",
@@ -2153,7 +2153,7 @@ impl KeyStore {
             .await?;
             drop(conn);
             sqlx::query("DROP TABLE request_logs")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
             .await?;
         }
 

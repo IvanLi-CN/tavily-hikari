@@ -773,7 +773,7 @@ impl KeyStore {
                WHERE failure_kind = 'upstream_rate_limited_429'
                   OR result_status = 'quota_exhausted'"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -830,7 +830,7 @@ impl KeyStore {
             finish_result?;
             return result;
         }
-        let mut conn = self.sqlite_runtime.acquire_operation_connection(operation).await?;
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(operation).await?;
         let result = query.build().fetch_all(&mut *conn).await;
         conn.complete_query(result).await
     }
@@ -850,7 +850,7 @@ impl KeyStore {
             finish_result?;
             return result;
         }
-        let mut conn = self.sqlite_runtime.acquire_operation_connection(operation).await?;
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(operation).await?;
         let query_result = query.build_query_scalar().fetch_one(&mut *conn).await;
         conn.complete_query(query_result).await
     }
@@ -1302,8 +1302,7 @@ impl KeyStore {
         let finish_result = session.finish().await;
         finish_result?;
         let value = result?;
-        self.sqlite_runtime
-            .record_admin_alerts_canonical_events_indexed_read();
+        self.sqlite_runtime()?.record_admin_alerts_canonical_events_indexed_read();
         emit_perf_log(
             DbLogStatus::Info,
             "admin_read",
@@ -1339,9 +1338,7 @@ impl KeyStore {
             "COALESCE(NULLIF(TRIM(request_kind_key), ''), 'unknown')",
             filters.request_kinds,
         );
-        let mut count_conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AdminAlertsRead)
+        let mut count_conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AdminAlertsRead)
             .await?;
         let count_result = count_query.build_query_scalar().fetch_one(&mut *count_conn).await;
         let total = count_conn.complete_query(count_result).await?;
@@ -1359,9 +1356,7 @@ impl KeyStore {
         query.push(" OFFSET ");
         query.push_bind(offset);
 
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AdminAlertsRead)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AdminAlertsRead)
             .await?;
         let query_result = query.build().fetch_all(&mut *conn).await;
         let rows = conn.complete_query(query_result).await?;
@@ -1988,9 +1983,7 @@ impl KeyStore {
         let mut count_query = QueryBuilder::new("");
         Self::push_alert_groups_cte(&mut count_query, filters);
         count_query.push(" SELECT COUNT(*) FROM grouped_alerts");
-        let mut count_conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AdminAlertsRead)
+        let mut count_conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AdminAlertsRead)
             .await?;
         let count_result = count_query.build_query_scalar().fetch_one(&mut *count_conn).await;
         let total = count_conn.complete_query(count_result).await?;
@@ -2005,9 +1998,7 @@ impl KeyStore {
         query.push(" OFFSET ");
         query.push_bind(offset);
 
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AdminAlertsRead)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AdminAlertsRead)
             .await?;
         let query_result = query.build().fetch_all(&mut *conn).await;
         let rows = conn.complete_query(query_result).await?;
@@ -2121,9 +2112,7 @@ impl KeyStore {
         let mut query = QueryBuilder::new("");
         Self::push_projected_alert_groups_cte(&mut query, filters);
         query.push(" SELECT COUNT(*) FROM grouped_alerts");
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(operation)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(operation)
             .await?;
         let result = query.build_query_scalar().fetch_one(&mut *conn).await;
         conn.complete_query(result).await
@@ -3046,7 +3035,7 @@ impl KeyStore {
         let mut total_query = QueryBuilder::new("");
         Self::push_alert_events_cte(&mut total_query, filters);
         total_query.push(" SELECT COUNT(*) FROM alerts");
-        let total_events: i64 = total_query.build_query_scalar().fetch_one(&self.pool).await?;
+        let total_events: i64 = total_query.build_query_scalar().fetch_one(self.sqlite_pool()?).await?;
         let (top_groups, grouped_count) = self.fetch_alert_group_projection_page(filters, 1, 10).await?;
 
         let mut grouped_count_windows = Vec::with_capacity(3);
@@ -3071,7 +3060,7 @@ impl KeyStore {
                 window_hours: grouped_window_hours,
                 grouped_count: grouped_count_query
                     .build_query_scalar()
-                    .fetch_one(&self.pool)
+                    .fetch_one(self.sqlite_pool()?)
                     .await?,
             });
         }
@@ -3085,7 +3074,7 @@ impl KeyStore {
               GROUP BY alert_type",
         );
         let counts_by_type = Self::summarize_alert_type_count_rows(
-            counts_query.build().fetch_all(&self.pool).await?,
+            counts_query.build().fetch_all(self.sqlite_pool()?).await?,
         );
 
         Ok(RecentAlertsSummary {

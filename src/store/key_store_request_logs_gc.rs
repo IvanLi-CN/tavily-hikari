@@ -113,28 +113,28 @@ impl KeyStore {
     pub(crate) fn try_admit_request_logs_gc(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
+        self.sqlite_runtime_or_defer()?
             .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
     }
 
     pub(crate) fn try_admit_request_logs_gc_recovery(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
+        self.sqlite_runtime_or_defer()?
             .try_admit_bounded_recovery_bulk(SqliteOperation::RequestLogsGc)
     }
 
     pub(crate) fn try_admit_request_logs_gc_exclusive_recovery(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
+        self.sqlite_runtime_or_defer()?
             .try_admit_exclusive_recovery_bulk(SqliteOperation::RequestLogsGc)
     }
 
     pub(crate) fn request_logs_gc_continue_defer_reason(
         &self,
     ) -> Option<SqliteAdmissionDeferReason> {
-        self.sqlite_runtime.maintenance_bulk_continue_reason()
+        self.sqlite_runtime.as_ref()?.maintenance_bulk_continue_reason()
     }
 
     pub(crate) async fn ensure_request_logs_gc_support_indexes(&self) -> Result<(), ProxyError> {
@@ -166,7 +166,7 @@ impl KeyStore {
             if !self.table_exists(table).await? {
                 continue;
             }
-            sqlx::query(sql).execute(&self.pool).await?;
+            sqlx::query(sql).execute(self.sqlite_pool()?).await?;
         }
 
         Ok(())
@@ -211,12 +211,10 @@ impl KeyStore {
         let has_maintenance_records = self.table_exists("api_key_maintenance_records").await?;
         let has_transient_backoffs = self.table_exists("api_key_transient_backoffs").await?;
         let mut tx = if let Some(deadline) = deadline {
-            self.sqlite_runtime
-                .begin_immediate_before(SqliteOperation::RequestLogsGc, deadline.into_std())
+            self.sqlite_runtime()?.begin_immediate_before(SqliteOperation::RequestLogsGc, deadline.into_std())
                 .await?
         } else {
-            self.sqlite_runtime
-                .begin_immediate(SqliteOperation::RequestLogsGc)
+            self.sqlite_runtime()?.begin_immediate(SqliteOperation::RequestLogsGc)
                 .await?
         };
         let result = async {
@@ -678,12 +676,10 @@ impl KeyStore {
         let has_maintenance_records = self.table_exists("api_key_maintenance_records").await?;
         let has_transient_backoffs = self.table_exists("api_key_transient_backoffs").await?;
         let mut tx = if let Some(deadline) = deadline {
-            self.sqlite_runtime
-                .begin_immediate_before(SqliteOperation::RequestLogsGc, deadline.into_std())
+            self.sqlite_runtime()?.begin_immediate_before(SqliteOperation::RequestLogsGc, deadline.into_std())
                 .await?
         } else {
-            self.sqlite_runtime
-                .begin_immediate(SqliteOperation::RequestLogsGc)
+            self.sqlite_runtime()?.begin_immediate(SqliteOperation::RequestLogsGc)
                 .await?
         };
         let result = async {
@@ -878,9 +874,7 @@ impl KeyStore {
         let deadline = self.backend_time.deadline_after(Duration::from_secs(10));
         let mut retry_attempt = 0usize;
         loop {
-            let mut conn = self
-                .sqlite_runtime
-                .acquire_operation_connection(SqliteOperation::RequestLogsGc)
+            let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::RequestLogsGc)
                 .await?;
             let result = match target_day {
                 Some((day_start, day_end)) => {
@@ -966,9 +960,7 @@ impl KeyStore {
         let deadline = self.backend_time.deadline_after(Duration::from_secs(10));
         let mut retry_attempt = 0usize;
         loop {
-            let mut conn = self
-                .sqlite_runtime
-                .acquire_operation_connection(SqliteOperation::RequestLogsGc)
+            let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::RequestLogsGc)
                 .await?;
             let result = match target_day {
                 Some((day_start, day_end)) => {
@@ -1084,9 +1076,7 @@ impl KeyStore {
         threshold: i64,
         target_day: Option<(i64, i64)>,
     ) -> Result<bool, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::RequestLogsGc)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::RequestLogsGc)
             .await?;
         let exists = match target_day {
             Some((day_start, day_end)) => {
@@ -1117,9 +1107,7 @@ impl KeyStore {
         threshold: i64,
         target_day: Option<(i64, i64)>,
     ) -> Result<bool, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::RequestLogsGc)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::RequestLogsGc)
             .await?;
         let rollup_table_exists: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM observability.sqlite_master WHERE type = 'table' AND name = ?)",
@@ -1178,9 +1166,7 @@ impl KeyStore {
         after: Option<(i64, i64)>,
         row_retention_threshold: i64,
     ) -> Result<RequestLogBodyGcCandidatePage, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::RequestLogsGc)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::RequestLogsGc)
             .await?;
         let scan_window: Vec<(i64, i64)> = if let Some((created_at, id)) = after {
             sqlx::query_as(
@@ -1304,9 +1290,7 @@ impl KeyStore {
     async fn get_request_log_body_gc_cursor(
         &self,
     ) -> Result<Option<RequestLogBodyGcCursor>, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::RequestLogsGc)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::RequestLogsGc)
             .await?;
         let value = sqlx::query_scalar::<_, String>(
             "SELECT value FROM meta WHERE key = ? LIMIT 1",
@@ -1346,9 +1330,7 @@ impl KeyStore {
         if self.pg_pool.is_some() {
             return self.set_request_log_body_gc_cursor_pg(cursor).await;
         }
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::RequestLogsGc)
+        let mut tx = self.sqlite_runtime()?.begin_immediate(SqliteOperation::RequestLogsGc)
             .await?;
         let result = if let Some(cursor) = cursor {
             let value = if let Some(restart_at) = cursor.restart_at {
@@ -1545,9 +1527,7 @@ impl KeyStore {
                 let mut retry_attempt = 0usize;
                 let write_started = self.backend_time.instant_now();
                 let result = loop {
-                    let mut conn = self
-                        .sqlite_runtime
-                        .acquire_operation_connection(SqliteOperation::RequestLogsGc)
+                    let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::RequestLogsGc)
                         .await?;
                     let result = sqlx::query(
                         r#"
@@ -1919,11 +1899,9 @@ impl KeyStore {
             .saturating_add(deleted_request_logs)
             .saturating_add(deleted_rollups)
             .max(0) as u64;
-        self.sqlite_runtime.record_committed_maintenance_progress(
-            body_scan_cursor_advanced,
-            committed_range_rows,
-            !has_more,
-        );
+        self.sqlite_runtime()?.record_committed_maintenance_progress(body_scan_cursor_advanced,
+        committed_range_rows,
+        !has_more,);
         tracing::debug!(
             component = "request_logs_gc",
             event = "bounded_pass_completed",

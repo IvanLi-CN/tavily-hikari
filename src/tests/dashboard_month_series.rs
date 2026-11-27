@@ -60,7 +60,7 @@ async fn dashboard_month_series_uses_full_natural_month_axis_and_previous_month_
     .bind(current_day_start + 30)
     .bind(previous_month_start + 30)
     .bind(previous_month_day_start + 30)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert lifecycle test api keys");
 
@@ -84,7 +84,7 @@ async fn dashboard_month_series_uses_full_natural_month_axis_and_previous_month_
     .bind(current_month_start + 45)
     .bind(current_day_start + 45)
     .bind(previous_month_start + 45)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert lifecycle quarantines");
 
@@ -137,7 +137,7 @@ async fn dashboard_month_series_uses_full_natural_month_axis_and_previous_month_
     .bind(MAINTENANCE_OP_AUTO_MARK_EXHAUSTED)
     .bind(OUTCOME_QUOTA_EXHAUSTED)
     .bind(previous_month_day_start + 60)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert lifecycle maintenance records");
 
@@ -405,7 +405,13 @@ async fn dashboard_rollup_bucket_metrics_can_use_non_86400_second_day_bounds() {
     .await
     .expect("proxy created");
 
-    let mut tx = proxy.key_store.pool.begin().await.expect("begin tx");
+    let mut tx = proxy
+        .key_store
+        .sqlite_pool()
+        .expect("sqlite pool")
+        .begin()
+        .await
+        .expect("begin tx");
 
     sqlx::query(
         r#"

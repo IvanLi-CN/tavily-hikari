@@ -272,7 +272,7 @@ impl KeyStore {
         if self.pg_pool.is_some() {
             return self.fetch_dashboard_month_series_pg(summary_windows).await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
 
         let current = Self::fetch_dashboard_month_series_points_tx(
             &mut tx,

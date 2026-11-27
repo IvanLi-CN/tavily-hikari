@@ -1,6 +1,6 @@
 impl KeyStore {
     async fn reset_request_kind_canonical_migration_v1_markers(&self) -> Result<(), ProxyError> {
-        let mut conn = begin_immediate_sqlite_connection(&self.pool).await?;
+        let mut conn = begin_immediate_sqlite_connection(self.sqlite_pool()?).await?;
         for key in [
             META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_DONE,
             META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE,
@@ -36,7 +36,7 @@ impl KeyStore {
             }
         }
 
-        let upper_bounds = read_request_kind_canonical_backfill_upper_bounds(&self.pool)
+        let upper_bounds = read_request_kind_canonical_backfill_upper_bounds(self.sqlite_pool()?)
             .await?
             .ok_or_else(|| {
                 ProxyError::Other(
@@ -45,7 +45,7 @@ impl KeyStore {
             })?;
 
         match run_request_kind_canonical_backfill_with_pool(
-            &self.pool,
+            self.sqlite_pool()?,
             REQUEST_KIND_CANONICAL_BACKFILL_BATCH_SIZE,
             false,
             Some(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE),
@@ -93,7 +93,7 @@ impl KeyStore {
         .bind(DEV_OPEN_ADMIN_TOKEN_NOTE)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -104,7 +104,7 @@ impl KeyStore {
         let rows = sqlx::query_as::<_, (String, i64)>(
             "SELECT name, pk FROM pragma_table_info('user_token_bindings')",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         if rows.is_empty() {
             return Ok(false);
@@ -133,7 +133,7 @@ impl KeyStore {
             return Ok(());
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         sqlx::query(
             r#"
             CREATE TABLE user_token_bindings_v2 (
@@ -170,7 +170,7 @@ impl KeyStore {
         let now = self.backend_time.now_ts();
         sqlx::query("UPDATE user_sessions SET revoked_at = ? WHERE revoked_at IS NULL")
             .bind(now)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         Ok(())
     }
@@ -183,8 +183,8 @@ impl KeyStore {
         &self,
     ) -> Result<(), ProxyError> {
         let now_ts = self.backend_time.now_ts();
-        let mut read_conn = self.pool.acquire().await?;
-        let mut tx = self.pool.begin().await?;
+        let mut read_conn = self.sqlite_pool()?.acquire().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
 
         #[derive(Clone, Copy, Default)]
         struct BucketCounts {
@@ -366,8 +366,8 @@ impl KeyStore {
         // Rebuild buckets from request_logs to preserve cumulative statistics after retention.
         // This is safe to rerun because we clear and recompute deterministically.
         let now_ts = self.backend_time.now_ts();
-        let mut read_conn = self.pool.acquire().await?;
-        let mut tx = self.pool.begin().await?;
+        let mut read_conn = self.sqlite_pool()?.acquire().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
 
         sqlx::query("DELETE FROM api_key_usage_buckets")
             .execute(&mut *tx)
@@ -667,7 +667,7 @@ impl KeyStore {
         end: Option<i64>,
     ) -> Result<(), ProxyError> {
         let now_ts = self.backend_time.now_ts();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
 
         match (start, end) {
             (Some(start), Some(end)) if start < end => {
@@ -694,7 +694,7 @@ impl KeyStore {
                 .await?;
 
                 {
-                    let mut read_conn = self.pool.acquire().await?;
+                    let mut read_conn = self.sqlite_pool()?.acquire().await?;
                     let mut rows = sqlx::query(
                         r#"
                         SELECT created_at, result_status, failure_kind, request_kind_key, request_body, path, business_credits, counts_business_quota
@@ -779,7 +779,7 @@ impl KeyStore {
                 }
 
                 {
-                    let mut read_conn = self.pool.acquire().await?;
+                    let mut read_conn = self.sqlite_pool()?.acquire().await?;
                     let mut rows = sqlx::query(
                         r#"
                         SELECT created_at, result_status, failure_kind, request_kind_key, request_body, path, business_credits, counts_business_quota
@@ -868,7 +868,7 @@ impl KeyStore {
                 sqlx::query("DELETE FROM dashboard_request_rollup_buckets")
                     .execute(&mut *tx)
                     .await?;
-                let mut read_conn = self.pool.acquire().await?;
+                let mut read_conn = self.sqlite_pool()?.acquire().await?;
                 let mut rows = sqlx::query(
                     r#"
                     SELECT created_at, result_status, failure_kind, request_kind_key, request_body, path, business_credits, counts_business_quota
@@ -1002,7 +1002,7 @@ impl KeyStore {
                 )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         // 2) API keys: refresh last_used_at from request_logs to avoid stale values
@@ -1015,7 +1015,7 @@ impl KeyStore {
             ), last_used_at)
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         Ok(())
@@ -1030,7 +1030,7 @@ impl KeyStore {
         let has_logs_table = sqlx::query_scalar::<_, Option<i64>>(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_token_logs' LIMIT 1",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         if has_logs_table.is_none() {
             self.set_meta_i64(META_KEY_HEAL_ORPHAN_TOKENS_V1, 0).await?;
@@ -1069,7 +1069,7 @@ impl KeyStore {
             "#,
         )
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         // Record completion so this healer is only ever run once per database.
@@ -1113,7 +1113,7 @@ impl KeyStore {
         .bind(monthly_credits_limit)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         // Copy existing token rolling buckets to account scope.
@@ -1132,7 +1132,7 @@ impl KeyStore {
             DO UPDATE SET count = excluded.count
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         // Copy monthly counters to account scope. If multiple tokens map to one account,
@@ -1162,7 +1162,7 @@ impl KeyStore {
                 month_count = excluded.month_count
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         Ok(())
@@ -1190,7 +1190,7 @@ impl KeyStore {
         .bind(bucket_start)
         .bind(granularity)
         .bind(delta)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -1227,7 +1227,7 @@ impl KeyStore {
         .bind(bucket_start)
         .bind(granularity)
         .bind(delta)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -1632,7 +1632,7 @@ impl KeyStore {
         builder.push(") GROUP BY token_id");
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let mut map = HashMap::new();
         for (token_id, total) in rows {
@@ -1669,7 +1669,7 @@ impl KeyStore {
         builder.push(") GROUP BY token_id");
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let mut map = HashMap::new();
         for (token_id, total) in rows {
@@ -1704,7 +1704,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let mut map = HashMap::new();
         for (token_id, bucket_start) in rows {
@@ -1739,7 +1739,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let mut map = HashMap::new();
         for (user_id, bucket_start) in rows {
@@ -1769,7 +1769,7 @@ impl KeyStore {
         )
         .bind(granularity)
         .bind(threshold)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -1787,7 +1787,7 @@ impl KeyStore {
         )
         .bind(granularity)
         .bind(threshold)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -1806,7 +1806,7 @@ impl KeyStore {
             "#,
         )
         .bind(threshold)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         self.invalidate_request_logs_catalog_cache().await;
@@ -1845,7 +1845,7 @@ impl KeyStore {
             Ok(())
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
 
         // v2 cursor: strictly monotonic auth_token_logs.id to guarantee idempotent rollup.
         // Backward compatibility: on first v2 run, legacy timestamp is used only to filter
@@ -2061,7 +2061,7 @@ impl KeyStore {
 
         let bucket_secs = TOKEN_USAGE_STATS_BUCKET_SECS;
         let bucket_start_sql = format!("(created_at / {bucket_secs}) * {bucket_secs}");
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
 
         let mut delete_query =
             QueryBuilder::<Sqlite>::new("DELETE FROM token_usage_stats WHERE token_id IN (");
@@ -2180,7 +2180,7 @@ impl KeyStore {
         .bind(token_id)
         .bind(current_month_start)
         .bind(delta)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
 
         Ok(month_count)
@@ -2227,7 +2227,7 @@ impl KeyStore {
         .bind(user_id)
         .bind(current_month_start)
         .bind(delta)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(month_count)
     }
@@ -2247,40 +2247,40 @@ impl KeyStore {
         // enabled
         if !self.auth_tokens_column_exists("enabled").await? {
             sqlx::query("ALTER TABLE auth_tokens ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
         if !self.auth_tokens_column_exists("note").await? {
             sqlx::query("ALTER TABLE auth_tokens ADD COLUMN note TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         if !self.auth_tokens_column_exists("total_requests").await? {
             sqlx::query(
                 "ALTER TABLE auth_tokens ADD COLUMN total_requests INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         if !self.auth_tokens_column_exists("created_at").await? {
             sqlx::query("ALTER TABLE auth_tokens ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         if !self.auth_tokens_column_exists("last_used_at").await? {
             sqlx::query("ALTER TABLE auth_tokens ADD COLUMN last_used_at INTEGER")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         if !self.auth_tokens_column_exists("group_name").await? {
             sqlx::query("ALTER TABLE auth_tokens ADD COLUMN group_name TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         if !self.auth_tokens_column_exists("deleted_at").await? {
             sqlx::query("ALTER TABLE auth_tokens ADD COLUMN deleted_at INTEGER")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -2292,7 +2292,7 @@ impl KeyStore {
             "SELECT 1 FROM pragma_table_info('auth_tokens') WHERE name = ? LIMIT 1",
         )
         .bind(column)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         Ok(exists.is_some())
     }
@@ -2311,7 +2311,7 @@ impl KeyStore {
         };
         let exists = sqlx::query_scalar::<_, i64>(&query)
             .bind(column)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.sqlite_pool()?)
             .await?;
         Ok(exists.is_some())
     }
@@ -2330,7 +2330,7 @@ impl KeyStore {
         };
         let not_null = sqlx::query_scalar::<_, i64>(&query)
             .bind(column)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.sqlite_pool()?)
             .await?;
         Ok(not_null.unwrap_or_default() != 0)
     }
@@ -2381,7 +2381,7 @@ impl KeyStore {
             ),
         ] {
             if !self.table_column_exists("mcp_sessions", column).await? {
-                sqlx::query(sql).execute(&self.pool).await?;
+                sqlx::query(sql).execute(self.sqlite_pool()?).await?;
             }
         }
 
@@ -2389,27 +2389,27 @@ impl KeyStore {
             r#"CREATE INDEX IF NOT EXISTS idx_mcp_sessions_user_active
                ON mcp_sessions(user_id, revoked_at, expires_at DESC, updated_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_mcp_sessions_token_active
                ON mcp_sessions(auth_token_id, revoked_at, expires_at DESC, updated_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_mcp_sessions_expires_at
                ON mcp_sessions(expires_at, revoked_at)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
 
     async fn rebuild_mcp_sessions_table(&self) -> Result<(), ProxyError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *conn)
             .await?;
@@ -2541,7 +2541,7 @@ impl KeyStore {
                 sqlx::query(&format!(
                     "ALTER TABLE api_key_usage_buckets ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
                 ))
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
                 schema_changed = true;
             }
@@ -2561,7 +2561,7 @@ impl KeyStore {
                 sqlx::query(&format!(
                     "ALTER TABLE dashboard_request_rollup_buckets ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
                 ))
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
                 schema_changed = true;
             }

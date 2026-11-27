@@ -30,9 +30,7 @@ impl KeyStore {
             .await?;
             return Ok(Self::upstream_reconciliation_last_run_stats_from_rows(rows));
         }
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let result: Result<UpstreamReconciliationLastRunStats, ProxyError> = async {
             let rows: Vec<(String, String)> =
@@ -80,7 +78,7 @@ impl KeyStore {
     }
 
     async fn begin_reconciliation_control(&self) -> Result<SqliteImmediateTransaction, ProxyError> {
-        self.sqlite_runtime.begin_scheduled_job_control().await
+        self.sqlite_runtime()?.begin_scheduled_job_control().await
     }
 
     async fn sync_upstream_reconciliation_representative_locked<T>(

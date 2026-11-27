@@ -37,7 +37,7 @@ impl KeyStore {
         .bind(token_id)
         .bind(granularity)
         .bind(bucket_start_at_least)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(sum.unwrap_or(0))
     }
@@ -82,7 +82,7 @@ impl KeyStore {
         .bind(granularity)
         .bind(bucket_start_at_least)
         .bind(bucket_start_before)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(sum.unwrap_or(0))
     }
@@ -118,7 +118,7 @@ impl KeyStore {
         .bind(user_id)
         .bind(granularity)
         .bind(bucket_start_at_least)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(sum.unwrap_or(0))
     }
@@ -163,7 +163,7 @@ impl KeyStore {
         .bind(granularity)
         .bind(bucket_start_at_least)
         .bind(bucket_start_before)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(sum.unwrap_or(0))
     }
@@ -214,7 +214,7 @@ impl KeyStore {
         builder.push(") GROUP BY user_id");
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let mut map = HashMap::new();
         for (user_id, total) in rows {
@@ -274,7 +274,7 @@ impl KeyStore {
         builder.push(") GROUP BY user_id");
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let mut map = HashMap::new();
         for (user_id, total) in rows {
@@ -341,7 +341,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
 
         let mut map = HashMap::new();
@@ -361,7 +361,7 @@ impl KeyStore {
             )
             .bind(current_month_start)
             .bind(&token_id)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -399,7 +399,7 @@ impl KeyStore {
             "SELECT month_start, month_count FROM auth_token_quota WHERE token_id = ?",
         )
         .bind(token_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         let Some((stored_start, stored_count)) = row else {
             return Ok(0);
@@ -410,7 +410,7 @@ impl KeyStore {
             )
             .bind(current_month_start)
             .bind(token_id)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
             return Ok(0);
         }
@@ -448,7 +448,7 @@ impl KeyStore {
             "SELECT month_start, month_count FROM account_monthly_quota WHERE user_id = ?",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         let Some((stored_start, stored_count)) = row else {
             return Ok(0);
@@ -459,7 +459,7 @@ impl KeyStore {
             )
             .bind(current_month_start)
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
             return Ok(0);
         }
@@ -524,7 +524,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
 
         let mut map = HashMap::new();
@@ -544,7 +544,7 @@ impl KeyStore {
             )
             .bind(current_month_start)
             .bind(&user_id)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 

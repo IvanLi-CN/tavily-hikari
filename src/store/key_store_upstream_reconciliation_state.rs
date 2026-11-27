@@ -73,9 +73,7 @@ impl KeyStore {
                 ),
             });
         }
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         #[allow(clippy::type_complexity)]
         let read_result: Result<(bool, Vec<(String, String)>, String), sqlx::Error> = async {
@@ -166,9 +164,7 @@ impl KeyStore {
                 },
             ));
         }
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let state = sqlx::query_as::<_, (i64, i64)>(
             r#"
@@ -209,7 +205,7 @@ impl KeyStore {
             .await?;
             return Ok(());
         }
-        let mut transaction = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut transaction = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         let result = sqlx::query(
             r#"
             INSERT INTO meta (key, value)
@@ -253,9 +249,7 @@ impl KeyStore {
                 && value_i64(META_KEY_API_REBALANCE_ENABLED_V1) != 0
                 && value_i64(META_KEY_REBALANCE_MCP_ENABLED_V1) != 0);
         }
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let result: Result<_, ProxyError> = async {
             let rows: Vec<(String, String)> =

@@ -581,7 +581,7 @@ impl ReconciliationEngine {
         let finalization_proxy = proxy.clone();
         let usage_base = usage_base.to_string();
         let run_result = tokio::spawn(async move {
-            let Some(_run_lease) = proxy.key_store.sqlite_runtime.try_start_maintenance_run() else {
+            let Some(_run_lease) = proxy.key_store.sqlite_runtime()?.try_start_maintenance_run() else {
                 return Ok(Self::deferred(&proxy, "shutdown"));
             };
             let preflight = match proxy

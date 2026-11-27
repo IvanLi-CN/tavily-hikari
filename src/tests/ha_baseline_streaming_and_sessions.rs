@@ -20,7 +20,7 @@ async fn runtime_baseline_rearms_current_source_identity_repair() {
                      'identity-current', 'token:identity-current', 'shadow',
                      100, 400, 1, 100, 200, 300)"#,
     )
-    .execute(&source.key_store.pool)
+    .execute(source.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert current reconciliation source");
     sqlx::query(
@@ -31,7 +31,7 @@ async fn runtime_baseline_rearms_current_source_identity_repair() {
                last_outcome = 'settled'
            WHERE token_id = 'ha-identity-token' AND period_code = '2026-07-15/S1'"#,
     )
-    .execute(&source.key_store.pool)
+    .execute(source.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed stale durable work identity");
     let baseline = source
@@ -89,7 +89,7 @@ async fn runtime_baseline_rearms_current_source_identity_repair() {
          FROM upstream_reconciliation_projection_state \
          WHERE id = 'local'",
     )
-    .fetch_one(&target.key_store.pool)
+    .fetch_one(target.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read rearmed identity repair state");
     assert_eq!(
@@ -101,7 +101,7 @@ async fn runtime_baseline_rearms_current_source_identity_repair() {
         "SELECT COUNT(*) FROM scheduled_jobs \
          WHERE job_type = 'upstream_reconciliation' AND status = 'queued'",
     )
-    .fetch_one(&target.key_store.pool)
+    .fetch_one(target.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read rearmed reconciliation representative");
     assert_eq!(representative_jobs, 1);
@@ -122,7 +122,7 @@ async fn runtime_baseline_rearms_current_source_identity_repair() {
              FROM upstream_reconciliation_work \
              WHERE token_id = 'ha-identity-token' AND period_code = '2026-07-15/S1'",
     )
-    .fetch_one(&target.key_store.pool)
+    .fetch_one(target.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read repaired imported work identity");
     assert_eq!(
@@ -190,7 +190,7 @@ async fn runtime_event_key_removal_fences_reconciliation_source_identity() {
             .bind(billing_subject)
             .bind(period_start)
             .bind(period_end)
-            .execute(&proxy.key_store.pool)
+            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("seed runtime reconciliation source");
     }
@@ -200,7 +200,7 @@ async fn runtime_event_key_removal_fences_reconciliation_source_identity() {
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read initial work generation");
 
@@ -251,7 +251,7 @@ async fn runtime_event_key_removal_fences_reconciliation_source_identity() {
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read HA-fenced reconciliation work");
     assert_eq!(
@@ -397,7 +397,7 @@ async fn retired_passkey_ha_resources_are_discarded_without_blocking_control_syn
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM admin_passkey_credentials WHERE credential_id = 'legacy-credential'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count passkey rows");
     assert_eq!(count, 0);
@@ -442,13 +442,15 @@ async fn baseline_apply_abort_restores_foreign_keys_on_reused_pool_connection() 
 
     let pinned_a = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("pin first connection");
     let pinned_b = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("pin second connection");
@@ -468,10 +470,17 @@ async fn baseline_apply_abort_restores_foreign_keys_on_reused_pool_connection() 
     drop(pinned_a);
     drop(pinned_b);
 
-    let mut reused = tokio::time::timeout(Duration::from_secs(2), proxy.key_store.pool.acquire())
-        .await
-        .expect("reacquire should not hang after abort")
-        .expect("reacquire released connection");
+    let mut reused = tokio::time::timeout(
+        Duration::from_secs(2),
+        proxy
+            .key_store
+            .sqlite_pool()
+            .expect("sqlite pool")
+            .acquire(),
+    )
+    .await
+    .expect("reacquire should not hang after abort")
+    .expect("reacquire released connection");
     let fk_enabled: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
         .fetch_one(&mut *reused)
         .await
@@ -515,20 +524,29 @@ async fn write_ha_baseline_ndjson_closes_read_snapshot_before_reusing_connection
 
     let pinned_a = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("pin first connection");
     let pinned_b = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("pin second connection");
-    let mut reused = tokio::time::timeout(Duration::from_secs(2), proxy.key_store.pool.acquire())
-        .await
-        .expect("read snapshot should be closed before reusing third connection")
-        .expect("reacquire third connection");
+    let mut reused = tokio::time::timeout(
+        Duration::from_secs(2),
+        proxy
+            .key_store
+            .sqlite_pool()
+            .expect("sqlite pool")
+            .acquire(),
+    )
+    .await
+    .expect("read snapshot should be closed before reusing third connection")
+    .expect("reacquire third connection");
     let fk_enabled: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
         .fetch_one(&mut *reused)
         .await
@@ -593,7 +611,7 @@ async fn ha_replicates_reconciliation_backoff_metadata() {
         ORDER BY seq ASC
         "#,
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read replicated reconciliation backoff events");
     assert_eq!(replicated_event_payloads.len(), 7);
@@ -696,7 +714,7 @@ async fn runtime_baseline_upsert_preserves_existing_rows() {
         )
         "#,
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert local session");
 
@@ -733,7 +751,7 @@ async fn runtime_baseline_upsert_preserves_existing_rows() {
     let row_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM mcp_sessions WHERE proxy_session_id = 'sess-local'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count preserved session");
     assert_eq!(

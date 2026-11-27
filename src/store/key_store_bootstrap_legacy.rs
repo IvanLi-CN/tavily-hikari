@@ -130,7 +130,7 @@ impl KeyStore {
         let source_columns = sqlx::query_scalar::<_, String>(
             "SELECT name FROM pragma_table_info('request_logs', 'main')",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?
         .into_iter()
         .collect::<HashSet<_>>();
@@ -163,7 +163,7 @@ impl KeyStore {
             target_columns.join(", "),
             source_exprs.join(", "),
         );
-        sqlx::query(&copy_sql).execute(&self.pool).await?;
+        sqlx::query(&copy_sql).execute(self.sqlite_pool()?).await?;
         Ok(())
     }
 }

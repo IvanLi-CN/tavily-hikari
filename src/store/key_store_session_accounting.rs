@@ -84,19 +84,19 @@ impl KeyStore {
             "#,
         )
         .bind(key_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         let token_ids = sqlx::query_scalar::<_, String>(
             "SELECT token_id FROM token_api_key_bindings WHERE api_key_id = ? ORDER BY token_id ASC",
         )
         .bind(key_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         if user_rows.is_empty() && token_ids.is_empty() {
             return Ok(());
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         // Manual maintenance is billed to whichever subjects were still bound to the key.
         for (user_id, display_name, username) in &user_rows {
             self.upsert_subject_key_breakage_tx(
@@ -167,7 +167,7 @@ impl KeyStore {
             .bind(BLOCKED_KEY_REASON_ACCOUNT_DEACTIVATED)
             .bind(BLOCKED_KEY_REASON_KEY_REVOKED)
             .bind(BLOCKED_KEY_REASON_INVALID_API_KEY)
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         if rows.is_empty() {
             return Ok(());
@@ -186,7 +186,7 @@ impl KeyStore {
         user_ids.dedup();
         let user_map = self.get_admin_user_identities(&user_ids).await?;
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         for (key_id, token_id, operation_code, created_at, reason_code, reason_summary) in rows {
             let _operation_code = operation_code;
             let key_status = KEY_EFFECT_QUARANTINED;
@@ -508,7 +508,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64, i64, i64, i64, Option<i64>)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
 
         Ok(rows
@@ -656,7 +656,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64, i64, i64, i64, Option<i64>)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
 
         Ok(rows
@@ -764,7 +764,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         Ok(rows.into_iter().collect())
     }
@@ -848,7 +848,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         Ok(rows.into_iter().collect())
     }

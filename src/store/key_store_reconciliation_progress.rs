@@ -55,7 +55,7 @@ impl KeyStore {
             )
             .bind(day_window.start)
             .bind(day_window.end)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
         let (research_total, research_terminal, research_pending, research_unavailable, research_pollable_pending) =
             sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
@@ -74,7 +74,7 @@ impl KeyStore {
             )
             .bind(day_window.start)
             .bind(day_window.end)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
         let key_rows = sqlx::query_as::<_, (String, i64, i64, i64)>(
             r#"
@@ -103,7 +103,7 @@ impl KeyStore {
         )
         .bind(day_window.start)
         .bind(day_window.end)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         let backoffs = sqlx::query_as::<_, (String, i64, Option<String>)>(
             r#"
@@ -115,7 +115,7 @@ impl KeyStore {
             "#,
         )
         .bind(now)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?
         .into_iter()
         .map(|(key_id, cooldown_until, reason_code)| (key_id, (cooldown_until, reason_code)))

@@ -77,7 +77,7 @@ impl KeyStore {
     pub(crate) fn try_admit_alert_projection(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
+        self.sqlite_runtime_or_defer()?
             .try_admit_maintenance_bulk(SqliteOperation::AlertProjection)
     }
 
@@ -88,9 +88,7 @@ impl KeyStore {
         if self.pg_pool.is_some() {
             return self.alert_projection_source_state_pg(lane).await;
         }
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AlertProjection)
             .await?;
         let query = match lane {
             AlertProjectionLane::RecentTail => {
@@ -170,9 +168,7 @@ impl KeyStore {
                     fence_occurred_at, fence_row_sort_id, generation, phase \
                FROM {table} WHERE source_kind = ?"
         );
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AlertProjection)
             .await?;
         let result = sqlx::query_as::<_, (
             String,
@@ -216,9 +212,7 @@ impl KeyStore {
         if self.pg_pool.is_some() {
             return self.alert_projection_source_fence_pg(source_kind).await;
         }
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AlertProjection)
             .await?;
         let retention_since = self.alert_projection_retention_since();
         let result = match source_kind {
@@ -318,9 +312,7 @@ impl KeyStore {
                 let cursor_id = cursor_id.parse::<i64>().unwrap_or_default();
                 let fence_id = fence_id.parse::<i64>().unwrap_or_default();
                 for range in ranges {
-                    let mut conn = self
-                        .sqlite_runtime
-                        .acquire_operation_connection(SqliteOperation::AlertProjection)
+                    let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AlertProjection)
                         .await?;
                     let result = match range {
                         AlertProjectionCandidateRange::CursorSecond if cursor.0 == fence.0 => {
@@ -410,9 +402,7 @@ impl KeyStore {
             }
             ALERT_SOURCE_API_KEY_MAINTENANCE_RECORD => {
                 for range in ranges {
-                    let mut conn = self
-                        .sqlite_runtime
-                        .acquire_operation_connection(SqliteOperation::AlertProjection)
+                    let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AlertProjection)
                         .await?;
                     let result = match range {
                         AlertProjectionCandidateRange::CursorSecond if cursor.0 == fence.0 => {
@@ -512,9 +502,7 @@ impl KeyStore {
                 let cursor_id = cursor_id.parse::<i64>().unwrap_or_default();
                 let fence_id = fence_id.parse::<i64>().unwrap_or_default();
                 for range in ranges {
-                    let mut conn = self
-                        .sqlite_runtime
-                        .acquire_operation_connection(SqliteOperation::AlertProjection)
+                    let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AlertProjection)
                         .await?;
                     let result = match range {
                         AlertProjectionCandidateRange::CursorSecond if cursor.0 == fence.0 => {
@@ -647,9 +635,7 @@ impl KeyStore {
         );
         query.push(" SELECT * FROM alerts ORDER BY occurred_at ASC, row_sort_id ASC LIMIT ");
         query.push_bind(ALERT_PROJECTION_BATCH_ROWS);
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AlertProjection)
             .await?;
         let result = query.build().fetch_all(&mut *conn).await;
         let rows = conn.complete_query(result).await?;
@@ -665,53 +651,52 @@ impl KeyStore {
         }
         let retention_since = self.alert_projection_retention_since();
         let observed_at = self.backend_time.now_ts();
-        self.sqlite_runtime
-            .run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
-                Box::pin(async move {
-                    let deleted = sqlx::query(
-                        r#"DELETE FROM observability.dashboard_alert_projection_events
-                            WHERE rowid IN (
-                                SELECT rowid
-                                  FROM observability.dashboard_alert_projection_events
-                                 WHERE occurred_at < ?
-                                 ORDER BY occurred_at ASC, rowid ASC
-                                 LIMIT ?
-                            )"#,
+        self.sqlite_runtime()?.run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
+            Box::pin(async move {
+                let deleted = sqlx::query(
+                    r#"DELETE FROM observability.dashboard_alert_projection_events
+                        WHERE rowid IN (
+                            SELECT rowid
+                              FROM observability.dashboard_alert_projection_events
+                             WHERE occurred_at < ?
+                             ORDER BY occurred_at ASC, rowid ASC
+                             LIMIT ?
+                        )"#,
+                )
+                .bind(retention_since)
+                .bind(ALERT_PROJECTION_BATCH_ROWS)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected();
+                if deleted > 0 {
+                    sqlx::query(
+                        "UPDATE observability.dashboard_alert_projection_revision_state \
+                         SET revision = revision + 1 WHERE singleton = 1",
                     )
-                    .bind(retention_since)
-                    .bind(ALERT_PROJECTION_BATCH_ROWS)
                     .execute(&mut **tx)
-                    .await?
-                    .rows_affected();
-                    if deleted > 0 {
-                        sqlx::query(
-                            "UPDATE observability.dashboard_alert_projection_revision_state \
-                             SET revision = revision + 1 WHERE singleton = 1",
-                        )
-                        .execute(&mut **tx)
-                        .await?;
-                        // Retention changes the canonical Groups input just as
-                        // a newly projected event does. Advance both source
-                        // generations in the same transaction so a warm
-                        // Groups build cannot publish counts from before the
-                        // prune boundary.
-                        sqlx::query(
-                            "UPDATE observability.dashboard_alert_projection_state \
-                             SET generation = generation + 1, observed_at = ?, stale_reason = 'retention_pruned'",
-                        )
-                        .bind(observed_at)
-                        .execute(&mut **tx)
-                        .await?;
-                        sqlx::query(
-                            "UPDATE observability.dashboard_alert_projection_history_state \
-                             SET generation = generation + 1",
-                        )
-                        .execute(&mut **tx)
-                        .await?;
-                    }
-                    Ok::<_, ProxyError>(deleted > 0)
-                })
+                    .await?;
+                    // Retention changes the canonical Groups input just as
+                    // a newly projected event does. Advance both source
+                    // generations in the same transaction so a warm
+                    // Groups build cannot publish counts from before the
+                    // prune boundary.
+                    sqlx::query(
+                        "UPDATE observability.dashboard_alert_projection_state \
+                         SET generation = generation + 1, observed_at = ?, stale_reason = 'retention_pruned'",
+                    )
+                    .bind(observed_at)
+                    .execute(&mut **tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE observability.dashboard_alert_projection_history_state \
+                         SET generation = generation + 1",
+                    )
+                    .execute(&mut **tx)
+                    .await?;
+                }
+                Ok::<_, ProxyError>(deleted > 0)
             })
+        })
             .await
     }
 
@@ -722,8 +707,7 @@ impl KeyStore {
         // projection worker starts. Let the runtime-owned capacity warm grow
         // unopened slots within its bounded budget before admission decides
         // whether the slice can run.
-        self.sqlite_runtime
-            .prewarm_maintenance_bulk_capacity()
+        self.sqlite_runtime()?.prewarm_maintenance_bulk_capacity()
             .await?;
         let _admission = match self.try_admit_alert_projection() {
             Ok(permit) => permit,
@@ -744,10 +728,8 @@ impl KeyStore {
                 // Its cursor has not committed, so report the result as a
                 // normal slice defer instead of escalating it to scheduler
                 // failure logging.
-                self.sqlite_runtime.record_deferred(
-                    SqliteOperation::AlertProjection,
-                    SqliteAdmissionDeferReason::QueryDeadline,
-                );
+                self.sqlite_runtime()?.record_deferred(SqliteOperation::AlertProjection,
+                SqliteAdmissionDeferReason::QueryDeadline,);
                 Ok(AlertProjectionSliceOutcome::Deferred {
                     reason: SqliteAdmissionDeferReason::QueryDeadline,
                 })
@@ -757,10 +739,8 @@ impl KeyStore {
                 // can replay this exact fenced page. Treat all bounded slice
                 // contention uniformly; an acquire/read timeout is just as
                 // recoverable as a contended final write.
-                self.sqlite_runtime.record_deferred(
-                    SqliteOperation::AlertProjection,
-                    SqliteAdmissionDeferReason::RecentContention,
-                );
+                self.sqlite_runtime()?.record_deferred(SqliteOperation::AlertProjection,
+                SqliteAdmissionDeferReason::RecentContention,);
                 tracing::debug!(
                     component = "dashboard_alert_projection",
                     event = "deferred",
@@ -783,23 +763,21 @@ impl KeyStore {
             Err(_) => return Ok(false),
         };
         let now = self.backend_time.now_ts();
-        let rows_affected = self
-            .sqlite_runtime
-            .run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
-                Box::pin(async move {
-            let changed = sqlx::query(
-                r#"UPDATE observability.dashboard_alert_projection_state
-                       SET observed_at = ?, stale_reason = NULL
-                     WHERE phase = 'idle'
-                       AND (observed_at IS NULL OR observed_at < ?)"#,
-            )
-            .bind(now)
-            .bind(now.saturating_sub(ALERT_PROJECTION_STALE_SECS / 2))
-            .execute(&mut **tx)
-            .await?;
-                    Ok::<_, ProxyError>(changed.rows_affected())
-                })
+        let rows_affected = self.sqlite_runtime()?.run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
+            Box::pin(async move {
+        let changed = sqlx::query(
+            r#"UPDATE observability.dashboard_alert_projection_state
+                   SET observed_at = ?, stale_reason = NULL
+                 WHERE phase = 'idle'
+                   AND (observed_at IS NULL OR observed_at < ?)"#,
+        )
+        .bind(now)
+        .bind(now.saturating_sub(ALERT_PROJECTION_STALE_SECS / 2))
+        .execute(&mut **tx)
+        .await?;
+                Ok::<_, ProxyError>(changed.rows_affected())
             })
+        })
             .await?;
         Ok(rows_affected > 0)
     }
@@ -988,126 +966,125 @@ impl KeyStore {
         let state = state.clone();
         let fence = fence.cloned();
         let rows = rows.to_vec();
-        self.sqlite_runtime
-            .run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
-                Box::pin(async move {
-            let (build_generation, build_projection_revision) = sqlx::query_as::<_, (i64, i64)>(
-                "SELECT build_generation, build_projection_revision \
-                 FROM observability.admin_alert_canonical_groups_state \
-                 WHERE singleton = 1 AND build_generation > 0",
+        self.sqlite_runtime()?.run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
+            Box::pin(async move {
+        let (build_generation, build_projection_revision) = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT build_generation, build_projection_revision \
+             FROM observability.admin_alert_canonical_groups_state \
+             WHERE singleton = 1 AND build_generation > 0",
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or_default();
+        let projection_revision = if rows.is_empty() {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT revision FROM observability.dashboard_alert_projection_revision_state \
+                 WHERE singleton = 1",
             )
-            .fetch_optional(&mut **tx)
+            .fetch_one(&mut **tx)
             .await?
-            .unwrap_or_default();
-            let projection_revision = if rows.is_empty() {
-                sqlx::query_scalar::<_, i64>(
-                    "SELECT revision FROM observability.dashboard_alert_projection_revision_state \
-                     WHERE singleton = 1",
-                )
-                .fetch_one(&mut **tx)
-                .await?
-            } else {
-                sqlx::query_scalar::<_, i64>(
-                    "UPDATE observability.dashboard_alert_projection_revision_state \
-                     SET revision = revision + 1 WHERE singleton = 1 RETURNING revision",
-                )
-                .fetch_one(&mut **tx)
-                .await?
-            };
-            for source_row in &rows {
-                let row = source_row.clone();
-                let payload_json = serialize_alert_event_projection_payload(row.clone())?;
-                if build_generation > 0 {
-                    // A canonical Groups build owns a fixed projection revision. Preserve the
-                    // pre-update row once so its independently-budgeted read slices continue
-                    // to see that snapshot while projection writes advance normally.
-                    sqlx::query(
-                        r#"INSERT OR IGNORE INTO observability.admin_alert_canonical_group_overrides
-                               (build_generation, source_kind, source_id, occurred_at, row_sort_id, payload_json)
-                           SELECT ?, source_kind, source_id, occurred_at, row_sort_id, payload_json
-                             FROM observability.dashboard_alert_projection_events
-                            WHERE source_kind = ? AND source_id = ? AND projection_revision <= ?"#,
-                    )
-                    .bind(build_generation)
-                    .bind(&row.source_kind)
-                    .bind(&row.source_id)
-                    .bind(build_projection_revision)
-                    .execute(&mut **tx)
-                    .await?;
-                }
+        } else {
+            sqlx::query_scalar::<_, i64>(
+                "UPDATE observability.dashboard_alert_projection_revision_state \
+                 SET revision = revision + 1 WHERE singleton = 1 RETURNING revision",
+            )
+            .fetch_one(&mut **tx)
+            .await?
+        };
+        for source_row in &rows {
+            let row = source_row.clone();
+            let payload_json = serialize_alert_event_projection_payload(row.clone())?;
+            if build_generation > 0 {
+                // A canonical Groups build owns a fixed projection revision. Preserve the
+                // pre-update row once so its independently-budgeted read slices continue
+                // to see that snapshot while projection writes advance normally.
                 sqlx::query(
-                    r#"INSERT INTO observability.dashboard_alert_projection_events
-                        (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at,
-                         projection_revision)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(source_kind, source_id) DO UPDATE SET
-                         occurred_at = excluded.occurred_at,
-                         row_sort_id = excluded.row_sort_id,
-                         payload_json = excluded.payload_json,
-                         projected_at = excluded.projected_at,
-                         projection_revision = excluded.projection_revision"#,
+                    r#"INSERT OR IGNORE INTO observability.admin_alert_canonical_group_overrides
+                           (build_generation, source_kind, source_id, occurred_at, row_sort_id, payload_json)
+                       SELECT ?, source_kind, source_id, occurred_at, row_sort_id, payload_json
+                         FROM observability.dashboard_alert_projection_events
+                        WHERE source_kind = ? AND source_id = ? AND projection_revision <= ?"#,
                 )
+                .bind(build_generation)
                 .bind(&row.source_kind)
                 .bind(&row.source_id)
-                .bind(row.occurred_at)
-                .bind(&row.row_sort_id)
-                .bind(payload_json)
-                .bind(observed_at)
-                .bind(projection_revision)
+                .bind(build_projection_revision)
                 .execute(&mut **tx)
                 .await?;
             }
-            let (fence_occurred_at, fence_row_sort_id, phase) = if complete {
-                (None, None, "idle")
-            } else {
-                    let (occurred_at, row_sort_id) = fence.as_ref().ok_or_else(|| {
-                        ProxyError::Other("alert projection slice is missing source fence".to_string())
-                    })?;
-                (Some(*occurred_at), Some(row_sort_id.clone()), "catching_up")
-            };
-            let changed = match state.lane {
-                AlertProjectionLane::RecentTail => sqlx::query(
-                    r#"UPDATE observability.dashboard_alert_projection_state
-                        SET cursor_occurred_at = ?, cursor_row_sort_id = ?,
-                            fence_occurred_at = ?, fence_row_sort_id = ?,
-                            generation = generation + 1, phase = ?, observed_at = ?, stale_reason = NULL
-                      WHERE source_kind = ? AND generation = ?"#,
-                )
-                .bind(next_cursor.0)
-                .bind(next_cursor.1)
-                .bind(fence_occurred_at)
-                .bind(fence_row_sort_id)
-                .bind(phase)
-                .bind(observed_at)
-                .bind(&state.source_kind)
-                .bind(state.generation)
-                .execute(&mut **tx)
-                .await?,
-                AlertProjectionLane::History => sqlx::query(
-                    r#"UPDATE observability.dashboard_alert_projection_history_state
-                        SET cursor_occurred_at = ?, cursor_row_sort_id = ?,
-                            fence_occurred_at = ?, fence_row_sort_id = ?,
-                            generation = generation + 1, phase = ?
-                      WHERE source_kind = ? AND generation = ?"#,
-                )
-                .bind(next_cursor.0)
-                .bind(next_cursor.1)
-                .bind(fence_occurred_at)
-                .bind(fence_row_sort_id)
-                .bind(phase)
-                .bind(&state.source_kind)
-                .bind(state.generation)
-                .execute(&mut **tx)
-                .await?,
-            };
-            if changed.rows_affected() != 1 {
-                return Err(ProxyError::Other(
-                    "alert projection state changed while a slice was in flight".to_string(),
-                ));
-            }
-            Ok::<(), ProxyError>(())
-                })
+            sqlx::query(
+                r#"INSERT INTO observability.dashboard_alert_projection_events
+                    (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at,
+                     projection_revision)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(source_kind, source_id) DO UPDATE SET
+                     occurred_at = excluded.occurred_at,
+                     row_sort_id = excluded.row_sort_id,
+                     payload_json = excluded.payload_json,
+                     projected_at = excluded.projected_at,
+                     projection_revision = excluded.projection_revision"#,
+            )
+            .bind(&row.source_kind)
+            .bind(&row.source_id)
+            .bind(row.occurred_at)
+            .bind(&row.row_sort_id)
+            .bind(payload_json)
+            .bind(observed_at)
+            .bind(projection_revision)
+            .execute(&mut **tx)
+            .await?;
+        }
+        let (fence_occurred_at, fence_row_sort_id, phase) = if complete {
+            (None, None, "idle")
+        } else {
+                let (occurred_at, row_sort_id) = fence.as_ref().ok_or_else(|| {
+                    ProxyError::Other("alert projection slice is missing source fence".to_string())
+                })?;
+            (Some(*occurred_at), Some(row_sort_id.clone()), "catching_up")
+        };
+        let changed = match state.lane {
+            AlertProjectionLane::RecentTail => sqlx::query(
+                r#"UPDATE observability.dashboard_alert_projection_state
+                    SET cursor_occurred_at = ?, cursor_row_sort_id = ?,
+                        fence_occurred_at = ?, fence_row_sort_id = ?,
+                        generation = generation + 1, phase = ?, observed_at = ?, stale_reason = NULL
+                  WHERE source_kind = ? AND generation = ?"#,
+            )
+            .bind(next_cursor.0)
+            .bind(next_cursor.1)
+            .bind(fence_occurred_at)
+            .bind(fence_row_sort_id)
+            .bind(phase)
+            .bind(observed_at)
+            .bind(&state.source_kind)
+            .bind(state.generation)
+            .execute(&mut **tx)
+            .await?,
+            AlertProjectionLane::History => sqlx::query(
+                r#"UPDATE observability.dashboard_alert_projection_history_state
+                    SET cursor_occurred_at = ?, cursor_row_sort_id = ?,
+                        fence_occurred_at = ?, fence_row_sort_id = ?,
+                        generation = generation + 1, phase = ?
+                  WHERE source_kind = ? AND generation = ?"#,
+            )
+            .bind(next_cursor.0)
+            .bind(next_cursor.1)
+            .bind(fence_occurred_at)
+            .bind(fence_row_sort_id)
+            .bind(phase)
+            .bind(&state.source_kind)
+            .bind(state.generation)
+            .execute(&mut **tx)
+            .await?,
+        };
+        if changed.rows_affected() != 1 {
+            return Err(ProxyError::Other(
+                "alert projection state changed while a slice was in flight".to_string(),
+            ));
+        }
+        Ok::<(), ProxyError>(())
             })
+        })
             .await
     }
 
@@ -1126,9 +1103,7 @@ impl KeyStore {
             return self.alert_projection_status_pg().await;
         }
         let now = self.backend_time.now_ts();
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AlertProjection)
             .await?;
         let result = sqlx::query_as::<_, (i64, Option<i64>, i64, i64, Option<String>, i64, i64)>(
             r#"SELECT COUNT(tail.source_kind), MIN(tail.observed_at),
@@ -1173,9 +1148,7 @@ impl KeyStore {
         // watermark. This uses three bounded source seeks, not the raw alert
         // CTE, and avoids turning a cold no-alert database into a 5xx.
         if recent_coverage == "projecting" && stale_reason.is_none() {
-            let mut conn = self
-                .sqlite_runtime
-                .acquire_operation_connection(SqliteOperation::AlertProjection)
+            let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AlertProjection)
                 .await?;
             let result = sqlx::query_scalar::<_, String>(
                 r#"SELECT source_kind
@@ -1248,8 +1221,7 @@ impl KeyStore {
     }
 
     pub(crate) async fn refresh_dashboard_alert_projection_summary(&self) -> Result<bool, ProxyError> {
-        self.sqlite_runtime
-            .prewarm_maintenance_bulk_capacity()
+        self.sqlite_runtime()?.prewarm_maintenance_bulk_capacity()
             .await?;
         let Ok(_permit) = self.try_admit_alert_projection() else {
             return Ok(false);
@@ -1285,9 +1257,7 @@ impl KeyStore {
     }
 
     async fn alert_projection_recent_generation(&self) -> Result<i64, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AlertProjection)
             .await?;
         let result = sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE(SUM(generation), 0) FROM observability.dashboard_alert_projection_state",
@@ -1301,9 +1271,7 @@ impl KeyStore {
         &self,
         window_hours: i64,
     ) -> Result<Option<(i64, i64)>, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AlertProjection)
             .await?;
         let result = sqlx::query_as::<_, (i64, i64)>(
             r#"SELECT source_generation, computed_at
@@ -1320,9 +1288,7 @@ impl KeyStore {
         &self,
         window_hours: i64,
     ) -> Result<(i64, Option<(i64, RecentAlertsSummary)>), ProxyError> {
-        let mut snapshot = self
-            .sqlite_runtime
-            .begin_read_snapshot(SqliteOperation::AlertProjection)
+        let mut snapshot = self.sqlite_runtime()?.begin_read_snapshot(SqliteOperation::AlertProjection)
             .await?;
         let result = async {
             let (source_generation, payload_generation, payload_json) =
@@ -1384,27 +1350,26 @@ impl KeyStore {
             ProxyError::Other(format!("serialize materialized recent alert summary: {err}"))
         })?;
         let computed_at = self.backend_time.now_ts();
-        self.sqlite_runtime
-            .run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
-                Box::pin(async move {
-            sqlx::query(
-                r#"INSERT INTO observability.dashboard_alert_projection_recent_summaries
-                    (window_hours, source_generation, computed_at, summary_json)
-               VALUES (?, ?, ?, ?)
-               ON CONFLICT(window_hours) DO UPDATE SET
-                   source_generation = excluded.source_generation,
-                   computed_at = excluded.computed_at,
-                   summary_json = excluded.summary_json"#,
-            )
-            .bind(window_hours)
-            .bind(source_generation)
-            .bind(computed_at)
-            .bind(payload)
-            .execute(&mut **tx)
-            .await?;
-            Ok::<(), ProxyError>(())
-                })
+        self.sqlite_runtime()?.run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
+            Box::pin(async move {
+        sqlx::query(
+            r#"INSERT INTO observability.dashboard_alert_projection_recent_summaries
+                (window_hours, source_generation, computed_at, summary_json)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(window_hours) DO UPDATE SET
+               source_generation = excluded.source_generation,
+               computed_at = excluded.computed_at,
+               summary_json = excluded.summary_json"#,
+        )
+        .bind(window_hours)
+        .bind(source_generation)
+        .bind(computed_at)
+        .bind(payload)
+        .execute(&mut **tx)
+        .await?;
+        Ok::<(), ProxyError>(())
             })
+        })
             .await
     }
 
@@ -1498,16 +1463,12 @@ impl KeyStore {
         );
         count_query.push_bind(since);
         count_query.push(" GROUP BY json_extract(payload_json, '$.alert_type')");
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AlertProjection)
             .await?;
         let result = count_query.build().fetch_all(&mut *conn).await;
         let count_rows = conn.complete_query(result).await?;
         let counts_by_type = Self::summarize_alert_type_count_rows(count_rows);
-        let mut total_conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
+        let mut total_conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AlertProjection)
             .await?;
         let total_result = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM observability.dashboard_alert_projection_events WHERE occurred_at >= ?",

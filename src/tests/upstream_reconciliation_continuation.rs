@@ -23,7 +23,7 @@ async fn reconciliation_work_projection_uses_period_index() {
     )
     .bind(0_i64)
     .bind(i64::MAX)
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("explain reconciliation projection query");
     let plan = plan_rows
@@ -89,13 +89,13 @@ async fn reconciliation_continuation_waits_for_pending_research_poll() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert pending reconciliation work");
     let usage_tail: i64 = sqlx::query_scalar(
         "SELECT MAX(rowid) FROM upstream_reconciliation_usage WHERE token_id = 'research-continuation-token'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read projected usage tail");
     // This case is about pending research only. An unread source row is deliberately immediate
@@ -105,7 +105,7 @@ async fn reconciliation_continuation_waits_for_pending_research_poll() {
     )
     .bind("upstream_reconciliation_work_cursor_v1")
     .bind(usage_tail.to_string())
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("mark source projection caught up");
     sqlx::query(
@@ -121,7 +121,7 @@ async fn reconciliation_continuation_waits_for_pending_research_poll() {
     .bind(now - 900)
     .bind(now + 120)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert delayed pending research");
 
@@ -140,7 +140,7 @@ async fn reconciliation_continuation_waits_for_pending_research_poll() {
     let scheduled: (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), MAX(available_at) FROM scheduled_jobs WHERE job_type = 'upstream_reconciliation_research_drain' AND status = 'queued'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read delayed representative");
     assert_eq!(scheduled, (1, now + 120));
@@ -180,7 +180,7 @@ async fn reconciliation_usage_publishes_hint_before_owner_enqueues_representativ
     let queued_before_owner: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'upstream_reconciliation' AND status IN ('queued', 'running')",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count representatives before owner");
     assert_eq!(queued_before_owner, 0);
@@ -207,7 +207,7 @@ async fn reconciliation_usage_publishes_hint_before_owner_enqueues_representativ
     let queued_after_request: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'upstream_reconciliation' AND status IN ('queued', 'running')",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count representatives after request");
     assert_eq!(
@@ -246,7 +246,7 @@ async fn reconciliation_usage_publishes_hint_before_owner_enqueues_representativ
     let queued_by_owner: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'upstream_reconciliation' AND status = 'queued'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count owner representative");
     assert_eq!(queued_by_owner, 1);
@@ -282,7 +282,7 @@ async fn reconciliation_disabled_gate_preserves_work_without_representative_chur
     .bind(now - 4_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed eligible Research usage");
     sqlx::query(
@@ -296,7 +296,7 @@ async fn reconciliation_disabled_gate_preserves_work_without_representative_chur
     .bind(now - 60)
     .bind(now)
     .bind(now - 60)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert due research");
     proxy
@@ -311,7 +311,7 @@ async fn reconciliation_disabled_gate_preserves_work_without_representative_chur
     let pending_research: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM upstream_reconciliation_research WHERE terminal_at IS NULL",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read raw pending Research diagnostics");
     assert_eq!(pending_research, 1);
@@ -343,7 +343,7 @@ async fn reconciliation_disabled_gate_preserves_work_without_representative_chur
     let disabled_jobs: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM scheduled_jobs WHERE job_type IN ('upstream_reconciliation', 'upstream_reconciliation_research_drain') AND status IN ('queued', 'running')",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count disabled representatives");
     assert_eq!(disabled_jobs, 0);
@@ -368,7 +368,7 @@ async fn reconciliation_disabled_gate_preserves_work_without_representative_chur
     let enabled_job: (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), MIN(available_at) FROM scheduled_jobs WHERE job_type = 'upstream_reconciliation_research_drain' AND status = 'queued'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read resumed representative");
     assert_eq!(enabled_job, (1, now));

@@ -3,7 +3,7 @@ impl KeyStore {
         &self,
         mode: RequestLogsRebuildMode,
     ) -> Result<(), ProxyError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *conn)
             .await?;
@@ -366,7 +366,7 @@ impl KeyStore {
         &self,
         mode: AuthTokenLogsRebuildMode,
     ) -> Result<(), ProxyError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *conn)
             .await?;
@@ -525,73 +525,73 @@ impl KeyStore {
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_logs_token_time ON auth_token_logs(token_id, created_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_logs_billable_id
                ON auth_token_logs(counts_business_quota, id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_logs_token_request_kind_time
                ON auth_token_logs(token_id, request_kind_key, created_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_logs_billing_pending
                ON auth_token_logs(billing_state, billing_subject, id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_logs_api_key_time
                ON auth_token_logs(api_key_id, created_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_logs_request_log_id
                ON auth_token_logs(request_log_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_logs_binding_effect_time
                ON auth_token_logs(token_id, binding_effect_code, created_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_logs_request_user_time
                ON auth_token_logs(request_user_id, created_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_logs_selection_effect_time
                ON auth_token_logs(token_id, selection_effect_code, created_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_logs_failure_created
                ON auth_token_logs(failure_kind, created_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_logs_result_created
                ON auth_token_logs(result_status, created_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_logs_result_token_created
                ON auth_token_logs(result_status, token_id, created_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -666,67 +666,67 @@ impl KeyStore {
         let had_disabled_at = self.api_keys_column_exists("disabled_at").await?;
         if had_disabled_at {
             sqlx::query("ALTER TABLE api_keys RENAME COLUMN disabled_at TO status_changed_at")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
         if !self.api_keys_column_exists("status").await? {
             sqlx::query("ALTER TABLE api_keys ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
         if !self.api_keys_column_exists("status_changed_at").await? {
             sqlx::query("ALTER TABLE api_keys ADD COLUMN status_changed_at INTEGER")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
         if !self.api_keys_column_exists("group_name").await? {
             sqlx::query("ALTER TABLE api_keys ADD COLUMN group_name TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
         if !self.api_keys_column_exists("registration_ip").await? {
             sqlx::query("ALTER TABLE api_keys ADD COLUMN registration_ip TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
         if !self.api_keys_column_exists("registration_region").await? {
             sqlx::query("ALTER TABLE api_keys ADD COLUMN registration_region TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
         if !self.api_keys_column_exists("created_at").await? {
             sqlx::query("ALTER TABLE api_keys ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
         // Add deleted_at for soft delete marker (timestamp)
         if !self.api_keys_column_exists("deleted_at").await? {
             sqlx::query("ALTER TABLE api_keys ADD COLUMN deleted_at INTEGER")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
         // Quota tracking columns for Tavily usage
         if !self.api_keys_column_exists("quota_limit").await? {
             sqlx::query("ALTER TABLE api_keys ADD COLUMN quota_limit INTEGER")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         if !self.api_keys_column_exists("quota_remaining").await? {
             sqlx::query("ALTER TABLE api_keys ADD COLUMN quota_remaining INTEGER")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         if !self.api_keys_column_exists("quota_synced_at").await? {
             sqlx::query("ALTER TABLE api_keys ADD COLUMN quota_synced_at INTEGER")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -734,7 +734,7 @@ impl KeyStore {
         let legacy_deleted = sqlx::query_scalar::<_, Option<i64>>(
             "SELECT 1 FROM api_keys WHERE status = 'deleted' LIMIT 1",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
 
         if legacy_deleted.is_some() {
@@ -745,11 +745,11 @@ impl KeyStore {
                    WHERE status = 'deleted' AND (deleted_at IS NULL OR deleted_at = 0)"#,
             )
             .bind(now)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
 
             sqlx::query("UPDATE api_keys SET status = 'active' WHERE status = 'deleted'")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -766,7 +766,7 @@ impl KeyStore {
             )
             .bind(STATUS_EXHAUSTED)
             .bind(STATUS_EXHAUSTED)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -779,7 +779,7 @@ impl KeyStore {
             "#,
         )
         .bind(STATUS_ACTIVE)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         self.ensure_api_key_ids().await?;
@@ -788,7 +788,7 @@ impl KeyStore {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_api_keys_created_at ON api_keys(created_at DESC)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         Ok(())
@@ -818,7 +818,7 @@ impl KeyStore {
             WHERE created_at IS NULL OR created_at <= 0
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         Ok(())
@@ -840,25 +840,25 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_api_key_quarantines_active ON api_key_quarantines(key_id) WHERE cleared_at IS NULL",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_api_key_quarantines_key_created ON api_key_quarantines(key_id, created_at DESC)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_api_key_quarantines_created_at ON api_key_quarantines(created_at DESC, key_id)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         Ok(())
@@ -878,20 +878,20 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_api_key_quota_sync_samples_key_captured
                ON api_key_quota_sync_samples(key_id, captured_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_api_key_quota_sync_samples_captured
                ON api_key_quota_sync_samples(captured_at DESC, key_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         Ok(())
@@ -916,25 +916,25 @@ impl KeyStore {
             ))
             "#,
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         let intervals_table_exists = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'api_key_membership_intervals')",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?
             != 0;
         let history_state_exists = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'api_key_membership_history_state')",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?
             != 0;
         let history_initialized = if history_state_exists {
             sqlx::query_scalar::<_, i64>(
                 "SELECT EXISTS(SELECT 1 FROM api_key_membership_history_state WHERE singleton = 1)",
             )
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?
                 != 0
         } else {
@@ -944,7 +944,7 @@ impl KeyStore {
             sqlx::query_scalar::<_, i64>(
                 "SELECT EXISTS(SELECT 1 FROM api_keys AS keys WHERE keys.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM api_key_membership_intervals AS membership WHERE membership.key_id = keys.id AND membership.active_until IS NULL))",
             )
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?
                 != 0
         } else {
@@ -954,7 +954,7 @@ impl KeyStore {
             return Ok(());
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS api_key_membership_history_state (
@@ -1057,14 +1057,14 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_api_key_low_quota_depletions_month
                ON api_key_low_quota_depletions(month_start, key_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         Ok(())
@@ -1073,11 +1073,11 @@ impl KeyStore {
     pub(crate) async fn ensure_api_key_ids(&self) -> Result<(), ProxyError> {
         if !self.api_keys_column_exists("id").await? {
             sqlx::query("ALTER TABLE api_keys ADD COLUMN id TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let keys = sqlx::query_scalar::<_, String>(
             "SELECT api_key FROM api_keys WHERE id IS NULL OR id = ''",
         )
@@ -1102,7 +1102,7 @@ impl KeyStore {
             return Ok(());
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
 
         // Ensure the temp table schema is up-to-date even if a previous migration attempt left it behind.
         sqlx::query("DROP TABLE IF EXISTS api_keys_new")
@@ -1179,7 +1179,7 @@ impl KeyStore {
 
     pub(crate) async fn api_keys_primary_key_is_id(&self) -> Result<bool, ProxyError> {
         let rows = sqlx::query("SELECT name, pk FROM pragma_table_info('api_keys')")
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
 
         for row in rows {
@@ -1216,7 +1216,7 @@ impl KeyStore {
             "SELECT 1 FROM pragma_table_info('api_keys') WHERE name = ? LIMIT 1",
         )
         .bind(column)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
 
         Ok(exists.is_some())
@@ -1227,7 +1227,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN result_status TEXT NOT NULL DEFAULT 'unknown'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1238,25 +1238,25 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN tavily_status_code INTEGER",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
         if !self.request_logs_column_exists("forwarded_headers").await? {
             sqlx::query("ALTER TABLE observability.request_logs ADD COLUMN forwarded_headers TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
         if !self.request_logs_column_exists("dropped_headers").await? {
             sqlx::query("ALTER TABLE observability.request_logs ADD COLUMN dropped_headers TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
         if !self.request_logs_column_exists("failure_kind").await? {
             sqlx::query("ALTER TABLE observability.request_logs ADD COLUMN failure_kind TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -1264,7 +1264,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN visibility TEXT NOT NULL DEFAULT 'visible'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1274,14 +1274,14 @@ impl KeyStore {
              WHERE visibility IS NULL OR TRIM(visibility) = ''",
         )
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         if !self.request_logs_column_exists("key_effect_code").await? {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN key_effect_code TEXT NOT NULL DEFAULT 'none'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1292,7 +1292,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN key_effect_summary TEXT",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1303,7 +1303,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN binding_effect_code TEXT NOT NULL DEFAULT 'none'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1314,7 +1314,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN binding_effect_summary TEXT",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1325,7 +1325,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN selection_effect_code TEXT NOT NULL DEFAULT 'none'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1336,7 +1336,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN selection_effect_summary TEXT",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1419,7 +1419,7 @@ impl KeyStore {
             ),
         ] {
             if !self.request_logs_column_exists(column).await? {
-                sqlx::query(sql).execute(&self.pool).await?;
+                sqlx::query(sql).execute(self.sqlite_pool()?).await?;
             }
         }
 
@@ -1427,7 +1427,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN client_ip_trusted INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1446,7 +1446,7 @@ impl KeyStore {
 
         if !self.request_logs_column_exists("api_key_id").await? {
             sqlx::query("ALTER TABLE observability.request_logs ADD COLUMN api_key_id TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
 
             if has_legacy_api_key_column && has_api_keys_table {
@@ -1458,7 +1458,7 @@ impl KeyStore {
                     )
                     "#,
                 )
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             }
         }
@@ -1480,19 +1480,19 @@ impl KeyStore {
 
         if !self.request_logs_column_exists("request_body").await? {
             sqlx::query("ALTER TABLE observability.request_logs ADD COLUMN request_body BLOB")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
         if !self.request_logs_column_exists("response_body").await? {
             sqlx::query("ALTER TABLE observability.request_logs ADD COLUMN response_body BLOB")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
         if !self.request_logs_column_exists("auth_token_id").await? {
             sqlx::query("ALTER TABLE observability.request_logs ADD COLUMN auth_token_id TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -1512,7 +1512,7 @@ impl KeyStore {
 
         if !self.request_logs_column_exists("request_kind_key").await? {
             sqlx::query("ALTER TABLE observability.request_logs ADD COLUMN request_kind_key TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             request_kind_schema_changed = true;
         }
@@ -1524,7 +1524,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN request_kind_label TEXT",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
             request_kind_schema_changed = true;
         }
@@ -1536,7 +1536,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN request_kind_detail TEXT",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
             request_kind_schema_changed = true;
         }
@@ -1545,7 +1545,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN business_credits INTEGER",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1556,7 +1556,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE observability.request_logs ADD COLUMN counts_business_quota INTEGER",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1583,7 +1583,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE auth_token_logs ADD COLUMN request_kind_key TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             request_kind_schema_changed = true;
         }
@@ -1593,7 +1593,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE auth_token_logs ADD COLUMN request_kind_label TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             request_kind_schema_changed = true;
         }
@@ -1603,7 +1603,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE auth_token_logs ADD COLUMN request_kind_detail TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             request_kind_schema_changed = true;
         }
@@ -1631,7 +1631,7 @@ impl KeyStore {
             "SELECT 1 FROM pragma_table_info('request_logs', 'observability') WHERE name = ? LIMIT 1",
         )
         .bind(column)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
 
         Ok(exists.is_some())

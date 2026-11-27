@@ -453,7 +453,7 @@ impl KeyStore {
         .bind(client_ip_trusted)
         .bind(ip_headers_json)
         .bind(created_at)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         let request_log_id = insert.last_insert_rowid();
         if entry.auth_token_id.is_some() {
@@ -815,72 +815,70 @@ impl KeyStore {
             })
             .collect::<Vec<_>>();
         let prepared_for_write = prepared.clone();
-        let receipts = self
-            .sqlite_runtime
-            .run_owned_immediate(SqliteOperation::ObservabilityDeferredWrite, move |tx| {
-                Box::pin(async move {
-                    let mut receipts = Vec::with_capacity(prepared_for_write.len());
-                    for (
-                        entry,
-                        created_at,
-                        status_code,
-                        request_user_id,
-                        request_kind,
-                        counts_business_quota,
-                        _,
-                        _,
-                    ) in prepared_for_write
-                    {
-                        // Finalize the write before the receipt is handed to the
-                        // coalescer so another pooled connection sees the row.
-                        let insert = sqlx::query(
-                            r#"
-                            INSERT INTO observability.request_logs (
-                                auth_token_id, request_user_id, method, path, status_code, tavily_status_code,
-                                result_status, request_kind_key, request_kind_label, request_kind_detail,
-                                counts_business_quota, business_credits, failure_kind,
-                                key_effect_code, binding_effect_code, selection_effect_code,
-                                gateway_mode, experiment_variant,
-                                proxy_session_id, routing_subject_hash, upstream_operation,
-                                fallback_reason, request_body, response_body, request_body_bytes,
-                                response_body_bytes, forwarded_headers, dropped_headers, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mcp', ?, ?, ?, ?, ?, '[]', '[]', ?)
-                            "#,
-                        )
-                        .bind(entry.auth_token_id.as_deref())
-                        .bind(request_user_id.as_deref())
-                        .bind(entry.method.as_str())
-                        .bind(&entry.path)
-                        .bind(status_code)
-                        .bind(entry.tavily_status_code)
-                        .bind(&entry.result_status)
-                        .bind(&request_kind.key)
-                        .bind(&request_kind.label)
-                        .bind(request_kind.detail.as_deref())
-                        .bind(i64::from(counts_business_quota))
-                        .bind(None::<i64>)
-                        .bind(entry.failure_kind.as_deref())
-                        .bind(KEY_EFFECT_NONE)
-                        .bind(KEY_EFFECT_NONE)
-                        .bind(KEY_EFFECT_NONE)
-                        .bind(MCP_GATEWAY_MODE_REBALANCE)
-                        .bind(MCP_EXPERIMENT_VARIANT_REBALANCE)
-                        .bind(entry.proxy_session_id.as_deref())
-                        .bind(entry.routing_subject_hash.as_deref())
-                        .bind(entry.fallback_reason.as_deref())
-                        .bind(&entry.request_body)
-                        .bind(&entry.response_body)
-                        .bind(entry.request_body.len() as i64)
-                        .bind(entry.response_body.len() as i64)
-                        .bind(created_at)
-                        .execute(&mut **tx)
-                        .await?;
-                        let request_log_id = insert.last_insert_rowid();
-                        receipts.push((request_log_id, created_at));
-                    }
-                    Ok(receipts)
-                })
+        let receipts = self.sqlite_runtime()?.run_owned_immediate(SqliteOperation::ObservabilityDeferredWrite, move |tx| {
+            Box::pin(async move {
+                let mut receipts = Vec::with_capacity(prepared_for_write.len());
+                for (
+                    entry,
+                    created_at,
+                    status_code,
+                    request_user_id,
+                    request_kind,
+                    counts_business_quota,
+                    _,
+                    _,
+                ) in prepared_for_write
+                {
+                    // Finalize the write before the receipt is handed to the
+                    // coalescer so another pooled connection sees the row.
+                    let insert = sqlx::query(
+                        r#"
+                        INSERT INTO observability.request_logs (
+                            auth_token_id, request_user_id, method, path, status_code, tavily_status_code,
+                            result_status, request_kind_key, request_kind_label, request_kind_detail,
+                            counts_business_quota, business_credits, failure_kind,
+                            key_effect_code, binding_effect_code, selection_effect_code,
+                            gateway_mode, experiment_variant,
+                            proxy_session_id, routing_subject_hash, upstream_operation,
+                            fallback_reason, request_body, response_body, request_body_bytes,
+                            response_body_bytes, forwarded_headers, dropped_headers, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mcp', ?, ?, ?, ?, ?, '[]', '[]', ?)
+                        "#,
+                    )
+                    .bind(entry.auth_token_id.as_deref())
+                    .bind(request_user_id.as_deref())
+                    .bind(entry.method.as_str())
+                    .bind(&entry.path)
+                    .bind(status_code)
+                    .bind(entry.tavily_status_code)
+                    .bind(&entry.result_status)
+                    .bind(&request_kind.key)
+                    .bind(&request_kind.label)
+                    .bind(request_kind.detail.as_deref())
+                    .bind(i64::from(counts_business_quota))
+                    .bind(None::<i64>)
+                    .bind(entry.failure_kind.as_deref())
+                    .bind(KEY_EFFECT_NONE)
+                    .bind(KEY_EFFECT_NONE)
+                    .bind(KEY_EFFECT_NONE)
+                    .bind(MCP_GATEWAY_MODE_REBALANCE)
+                    .bind(MCP_EXPERIMENT_VARIANT_REBALANCE)
+                    .bind(entry.proxy_session_id.as_deref())
+                    .bind(entry.routing_subject_hash.as_deref())
+                    .bind(entry.fallback_reason.as_deref())
+                    .bind(&entry.request_body)
+                    .bind(&entry.response_body)
+                    .bind(entry.request_body.len() as i64)
+                    .bind(entry.response_body.len() as i64)
+                    .bind(created_at)
+                    .execute(&mut **tx)
+                    .await?;
+                    let request_log_id = insert.last_insert_rowid();
+                    receipts.push((request_log_id, created_at));
+                }
+                Ok(receipts)
             })
+        })
             .await?;
 
         for ((entry, created_at, _, request_user_id, _, _, dashboard_rollup_counts, request_log_catalog_key), (request_log_id, _)) in

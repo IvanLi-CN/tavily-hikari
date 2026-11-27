@@ -1382,7 +1382,7 @@ impl SqliteRuntime {
         true
     }
 
-    pub(crate) fn subscribe_dashboard_sse(&self) -> impl Drop {
+    pub(crate) fn subscribe_dashboard_sse(&self) -> SqliteForegroundSubscription {
         // A dashboard SSE connection is a foreground arrival, but it is not a
         // sustained request rate. Counting its lifetime as RPS would freeze
         // recovery whenever dashboards stay open.
@@ -3075,16 +3075,16 @@ impl SqliteRuntime {
 
 impl KeyStore {
     pub(crate) fn admin_privacy_read_refresh_defer_reason(&self) -> Option<&'static str> {
-        let reason = self.sqlite_runtime.admin_privacy_read_defer_reason()?;
-        self.sqlite_runtime
-            .record_deferred(SqliteOperation::AdminPrivacyRead, reason);
+        let runtime = self.sqlite_runtime.as_ref()?;
+        let reason = runtime.admin_privacy_read_defer_reason()?;
+        runtime.record_deferred(SqliteOperation::AdminPrivacyRead, reason);
         Some(reason.as_str())
     }
 
     pub(crate) fn admin_alerts_cache_warm_defer_reason(&self) -> Option<&'static str> {
-        let reason = self.sqlite_runtime.admin_alerts_cache_warm_defer_reason()?;
-        self.sqlite_runtime
-            .record_deferred(SqliteOperation::AdminAlertsCacheWarm, reason);
+        let runtime = self.sqlite_runtime.as_ref()?;
+        let reason = runtime.admin_alerts_cache_warm_defer_reason()?;
+        runtime.record_deferred(SqliteOperation::AdminAlertsCacheWarm, reason);
         Some(reason.as_str())
     }
 
@@ -3102,72 +3102,85 @@ impl KeyStore {
         &self,
         allow_liveness: bool,
     ) -> Result<(), ProxyError> {
+        let Some(runtime) = self.sqlite_runtime.as_ref() else {
+            return Ok(());
+        };
         let reason = if allow_liveness {
-            self.sqlite_runtime.admin_alerts_cache_warm_defer_reason()
+            runtime.admin_alerts_cache_warm_defer_reason()
         } else {
-            self.sqlite_runtime
-                .admin_alerts_cache_warm_defer_reason_without_liveness()
+            runtime.admin_alerts_cache_warm_defer_reason_without_liveness()
         };
         if let Some(reason) = reason {
-            self.sqlite_runtime
-                .record_deferred(SqliteOperation::AdminAlertsCacheWarm, reason);
+            runtime.record_deferred(SqliteOperation::AdminAlertsCacheWarm, reason);
             return Err(ProxyError::Deferred {
                 operation: "admin_alerts_cache_warm",
                 reason: reason.as_str().to_string(),
             });
         }
         if allow_liveness {
-            self.sqlite_runtime
-                .begin_admin_alerts_cache_warm_liveness_stage();
+            runtime.begin_admin_alerts_cache_warm_liveness_stage();
         }
         Ok(())
     }
 
     pub(crate) fn admin_alerts_cache_warm_pressure_reason(&self) -> Option<&'static str> {
         self.sqlite_runtime
+            .as_ref()?
             .admin_alerts_cache_warm_pressure_reason()
     }
 
     pub(crate) fn set_admin_alerts_cache_warm_liveness(&self, enabled: bool) {
-        self.sqlite_runtime
-            .set_admin_alerts_cache_warm_liveness(enabled);
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.set_admin_alerts_cache_warm_liveness(enabled);
+        }
     }
 
     pub(crate) fn begin_admin_alerts_cache_warm_liveness_stage(&self) {
-        self.sqlite_runtime
-            .begin_admin_alerts_cache_warm_liveness_stage();
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.begin_admin_alerts_cache_warm_liveness_stage();
+        }
     }
 
     pub(crate) fn finish_admin_alerts_cache_warm_liveness_stage(&self) {
-        self.sqlite_runtime
-            .finish_admin_alerts_cache_warm_liveness_stage();
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.finish_admin_alerts_cache_warm_liveness_stage();
+        }
     }
 
     pub(crate) fn record_admin_alerts_warm_slice(&self) {
-        self.sqlite_runtime.record_admin_alerts_warm_slice();
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.record_admin_alerts_warm_slice();
+        }
     }
 
     pub(crate) fn record_admin_alerts_warm_publish(&self) {
-        self.sqlite_runtime.record_admin_alerts_warm_publish();
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.record_admin_alerts_warm_publish();
+        }
     }
 
     pub(crate) fn record_admin_alerts_warm_generation_discard(&self) {
-        self.sqlite_runtime
-            .record_admin_alerts_warm_generation_discard();
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.record_admin_alerts_warm_generation_discard();
+        }
     }
 
     pub(crate) fn record_admin_alerts_warm_defer(&self) {
-        self.sqlite_runtime.record_admin_alerts_warm_defer();
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.record_admin_alerts_warm_defer();
+        }
     }
 
     pub(crate) fn record_admin_alerts_warm_cold_miss(&self) {
-        self.sqlite_runtime.record_admin_alerts_warm_cold_miss();
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.record_admin_alerts_warm_cold_miss();
+        }
     }
 
     pub(crate) async fn begin_admin_privacy_read_session(
         &self,
     ) -> Result<SqliteReadSnapshot, ProxyError> {
-        self.sqlite_runtime
+        self.sqlite_runtime()?
             .begin_read_snapshot(SqliteOperation::AdminPrivacyRead)
             .await
     }
@@ -3184,7 +3197,10 @@ impl KeyStore {
                 reason: reason.to_string(),
             });
         }
-        let snapshot = self.sqlite_runtime.begin_read_snapshot(operation).await?;
+        let snapshot = self
+            .sqlite_runtime()?
+            .begin_read_snapshot(operation)
+            .await?;
         Ok(AdminAlertsReadSession {
             snapshot: Some(snapshot),
             operation,
@@ -3192,20 +3208,31 @@ impl KeyStore {
     }
 
     pub(crate) fn record_foreground_activity(&self) {
-        self.sqlite_runtime.record_foreground_activity();
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.record_foreground_activity();
+        }
     }
 
     pub(crate) fn foreground_activity_rps(&self) -> i64 {
-        self.sqlite_runtime.foreground_activity_rps()
+        self.sqlite_runtime
+            .as_ref()
+            .map(SqliteRuntime::foreground_activity_rps)
+            .unwrap_or_default()
     }
 
     pub(crate) fn foreground_activity_low_pressure_since_floor(&self) -> i64 {
         self.sqlite_runtime
-            .foreground_activity_low_pressure_since_floor()
+            .as_ref()
+            .map(SqliteRuntime::foreground_activity_low_pressure_since_floor)
+            .unwrap_or_default()
     }
 
-    pub(crate) fn subscribe_dashboard_sse(&self) -> impl Drop {
-        self.sqlite_runtime.subscribe_dashboard_sse()
+    pub(crate) fn subscribe_dashboard_sse(&self) -> SqliteForegroundSubscription {
+        // An absent runtime still yields the guard so the SSE stream stays `Send`.
+        match self.sqlite_runtime.as_ref() {
+            Some(runtime) => runtime.subscribe_dashboard_sse(),
+            None => SqliteForegroundSubscription,
+        }
     }
 }
 

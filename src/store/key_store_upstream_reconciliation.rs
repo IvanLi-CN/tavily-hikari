@@ -205,9 +205,7 @@ impl KeyStore {
         job_id: i64,
         claim_generation: i64,
     ) -> Result<Option<i64>, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let attempt = sqlx::query_scalar(
             r#"
@@ -231,22 +229,21 @@ impl KeyStore {
     pub(crate) fn try_admit_upstream_reconciliation_projection(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
+        self.sqlite_runtime_or_defer()?
             .try_admit_maintenance_bulk(SqliteOperation::ReconciliationProjection)
     }
 
     pub(crate) fn preflight_upstream_reconciliation_projection(
         &self,
     ) -> Result<SqliteMaintenancePreflightLease, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
+        self.sqlite_runtime_or_defer()?
             .preflight_reconciliation_projection_admission()
     }
 
     pub(crate) async fn prewarm_upstream_reconciliation_projection_capacity(
         &self,
     ) -> Result<(), ProxyError> {
-        self.sqlite_runtime
-            .prewarm_reconciliation_projection_capacity()
+        self.sqlite_runtime()?.prewarm_reconciliation_projection_capacity()
             .await
     }
 
@@ -381,7 +378,7 @@ impl KeyStore {
         )
         .bind(MCP_GATEWAY_MODE_UPSTREAM)
         .bind(now)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::Database)
     }
@@ -643,7 +640,7 @@ impl KeyStore {
         .bind(now)
         .bind(now)
         .bind(now)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         let oldest_period_end: Option<i64> = sqlx::query_scalar(
             r#"
@@ -675,7 +672,7 @@ impl KeyStore {
         .bind(now)
         .bind(now)
         .bind(now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         let queue_estimate = if observed_at.is_some() {
             Some(
@@ -712,7 +709,7 @@ impl KeyStore {
                 .bind(now)
                 .bind(now)
                 .bind(now)
-                .fetch_one(&self.pool)
+                .fetch_one(self.sqlite_pool()?)
                 .await?,
             )
         } else {
@@ -765,7 +762,7 @@ impl KeyStore {
              LIMIT {limit}\
              )"
         ))
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::Database)?;
         Ok((
@@ -797,9 +794,7 @@ impl KeyStore {
         &self,
     ) -> Result<Option<i64>, ProxyError> {
         let now = self.backend_time.now_ts();
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(ReconciliationReadKind::HistoricalProjection)
+        let mut session = self.sqlite_runtime()?.begin_reconciliation_read(ReconciliationReadKind::HistoricalProjection)
             .await?;
         let work_result = sqlx::query_scalar(
             r#"
@@ -934,9 +929,7 @@ impl KeyStore {
             return Ok(None);
         }
         let now = self.backend_time.now_ts();
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(ReconciliationReadKind::ResearchCandidates)
+        let mut session = self.sqlite_runtime()?.begin_reconciliation_read(ReconciliationReadKind::ResearchCandidates)
             .await?;
         let available_result = sqlx::query_scalar::<_, Option<i64>>(
             "SELECT MIN(MAX(CASE WHEN r.next_poll_at > 0 THEN r.next_poll_at ELSE ? END, \
@@ -987,9 +980,7 @@ impl KeyStore {
     pub(crate) async fn ensure_upstream_reconciliation_maintenance_jobs(
         &self,
     ) -> Result<(), ProxyError> {
-        let _run_lease = self
-            .sqlite_runtime
-            .try_start_maintenance_run()
+        let _run_lease = self.sqlite_runtime()?.try_start_maintenance_run()
             .ok_or_else(|| ProxyError::Deferred {
                 operation: "reconciliation_projection",
                 reason: "maintenance_run_busy".to_string(),
@@ -1015,9 +1006,7 @@ impl KeyStore {
         level_key: &str,
         until_key: &str,
     ) -> Result<(i64, i64, i64), ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let result =
             Self::reconciliation_backoff_state_locked(&mut conn, streak_key, level_key, until_key)
@@ -1352,7 +1341,7 @@ impl KeyStore {
         let project_id = self
             .derive_upstream_project_id(token_id, &period.code)
             .await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         sqlx::query(
             r#"
             INSERT INTO upstream_reconciliation_usage (
@@ -1686,9 +1675,7 @@ impl KeyStore {
             LIMIT "#,
             )
             .push_bind(limit.max(1));
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(read_kind)
+        let mut session = self.sqlite_runtime()?.begin_reconciliation_read(read_kind)
             .await?;
         let rows_result = query
             .build_query_as::<UpstreamReconciliationCandidateRow>()
@@ -1853,9 +1840,7 @@ impl KeyStore {
                 .push(")");
         }
         query.push(" ORDER BY token_id ASC, period_code ASC, key_id ASC");
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(ReconciliationReadKind::CandidateHydrate)
+        let mut session = self.sqlite_runtime()?.begin_reconciliation_read(ReconciliationReadKind::CandidateHydrate)
             .await?;
         let rows_result = query
             .build_query_as::<(String, String, String)>()
@@ -1962,9 +1947,7 @@ impl KeyStore {
             GROUP BY requested.token_id, requested.period_code
             "#,
         );
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(ReconciliationReadKind::BillingHydrate)
+        let mut session = self.sqlite_runtime()?.begin_reconciliation_read(ReconciliationReadKind::BillingHydrate)
             .await?;
         let rows_result = query
             .build_query_as::<(String, String, i64)>()
@@ -1981,9 +1964,7 @@ impl KeyStore {
         &self,
         candidate: &UpstreamReconciliationCandidate,
     ) -> Result<i64, ProxyError> {
-        let mut connection = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ReconciliationProjection)
+        let mut connection = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ReconciliationProjection)
             .await?;
         let query_result = sqlx::query_scalar::<_, i64>(
             r#"
@@ -2072,9 +2053,7 @@ impl KeyStore {
         }
         let now = self.backend_time.now_ts();
         let threshold = now - 600;
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ReconciliationProjection)
+        let mut tx = self.sqlite_runtime()?.begin_immediate(SqliteOperation::ReconciliationProjection)
             .await?;
         let abandoned_reservation_ids =
             crate::store::peek_abandoned_upstream_usage_attempts(&self.database_path);
@@ -2147,9 +2126,7 @@ impl KeyStore {
             }
             .await;
         }
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ReconciliationProjection)
+        let mut tx = self.sqlite_runtime()?.begin_immediate(SqliteOperation::ReconciliationProjection)
             .await?;
         sqlx::query("DELETE FROM upstream_usage_rate_attempts WHERE id = ?")
             .bind(reservation_id)
@@ -2304,9 +2281,7 @@ impl KeyStore {
         let settlement_key = format!("v1:{}:{}", candidate.token_id, candidate.period_code);
         let normalized_reason =
             reason.map(|value| classify_reconciliation_retry_reason(Some(value)));
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ReconciliationProjection)
+        let mut tx = self.sqlite_runtime()?.begin_immediate(SqliteOperation::ReconciliationProjection)
             .await?;
         if !self
             .lock_reconciliation_work_generation(&mut tx, candidate, fence)
@@ -2430,9 +2405,7 @@ impl KeyStore {
             .unwrap_or_else(|| self.backend_time.now_utc());
         let day_bucket = start_of_local_day_utc_ts(attributed_utc.with_timezone(&Local));
         let month_start = start_of_month(attributed_utc).timestamp();
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ReconciliationProjection)
+        let mut tx = self.sqlite_runtime()?.begin_immediate(SqliteOperation::ReconciliationProjection)
             .await?;
         let completion_outcome = if delta == 0 {
             RECONCILIATION_OUTCOME_NO_ADJUSTMENT
@@ -2669,9 +2642,7 @@ impl KeyStore {
         let settlement_key = format!("v1:{}:{}", candidate.token_id, candidate.period_code);
         let delta = upstream_usage.saturating_sub(local_billed_credits);
         let attributed_at = candidate.period_end.saturating_sub(60);
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ReconciliationProjection)
+        let mut tx = self.sqlite_runtime()?.begin_immediate(SqliteOperation::ReconciliationProjection)
             .await?;
         let completion_outcome = if delta == 0 {
             RECONCILIATION_OUTCOME_NO_ADJUSTMENT
@@ -2906,7 +2877,7 @@ impl KeyStore {
             "#,
         )
         .bind(limit.max(1))
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         Ok(rows
             .into_iter()
@@ -2949,7 +2920,7 @@ impl KeyStore {
             "#,
         )
         .bind(RECONCILIATION_STATUS_RATE_LIMITED)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         let mut buckets = UpstreamReconciliationRetryBuckets {
             upstream_429: 0,
@@ -2978,7 +2949,7 @@ impl KeyStore {
              WHERE work_generation > completed_generation AND last_outcome = ?",
         )
         .bind(RECONCILIATION_OUTCOME_MISSING_ELIGIBLE_UPSTREAM_KEY)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(buckets)
     }
@@ -3003,7 +2974,7 @@ impl KeyStore {
             "#,
         )
         .bind(current_period_code)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         let pending_project_rows = sqlx::query_as::<_, (String, i64)>(
             r#"
@@ -3021,7 +2992,7 @@ impl KeyStore {
             "#,
         )
         .bind(current_period_code)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         Ok((
             bound_rows
@@ -3070,7 +3041,7 @@ impl KeyStore {
             .push(" GROUP BY billing_subject");
         let delta_rows = delta_query
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         for (user_id, confirmed_delta_credits) in delta_rows {
             projections.insert(
@@ -3134,7 +3105,7 @@ impl KeyStore {
             );
         let shadow_window_rows = shadow_window_query
             .build_query_as::<(String, i64, i64, i64, i64, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         for (
             user_id,
@@ -3214,7 +3185,7 @@ impl KeyStore {
             );
         let actual_window_rows = actual_window_query
             .build_query_as::<(String, i64, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         for (user_id, total_windows, terminal_windows) in actual_window_rows {
             let entry = projections

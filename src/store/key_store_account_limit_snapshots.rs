@@ -45,7 +45,7 @@ impl KeyStore {
         }
         sqlx::query_scalar::<_, i64>("SELECT created_at FROM users WHERE id = ? LIMIT 1")
             .bind(user_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.sqlite_pool()?)
             .await
             .map_err(ProxyError::Database)
     }
@@ -75,7 +75,7 @@ impl KeyStore {
             LIMIT 1
             "#,
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await
         .map(|row| {
             row.map(|(changed_at, limit_value)| RequestRateLimitSnapshotRecord {
@@ -130,7 +130,7 @@ impl KeyStore {
             "#,
         )
         .bind(window_start)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         {
             snapshots.push(RequestRateLimitSnapshotRecord {
@@ -150,7 +150,7 @@ impl KeyStore {
         )
         .bind(window_start)
         .bind(changed_before)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         snapshots.extend(window_rows.into_iter().map(|(changed_at, limit_value)| {
@@ -238,7 +238,7 @@ impl KeyStore {
         )
         .bind(changed_at)
         .bind(limit_value)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -287,7 +287,7 @@ impl KeyStore {
             "#,
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await
         .map(|row| {
             row.map(
@@ -363,7 +363,7 @@ impl KeyStore {
         )
         .bind(user_id)
         .bind(changed_at)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await
         .map(|row| {
             row.map(
@@ -454,7 +454,7 @@ impl KeyStore {
             )
             .bind(user_id)
             .bind(window_start)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.sqlite_pool()?)
             .await?
         {
             snapshots.push(AccountQuotaLimitSnapshotRecord {
@@ -478,7 +478,7 @@ impl KeyStore {
         .bind(user_id)
         .bind(window_start)
         .bind(changed_before)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         snapshots.extend(window_rows.into_iter().map(
@@ -598,7 +598,7 @@ impl KeyStore {
         .bind(limits.business_calls_1h_limit)
         .bind(limits.daily_credits_limit)
         .bind(limits.monthly_credits_limit)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -710,7 +710,7 @@ impl KeyStore {
         .bind(user_id)
         .bind(month_start)
         .bind(window_end)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         for changed_at in changed_ats {
@@ -833,7 +833,7 @@ impl KeyStore {
             "#,
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         {
             known_since = Some(created_at.max(updated_at));
@@ -860,7 +860,7 @@ impl KeyStore {
                 "#,
             )
             .bind(user_id)
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?
         {
             let evidence_at = binding_created_at
@@ -1012,7 +1012,7 @@ impl KeyStore {
         }
 
         let user_ids = sqlx::query_scalar::<_, String>("SELECT id FROM users ORDER BY id ASC")
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         for user_id in user_ids {
             if self

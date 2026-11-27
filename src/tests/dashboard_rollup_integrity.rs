@@ -81,7 +81,7 @@ async fn joint_recovery_reopens_a_sealed_target_after_a_late_insert() {
         "#,
     )
     .bind(target_day_start + 60)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert a source row after the target seal");
     drop(store);
@@ -104,7 +104,7 @@ async fn joint_recovery_reopens_a_sealed_target_after_a_late_insert() {
         "SELECT counts_json FROM dashboard_rollup_daily_seals WHERE bucket_start = ?",
     )
     .bind(target_day_start)
-    .fetch_one(&verify_store.pool)
+    .fetch_one(verify_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read repaired target seal");
     let counts: serde_json::Value = serde_json::from_str(&counts_json).expect("parse target seal");
@@ -155,7 +155,7 @@ async fn joint_recovery_persists_and_reuses_the_target_source_fence() {
         "#,
     )
     .bind(target_day_start + 60)
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert target source row");
 
@@ -167,7 +167,7 @@ async fn joint_recovery_persists_and_reuses_the_target_source_fence() {
         "SELECT source_fence FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?",
     )
     .bind(target_day_start)
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read persisted target fence");
     assert_eq!(source_fence, request_log_id);
@@ -175,7 +175,7 @@ async fn joint_recovery_persists_and_reuses_the_target_source_fence() {
 
     sqlx::query("UPDATE request_logs SET business_credits = 9 WHERE id = ?")
         .bind(request_log_id)
-        .execute(&store.pool)
+        .execute(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("mutate source after target preparation");
     let reused_source_fence = store
@@ -207,7 +207,7 @@ async fn recovery_advances_the_target_fence_after_a_late_insert() {
         "#,
     )
     .bind(target_day_start + 60)
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert initial target source row");
     let initial_fence = store
@@ -225,7 +225,7 @@ async fn recovery_advances_the_target_fence_after_a_late_insert() {
         "#,
     )
     .bind(target_day_start + 120)
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert late target source row");
 
@@ -245,7 +245,7 @@ async fn recovery_advances_the_target_fence_after_a_late_insert() {
         "SELECT source_fence FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?",
     )
     .bind(target_day_start)
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read advanced recovery fence");
     assert_eq!(persisted_fence, late_id);
@@ -285,14 +285,18 @@ async fn completed_seal_is_reaudited_after_an_external_source_update() {
         "#,
     )
     .bind(target_day_start + 60)
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert source row");
-    seal_request_log_day_for_gc(&store.pool, target_day_start + 60).await;
+    seal_request_log_day_for_gc(
+        store.sqlite_pool().expect("sqlite pool"),
+        target_day_start + 60,
+    )
+    .await;
 
     sqlx::query("UPDATE request_logs SET business_credits = 9 WHERE id = ?")
         .bind(request_log_id)
-        .execute(&store.pool)
+        .execute(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("update source row after completed seal");
 
@@ -300,7 +304,7 @@ async fn completed_seal_is_reaudited_after_an_external_source_update() {
         "SELECT status, cursor, gc_blocking FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?",
     )
     .bind(target_day_start)
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("completed seal update should create a re-audit");
     assert_eq!(reaudit.0, "pending");
@@ -317,7 +321,8 @@ async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing
         .expect("create proxy");
     proxy
         .key_store
-        .sqlite_runtime
+        .sqlite_runtime()
+        .expect("sqlite runtime")
         .disable_test_admission_bypass();
     let now = proxy.backend_time().now_ts();
     let day = local_day_bucket_start_utc_ts(now - 40 * SECS_PER_DAY);
@@ -382,7 +387,7 @@ async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing
     };
     if final_cutoff != Some(day_end) {
         emit_dashboard_rollup_integrity_failure_snapshot(
-            &proxy.key_store.pool,
+            proxy.key_store.sqlite_pool().expect("sqlite pool"),
             day,
             day_end,
             final_cutoff,
@@ -395,7 +400,7 @@ async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing
     assert_eq!(final_cutoff, Some(day_end));
 
     sqlx::query("UPDATE dashboard_rollup_gc_delete_state SET active = 1 WHERE id = 1")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("suppress legacy delete trigger");
     sqlx::query(
@@ -403,11 +408,11 @@ async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing
     )
     .bind(day)
     .bind(day_end)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("simulate a legacy GC deletion");
     sqlx::query("UPDATE dashboard_rollup_gc_delete_state SET active = 0 WHERE id = 1")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("restore delete trigger state");
 
@@ -416,7 +421,7 @@ async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing
     )
     .bind(SECS_PER_DAY)
     .bind(day)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read preserved daily rollup");
     assert_eq!(before_daily, 2);
@@ -433,12 +438,12 @@ async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing
         sqlx::query_scalar("SELECT id FROM request_logs WHERE created_at >= ? AND created_at < ?")
             .bind(day)
             .bind(day_end)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("find retained legacy source row");
     sqlx::query("UPDATE request_logs SET business_credits = 9 WHERE id = ?")
         .bind(remaining_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("create a post-GC source re-audit");
     let source_fence = proxy
@@ -446,10 +451,14 @@ async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing
         .prepare_request_statistics_recovery_target(day)
         .await
         .expect("prepare legacy baseline recovery");
-    let source_baseline_defers_before = proxy.key_store.sqlite_runtime.deferred_count_for_test(
-        crate::store::SqliteOperation::DashboardIntegrityWrite,
-        crate::store::SqliteAdmissionDeferReason::SourceBaseline,
-    );
+    let source_baseline_defers_before = proxy
+        .key_store
+        .sqlite_runtime()
+        .expect("sqlite runtime")
+        .deferred_count_for_test(
+            crate::store::SqliteOperation::DashboardIntegrityWrite,
+            crate::store::SqliteAdmissionDeferReason::SourceBaseline,
+        );
     let slice = proxy
         .key_store
         .run_request_statistics_recovery_integrity_slice(
@@ -467,10 +476,14 @@ async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing
         }
     ));
     assert_eq!(
-        proxy.key_store.sqlite_runtime.deferred_count_for_test(
-            crate::store::SqliteOperation::DashboardIntegrityWrite,
-            crate::store::SqliteAdmissionDeferReason::SourceBaseline,
-        ),
+        proxy
+            .key_store
+            .sqlite_runtime()
+            .expect("sqlite runtime")
+            .deferred_count_for_test(
+                crate::store::SqliteOperation::DashboardIntegrityWrite,
+                crate::store::SqliteAdmissionDeferReason::SourceBaseline,
+            ),
         source_baseline_defers_before + 1,
         "missing deleted-source baseline must enter typed source-baseline metrics",
     );
@@ -479,7 +492,7 @@ async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing
     )
     .bind(SECS_PER_DAY)
     .bind(day)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read still-preserved daily rollup");
     assert_eq!(after_daily, 2);
@@ -499,7 +512,7 @@ async fn recovery_bootstrap_upgrades_a_legacy_rollup_bucket_column() {
     sqlx::query(
         "ALTER TABLE observability.dashboard_request_rollup_buckets DROP COLUMN valuable_failure_429_count",
     )
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("remove the legacy column for the compatibility fixture");
     drop(store);
@@ -513,7 +526,7 @@ async fn recovery_bootstrap_upgrades_a_legacy_rollup_bucket_column() {
     let column_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM observability.pragma_table_info('dashboard_request_rollup_buckets') WHERE name = 'valuable_failure_429_count'",
     )
-    .fetch_one(&reopened.pool)
+    .fetch_one(reopened.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("inspect upgraded rollup schema");
     assert_eq!(column_count, 1);
@@ -615,7 +628,7 @@ async fn joint_recovery_seals_and_deletes_an_expired_fixed_target() {
         "#,
     )
     .bind(target_day_start + 120)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert suppressed target row");
     proxy
@@ -661,7 +674,7 @@ async fn joint_recovery_seals_and_deletes_an_expired_fixed_target() {
     )
     .bind(target_day_start)
     .bind(next_local_day_start_utc_ts(target_day_start))
-    .fetch_one(&verify_store.pool)
+    .fetch_one(verify_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count recovered target rows");
     let daily_requests: i64 = sqlx::query_scalar(
@@ -669,7 +682,7 @@ async fn joint_recovery_seals_and_deletes_an_expired_fixed_target() {
     )
     .bind(target_day_start)
     .bind(SECS_PER_DAY)
-    .fetch_one(&verify_store.pool)
+    .fetch_one(verify_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read recovered daily rollup");
     assert_eq!(remaining_rows, 0);
@@ -679,7 +692,7 @@ async fn joint_recovery_seals_and_deletes_an_expired_fixed_target() {
     )
     .bind(target_day_start - SECS_PER_DAY)
     .bind(target_day_start)
-    .fetch_one(&verify_store.pool)
+    .fetch_one(verify_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count untouched older target rows");
     assert_eq!(older_day_rows, 1);
@@ -706,7 +719,7 @@ async fn request_stats_shutdown_drains_pending_rollups() {
     let persisted: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read drained minute rollup");
     assert_eq!(persisted, 1);
@@ -885,7 +898,7 @@ async fn integrity_audits_work_when_daily_seal_verification_is_due() {
     .bind(range_start)
     .bind(now)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("make a seal check due before the next hot slice");
 
@@ -899,7 +912,7 @@ async fn integrity_audits_work_when_daily_seal_verification_is_due() {
     )
     .bind(range_start)
     .bind(latest_closed)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read repaired hot bucket");
     assert_eq!(repaired, 1);
@@ -934,7 +947,7 @@ async fn integrity_keeps_initial_hot_scan_ahead_of_history() {
     .bind(history_cursor)
     .bind(now - 61)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed an overdue history scan while the first hot scan is incomplete");
 
@@ -948,7 +961,7 @@ async fn integrity_keeps_initial_hot_scan_ahead_of_history() {
     )
     .bind(hot_range_start)
     .bind(hot_range_end)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read hot repair result");
     assert_eq!(hot_rollup, 1);
@@ -956,7 +969,7 @@ async fn integrity_keeps_initial_hot_scan_ahead_of_history() {
         "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start = ?",
     )
     .bind(history_created_at.div_euclid(SECS_PER_MINUTE) * SECS_PER_MINUTE)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read untouched history rollup");
     assert_eq!(history_rollup, 0);
@@ -991,7 +1004,7 @@ async fn integrity_resets_persisted_checkpoint_after_restart() {
     )
     .bind(range_start)
     .bind(range_end)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("settle source credits during the hard-stop gap");
     proxy
@@ -1018,7 +1031,7 @@ async fn integrity_resets_persisted_checkpoint_after_restart() {
     )
     .bind(range_start)
     .bind(range_end)
-    .fetch_one(&restarted.key_store.pool)
+    .fetch_one(restarted.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read restarted repair credits");
     assert_eq!(credits, 501 * 9);
@@ -1075,7 +1088,7 @@ async fn integrity_restarts_after_a_cancelled_existing_source_mutation() {
     .bind(closed)
     .bind(closed)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed integrity state before freezing automatic work");
     sqlx::query(
@@ -1093,12 +1106,12 @@ async fn integrity_restarts_after_a_cancelled_existing_source_mutation() {
     .bind(now)
     .bind(now)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("hold unrelated integrity work while checking the source range");
     insert_visible_dashboard_log(&proxy, range_start + SECS_PER_HOUR + 60).await;
     let source_fence: i64 = sqlx::query_scalar("SELECT MAX(id) FROM request_logs")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("read source fence");
     let source_version = proxy
@@ -1107,7 +1120,7 @@ async fn integrity_restarts_after_a_cancelled_existing_source_mutation() {
         .dashboard_rollup_source_version(range_start, range_end)
         .await;
     sqlx::query("DELETE FROM dashboard_rollup_integrity_work_items WHERE status = 'pending'")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("isolate cancelled-source work item");
     sqlx::query(
@@ -1123,7 +1136,7 @@ async fn integrity_restarts_after_a_cancelled_existing_source_mutation() {
     .bind(source_fence)
     .bind(source_version)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed integrity work before source mutation");
 
@@ -1133,7 +1146,7 @@ async fn integrity_restarts_after_a_cancelled_existing_source_mutation() {
         .begin_dashboard_rollup_source_mutation(range_start + SECS_PER_HOUR + 60);
     sqlx::query("UPDATE request_logs SET business_credits = 9 WHERE id = ?")
         .bind(source_fence)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("commit source update before cancellation");
     drop(mutation);
@@ -1153,7 +1166,7 @@ async fn integrity_restarts_after_a_cancelled_existing_source_mutation() {
         "SELECT source_version FROM dashboard_rollup_integrity_work_items WHERE range_start = ?",
     )
     .bind(range_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read restarted source version");
     assert_eq!(
@@ -1188,7 +1201,7 @@ async fn integrity_prioritizes_new_hot_page_then_gc_blocking_day() {
     .bind(hot_cursor)
     .bind(hot_cursor)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed a hot backlog");
     sqlx::query(
@@ -1210,7 +1223,7 @@ async fn integrity_prioritizes_new_hot_page_then_gc_blocking_day() {
         "#,
     )
     .bind(hot_cursor)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed a multi-page hot segment");
     sqlx::query(
@@ -1224,7 +1237,7 @@ async fn integrity_prioritizes_new_hot_page_then_gc_blocking_day() {
     .bind(day_end)
     .bind(day_start)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed a sealed day re-audit");
 
@@ -1236,13 +1249,13 @@ async fn integrity_prioritizes_new_hot_page_then_gc_blocking_day() {
         "SELECT cursor FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?",
     )
     .bind(day_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read unchanged sealed day cursor");
     assert_eq!(day_cursor, day_start);
     let advanced_hot_cursor: i64 =
         sqlx::query_scalar("SELECT hot_cursor FROM dashboard_rollup_integrity_state WHERE id = 1")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read advanced hot cursor");
     assert_eq!(advanced_hot_cursor, hot_fence);
@@ -1251,7 +1264,7 @@ async fn integrity_prioritizes_new_hot_page_then_gc_blocking_day() {
         "SELECT priority, status FROM dashboard_rollup_integrity_work_items WHERE range_start = ?",
     )
     .bind(hot_cursor)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read saved hot page");
     assert_eq!(
@@ -1270,7 +1283,7 @@ async fn integrity_prioritizes_new_hot_page_then_gc_blocking_day() {
         "SELECT cursor FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?",
     )
     .bind(day_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read advanced GC-blocking day cursor");
     assert_eq!(day_cursor, day_start + 2 * SECS_PER_HOUR);
@@ -1278,7 +1291,7 @@ async fn integrity_prioritizes_new_hot_page_then_gc_blocking_day() {
         "SELECT priority, status FROM dashboard_rollup_integrity_work_items WHERE range_start = ?",
     )
     .bind(hot_cursor)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read still-pending hot page");
     assert_eq!(
@@ -1316,7 +1329,7 @@ async fn dashboard_window_marks_unscanned_history_as_unverified() {
     .bind(history_cursor)
     .bind(now)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed an unscanned history interval");
 
@@ -1466,7 +1479,7 @@ async fn insert_visible_dashboard_log(proxy: &TavilyProxy, created_at: i64) {
         "#,
     )
     .bind(created_at)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert visible dashboard log");
 }
@@ -1490,7 +1503,7 @@ async fn insert_rebalance_recovery_log(proxy: &TavilyProxy, created_at: i64) {
         "#,
     )
     .bind(created_at)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert rebalance recovery source log");
 }
@@ -1524,7 +1537,7 @@ async fn pin_integrity_after_hot_window(proxy: &TavilyProxy, now: i64, history_c
     .bind(now)
     .bind(now)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("pin integrity after hot window");
 }
@@ -1539,7 +1552,7 @@ async fn rebalance_rollup_recovery_is_fenced_and_resumable() {
     sqlx::query(
         "DROP TRIGGER IF EXISTS observability.trg_request_logs_canonical_request_kind_insert",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("disable canonical trigger for legacy recovery fixture");
     let now = proxy.backend_time().now_ts();
@@ -1556,14 +1569,14 @@ async fn rebalance_rollup_recovery_is_fenced_and_resumable() {
     let matched: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM request_logs WHERE gateway_mode = 'rebalance' AND experiment_variant = 'rebalance' AND upstream_operation = 'mcp' AND request_kind_key IS NULL",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count matching recovery source logs");
     assert_eq!(matched, 501);
     // Start from the legacy source fixture, not any checkpoint that startup
     // may have initialized before the legacy rows were inserted.
     sqlx::query("DELETE FROM dashboard_rollup_rebalance_recovery WHERE id = 1")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear recovery checkpoint for legacy fixture");
 
@@ -1595,13 +1608,13 @@ async fn rebalance_rollup_recovery_is_fenced_and_resumable() {
     )
     .bind(recovery_start)
     .bind(recovery_start + SECS_PER_FIVE_MINUTES)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read recovered rebalance rollup");
     assert_eq!(recovered_total, 501);
     let recovery_status: String =
         sqlx::query_scalar("SELECT status FROM dashboard_rollup_rebalance_recovery WHERE id = 1")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read recovery operation status");
     assert_eq!(recovery_status, "complete");
@@ -1615,7 +1628,7 @@ async fn rebalance_rollup_recovery_is_fenced_and_resumable() {
     )
     .bind(recovery_start)
     .bind(recovery_start + SECS_PER_FIVE_MINUTES)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read idempotent recovery rollup");
     assert_eq!(idempotent_total, 501);
@@ -1639,7 +1652,7 @@ async fn pin_integrity_hot_work(proxy: &TavilyProxy, range_start: i64, range_end
     .bind(range_end)
     .bind(range_start)
     .bind(range_end)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("pin integrity work");
 }
@@ -1674,7 +1687,7 @@ async fn integrity_pages_dense_source_without_partial_rollup_writes() {
     )
     .bind(range_start)
     .bind(range_end)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count partial rollups");
     assert_eq!(
@@ -1692,7 +1705,7 @@ async fn integrity_pages_dense_source_without_partial_rollup_writes() {
     )
     .bind(range_start)
     .bind(range_end)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read repaired total");
     assert_eq!(repaired_total, 501);
@@ -1721,7 +1734,7 @@ async fn integrity_restarts_when_an_existing_source_row_changes_during_a_slice()
     )
     .bind(range_start)
     .bind(range_end)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("amend source credits while the audit slice is active");
 
@@ -1735,7 +1748,7 @@ async fn integrity_restarts_when_an_existing_source_row_changes_during_a_slice()
     )
     .bind(range_start)
     .bind(range_end)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("inspect uncommitted repair");
     assert_eq!(written_minutes, 0);
@@ -1755,7 +1768,7 @@ async fn integrity_restarts_when_an_existing_source_row_changes_during_a_slice()
         "SELECT local_estimated_credits FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start = ?",
     )
     .bind(range_start + 60 - (range_start + 60).rem_euclid(SECS_PER_MINUTE))
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read repaired credit rollup");
     assert_eq!(credits, 9);
@@ -1763,7 +1776,7 @@ async fn integrity_restarts_when_an_existing_source_row_changes_during_a_slice()
         "SELECT COUNT(*) FROM dashboard_rollup_integrity_gaps WHERE range_start = ?",
     )
     .bind(range_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count stale integrity gaps");
     assert_eq!(
@@ -1834,7 +1847,8 @@ async fn integrity_defers_when_a_sqlite_writer_holds_the_sidecar() {
 
     let mut lock_conn = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("acquire lock connection");
@@ -1862,7 +1876,7 @@ async fn integrity_defers_when_a_sqlite_writer_holds_the_sidecar() {
         "SELECT COUNT(*) FROM dashboard_rollup_integrity_work_items WHERE range_start = ? AND status = 'pending'",
     )
     .bind(range_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read deferred work item");
     assert_eq!(pending, 1, "failed maintenance must retain its checkpoint");
@@ -1890,7 +1904,11 @@ async fn request_log_gc_requires_a_daily_seal_before_deleting_source_rows() {
     );
 
     let day_start = local_day_bucket_start_utc_ts(old_created_at);
-    seal_request_log_day_for_gc(&proxy.key_store.pool, old_created_at).await;
+    seal_request_log_day_for_gc(
+        proxy.key_store.sqlite_pool().expect("sqlite pool"),
+        old_created_at,
+    )
+    .await;
     assert_eq!(
         proxy
             .key_store
@@ -1901,7 +1919,7 @@ async fn request_log_gc_requires_a_daily_seal_before_deleting_source_rows() {
     );
     sqlx::query("DELETE FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?")
         .bind(day_start)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("finish the source-day recovery checkpoint");
     assert_eq!(
@@ -1940,12 +1958,16 @@ async fn request_log_gc_ignores_non_visible_days_when_selecting_a_seal() {
         "#,
     )
     .bind(suppressed_created_at)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert suppressed-only day source log");
     insert_visible_dashboard_log(&proxy, visible_created_at).await;
     let visible_day_start = local_day_bucket_start_utc_ts(visible_created_at);
-    seal_request_log_day_for_gc(&proxy.key_store.pool, visible_created_at).await;
+    seal_request_log_day_for_gc(
+        proxy.key_store.sqlite_pool().expect("sqlite pool"),
+        visible_created_at,
+    )
+    .await;
 
     assert_eq!(
         proxy
@@ -1981,7 +2003,7 @@ async fn request_log_gc_deletes_suppressed_only_expired_rows() {
         "#,
     )
     .bind(threshold - SECS_PER_DAY)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert suppressed-only expired source log");
 
@@ -2005,7 +2027,7 @@ async fn request_log_gc_deletes_suppressed_only_expired_rows() {
     let remaining: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM request_logs WHERE created_at < ?")
             .bind(threshold)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read suppressed-only source rows");
     assert_eq!(remaining, 0);
@@ -2077,12 +2099,12 @@ async fn request_log_gc_preserves_deleted_source_contribution_after_a_late_updat
     )
     .bind(day)
     .bind(next_local_day_start_utc_ts(day))
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("find retained source row");
     sqlx::query("UPDATE request_logs SET business_credits = 9 WHERE id = ?")
         .bind(remaining_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("update retained source row");
 
@@ -2114,7 +2136,7 @@ async fn request_log_gc_preserves_deleted_source_contribution_after_a_late_updat
     )
     .bind(SECS_PER_DAY)
     .bind(day)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read late-update daily rollup");
     assert_eq!(daily, (2, 12));
@@ -2148,13 +2170,13 @@ async fn integrity_reaudits_retained_source_when_a_sealed_day_minute_rollup_dive
         .bind(bucket_start)
         .bind(bucket_start + SECS_PER_FIVE_MINUTES)
         .bind(now)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("seed verified source slices for a closed day");
     }
     insert_visible_dashboard_log(&proxy, corrupted_minute_start).await;
     let source_fence: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM request_logs")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("read source fence for completed fixtures");
     sqlx::query(
@@ -2163,7 +2185,7 @@ async fn integrity_reaudits_retained_source_when_a_sealed_day_minute_rollup_dive
     .bind(source_fence)
     .bind(day_start)
     .bind(day_end)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fence completed source slices");
     let sealed_result = proxy
@@ -2175,7 +2197,7 @@ async fn integrity_reaudits_retained_source_when_a_sealed_day_minute_rollup_dive
         "SELECT COUNT(*) FROM dashboard_rollup_daily_seals WHERE bucket_start = ?",
     )
     .bind(day_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("confirm the day was sealed before corruption");
     assert_eq!(seals, 1);
@@ -2183,7 +2205,7 @@ async fn integrity_reaudits_retained_source_when_a_sealed_day_minute_rollup_dive
         "SELECT total_requests FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start = ?",
     )
     .bind(corrupted_minute_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read the source-verified minute before corruption");
     assert_eq!(minute_before_corruption, 1);
@@ -2192,7 +2214,7 @@ async fn integrity_reaudits_retained_source_when_a_sealed_day_minute_rollup_dive
         "UPDATE dashboard_request_rollup_buckets SET total_requests = 999 WHERE bucket_secs = 60 AND bucket_start = ?",
     )
     .bind(corrupted_minute_start)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("corrupt a retained-source minute rollup");
     let latest_closed = now - now.rem_euclid(SECS_PER_FIVE_MINUTES);
@@ -2207,7 +2229,7 @@ async fn integrity_reaudits_retained_source_when_a_sealed_day_minute_rollup_dive
     .bind(latest_closed)
     .bind(latest_closed)
     .bind(day_start)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("force a seal verification pass");
 
@@ -2218,7 +2240,7 @@ async fn integrity_reaudits_retained_source_when_a_sealed_day_minute_rollup_dive
     let reaudits = sqlx::query(
         "SELECT bucket_start, bucket_end, cursor, status FROM dashboard_rollup_integrity_day_reaudits",
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("inspect retained-source day re-audit rows");
     assert!(
@@ -2229,7 +2251,7 @@ async fn integrity_reaudits_retained_source_when_a_sealed_day_minute_rollup_dive
         "SELECT cursor FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ? AND status = 'pending'",
     )
     .bind(day_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read the durable day re-audit checkpoint");
     assert_eq!(cursor, day_start + SECS_PER_FIVE_MINUTES);
@@ -2262,7 +2284,7 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
         .bind(bucket_start)
         .bind(bucket_start + SECS_PER_FIVE_MINUTES)
         .bind(now)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("seed completed day work");
     }
@@ -2274,7 +2296,7 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
         .await
         .expect("seed the second source slice rollup");
     let source_fence: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM request_logs")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("read source fence for completed work");
     sqlx::query(
@@ -2283,7 +2305,7 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
     .bind(source_fence)
     .bind(day_start)
     .bind(day_end)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fence completed day work");
 
@@ -2295,7 +2317,7 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
         "SELECT COUNT(*) FROM dashboard_rollup_daily_seals WHERE bucket_start = ?",
     )
     .bind(day_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read day seal");
     assert_eq!(sealed, 1);
@@ -2306,7 +2328,7 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
     // global source fence and incorrectly rejected this valid checkpoint.
     sqlx::query("UPDATE request_logs SET business_credits = 9 WHERE created_at = ?")
         .bind(day_start + 60)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("update a late source row in another slice");
     proxy
@@ -2317,7 +2339,7 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
         "SELECT counts_json FROM dashboard_rollup_daily_seals WHERE bucket_start = ?",
     )
     .bind(day_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read preserved day seal");
     let preserved_seal: DashboardRequestRollupCounts =
@@ -2327,7 +2349,7 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
         "SELECT status FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?",
     )
     .bind(day_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read queued day reaudit");
     assert_eq!(reaudit_status, "pending");
@@ -2337,12 +2359,12 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
     )
     .bind(day_end)
     .bind(day_start)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("complete retained day reaudit cursor");
     let current_source_fence: i64 =
         sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM request_logs")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read current retained-day source fence");
     sqlx::query(
@@ -2362,7 +2384,7 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
     )
     .bind(current_source_fence)
     .bind(day_start)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("advance reaudited retained-day fences");
     pin_integrity_hot_work(&proxy, range_start, day_end).await;
@@ -2374,7 +2396,7 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
         "SELECT total_requests FROM dashboard_request_rollup_buckets WHERE bucket_secs = 86400 AND bucket_start = ?",
     )
     .bind(day_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read refreshed day rollup");
     assert_eq!(refreshed, 2);
@@ -2382,7 +2404,7 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
         "SELECT counts_json FROM dashboard_rollup_daily_seals WHERE bucket_start = ?",
     )
     .bind(day_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read refreshed day seal");
     let refreshed_seal: DashboardRequestRollupCounts =
@@ -2390,17 +2412,17 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
     assert_eq!(refreshed_seal.total_requests, 2);
 
     sqlx::query("UPDATE dashboard_rollup_gc_delete_state SET active = 1 WHERE id = 1")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("enter fenced GC delete mode");
     sqlx::query("DELETE FROM request_logs WHERE created_at >= ? AND created_at < ?")
         .bind(day_start)
         .bind(day_end)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("expire source logs before seal-only recovery");
     sqlx::query("UPDATE dashboard_rollup_gc_delete_state SET active = 0 WHERE id = 1")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("leave fenced GC delete mode");
 
@@ -2408,7 +2430,7 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
         "UPDATE dashboard_request_rollup_buckets SET total_requests = 999 WHERE bucket_secs = 86400 AND bucket_start = ?",
     )
     .bind(day_start)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("corrupt day rollup");
     let latest_closed = now - now.rem_euclid(SECS_PER_FIVE_MINUTES);
@@ -2418,7 +2440,7 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
     .bind(latest_closed)
     .bind(latest_closed)
     .bind(range_start)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("force seal verification pass");
 
@@ -2430,7 +2452,7 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
         "SELECT total_requests FROM dashboard_request_rollup_buckets WHERE bucket_secs = 86400 AND bucket_start = ?",
     )
     .bind(day_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read restored day rollup");
     assert_eq!(restored, 2);
@@ -2456,7 +2478,7 @@ async fn integrity_recovers_a_hot_fence_older_than_the_current_window() {
         .expect("recover stale hot cursor");
     let (cursor, fence, history): (i64, i64, i64) = sqlx::query_as(
         "SELECT hot_cursor, hot_fence, history_cursor FROM dashboard_rollup_integrity_state WHERE id = 1",
-    ).fetch_one(&proxy.key_store.pool).await.expect("read recovered state");
+    ).fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("read recovered state");
     assert_eq!(cursor, closed - SECS_PER_DAY + SECS_PER_FIVE_MINUTES);
     assert_eq!(fence, closed);
     assert_eq!(
@@ -2466,7 +2488,7 @@ async fn integrity_recovers_a_hot_fence_older_than_the_current_window() {
     let invalid: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM dashboard_rollup_integrity_work_items WHERE range_start >= range_end",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("inspect work ranges");
     assert_eq!(invalid, 0);
@@ -2489,22 +2511,22 @@ async fn integrity_new_hot_work_preempts_a_pending_gc_reaudit_page() {
     pin_integrity_hot_work(&proxy, closed - SECS_PER_FIVE_MINUTES, closed).await;
     sqlx::query("INSERT INTO dashboard_rollup_integrity_day_reaudits (bucket_start, bucket_end, cursor, status, updated_at, gc_blocking) VALUES (?, ?, ?, 'pending', ?, 1)")
         .bind(day).bind(next_local_day_start_utc_ts(day)).bind(day + SECS_PER_FIVE_MINUTES).bind(now)
-        .execute(&proxy.key_store.pool).await.expect("seed GC recovery");
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("seed GC recovery");
     sqlx::query("INSERT INTO dashboard_rollup_integrity_work_items (range_start, range_end, source_fence, source_version, counts_json, status, priority, updated_at) VALUES (?, ?, 1, 0, '{}', 'pending', 3, ?)")
         .bind(day).bind(day + SECS_PER_FIVE_MINUTES).bind(now)
-        .execute(&proxy.key_store.pool).await.expect("seed historical page");
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("seed historical page");
     proxy
         .run_dashboard_rollup_integrity_slice()
         .await
         .expect("service new hot work first");
     let hot_cursor: i64 =
         sqlx::query_scalar("SELECT hot_cursor FROM dashboard_rollup_integrity_state WHERE id = 1")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read hot cursor");
     assert_eq!(hot_cursor, closed);
     let (cursor, counts): (Option<i64>, String) = sqlx::query_as("SELECT cursor_id, counts_json FROM dashboard_rollup_integrity_work_items WHERE range_start = ?")
-        .bind(day).fetch_one(&proxy.key_store.pool).await.expect("read retained historical page");
+        .bind(day).fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("read retained historical page");
     assert_eq!(cursor, None);
     assert_eq!(counts, "{}");
 }
@@ -2531,7 +2553,7 @@ async fn integrity_gc_recovers_missing_and_divergent_seals_without_touching_bill
     insert_visible_dashboard_log(&proxy, day + 600).await;
     let old_checkpoint_fence: i64 =
         sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM request_logs")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read old checkpoint source fence");
     sqlx::query(
@@ -2546,16 +2568,16 @@ async fn integrity_gc_recovers_missing_and_divergent_seals_without_touching_bill
     .bind(day + 2 * SECS_PER_FIVE_MINUTES)
     .bind(old_checkpoint_fence)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed superseded ordinary checkpoint");
     sqlx::query("UPDATE request_logs SET business_credits = 4 WHERE created_at = ?")
         .bind(day + 360)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("change source covered by the old checkpoint");
     sqlx::query("INSERT INTO billing_ledger (auth_token_log_id, token_id, billing_state, business_credits, result_status, created_at, updated_at) VALUES (9001, 'recovery-fixture-token', 'charged', 11, 'success', ?, ?)")
-        .bind(day).bind(day).execute(&proxy.key_store.pool).await.expect("seed independent billing truth");
+        .bind(day).bind(day).execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("seed independent billing truth");
     assert_eq!(
         proxy
             .key_store
@@ -2591,7 +2613,7 @@ async fn integrity_gc_recovers_missing_and_divergent_seals_without_touching_bill
         "SELECT counts_json FROM dashboard_rollup_daily_seals WHERE bucket_start = ?",
     )
     .bind(day)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read source-derived seal");
     let mut damaged: DashboardRequestRollupCounts =
@@ -2602,7 +2624,7 @@ async fn integrity_gc_recovers_missing_and_divergent_seals_without_touching_bill
     sqlx::query("UPDATE dashboard_rollup_daily_seals SET counts_json = ? WHERE bucket_start = ?")
         .bind(serde_json::to_string(&damaged).unwrap())
         .bind(day)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("reproduce one-credit divergence");
     let options = RequestLogsGcOptions {
@@ -2626,7 +2648,7 @@ async fn integrity_gc_recovers_missing_and_divergent_seals_without_touching_bill
         "SELECT cursor FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?",
     )
     .bind(day)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read recovery checkpoint");
     assert_eq!(
@@ -2641,7 +2663,7 @@ async fn integrity_gc_recovers_missing_and_divergent_seals_without_touching_bill
         "SELECT cursor FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?",
     )
     .bind(day)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read preserved checkpoint");
     assert_eq!(before, after);
@@ -2664,7 +2686,7 @@ async fn integrity_gc_recovers_missing_and_divergent_seals_without_touching_bill
         "SELECT counts_json FROM dashboard_rollup_daily_seals WHERE bucket_start = ?",
     )
     .bind(day)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read recovered seal");
     assert_eq!(
@@ -2680,19 +2702,19 @@ async fn integrity_gc_recovers_missing_and_divergent_seals_without_touching_bill
     let pending_reaudits: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM dashboard_rollup_integrity_day_reaudits WHERE status = 'pending'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read post-GC re-audit state");
     assert_eq!(pending_reaudits, 0);
     let billed: (String, i64) = sqlx::query_as(
         "SELECT billing_state, business_credits FROM billing_ledger WHERE auth_token_log_id = 9001",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read preserved billing truth");
     assert_eq!(billed, ("charged".into(), 11));
     let daily: i64 = sqlx::query_scalar("SELECT local_estimated_credits FROM dashboard_request_rollup_buckets WHERE bucket_secs = ? AND bucket_start = ?")
-        .bind(SECS_PER_DAY).bind(day).fetch_one(&proxy.key_store.pool).await.expect("read retained daily summary");
+        .bind(SECS_PER_DAY).bind(day).fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("read retained daily summary");
     assert_eq!(daily, 10);
 }
 
@@ -2717,12 +2739,12 @@ async fn integrity_new_gc_blocker_preempts_ordinary_page_without_resetting_it() 
         };
         insert_visible_dashboard_log(&proxy, gc_day + 60).await;
         sqlx::query("WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id + 1 FROM ids WHERE id < 600) INSERT INTO request_logs (method, path, result_status, visibility, created_at) SELECT 'POST', '/api/tavily/search', 'success', 'visible', ? FROM ids")
-            .bind(history_start + 60).execute(&proxy.key_store.pool).await.expect("seed multi-page historical source");
+            .bind(history_start + 60).execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("seed multi-page historical source");
         pin_integrity_after_hot_window(&proxy, now, history_start).await;
         sqlx::query("INSERT INTO dashboard_rollup_integrity_work_items (range_start, range_end, source_fence, source_version, cursor_created_at, cursor_id, counts_json, status, priority, updated_at) VALUES (?, ?, 601, 0, ?, 501, '{}', 'pending', ?, ?)")
             .bind(history_start).bind(history_start + SECS_PER_FIVE_MINUTES)
             .bind(history_start + 60).bind(priority).bind(now)
-            .execute(&proxy.key_store.pool).await.expect("seed ordinary durable page");
+            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("seed ordinary durable page");
         assert!(
             proxy
                 .key_store
@@ -2736,7 +2758,7 @@ async fn integrity_new_gc_blocker_preempts_ordinary_page_without_resetting_it() 
             .await
             .expect("process GC page before ordinary page");
         let (cursor, counts, status): (i64, String, String) = sqlx::query_as("SELECT cursor_id, counts_json, status FROM dashboard_rollup_integrity_work_items WHERE range_start = ?")
-            .bind(history_start).fetch_one(&proxy.key_store.pool).await.expect("inspect ordinary checkpoint");
+            .bind(history_start).fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("inspect ordinary checkpoint");
         assert_eq!(
             (cursor, counts.as_str(), status.as_str()),
             (501, "{}", "pending")
@@ -2745,14 +2767,14 @@ async fn integrity_new_gc_blocker_preempts_ordinary_page_without_resetting_it() 
             "SELECT cursor FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?",
         )
         .bind(gc_day)
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("inspect GC progress");
         assert_eq!(day_cursor, gc_day + 2 * SECS_PER_HOUR);
         let hot_cursor: i64 = sqlx::query_scalar(
             "SELECT hot_cursor FROM dashboard_rollup_integrity_state WHERE id = 1",
         )
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("inspect hot cursor");
         assert_eq!(hot_cursor, closed);
@@ -2774,10 +2796,14 @@ async fn request_log_gc_preserves_consistent_sealed_source_until_pending_recover
     let threshold = day + 2 * SECS_PER_DAY;
     insert_visible_dashboard_log(&proxy, day + 60).await;
     // Three equally stale derived views cannot stand in for unfinished source work.
-    seal_request_log_day_for_gc(&proxy.key_store.pool, day + 60).await;
+    seal_request_log_day_for_gc(
+        proxy.key_store.sqlite_pool().expect("sqlite pool"),
+        day + 60,
+    )
+    .await;
     sqlx::query("INSERT INTO dashboard_rollup_integrity_work_items (range_start, range_end, source_fence, source_version, counts_json, status, priority, updated_at) VALUES (?, ?, 1, 0, '{}', 'pending', 1, ?)")
         .bind(day).bind(day + SECS_PER_FIVE_MINUTES).bind(now)
-        .execute(&proxy.key_store.pool).await.expect("seed pending source page");
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("seed pending source page");
     let options = RequestLogsGcOptions {
         batch_size: 100,
         max_batches: 5,
@@ -2800,12 +2826,12 @@ async fn request_log_gc_preserves_consistent_sealed_source_until_pending_recover
     );
     assert_eq!(blocked.deleted_request_logs, 0);
     sqlx::query("UPDATE dashboard_rollup_integrity_work_items SET status = 'complete'")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("finish source page");
     sqlx::query("INSERT INTO dashboard_rollup_rebalance_recovery (id, version, status, range_start, range_end, source_fence, cursor, updated_at) VALUES (1, 1, 'pending', ?, ?, 1, ?, ?)")
         .bind(day).bind(day + SECS_PER_FIVE_MINUTES).bind(day).bind(now)
-        .execute(&proxy.key_store.pool).await.expect("seed independent rebalance recovery");
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("seed independent rebalance recovery");
     let blocked = proxy
         .key_store
         .dashboard_rollup_integrity_request_log_gc_decision(threshold)
@@ -2820,12 +2846,12 @@ async fn request_log_gc_preserves_consistent_sealed_source_until_pending_recover
     ));
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_logs WHERE created_at < ?")
         .bind(threshold)
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("read retained raw truth");
     assert_eq!(rows, 1);
     sqlx::query("UPDATE dashboard_rollup_rebalance_recovery SET status = 'complete'")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("finish rebalance recovery");
     assert_eq!(
@@ -2841,7 +2867,7 @@ async fn request_log_gc_preserves_consistent_sealed_source_until_pending_recover
         "dashboard_rollup_rebalance_recovery",
     ] {
         sqlx::query(&format!("DROP TABLE {table}"))
-            .execute(&proxy.key_store.pool)
+            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("model legacy schema without scheduler tables");
     }
@@ -2871,14 +2897,14 @@ async fn integrity_new_hot_slice_preempts_a_pending_rolling_hot_page() {
     pin_integrity_hot_work(&proxy, closed - SECS_PER_FIVE_MINUTES, closed).await;
     sqlx::query("INSERT INTO dashboard_rollup_integrity_work_items (range_start, range_end, source_fence, source_version, counts_json, status, priority, updated_at) VALUES (?, ?, 0, 0, '{}', 'pending', 2, ?)")
         .bind(rolling_start).bind(rolling_start + SECS_PER_FIVE_MINUTES).bind(now)
-        .execute(&proxy.key_store.pool).await.expect("seed rolling page within hot window");
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("seed rolling page within hot window");
     proxy
         .run_dashboard_rollup_integrity_slice()
         .await
         .expect("process initial hot debt before rolling work");
     let hot_cursor: i64 =
         sqlx::query_scalar("SELECT hot_cursor FROM dashboard_rollup_integrity_state WHERE id = 1")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read hot progress");
     assert_eq!(hot_cursor, closed);
@@ -2886,7 +2912,7 @@ async fn integrity_new_hot_slice_preempts_a_pending_rolling_hot_page() {
         "SELECT status FROM dashboard_rollup_integrity_work_items WHERE range_start = ?",
     )
     .bind(rolling_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read preserved rolling page");
     assert_eq!(status, "pending");
@@ -2905,10 +2931,15 @@ async fn integrity_gc_finalizes_an_interrupted_day_end_after_reopen() {
     let end = next_local_day_start_utc_ts(day);
     pin_integrity_hot_work(&proxy, closed, closed).await;
     sqlx::query("INSERT INTO dashboard_request_rollup_buckets (bucket_start, bucket_secs, total_requests, success_count, error_count, quota_exhausted_count, local_estimated_credits, updated_at) VALUES (?, 60, 2, 2, 0, 0, 6, ?)")
-        .bind(day).bind(now).execute(&proxy.key_store.pool).await.expect("seed completed source-backed minute");
+        .bind(day).bind(now).execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("seed completed source-backed minute");
     sqlx::query("INSERT INTO dashboard_rollup_integrity_day_reaudits (bucket_start, bucket_end, cursor, status, updated_at, gc_blocking) VALUES (?, ?, ?, 'pending', ?, 1)")
-        .bind(day).bind(end).bind(end).bind(now).execute(&proxy.key_store.pool).await.expect("seed interrupted finalization");
-    proxy.key_store.pool.close().await;
+        .bind(day).bind(end).bind(end).bind(now).execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("seed interrupted finalization");
+    proxy
+        .key_store
+        .sqlite_pool()
+        .expect("sqlite pool")
+        .close()
+        .await;
     drop(proxy);
     let reopened = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
         .await
@@ -2921,7 +2952,7 @@ async fn integrity_gc_finalizes_an_interrupted_day_end_after_reopen() {
         "SELECT COUNT(*) FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?",
     )
     .bind(day)
-    .fetch_one(&reopened.key_store.pool)
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read finalized queue");
     assert_eq!(pending, 0);
@@ -2929,7 +2960,7 @@ async fn integrity_gc_finalizes_an_interrupted_day_end_after_reopen() {
         "SELECT counts_json FROM dashboard_rollup_daily_seals WHERE bucket_start = ?",
     )
     .bind(day)
-    .fetch_one(&reopened.key_store.pool)
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read recovered seal");
     assert_eq!(
@@ -2953,20 +2984,25 @@ async fn integrity_gc_migrates_legacy_reaudit_without_resetting_its_cursor() {
     insert_visible_dashboard_log(&proxy, day + 60).await;
     sqlx::query("INSERT INTO dashboard_rollup_integrity_day_reaudits (bucket_start, bucket_end, cursor, status, updated_at) VALUES (?, ?, ?, 'pending', ?)")
         .bind(day).bind(next_local_day_start_utc_ts(day)).bind(cursor).bind(now)
-        .execute(&proxy.key_store.pool).await.expect("seed legacy progress");
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("seed legacy progress");
     sqlx::query(
         "ALTER TABLE observability.dashboard_rollup_integrity_day_reaudits DROP COLUMN gc_blocking",
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("model the old schema");
-    proxy.key_store.pool.close().await;
+    proxy
+        .key_store
+        .sqlite_pool()
+        .expect("sqlite pool")
+        .close()
+        .await;
     drop(proxy);
     let reopened = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
         .await
         .expect("upgrade legacy schema");
     let upgraded: (i64, i64) = sqlx::query_as("SELECT cursor, gc_blocking FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?")
-        .bind(day).fetch_one(&reopened.key_store.pool).await.expect("read upgraded queue");
+        .bind(day).fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool")).await.expect("read upgraded queue");
     assert_eq!(upgraded, (cursor, 0));
     for _ in 0..2 {
         assert!(
@@ -2979,13 +3015,13 @@ async fn integrity_gc_migrates_legacy_reaudit_without_resetting_its_cursor() {
         );
     }
     let marked: (i64, i64) = sqlx::query_as("SELECT cursor, gc_blocking FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?")
-        .bind(day).fetch_one(&reopened.key_store.pool).await.expect("read idempotent registration");
+        .bind(day).fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool")).await.expect("read idempotent registration");
     assert_eq!(marked, (cursor, 1));
     let blocked: (String, i64, i64) = sqlx::query_as(
         "SELECT reason, next_probe_at, probe_generation FROM dashboard_rollup_integrity_blocked_ranges WHERE day_start = ?",
     )
     .bind(day)
-    .fetch_one(&reopened.key_store.pool)
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read persisted blocked range");
     assert_eq!(blocked.0, "reaudit_pending");
@@ -3021,7 +3057,7 @@ async fn blocked_integrity_range_probe_is_reserved_for_five_minutes() {
     .bind(day_end)
     .bind(now - 1)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed due blocked range");
 
@@ -3033,7 +3069,7 @@ async fn blocked_integrity_range_probe_is_reserved_for_five_minutes() {
         "SELECT next_probe_at, probe_generation FROM dashboard_rollup_integrity_blocked_ranges WHERE day_start = ?",
     )
     .bind(day_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read reserved probe");
     assert!(first.0 >= now + SECS_PER_FIVE_MINUTES);
@@ -3047,7 +3083,7 @@ async fn blocked_integrity_range_probe_is_reserved_for_five_minutes() {
         "SELECT probe_generation FROM dashboard_rollup_integrity_blocked_ranges WHERE day_start = ?",
     )
     .bind(day_start)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read skipped probe");
     assert_eq!(second_generation, 1);

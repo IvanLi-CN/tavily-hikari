@@ -33,9 +33,9 @@ impl TavilyProxy {
 
     #[cfg(test)]
     pub(crate) fn fail_next_reconciliation_research_read_for_test(&self) {
-        self.key_store
-            .sqlite_runtime
-            .fail_next_reconciliation_research_read_for_test();
+        if let Some(runtime) = self.key_store.sqlite_runtime.as_ref() {
+            runtime.fail_next_reconciliation_research_read_for_test();
+        }
     }
 
     pub async fn upstream_reconciliation_shadow_compare_active_with_settings(
@@ -119,7 +119,12 @@ impl TavilyProxy {
     pub fn admin_privacy_read_discards_for_test(&self) -> u64 {
         self.key_store
             .sqlite_runtime
-            .discarded_connections_for_test(crate::store::SqliteOperation::AdminPrivacyRead)
+            .as_ref()
+            .map(|runtime| {
+                runtime
+                    .discarded_connections_for_test(crate::store::SqliteOperation::AdminPrivacyRead)
+            })
+            .unwrap_or_default()
     }
 
     #[cfg(debug_assertions)]
@@ -127,15 +132,17 @@ impl TavilyProxy {
     pub fn admin_privacy_read_errors_for_test(&self) -> u64 {
         self.key_store
             .sqlite_runtime
-            .operation_errors_for_test(crate::store::SqliteOperation::AdminPrivacyRead)
+            .as_ref()
+            .map(|runtime| {
+                runtime.operation_errors_for_test(crate::store::SqliteOperation::AdminPrivacyRead)
+            })
+            .unwrap_or_default()
     }
 
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub async fn verify_admin_privacy_read_connection_clean_for_test(&self) -> Result<(), ProxyError> {
-        self.key_store
-            .sqlite_runtime
-            .begin_immediate(crate::store::SqliteOperation::AdminPrivacyRead)
+        self.key_store.sqlite_runtime()?.begin_immediate(crate::store::SqliteOperation::AdminPrivacyRead)
             .await?
             .rollback()
             .await
@@ -730,9 +737,7 @@ impl TavilyProxy {
     ) -> Result<ClaimedReconciliationRunOutcome, ProxyError> {
         let started_at = std::time::Instant::now();
         let reconciliation_read_metrics_started = self
-            .key_store
-            .sqlite_runtime
-            .operation_telemetry(SqliteOperation::ReconciliationProjection);
+            .key_store.sqlite_runtime()?.operation_telemetry(SqliteOperation::ReconciliationProjection);
         let remote_attempt_metrics_started = remote_attempt_admission
             .as_ref()
             .map(|controller| controller.metrics());
@@ -2024,9 +2029,7 @@ impl TavilyProxy {
                     })
                     .unwrap_or_default();
                 let reconciliation_read_metrics = self
-                    .key_store
-                    .sqlite_runtime
-                    .operation_telemetry(SqliteOperation::ReconciliationProjection)
+                    .key_store.sqlite_runtime()?.operation_telemetry(SqliteOperation::ReconciliationProjection)
                     .delta_since(reconciliation_read_metrics_started);
                 // The cap stops partial settlement, but it is not a time or local
                 // preparation budget exhaustion in the persisted observation.

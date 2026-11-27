@@ -102,7 +102,7 @@ async fn account_usage_rollup_rebuild_writes_request_day_and_secondary_success_b
         "#,
     )
     .bind(&token.id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("load latest created_at");
     let day_bucket_start = local_day_bucket_start_utc_ts(created_at);
@@ -199,7 +199,7 @@ async fn account_usage_rollup_rebuild_backfills_request_day_buckets_beyond_rate5
     sqlx::query("UPDATE auth_token_logs SET created_at = ? WHERE token_id = ?")
         .bind(older_created_at)
         .bind(&token.id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate auth token log beyond rate5m window");
     let day_bucket_start = local_day_bucket_start_utc_ts(older_created_at);
@@ -286,7 +286,7 @@ async fn startup_rebuilds_request_day_rollups_when_v1_done_exists_but_day_covera
     sqlx::query("UPDATE auth_token_logs SET created_at = ? WHERE token_id = ?")
         .bind(historical_created_at)
         .bind(&token.id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate auth token log into active90d window");
     let historical_day_bucket_start = local_day_bucket_start_utc_ts(historical_created_at);
@@ -306,7 +306,7 @@ async fn startup_rebuilds_request_day_rollups_when_v1_done_exists_but_day_covera
     )
     .bind(AccountUsageRollupMetricKind::RequestCount.as_str())
     .bind(AccountUsageRollupBucketKind::Day.as_str())
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("clear request day rollups to simulate pre-upgrade state");
     proxy
@@ -319,7 +319,7 @@ async fn startup_rebuilds_request_day_rollups_when_v1_done_exists_but_day_covera
         .expect("preserve v1 done marker");
     sqlx::query("DELETE FROM meta WHERE key = ?")
         .bind(META_KEY_ACCOUNT_USAGE_ROLLUP_REQUEST_DAY_COVERAGE_START)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request day coverage marker");
 
@@ -539,7 +539,7 @@ async fn account_usage_rollup_rebuild_preserves_existing_request_day_buckets_bey
     .bind(AccountUsageRollupBucketKind::Day.as_str())
     .bind(historical_day_bucket_start)
     .bind(Utc::now().timestamp())
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed historical request day bucket");
     sqlx::query(
@@ -567,7 +567,7 @@ async fn account_usage_rollup_rebuild_preserves_existing_request_day_buckets_bey
     .bind(&token.id)
     .bind(&user.user_id)
     .bind(historical_created_at)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert historical auth token log");
     proxy
@@ -680,7 +680,7 @@ async fn startup_request_day_rebuild_uses_available_history_before_gc() {
     .bind(&token.id)
     .bind(&user.user_id)
     .bind(historical_created_at)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert historical auth token log");
 
@@ -819,7 +819,7 @@ async fn lowering_auth_token_retention_preserves_active90d_request_day_rollups_a
     .bind(&token.id)
     .bind(&user.user_id)
     .bind(in_window_created_at)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert in-window auth token log");
 
@@ -844,7 +844,7 @@ async fn lowering_auth_token_retention_preserves_active90d_request_day_rollups_a
     assert_eq!(deleted, 1);
 
     let remaining_logs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auth_token_logs")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("count remaining auth token logs");
     assert_eq!(remaining_logs, 0);

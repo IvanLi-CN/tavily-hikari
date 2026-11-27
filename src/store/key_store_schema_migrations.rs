@@ -140,11 +140,11 @@ impl KeyStore {
         let suppression_present = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM ha_outbox_suppression WHERE id = 'local')",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         if suppression_present != 0 {
             sqlx::query("DELETE FROM ha_outbox_suppression WHERE id = 'local'")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         self.seed_linuxdo_system_tags().await?;
@@ -152,7 +152,7 @@ impl KeyStore {
         self.backfill_linuxdo_user_tag_bindings().await?;
         self.sync_account_quota_limits_with_defaults().await?;
         match maybe_rebase_current_month_business_quota_with_pool(
-            &self.pool,
+            self.sqlite_pool()?,
             || self.backend_time.now_utc(),
             META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
             true,
@@ -184,7 +184,7 @@ impl KeyStore {
         Ok(sqlx::query_scalar::<_, i64>(&sql)
             .bind(object_type)
             .bind(name)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?
             != 0)
     }
@@ -199,7 +199,7 @@ impl KeyStore {
                 "SELECT name FROM {schema}.sqlite_master \
                  WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
             ))
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
             for table in tables {
                 let quoted_table = table.replace('"', "\"\"");
@@ -207,7 +207,7 @@ impl KeyStore {
                     "SELECT EXISTS(SELECT 1 FROM {schema}.\"{quoted_table}\" LIMIT 1)"
                 );
                 if sqlx::query_scalar::<_, i64>(&sql)
-                    .fetch_one(&self.pool)
+                    .fetch_one(self.sqlite_pool()?)
                     .await?
                     != 0
                 {
@@ -227,7 +227,7 @@ impl KeyStore {
         }
         let markers: Vec<String> =
             sqlx::query_scalar("SELECT marker FROM schema_bootstrap_state")
-                .fetch_all(&self.pool)
+                .fetch_all(self.sqlite_pool()?)
                 .await?;
         if markers == [NEW_DATABASE_BOOTSTRAP_MARKER] {
             return Ok(true);
@@ -238,7 +238,7 @@ impl KeyStore {
     }
 
     async fn begin_new_database_bootstrap(&self) -> Result<(), ProxyError> {
-        let mut transaction = begin_immediate_sqlite_connection(&self.pool).await?;
+        let mut transaction = begin_immediate_sqlite_connection(self.sqlite_pool()?).await?;
         sqlx::query(
             "CREATE TABLE schema_bootstrap_state (marker TEXT PRIMARY KEY NOT NULL)",
         )
@@ -257,7 +257,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("DROP TABLE schema_bootstrap_state")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         Ok(())
@@ -270,7 +270,7 @@ impl KeyStore {
         column: &str,
     ) -> Result<bool, ProxyError> {
         let rows = sqlx::query(&format!("PRAGMA {schema}.table_info({table})"))
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         Ok(rows
             .into_iter()
@@ -733,7 +733,7 @@ impl KeyStore {
                 applied_at INTEGER NOT NULL
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -891,7 +891,7 @@ impl KeyStore {
         let recorded: Vec<(i64, String, String)> = sqlx::query_as(
             "SELECT version, name, checksum FROM schema_migrations ORDER BY version",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         for (version, name, checksum) in recorded {
             let Some((_, expected_name, expected_checksum)) = expected
@@ -1326,7 +1326,7 @@ impl KeyStore {
         .bind(name)
         .bind(checksum)
         .bind(self.backend_time.now_ts())
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -1336,7 +1336,7 @@ impl KeyStore {
             "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?)",
         )
         .bind(version)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?
             != 0)
     }
@@ -1349,7 +1349,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE ha_outbox_gc_channel_state ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         if !self
@@ -1359,7 +1359,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE ha_outbox_gc_channel_state ADD COLUMN claim_started_at INTEGER",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         self.record_schema_migration(GC_WORK_VERSION, GC_WORK_NAME, GC_WORK_CHECKSUM)
@@ -1374,7 +1374,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE ha_outbox_gc_channel_state ADD COLUMN legacy_cursor_seq INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         sqlx::query(
@@ -1389,7 +1389,7 @@ impl KeyStore {
              WHERE legacy_cursor_seq = 0
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             HA_GC_LEGACY_CURSOR_VERSION,
@@ -1413,7 +1413,7 @@ impl KeyStore {
                 sqlx::query(&format!(
                     "ALTER TABLE upstream_reconciliation_work ADD COLUMN {column} {definition}"
                 ))
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             }
         }
@@ -1439,7 +1439,7 @@ impl KeyStore {
                 updated_at INTEGER NOT NULL DEFAULT 0
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         let legacy_complete = self
             .get_meta_i64(META_KEY_UPSTREAM_RECONCILIATION_WORK_PROJECTION_COMPLETE_V1)
@@ -1451,7 +1451,7 @@ impl KeyStore {
                ON CONFLICT(id) DO NOTHING"#,
         )
         .bind(i64::from(legacy_complete != 0))
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS upstream_reconciliation_run_observation (
@@ -1485,10 +1485,10 @@ impl KeyStore {
                 observed_at INTEGER NOT NULL DEFAULT 0
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query("INSERT INTO upstream_reconciliation_run_observation (id) VALUES ('local') ON CONFLICT(id) DO NOTHING")
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         for (name, event) in [
             ("trg_upstream_reconciliation_work_failure_reset_insert", "INSERT"),
@@ -1506,7 +1506,7 @@ impl KeyStore {
                       WHERE token_id = NEW.token_id AND period_code = NEW.period_code;
                    END"#
             ))
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         self.record_schema_migration(
@@ -1528,7 +1528,7 @@ impl KeyStore {
                WHERE id = 'local'"#,
         )
         .bind(self.backend_time.now_ts())
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_OUTCOME_REPAIR_VERSION,
@@ -1551,7 +1551,7 @@ impl KeyStore {
                 transitioned_at INTEGER NOT NULL DEFAULT 0
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS upstream_reconciliation_control_transitions (
@@ -1563,13 +1563,13 @@ impl KeyStore {
                 detail TEXT
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_upstream_reconciliation_control_transitions_time
                ON upstream_reconciliation_control_transitions(transitioned_at, id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         let legacy_enabled = self
             .get_meta_i64(META_KEY_UPSTREAM_PRECISE_RECONCILIATION_ENABLED_V1)
@@ -1586,7 +1586,7 @@ impl KeyStore {
         .bind(if legacy_enabled { "active" } else { "compare" })
         .bind(i64::from(legacy_enabled))
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"INSERT INTO upstream_reconciliation_control_transitions
@@ -1598,7 +1598,7 @@ impl KeyStore {
                       SELECT 1 FROM upstream_reconciliation_control_transitions
                   )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_CONTROLLER_VERSION,
@@ -1623,7 +1623,7 @@ impl KeyStore {
                 stale_reason TEXT
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS observability.dashboard_alert_projection_events (
@@ -1636,13 +1636,13 @@ impl KeyStore {
                 PRIMARY KEY(source_kind, source_id)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS observability.idx_dashboard_alert_projection_events_time
                ON dashboard_alert_projection_events(occurred_at DESC, row_sort_id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         for source_kind in ALERT_PROJECTION_SOURCES {
             sqlx::query(
@@ -1650,7 +1650,7 @@ impl KeyStore {
                    VALUES (?) ON CONFLICT(source_kind) DO NOTHING"#,
             )
             .bind(source_kind)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         self.record_schema_migration(
@@ -1681,7 +1681,7 @@ impl KeyStore {
                    AND generation = 0"#,
         )
         .bind(cursor_start)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ALERT_PROJECTION_RECENT_WINDOW_VERSION,
@@ -1709,7 +1709,7 @@ impl KeyStore {
                     CHECK(phase IN ('catching_up', 'idle'))
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"INSERT INTO observability.dashboard_alert_projection_history_state
@@ -1726,7 +1726,7 @@ impl KeyStore {
                 WHERE 1 = 1
                ON CONFLICT(source_kind) DO NOTHING"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ALERT_PROJECTION_ADMIN_HISTORY_VERSION,
@@ -1763,7 +1763,7 @@ impl KeyStore {
                   FROM observability.dashboard_alert_projection_state AS tail
                  WHERE tail.source_kind = history.source_kind"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ALERT_PROJECTION_ADMIN_HISTORY_FENCE_REPAIR_VERSION,
@@ -1785,7 +1785,7 @@ impl KeyStore {
                 summary_json TEXT NOT NULL
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ALERT_PROJECTION_SUMMARY_VERSION,
@@ -1823,7 +1823,7 @@ impl KeyStore {
                   FROM observability.dashboard_alert_projection_state AS tail
                  WHERE tail.source_kind = history.source_kind"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ALERT_PROJECTION_EXACT_BOUNDARY_REPAIR_VERSION,
@@ -1846,7 +1846,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE upstream_reconciliation_run_observation ADD COLUMN last_transport_kind TEXT",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         self.record_schema_migration(
@@ -1868,7 +1868,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE upstream_reconciliation_run_observation ADD COLUMN last_transport_kind_at INTEGER",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         if !self
@@ -1881,7 +1881,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE upstream_reconciliation_run_observation ADD COLUMN last_retryable_outcome TEXT",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         self.record_schema_migration(
@@ -1908,12 +1908,12 @@ impl KeyStore {
                 last_window_pending_delta INTEGER NOT NULL DEFAULT 0
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "INSERT INTO upstream_reconciliation_research_progress_window (id) VALUES ('local') ON CONFLICT(id) DO NOTHING",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_RESEARCH_PROGRESS_WINDOW_VERSION,
@@ -1935,17 +1935,17 @@ impl KeyStore {
                 updated_at INTEGER NOT NULL DEFAULT 0
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "INSERT INTO upstream_reconciliation_research_scan_state (id) VALUES ('local') ON CONFLICT(id) DO NOTHING",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_upstream_reconciliation_research_due_scan ON upstream_reconciliation_research (terminal_at, next_poll_at, key_id, request_id)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_RESEARCH_SELECTION_VERSION,
@@ -1963,7 +1963,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE upstream_reconciliation_research ADD COLUMN poll_resolution TEXT NOT NULL DEFAULT 'pollable'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         for (column, definition) in [
@@ -1979,7 +1979,7 @@ impl KeyStore {
                 sqlx::query(&format!(
                     "ALTER TABLE upstream_reconciliation_research_progress_window ADD COLUMN {column} {definition}"
                 ))
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             }
         }
@@ -1987,7 +1987,7 @@ impl KeyStore {
             "CREATE INDEX IF NOT EXISTS idx_upstream_reconciliation_research_poll_resolution_due
              ON upstream_reconciliation_research(poll_resolution, terminal_at, next_poll_at, key_id, request_id)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_POLL_RESOLUTION_VERSION,
@@ -1999,7 +1999,7 @@ impl KeyStore {
 
     async fn apply_reconciliation_source_revision_migration(&self) -> Result<(), ProxyError> {
         sqlx::query("DROP TRIGGER IF EXISTS trg_upstream_reconciliation_usage_work_update")
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         sqlx::query(
             r#"CREATE TRIGGER IF NOT EXISTS trg_upstream_reconciliation_usage_work_update
@@ -2043,7 +2043,7 @@ impl KeyStore {
                     AND token_id = OLD.token_id AND period_code = OLD.period_code;
                END"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_SOURCE_REVISION_VERSION,
@@ -2057,7 +2057,7 @@ impl KeyStore {
         &self,
     ) -> Result<(), ProxyError> {
         sqlx::query("DROP TRIGGER IF EXISTS trg_upstream_reconciliation_usage_work_update")
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         sqlx::query(
             r#"CREATE TRIGGER IF NOT EXISTS trg_upstream_reconciliation_usage_work_update
@@ -2103,7 +2103,7 @@ impl KeyStore {
                     AND token_id = OLD.token_id AND period_code = OLD.period_code;
                END"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_SOURCE_TIMESTAMP_REVISION_VERSION,
@@ -2117,7 +2117,7 @@ impl KeyStore {
         &self,
     ) -> Result<(), ProxyError> {
         sqlx::query("DROP TRIGGER IF EXISTS trg_upstream_reconciliation_usage_work_update")
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         sqlx::query(
             r#"CREATE TRIGGER IF NOT EXISTS trg_upstream_reconciliation_usage_work_update
@@ -2212,7 +2212,7 @@ impl KeyStore {
                     AND token_id = OLD.token_id AND period_code = OLD.period_code;
                END"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_CURRENT_SOURCE_IDENTITY_VERSION,
@@ -2239,7 +2239,7 @@ impl KeyStore {
                 "ALTER TABLE upstream_reconciliation_projection_state \
                  ADD COLUMN identity_repair_generation INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         sqlx::query(
@@ -2257,7 +2257,7 @@ impl KeyStore {
                WHERE id = 'local'"#,
         )
         .bind(self.backend_time.now_ts())
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_CURRENT_SOURCE_IDENTITY_REPAIR_VERSION,
@@ -2284,7 +2284,7 @@ impl KeyStore {
                 "ALTER TABLE upstream_reconciliation_projection_state \
                  ADD COLUMN identity_repair_generation INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
             sqlx::query(
                 r#"UPDATE upstream_reconciliation_projection_state
@@ -2301,7 +2301,7 @@ impl KeyStore {
                    WHERE id = 'local'"#,
             )
             .bind(self.backend_time.now_ts())
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         self.record_schema_migration(
@@ -2319,7 +2319,7 @@ impl KeyStore {
         // audit/recovery, but fence all observations from the prior Key set before another
         // candidate can use them.
         sqlx::query("DROP TRIGGER IF EXISTS trg_upstream_reconciliation_usage_work_delete")
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         sqlx::query(
             r#"CREATE TRIGGER IF NOT EXISTS trg_upstream_reconciliation_usage_work_delete
@@ -2386,7 +2386,7 @@ impl KeyStore {
                     );
                END"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_CURRENT_SOURCE_IDENTITY_DELETE_VERSION,
@@ -2408,13 +2408,13 @@ impl KeyStore {
                 PRIMARY KEY (token_id, period_code, work_generation, key_id)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_reconciliation_key_observations_generation \
              ON upstream_reconciliation_key_observations(token_id, period_code, work_generation, key_id)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_KEY_OBSERVATION_VERSION,
@@ -2451,7 +2451,7 @@ impl KeyStore {
                 .table_column_exists("upstream_reconciliation_run_observation", column)
                 .await?
             {
-                sqlx::query(definition).execute(&self.pool).await?;
+                sqlx::query(definition).execute(self.sqlite_pool()?).await?;
             }
         }
         self.record_schema_migration(
@@ -2477,12 +2477,12 @@ impl KeyStore {
                 PRIMARY KEY (token_id, period_code)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_upstream_reconciliation_work_period ON upstream_reconciliation_work(period_end, scheduling_key_id, token_id, period_code)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE TRIGGER IF NOT EXISTS trg_upstream_reconciliation_usage_work_insert
@@ -2505,7 +2505,7 @@ impl KeyStore {
                    updated_at = MAX(upstream_reconciliation_work.updated_at, excluded.updated_at);
                END"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_WORK_VERSION,
@@ -2529,20 +2529,20 @@ impl KeyStore {
                 sqlx::query(&format!(
                     "ALTER TABLE upstream_reconciliation_work ADD COLUMN {column} {definition}",
                 ))
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             }
         }
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_upstream_reconciliation_work_pending ON upstream_reconciliation_work(next_attempt_at, period_end, scheduling_key_id, token_id, period_code)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query("DROP TRIGGER IF EXISTS trg_upstream_reconciliation_usage_work_insert")
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         sqlx::query("DROP TRIGGER IF EXISTS trg_upstream_reconciliation_usage_work_update")
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         sqlx::query(
             r#"CREATE TRIGGER IF NOT EXISTS trg_upstream_reconciliation_usage_work_insert
@@ -2570,7 +2570,7 @@ impl KeyStore {
                    last_outcome = NULL;
                END"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE TRIGGER IF NOT EXISTS trg_upstream_reconciliation_usage_work_update
@@ -2598,7 +2598,7 @@ impl KeyStore {
                    last_outcome = NULL;
                END"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"UPDATE upstream_reconciliation_work
@@ -2617,7 +2617,7 @@ impl KeyStore {
                      AND s.status IN ('settled', 'degraded', 'shadow_settled', 'shadow_degraded')
                )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_OUTCOME_VERSION,
@@ -2652,7 +2652,7 @@ impl KeyStore {
                        ), 0)
                  )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_TERMINAL_REFRESH_VERSION,
@@ -2692,7 +2692,7 @@ impl KeyStore {
                        ), 0)
                  )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_TERMINAL_SAME_SECOND_VERSION,
@@ -2710,14 +2710,14 @@ impl KeyStore {
         let has_usage: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM upstream_reconciliation_usage LIMIT 1)",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
         )
         .bind(META_KEY_UPSTREAM_RECONCILIATION_WORK_PROJECTION_COMPLETE_V1)
         .bind(if has_usage { "0" } else { "1" })
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             RECONCILIATION_PROJECTION_LIFECYCLE_VERSION,
@@ -2758,7 +2758,7 @@ impl KeyStore {
         let interrupted_adoption = if ledger_preexisting {
             !self.schema_migration_applied(SCHEMA_BASELINE_VERSION).await?
                 && sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM schema_migrations")
-                    .fetch_one(&self.pool)
+                    .fetch_one(self.sqlite_pool()?)
                     .await?
                     == 0
         } else {

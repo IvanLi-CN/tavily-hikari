@@ -109,7 +109,7 @@ async fn reconciliation_active_boundary_preserves_billing_truth() {
     .bind(current.starts_at)
     .bind(current.ends_at)
     .bind(clock.now_ts())
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed historical observed work");
 
@@ -141,7 +141,7 @@ async fn reconciliation_active_boundary_preserves_billing_truth() {
     let current_mode: String = sqlx::query_scalar(
         "SELECT settlement_mode FROM upstream_reconciliation_usage WHERE token_id = 'current-token'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read current usage mode");
     assert_eq!(current_mode, "shadow");
@@ -155,7 +155,7 @@ async fn reconciliation_active_boundary_preserves_billing_truth() {
     let next_mode: String = sqlx::query_scalar(
         "SELECT settlement_mode FROM upstream_reconciliation_usage WHERE token_id = 'next-token'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read next usage mode");
     assert_eq!(next_mode, "actual");
@@ -163,7 +163,7 @@ async fn reconciliation_active_boundary_preserves_billing_truth() {
     let historical: (String, i64, String) = sqlx::query_as(
         "SELECT settlement_mode, completed_generation, last_outcome FROM upstream_reconciliation_work WHERE token_id = 'historical-token'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read historical work");
     assert_eq!(

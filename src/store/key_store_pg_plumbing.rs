@@ -3,6 +3,37 @@
 /// The pool lives on [`KeyStore`] itself; keeping the accessors here holds the module hub
 /// within its line budget while the port is in progress.
 impl KeyStore {
+    /// SQLite pool for the storage modules that still serve the SQLite dialect.
+    ///
+    /// Absent when the process runs without a SQLite database. Callers that also handle a
+    /// PostgreSQL target branch on [`KeyStore::has_postgres`] first, so reaching this
+    /// accessor on the PostgreSQL path is a programming error rather than a user-facing
+    /// condition.
+    pub(crate) fn sqlite_pool(&self) -> Result<&SqlitePool, ProxyError> {
+        self.pool.as_ref().ok_or_else(|| {
+            ProxyError::Other("sqlite store is not configured for this process".to_string())
+        })
+    }
+
+    /// SQLite runtime that owns admission, workload metrics, and the shared pool for the
+    /// storage modules that still serve the SQLite dialect.
+    pub(crate) fn sqlite_runtime(&self) -> Result<&SqliteRuntime, ProxyError> {
+        self.sqlite_runtime.as_ref().ok_or_else(|| {
+            ProxyError::Other("sqlite runtime is not configured for this process".to_string())
+        })
+    }
+
+    /// Runtime for admission guards whose error type is the SQLite defer reason rather than
+    /// [`ProxyError`]. Absent SQLite means there is no SQLite work to admit, so the guard
+    /// defers instead of propagating a configuration error.
+    pub(crate) fn sqlite_runtime_or_defer(
+        &self,
+    ) -> Result<&SqliteRuntime, SqliteAdmissionDeferReason> {
+        self.sqlite_runtime
+            .as_ref()
+            .ok_or(SqliteAdmissionDeferReason::Other)
+    }
+
     /// PostgreSQL pool for the storage modules that have already been ported from the
     /// SQLite dialect. Absent when the process runs without a PostgreSQL target.
     #[allow(dead_code)] // consumed by the modules converted in this wave

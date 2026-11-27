@@ -327,7 +327,7 @@ impl KeyStore {
             "#,
         )
         .bind(request_day_backfill_start)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
 
         Ok(oldest_request_created_at
@@ -463,7 +463,7 @@ impl KeyStore {
         .bind(bucket_kind.as_str())
         .bind(bucket_start_at_least)
         .bind(bucket_start_before)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         Ok(rows.into_iter().collect())
@@ -522,7 +522,7 @@ impl KeyStore {
         .bind(metric_kind.as_str())
         .bind(bucket_kind.as_str())
         .bind(threshold)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -649,7 +649,7 @@ impl KeyStore {
         .bind(SECS_PER_FIVE_MINUTES)
         .bind(SECS_PER_FIVE_MINUTES)
         .bind(request_day_query_start)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         let FoldedRequestRollupRecords {
             request_records,
@@ -700,7 +700,7 @@ impl KeyStore {
         .bind(monthly_coverage_start.min(business_backfill_start))
         .bind(BILLING_STATE_CHARGED)
         .bind(monthly_coverage_start.min(business_backfill_start))
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         let mut five_minute_rollups: HashMap<(String, i64), i64> = HashMap::new();
@@ -830,7 +830,7 @@ impl KeyStore {
                 .then_with(|| left.bucket_start.cmp(&right.bucket_start))
         });
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
 
         sqlx::query(
             r#"

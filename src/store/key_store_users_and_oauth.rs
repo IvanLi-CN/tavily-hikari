@@ -29,7 +29,7 @@ impl KeyStore {
             "SELECT debug_info_shared FROM users WHERE id = ? LIMIT 1",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         let shared = value.flatten().unwrap_or(0) != 0;
         self.user_debug_info_shared_cache.write().await.insert(
@@ -61,7 +61,7 @@ impl KeyStore {
         .bind(i64::from(shared))
         .bind(now)
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if result.rows_affected() > 0 {
             self.user_debug_info_shared_cache.write().await.insert(
@@ -97,7 +97,7 @@ impl KeyStore {
         }
         builder.push(")");
 
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.sqlite_pool()?).await?;
         let mut map = HashMap::with_capacity(rows.len());
         for row in rows {
             let id: String = row.try_get("id")?;
@@ -177,7 +177,7 @@ impl KeyStore {
         let now = self.backend_time.now_ts();
 
         for _ in 0..4 {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.sqlite_pool()?.begin().await?;
 
             let existing = sqlx::query_as::<_, (String,)>(
                 r#"SELECT user_id
@@ -438,7 +438,7 @@ impl KeyStore {
         )
         .bind(provider)
         .bind(provider_user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         Ok(row.is_some())
     }
@@ -471,7 +471,7 @@ impl KeyStore {
         .bind(now)
         .bind(provider)
         .bind(provider_user_id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -493,7 +493,7 @@ impl KeyStore {
         .bind(if active { 1 } else { 0 })
         .bind(now)
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -523,7 +523,7 @@ impl KeyStore {
                ORDER BY id ASC"#,
         )
         .bind(provider)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         rows.into_iter()
@@ -568,7 +568,7 @@ impl KeyStore {
         .bind(attempted_at)
         .bind(provider)
         .bind(provider_user_id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -600,7 +600,7 @@ impl KeyStore {
         .bind(error.trim())
         .bind(provider)
         .bind(provider_user_id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -627,7 +627,7 @@ impl KeyStore {
 
         for _ in 0..4 {
             let now = self.backend_time.now_ts();
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.sqlite_pool()?.begin().await?;
 
             let user_exists =
                 sqlx::query_scalar::<_, Option<i64>>(r#"SELECT 1 FROM users WHERE id = ? LIMIT 1"#)
@@ -743,7 +743,7 @@ impl KeyStore {
         .bind(token_id)
         .bind(user_id)
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         if result.rows_affected() > 0 {
@@ -758,7 +758,7 @@ impl KeyStore {
                WHERE b.user_id = ? AND t.deleted_at IS NULL"#,
         )
         .bind(user_id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         let token_belongs_to_user = sqlx::query_scalar::<_, Option<i64>>(
             r#"SELECT 1
@@ -769,7 +769,7 @@ impl KeyStore {
         )
         .bind(user_id)
         .bind(token_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         .is_some();
 
@@ -796,7 +796,7 @@ impl KeyStore {
                LIMIT 1"#,
         )
         .bind(token_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
 
         Ok(row.map(|(secret,)| AuthTokenSecret {
@@ -829,7 +829,7 @@ impl KeyStore {
         {
             for _ in 0..4 {
                 let now = self.backend_time.now_ts();
-                let mut tx = match self.pool.begin().await {
+                let mut tx = match self.sqlite_pool()?.begin().await {
                     Ok(tx) => tx,
                     Err(err) => {
                         let err = ProxyError::Database(err);
@@ -1001,7 +1001,7 @@ impl KeyStore {
         let note = note.unwrap_or("").trim().to_string();
 
         for _ in 0..4 {
-            let mut tx = match self.pool.begin().await {
+            let mut tx = match self.sqlite_pool()?.begin().await {
                 Ok(tx) => tx,
                 Err(err) => {
                     let err = ProxyError::Database(err);
@@ -1162,7 +1162,7 @@ impl KeyStore {
                LIMIT 1"#,
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
 
         Ok(row.map(|(token_id, secret)| AuthTokenSecret {
@@ -1187,7 +1187,7 @@ impl KeyStore {
                LIMIT 1"#,
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
 
         let Some((token_id, maybe_secret, maybe_enabled, maybe_deleted_at)) = row else {
@@ -1223,7 +1223,7 @@ impl KeyStore {
 
         sqlx::query("DELETE FROM user_sessions WHERE expires_at < ? OR revoked_at IS NOT NULL")
             .bind(now)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
 
         loop {
@@ -1237,7 +1237,7 @@ impl KeyStore {
             .bind(&user.provider)
             .bind(now)
             .bind(expires_at)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await;
 
             match inserted {
@@ -1264,7 +1264,7 @@ impl KeyStore {
         let now = self.backend_time.now_ts();
         sqlx::query("DELETE FROM user_sessions WHERE expires_at < ?")
             .bind(now)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
 
         let row = sqlx::query_as::<
@@ -1297,7 +1297,7 @@ impl KeyStore {
         )
         .bind(token)
         .bind(now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
 
         Ok(row.map(
@@ -1335,7 +1335,7 @@ impl KeyStore {
         )
         .bind(now)
         .bind(token)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -1455,7 +1455,7 @@ impl KeyStore {
         .bind(request_log_id)
         .bind(created_at)
         .bind(request_user_id.as_deref())
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.request_stats_coalescer
             .enqueue_auth_token_activity(token_id, request_user_id.as_deref(), created_at)
@@ -1713,7 +1713,7 @@ impl KeyStore {
                 )
                 .await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let log_id: i64 = sqlx::query_scalar(
             r#"
             INSERT INTO auth_token_logs (
@@ -1885,7 +1885,7 @@ impl KeyStore {
             "#,
         )
         .bind(request_log_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
 
         Ok(row
@@ -1936,7 +1936,7 @@ impl KeyStore {
             "#,
         )
         .bind(request_log_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
 
         Ok(row
@@ -1974,7 +1974,7 @@ impl KeyStore {
         )
         .bind(BILLING_STATE_PENDING)
         .bind(billing_subject)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::from)
     }
@@ -2002,7 +2002,7 @@ impl KeyStore {
         )
         .bind(BILLING_STATE_PENDING)
         .bind(token_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::from)
     }
@@ -2102,7 +2102,7 @@ impl KeyStore {
             "#,
         )
         .bind(log_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         Ok(row.map(|(path, request_kind, billing_subject)| {
             let billing_subject_kind = billing_subject
@@ -2125,7 +2125,7 @@ impl KeyStore {
         if self.pg_pool.is_some() {
             return self.apply_pending_billing_log_once_pg(log_id).await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         #[cfg(test)]
         let force_claim_miss = {
             let mut forced = self.forced_pending_claim_miss_log_ids.lock().await;
@@ -2553,7 +2553,7 @@ impl KeyStore {
         .bind(message)
         .bind(self.backend_time.now_ts())
         .bind(log_id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -2570,7 +2570,7 @@ impl KeyStore {
         .bind(message)
         .bind(message)
         .bind(log_id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -2599,7 +2599,7 @@ impl KeyStore {
         loop {
             let now = self.backend_time.now_ts();
             let expires_at = now + ttl_secs;
-            let mut tx = match self.pool.begin().await {
+            let mut tx = match self.sqlite_pool()?.begin().await {
                 Ok(tx) => tx,
                 Err(err) => {
                     let err = ProxyError::Database(err);
@@ -2718,7 +2718,7 @@ impl KeyStore {
             .bind(now)
             .bind(&lease.subject)
             .bind(&lease.owner)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await
             {
                 Ok(rows) => break rows,
@@ -2763,7 +2763,7 @@ impl KeyStore {
             match sqlx::query("DELETE FROM quota_subject_locks WHERE subject = ? AND owner = ?")
                 .bind(&lease.subject)
                 .bind(&lease.owner)
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await
             {
                 Ok(_) => break,

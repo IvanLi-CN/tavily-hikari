@@ -21,7 +21,7 @@ async fn seed_bound_user_and_token(
     .bind(username)
     .bind(created_at)
     .bind(created_at)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert user");
 
@@ -29,7 +29,7 @@ async fn seed_bound_user_and_token(
         .bind(token_id)
         .bind(format!("secret-{token_id}"))
         .bind(created_at)
-        .execute(&store.pool)
+        .execute(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert auth token");
 
@@ -40,7 +40,7 @@ async fn seed_bound_user_and_token(
     .bind(token_id)
     .bind(created_at)
     .bind(created_at)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert user token binding");
 }
@@ -73,7 +73,7 @@ async fn insert_request_log(
     .bind(key_id)
     .bind(token_id)
     .bind(created_at)
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert request log")
 }
@@ -111,7 +111,7 @@ async fn insert_request_rate_alert_with_error_message(
     .bind(request_kind_label)
     .bind(error_message)
     .bind(created_at)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert request-rate alert");
 }
@@ -168,7 +168,7 @@ async fn insert_upstream_usage_limit_alert(
     .bind(key_id)
     .bind(request_log_id)
     .bind(created_at)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert upstream usage-limit alert");
 }
@@ -881,7 +881,7 @@ async fn alert_candidate_query_uses_partial_time_index() {
            LIMIT 100"#,
     )
     .bind(1_700_000_000_i64)
-    .fetch_all(&store.pool)
+    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("explain alert candidate query");
     let details = rows

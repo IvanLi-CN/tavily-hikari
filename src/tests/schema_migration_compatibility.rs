@@ -13,11 +13,11 @@ async fn warm_schema_compatibility_restores_api_key_membership_intervals() {
     .expect("create migrated database");
 
     sqlx::query("DROP TABLE api_key_membership_intervals")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove membership intervals from the pre-feature schema");
     sqlx::query("DROP TABLE api_key_membership_history_state")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove membership history state from the pre-feature schema");
     let full_bootstrap = proxy
@@ -35,7 +35,7 @@ async fn warm_schema_compatibility_restores_api_key_membership_intervals() {
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN \
          ('api_key_membership_history_state', 'api_key_membership_intervals')",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("check restored membership interval schema");
     assert_eq!(restored_objects, 2);
@@ -78,16 +78,16 @@ async fn warm_schema_compatibility_resets_history_after_lost_intervals() {
     .bind(reimported_key_id)
     .bind("tvly-schema-migration-existing-marker-reimported-key")
     .bind(tracked_from - 1_800)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("create active API keys with old creation timestamps");
     sqlx::query("UPDATE api_key_membership_history_state SET tracked_from = ? WHERE singleton = 1")
         .bind(tracked_from)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("preserve the existing history marker");
     sqlx::query("DROP TABLE api_key_membership_intervals")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove only the interval table");
 
@@ -99,7 +99,7 @@ async fn warm_schema_compatibility_resets_history_after_lost_intervals() {
     let restored_tracked_from: i64 = sqlx::query_scalar(
         "SELECT tracked_from FROM api_key_membership_history_state WHERE singleton = 1",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read reset history boundary");
     assert_eq!(restored_tracked_from, rebuild_boundary);
@@ -108,7 +108,7 @@ async fn warm_schema_compatibility_resets_history_after_lost_intervals() {
     )
     .bind(before_marker_key_id)
     .bind(reimported_key_id)
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read rebuilt current membership intervals");
     assert_eq!(active_from, vec![rebuild_boundary, rebuild_boundary]);
@@ -116,7 +116,7 @@ async fn warm_schema_compatibility_resets_history_after_lost_intervals() {
         "SELECT COUNT(*) FROM api_key_membership_intervals WHERE active_from < ?",
     )
     .bind(rebuild_boundary)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("check that no pre-reset interval was fabricated");
     assert_eq!(old_history_rows, 0);
@@ -135,7 +135,7 @@ async fn warm_schema_compatibility_resets_history_after_lost_intervals() {
     let retained_tracked_from: i64 = sqlx::query_scalar(
         "SELECT tracked_from FROM api_key_membership_history_state WHERE singleton = 1",
     )
-    .fetch_one(&restarted.pool)
+    .fetch_one(restarted.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read retained history boundary");
     assert_eq!(retained_tracked_from, rebuild_boundary);
@@ -163,11 +163,11 @@ async fn warm_schema_compatibility_seeds_current_keys_when_history_marker_is_mis
     .bind(key_id)
     .bind("tvly-schema-migration-missing-marker-key")
     .bind(1_600_000_000_i64)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("create active API key");
     sqlx::query("DELETE FROM api_key_membership_history_state")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove history marker");
 
@@ -179,14 +179,14 @@ async fn warm_schema_compatibility_seeds_current_keys_when_history_marker_is_mis
     let tracked_from: i64 = sqlx::query_scalar(
         "SELECT tracked_from FROM api_key_membership_history_state WHERE singleton = 1",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read restored history marker");
     let active_from: i64 = sqlx::query_scalar(
         "SELECT active_from FROM api_key_membership_intervals WHERE key_id = ? AND active_until IS NULL",
     )
     .bind(key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read current membership interval");
     assert_eq!(active_from, tracked_from);
@@ -220,12 +220,12 @@ async fn warm_schema_compatibility_resets_history_for_active_key_without_interva
     .bind(key_id)
     .bind("tvly-schema-migration-active-gap-key")
     .bind(tracked_from - 3_600)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("create active API key without interval evidence");
     sqlx::query("UPDATE api_key_membership_history_state SET tracked_from = ? WHERE singleton = 1")
         .bind(tracked_from)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("preserve the existing history marker");
 
@@ -237,14 +237,14 @@ async fn warm_schema_compatibility_resets_history_for_active_key_without_interva
     let restored_tracked_from: i64 = sqlx::query_scalar(
         "SELECT tracked_from FROM api_key_membership_history_state WHERE singleton = 1",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read reset history boundary");
     let active_from: i64 = sqlx::query_scalar(
         "SELECT active_from FROM api_key_membership_intervals WHERE key_id = ? AND active_until IS NULL",
     )
     .bind(key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read repaired current membership interval");
     assert_eq!(restored_tracked_from, rebuild_boundary);
@@ -316,7 +316,7 @@ async fn current_month_quota_rebase_skips_complete_state_under_lock() {
     )
     .bind(META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1)
     .bind(current_month_start.to_string())
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("mark current month as rebased");
 
@@ -332,7 +332,7 @@ async fn current_month_quota_rebase_skips_complete_state_under_lock() {
     let result = tokio::time::timeout(
         Duration::from_secs(1),
         maybe_rebase_current_month_business_quota_with_pool(
-            &proxy.key_store.pool,
+            proxy.key_store.sqlite_pool().expect("sqlite pool"),
             Utc::now,
             META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
             true,
@@ -416,7 +416,7 @@ async fn linuxdo_system_tag_delta_sync_skips_unchanged_state_under_lock() {
     .bind(format_linuxdo_system_tag_default_deltas(
         linuxdo_system_tag_default_deltas(),
     ))
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("mark LinuxDo tag defaults as current");
 
@@ -494,7 +494,7 @@ async fn account_quota_default_sync_skips_unchanged_state_under_lock() {
     .bind(defaults.daily_credits_limit)
     .bind(defaults.monthly_credits_limit)
     .bind(&user.user_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("mark account quota row as unchanged defaults");
 
@@ -570,12 +570,12 @@ async fn account_quota_default_sync_replays_missing_snapshot_when_limits_are_unc
     .bind(defaults.daily_credits_limit)
     .bind(defaults.monthly_credits_limit)
     .bind(&user.user_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("mark account quota row as unchanged defaults");
     sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = ?")
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("remove snapshot to simulate an interrupted prior sync");
 
@@ -591,7 +591,7 @@ async fn account_quota_default_sync_replays_missing_snapshot_when_limits_are_unc
          ORDER BY changed_at DESC, id DESC LIMIT 1",
     )
     .bind(&user.user_id)
-    .fetch_optional(&proxy.key_store.pool)
+    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read replayed snapshot")
     .expect("replayed snapshot exists");

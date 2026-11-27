@@ -310,9 +310,9 @@ impl KeyStore {
     async fn apply_dashboard_rollup_integrity_blocked_ranges_migration(
         &self,
     ) -> Result<(), ProxyError> {
-        Self::ensure_dashboard_rollup_gc_reaudit_schema_in_pool(&self.pool)
+        Self::ensure_dashboard_rollup_gc_reaudit_schema_in_pool(self.sqlite_pool()?)
             .await?;
-        Self::ensure_dashboard_rollup_integrity_blocked_ranges_schema_in_pool(&self.pool).await?;
+        Self::ensure_dashboard_rollup_integrity_blocked_ranges_schema_in_pool(self.sqlite_pool()?).await?;
         self.record_schema_migration(
             DASHBOARD_ROLLUP_INTEGRITY_BLOCKED_RANGES_VERSION,
             DASHBOARD_ROLLUP_INTEGRITY_BLOCKED_RANGES_NAME,
@@ -730,7 +730,7 @@ impl KeyStore {
                 source_history_generation INTEGER NOT NULL DEFAULT -1
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS observability.admin_alert_canonical_groups (
@@ -744,7 +744,7 @@ impl KeyStore {
                 PRIMARY KEY(build_generation, position)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS observability.idx_admin_alert_canonical_groups_page \
@@ -752,13 +752,13 @@ impl KeyStore {
                  build_generation, last_seen DESC, total_count DESC, alert_type DESC, group_id DESC\
              )",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "INSERT INTO observability.admin_alert_canonical_groups_state(singleton) \
              VALUES (1) ON CONFLICT(singleton) DO NOTHING",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ADMIN_ALERT_CANONICAL_GROUPS_VERSION,
@@ -779,7 +779,7 @@ impl KeyStore {
                 "ALTER TABLE observability.admin_alert_canonical_groups_state \
                  ADD COLUMN active_row_count INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         sqlx::query(
@@ -792,7 +792,7 @@ impl KeyStore {
                   )
                 WHERE singleton = 1"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ADMIN_ALERT_CANONICAL_GROUPS_SLOT_STATE_VERSION,
@@ -813,7 +813,7 @@ impl KeyStore {
                 "ALTER TABLE observability.dashboard_alert_projection_events \
                  ADD COLUMN projection_revision INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         sqlx::query(
@@ -822,13 +822,13 @@ impl KeyStore {
                 revision INTEGER NOT NULL DEFAULT 0
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "INSERT INTO observability.dashboard_alert_projection_revision_state(singleton) \
              VALUES (1) ON CONFLICT(singleton) DO NOTHING",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         for (column, definition) in [
             (
@@ -916,7 +916,7 @@ impl KeyStore {
                 .table_column_exists("admin_alert_canonical_groups_state", column)
                 .await?
             {
-                sqlx::query(definition).execute(&self.pool).await?;
+                sqlx::query(definition).execute(self.sqlite_pool()?).await?;
             }
         }
         sqlx::query(
@@ -931,25 +931,25 @@ impl KeyStore {
                 PRIMARY KEY(build_generation, source_kind, source_id)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS observability.idx_admin_alert_canonical_group_events_time \
              ON admin_alert_canonical_group_events(build_generation, occurred_at, row_sort_id)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS observability.idx_admin_alert_canonical_group_events_partition \
              ON admin_alert_canonical_group_events(build_generation, partition_key, occurred_at DESC, row_sort_id DESC)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS observability.idx_admin_alert_canonical_group_events_partition_scan \
              ON admin_alert_canonical_group_events(build_generation, partition_key, occurred_at, row_sort_id)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS observability.admin_alert_canonical_group_overrides (
@@ -962,7 +962,7 @@ impl KeyStore {
                 PRIMARY KEY(build_generation, source_kind, source_id)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         // v31-v33 stored only serialized Groups rows. Those rows do not have a
         // corresponding immutable event snapshot, so treating their source
@@ -986,7 +986,7 @@ impl KeyStore {
                       build_partition_events_json = '[]', build_next_position = 1
                 WHERE singleton = 1"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ADMIN_ALERT_CANONICAL_GROUPS_SNAPSHOT_VERSION,
@@ -1020,7 +1020,7 @@ impl KeyStore {
                 .table_column_exists("upstream_reconciliation_key_observations", column)
                 .await?
             {
-                sqlx::query(definition).execute(&self.pool).await?;
+                sqlx::query(definition).execute(self.sqlite_pool()?).await?;
             }
         }
         // Do not build an index over the durable observations table during
@@ -1055,7 +1055,7 @@ impl KeyStore {
                 .table_column_exists("admin_alert_canonical_groups_state", column)
                 .await?
             {
-                sqlx::query(definition).execute(&self.pool).await?;
+                sqlx::query(definition).execute(self.sqlite_pool()?).await?;
             }
         }
         sqlx::query(
@@ -1067,13 +1067,13 @@ impl KeyStore {
                 PRIMARY KEY(build_generation, partition_key, position)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS observability.idx_admin_alert_canonical_group_fragments_scan \
              ON admin_alert_canonical_group_fragments(build_generation, partition_key, position)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS observability.admin_alert_canonical_catalog_state (
@@ -1084,13 +1084,13 @@ impl KeyStore {
                 source_complete INTEGER NOT NULL DEFAULT 0
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "INSERT INTO observability.admin_alert_canonical_catalog_state(singleton) \
              VALUES (1) ON CONFLICT(singleton) DO NOTHING",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS observability.admin_alert_canonical_catalog_facets (
@@ -1103,14 +1103,14 @@ impl KeyStore {
                 PRIMARY KEY(build_generation, facet_kind, facet_identity)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS observability.idx_admin_alert_canonical_catalog_facets_read \
              ON admin_alert_canonical_catalog_facets(build_generation, facet_kind, \
                  item_count DESC, facet_label, facet_value)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         // Existing v34 snapshots lack durable fragment and catalog progress.
         // They remain derived state, so invalidate them once instead of trying
@@ -1134,7 +1134,7 @@ impl KeyStore {
                       build_next_position = 1
                 WHERE singleton = 1"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ADMIN_ALERT_CANONICAL_BOUNDED_BUILD_VERSION,
@@ -1158,7 +1158,7 @@ impl KeyStore {
                 "ALTER TABLE observability.admin_alert_canonical_groups_state \
                  ADD COLUMN build_partition_finalize_fragment_position INTEGER NOT NULL DEFAULT 1",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         sqlx::query(
@@ -1173,7 +1173,7 @@ impl KeyStore {
                 PRIMARY KEY(build_generation, facet_kind)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if !self
             .table_column_exists("admin_alert_canonical_catalog_payloads", "payload_status")
@@ -1183,7 +1183,7 @@ impl KeyStore {
                 "ALTER TABLE observability.admin_alert_canonical_catalog_payloads \
                  ADD COLUMN payload_status TEXT NOT NULL DEFAULT 'building'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         // v35 only persisted source capture. It has no accepted finalization
@@ -1206,7 +1206,7 @@ impl KeyStore {
                       build_next_position = 1
                 WHERE singleton = 1 AND build_generation > 0"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ADMIN_ALERT_CANONICAL_GROUPS_FINALIZE_CURSOR_VERSION,
@@ -1227,14 +1227,14 @@ impl KeyStore {
              SET build_phase = 'aggregating' \
              WHERE singleton = 1 AND build_phase = 'payload_budget_exceeded'",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "UPDATE observability.admin_alert_canonical_catalog_payloads \
              SET payload_status = 'building' \
              WHERE payload_status = 'payload_budget_exceeded'",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ADMIN_ALERT_CANONICAL_PAYLOAD_RESUME_VERSION,
@@ -1257,7 +1257,7 @@ impl KeyStore {
                 PRIMARY KEY(build_generation, facet_kind, facet_value)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS observability.idx_admin_alert_canonical_catalog_payload_items_read \
@@ -1265,7 +1265,7 @@ impl KeyStore {
                  build_generation, facet_kind, item_count DESC, facet_label, facet_value\
              )",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS observability.admin_alert_canonical_group_payload_chunks (
@@ -1276,7 +1276,7 @@ impl KeyStore {
                 PRIMARY KEY(build_generation, position, chunk_position)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         // Existing payload rows can be complete only because they repeatedly
@@ -1302,7 +1302,7 @@ impl KeyStore {
                       build_next_position = 1
                 WHERE singleton = 1"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"UPDATE observability.admin_alert_canonical_catalog_state
@@ -1311,7 +1311,7 @@ impl KeyStore {
                       cursor_row_sort_id = '', source_complete = 0
                 WHERE singleton = 1"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ADMIN_ALERT_CANONICAL_STAGED_OUTPUT_VERSION,
@@ -1338,7 +1338,7 @@ impl KeyStore {
                 PRIMARY KEY(build_generation, facet_kind, facet_value, facet_label)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS observability.idx_admin_alert_canonical_catalog_payload_items_v2_read \
@@ -1346,7 +1346,7 @@ impl KeyStore {
                  build_generation, facet_kind, item_count DESC, facet_label, facet_value\
              )",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         // Both catalog tables are local, reproducible output. Reopen the
@@ -1372,7 +1372,7 @@ impl KeyStore {
                       build_next_position = 1
                 WHERE singleton = 1"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"UPDATE observability.admin_alert_canonical_catalog_state
@@ -1381,7 +1381,7 @@ impl KeyStore {
                       cursor_row_sort_id = '', source_complete = 0
                 WHERE singleton = 1"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ADMIN_ALERT_CANONICAL_CATALOG_PAYLOAD_LABELS_VERSION,
@@ -1404,7 +1404,7 @@ impl KeyStore {
                 PRIMARY KEY(build_generation, partition_key, event_position)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS observability.idx_admin_alert_canonical_group_reduction_events_child \
@@ -1412,7 +1412,7 @@ impl KeyStore {
                  build_generation, partition_key, child_ordinal, event_position DESC\
              )",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS observability.admin_alert_canonical_group_reduction_children (
@@ -1434,7 +1434,7 @@ impl KeyStore {
                 PRIMARY KEY(build_generation, partition_key, child_ordinal)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS observability.admin_alert_canonical_group_reduction_mothers (
@@ -1456,7 +1456,7 @@ impl KeyStore {
                 PRIMARY KEY(build_generation, partition_key, mother_ordinal)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         // v36's cursor did not describe an accepted reduction. Discard only
         // this local output slot; source projection data remains untouched.
@@ -1480,7 +1480,7 @@ impl KeyStore {
                       build_next_position = 1
                 WHERE singleton = 1"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"UPDATE observability.admin_alert_canonical_catalog_state
@@ -1489,7 +1489,7 @@ impl KeyStore {
                       cursor_row_sort_id = '', source_complete = 0
                 WHERE singleton = 1"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ADMIN_ALERT_CANONICAL_GROUPS_STREAMED_FINALIZATION_VERSION,
@@ -1525,7 +1525,7 @@ impl KeyStore {
                       build_next_position = 1
                 WHERE singleton = 1"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ADMIN_ALERT_CANONICAL_GROUPS_EVENT_ID_ORDER_VERSION,
@@ -1551,7 +1551,7 @@ impl KeyStore {
                 sqlx::query(&format!(
                     "ALTER TABLE observability.admin_alert_canonical_groups_state ADD COLUMN {column} {definition}"
                 ))
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             }
         }
@@ -1561,7 +1561,7 @@ impl KeyStore {
                     payload_read_chunk_position = 0, payload_read_json = '' \
               WHERE singleton = 1",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ADMIN_ALERT_CANONICAL_GROUPS_PAYLOAD_READ_VERSION,
@@ -1583,7 +1583,7 @@ impl KeyStore {
                 PRIMARY KEY(build_generation, position, chunk_position)
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS observability.idx_admin_alert_canonical_group_payload_read_chunks_lookup \
@@ -1591,14 +1591,14 @@ impl KeyStore {
                  build_generation, position, chunk_position\
              )",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "UPDATE observability.admin_alert_canonical_groups_state \
                 SET payload_read_chunk_position = 0, payload_read_json = '' \
               WHERE singleton = 1",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ADMIN_ALERT_CANONICAL_GROUPS_PAYLOAD_READ_CHUNKS_VERSION,
@@ -1627,7 +1627,7 @@ impl KeyStore {
                 )
             )"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS observability.idx_admin_alert_canonical_group_payload_read_chunks_v2_lookup \
@@ -1636,12 +1636,12 @@ impl KeyStore {
                  source_history_generation, position, chunk_position\
              )",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "DELETE FROM observability.admin_alert_canonical_group_payload_read_chunks",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "UPDATE observability.admin_alert_canonical_groups_state \
@@ -1649,7 +1649,7 @@ impl KeyStore {
                     payload_read_chunk_position = 0, payload_read_json = '' \
               WHERE singleton = 1",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ADMIN_ALERT_CANONICAL_GROUPS_PAYLOAD_READ_OWNER_VERSION,
@@ -1666,7 +1666,7 @@ impl KeyStore {
              WHERE failure_kind = 'upstream_rate_limited_429' \
                 OR result_status = 'quota_exhausted'",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_api_key_maintenance_records_alert_time \
@@ -1676,14 +1676,14 @@ impl KeyStore {
                 OR (source = 'system' AND operation_code = 'auto_mark_exhausted' \
                     AND reason_code = 'quota_exhausted')",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_alert_time \
              ON scheduled_jobs(COALESCE(finished_at, started_at, queued_at) ASC, id ASC) \
              WHERE LOWER(TRIM(status)) IN ('error', 'failed')",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.record_schema_migration(
             ALERT_PROJECTION_SOURCE_INDEXES_VERSION,
