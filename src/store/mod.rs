@@ -7,12 +7,13 @@ use sqlx::ConnectOptions;
 use sqlx::Connection;
 use sqlx::Row;
 use sqlx::SqliteConnection;
+use std::collections::HashSet;
 use std::collections::{HashMap as StdHashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::os::fd::AsRawFd;
 use std::sync::{Mutex as StdMutex, OnceLock as StdOnceLock};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+
 use tracing::log::LevelFilter;
 use tracing::{error, info, warn};
 
@@ -1315,14 +1316,6 @@ pub(crate) fn is_observability_table(table: &str) -> bool {
             | "dashboard_alert_projection_events"
             | "dashboard_alert_projection_revision_state"
     )
-}
-
-pub(crate) fn sqlite_qualified_table_name(table: &str) -> String {
-    if is_observability_table(table) {
-        format!("observability.{}", quote_sqlite_identifier(table))
-    } else {
-        quote_sqlite_identifier(table)
-    }
 }
 
 pub(crate) async fn begin_immediate_sqlite_connection(
@@ -2773,6 +2766,33 @@ impl KeyStore {
     ) -> Arc<UpstreamReconciliationMaintenanceHint> {
         self.reconciliation_maintenance_hint.clone()
     }
+
+    /// Whether `table` exists in the main SQLite database, or in the
+    /// observability sidecar for tables that live there.
+    pub(crate) async fn table_exists(&self, table: &str) -> Result<bool, ProxyError> {
+        let sql = if is_observability_table(table) {
+            "SELECT EXISTS(SELECT 1 FROM observability.sqlite_master WHERE type = 'table' AND name = ?)"
+        } else {
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)"
+        };
+        Ok(sqlx::query_scalar::<_, i64>(sql)
+            .bind(table)
+            .fetch_one(&self.pool)
+            .await?
+            != 0)
+    }
+}
+
+pub(crate) fn sha256_hex_bytes(value: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(value);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 include!("key_store_bootstrap.rs");
@@ -2781,7 +2801,6 @@ include!("key_store_request_pause_failpoints.rs");
 include!("key_store_schema_migrations.rs");
 include!("key_store_schema_migrations_convergence.rs");
 include!("key_store_bootstrap_legacy.rs");
-include!("key_store_ha_schema.rs");
 include!("key_store_quota_schema_semantic_migration.rs");
 include!("key_store_observability_sidecar.rs");
 include!("key_store_public_metrics_freshness.rs");
@@ -2859,9 +2878,6 @@ include!("key_store_token_success_metrics.rs");
 include!("key_store_jobs.rs");
 include!("key_store_account_limit_snapshots.rs");
 include!("key_store_account_usage_rollups.rs");
-include!("key_store_ha_defs.rs");
-include!("key_store_ha_watermarks.rs");
-include!("key_store_ha.rs");
 #[cfg(test)]
 include!("key_store_request_logs_and_dashboard_test_support.rs");
 

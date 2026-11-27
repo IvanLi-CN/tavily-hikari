@@ -424,36 +424,14 @@ impl TavilyProxy {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self::with_options_in_ha_mode(
-            keys,
-            upstream,
-            database_path,
-            options,
-            HaMode::Single,
-        )
-        .await
-    }
-
-    pub async fn with_options_in_ha_mode<I, S>(
-        keys: I,
-        upstream: &str,
-        database_path: &str,
-        options: TavilyProxyOptions,
-        ha_mode: HaMode,
-    ) -> Result<Self, ProxyError>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        Self::with_options_and_time_in_ha_mode(
+        Self::with_options_and_time(
             keys,
             upstream,
             database_path,
             options,
             BackendTime::system(),
-            ha_mode,
         )
-            .await
+        .await
     }
 
     #[allow(dead_code)]
@@ -463,29 +441,6 @@ impl TavilyProxy {
         database_path: &str,
         options: TavilyProxyOptions,
         backend_time: BackendTime,
-    ) -> Result<Self, ProxyError>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        Self::with_options_and_time_in_ha_mode(
-            keys,
-            upstream,
-            database_path,
-            options,
-            backend_time,
-            HaMode::Single,
-        )
-        .await
-    }
-
-    pub(crate) async fn with_options_and_time_in_ha_mode<I, S>(
-        keys: I,
-        upstream: &str,
-        database_path: &str,
-        options: TavilyProxyOptions,
-        backend_time: BackendTime,
-        ha_mode: HaMode,
     ) -> Result<Self, ProxyError>
     where
         I: IntoIterator<Item = S>,
@@ -505,7 +460,6 @@ impl TavilyProxy {
         if let Some(database_url) = options.database_url.as_deref() {
             key_store.attach_postgres(database_url).await?;
         }
-        key_store.configure_ha_event_writes(ha_mode).await?;
         tracing::debug!(
             component = "forward_proxy",
             event = "startup_sqlite_initialized",
@@ -564,13 +518,12 @@ impl TavilyProxy {
         let system_settings = key_store.get_system_settings().await?;
         token_request_limit.set_request_limit(system_settings.request_rate_limit);
         let forward_proxy_clients = forward_proxy::ForwardProxyClientPool::new()?;
-        let ha_state_coalescer = HaStateCoalescer::default();
         let maintenance_runtime = MaintenanceRuntime::new(
             Arc::downgrade(&key_store),
             key_store.reconciliation_maintenance_hint(),
             backend_time.clone(),
         );
-        let proxy = Self {
+        let mut proxy = Self {
             client: forward_proxy_clients.direct_client(),
             forward_proxy_clients,
             forward_proxy,
@@ -612,7 +565,6 @@ impl TavilyProxy {
             )),
             user_rankings_cache: Arc::new(Mutex::new(UserRankingsCacheState::default())),
             analysis_pressure_cache: Arc::new(Mutex::new(AnalysisPressureCacheState::default())),
-            ha_state_coalescer,
             maintenance_runtime,
             background_task_owner: Arc::new(()),
             token_billing_locks: shared_token_billing_locks(),
@@ -642,32 +594,21 @@ impl TavilyProxy {
             backend_time,
         };
         proxy.user_business_calls_1h_window.backfill_recent().await?;
-        proxy.spawn_ha_state_coalescer();
         proxy.spawn_request_stats_coalescer();
         info!(
             component = "forward_proxy",
-            event = "startup_runtime_graph_deferred",
-            total_elapsed_ms = startup_started.elapsed().as_millis() as u64,
-            "forward-proxy startup deferred runtime graph initialization until HA role allows business traffic"
+            event = "startup_runtime_graph_init",
+            "forward-proxy startup: initializing runtime graph"
         );
-        if ha_mode == HaMode::Single {
-            let mut proxy = proxy;
-            info!(
-                component = "forward_proxy",
-                event = "startup_runtime_graph_init",
-                "forward-proxy startup: initializing runtime graph"
-            );
-            let runtime_init_started = Instant::now();
-            proxy.initialize_forward_proxy_runtime().await?;
-            info!(
-                component = "forward_proxy",
-                event = "startup_runtime_graph_ready",
-                phase_elapsed_ms = runtime_init_started.elapsed().as_millis() as u64,
-                total_elapsed_ms = startup_started.elapsed().as_millis() as u64,
-                "forward-proxy startup: runtime graph ready"
-            );
-            return Ok(proxy);
-        }
+        let runtime_init_started = Instant::now();
+        proxy.initialize_forward_proxy_runtime().await?;
+        info!(
+            component = "forward_proxy",
+            event = "startup_runtime_graph_ready",
+            phase_elapsed_ms = runtime_init_started.elapsed().as_millis() as u64,
+            total_elapsed_ms = startup_started.elapsed().as_millis() as u64,
+            "forward-proxy startup: runtime graph ready"
+        );
         Ok(proxy)
     }
 

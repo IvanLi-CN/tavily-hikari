@@ -23,9 +23,7 @@ RUN cargo build --release --locked \
     --bin monthly_quota_rebase \
     --bin mcp_search_billing_repair \
     --bin mcp_request_log_retry_repair \
-    --bin request_logs_gc_once \
-    --bin ha_outbox_cleanup_once \
-    --bin ha_trigger_repair_once
+    --bin request_logs_gc_once
 
 FROM maintenance-builder AS app-builder
 ARG APP_EFFECTIVE_VERSION
@@ -78,8 +76,6 @@ COPY --from=maintenance-builder /app/target/release/monthly_quota_rebase /payloa
 COPY --from=maintenance-builder /app/target/release/mcp_search_billing_repair /payload/bin/mcp_search_billing_repair
 COPY --from=maintenance-builder /app/target/release/mcp_request_log_retry_repair /payload/bin/mcp_request_log_retry_repair
 COPY --from=maintenance-builder /app/target/release/request_logs_gc_once /payload/bin/request_logs_gc_once
-COPY --from=maintenance-builder /app/target/release/ha_outbox_cleanup_once /payload/bin/ha_outbox_cleanup_once
-COPY --from=maintenance-builder /app/target/release/ha_trigger_repair_once /payload/bin/ha_trigger_repair_once
 COPY --from=app-builder /app/target/release/tavily-hikari /payload/bin/tavily-hikari
 
 COPY scripts/docker-entrypoint.sh /payload/runtime-scripts/docker-entrypoint.sh
@@ -103,8 +99,6 @@ RUN set -eux; \
       /payload/bin/mcp_search_billing_repair \
       /payload/bin/mcp_request_log_retry_repair \
       /payload/bin/request_logs_gc_once \
-      /payload/bin/ha_outbox_cleanup_once \
-      /payload/bin/ha_trigger_repair_once \
       /payload/runtime-scripts/docker-entrypoint.sh \
       /payload/runtime-scripts/docker-healthcheck.sh \
       /payload/xray/bin/xray; \
@@ -164,12 +158,6 @@ RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/mcp_request_lo
 RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/request_logs_gc_once,target=/tmp/request_logs_gc_once,ro \
     install -m 0755 -o 0 -g 0 /tmp/request_logs_gc_once /usr/local/bin/request_logs_gc_once \
     && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/request_logs_gc_once /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/ha_outbox_cleanup_once,target=/tmp/ha_outbox_cleanup_once,ro \
-    install -m 0755 -o 0 -g 0 /tmp/ha_outbox_cleanup_once /usr/local/bin/ha_outbox_cleanup_once \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/ha_outbox_cleanup_once /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/ha_trigger_repair_once,target=/tmp/ha_trigger_repair_once,ro \
-    install -m 0755 -o 0 -g 0 /tmp/ha_trigger_repair_once /usr/local/bin/ha_trigger_repair_once \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/ha_trigger_repair_once /usr/local/bin /etc /tmp
 RUN --mount=type=bind,from=payload-normalizer,source=/payload/runtime-scripts/docker-entrypoint.sh,target=/tmp/docker-entrypoint.sh,ro \
     install -m 0755 -o 0 -g 0 /tmp/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh \
     && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/docker-entrypoint.sh /usr/local/bin /etc /tmp

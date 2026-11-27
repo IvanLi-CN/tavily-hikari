@@ -109,8 +109,6 @@ async fn put_system_settings(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
     }
-    require_full_master_write(state.as_ref()).await?;
-
     let current_settings = state.proxy.get_system_settings().await.map_err(|err| {
         eprintln!("get current system settings error: {err}");
         (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
@@ -266,7 +264,6 @@ async fn post_revoke_selected_admin_mcp_session_bindings(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
     }
-    require_full_master_write(state.as_ref()).await?;
     if payload.proxy_session_ids.is_empty() {
         return Ok(Json(tavily_hikari::AdminMcpSessionBindingsRevokeResult {
             revoked_count: 0,
@@ -296,7 +293,6 @@ async fn post_revoke_filtered_admin_mcp_session_bindings(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
     }
-    require_full_master_write(state.as_ref()).await?;
     let query = normalize_admin_mcp_session_bindings_query(payload)?;
     let revoked_count = state
         .proxy

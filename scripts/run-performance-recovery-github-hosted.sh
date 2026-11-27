@@ -103,13 +103,35 @@ archive_repo "$CANDIDATE_SHA" "$CANDIDATE_REPO"
 archive_repo "$BASELINE_SHA" "$BASELINE_REPO"
 
 echo "Building the candidate fixture initializer image..."
-sed "s|^FROM rust:1.91-bookworm AS builder$|FROM $RUST_BASE_IMAGE AS builder|" \
-  "$CANDIDATE_REPO/tests/ha/Dockerfile.app" \
-  > "$RUN_ROOT/Dockerfile.fixture"
-grep -qx "FROM $RUST_BASE_IMAGE AS builder" "$RUN_ROOT/Dockerfile.fixture" || {
-  echo "unexpected fixture Dockerfile base image" >&2
-  exit 2
-}
+cat > "$RUN_ROOT/Dockerfile.fixture" <<EOF
+FROM $RUST_BASE_IMAGE AS builder
+
+WORKDIR /app
+
+RUN apt-get update \\
+    && apt-get install -y --no-install-recommends pkg-config libsqlite3-dev ca-certificates curl \\
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock build.rs rust-toolchain.toml ./
+RUN mkdir -p src \\
+    && printf 'fn main() {}\\n' > src/main.rs \\
+    && cargo fetch --locked
+
+COPY src ./src
+RUN cargo build --release --locked --bin tavily-hikari \\
+    && install -m 0755 /app/target/release/tavily-hikari /usr/local/bin/tavily-hikari
+
+FROM builder AS runtime
+
+WORKDIR /srv/app
+
+ENV PROXY_BIND=0.0.0.0 \\
+    PROXY_PORT=8787 \\
+    XRAY_BINARY=/bin/true
+
+EXPOSE 8787
+ENTRYPOINT ["tavily-hikari"]
+EOF
 docker build \
   --file "$RUN_ROOT/Dockerfile.fixture" \
   --tag "$FIXTURE_IMAGE" \

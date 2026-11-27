@@ -8,7 +8,7 @@ pub(crate) struct AppState {
     admin_passkey: AdminPasskeyOptions,
     linuxdo_oauth: LinuxDoOAuthOptions,
     linuxdo_credit: LinuxDoCreditOptions,
-    ha: tavily_hikari::HaRuntime,
+    node_id: String,
     dev_open_admin: bool,
     usage_base: String,
     api_key_ip_geo_origin: String,
@@ -1897,50 +1897,6 @@ mod db_maintenance_gate_tests {
 
 }
 
-async fn ensure_ha_allows_basic_business(
-    state: &Arc<AppState>,
-    path: &str,
-) -> Result<(), Response<Body>> {
-    let status = state.ha.status().await;
-    if status.allows_basic_business {
-        return Ok(());
-    }
-
-    let payload = json!({
-        "error": "ha_role_not_serving",
-        "message": format!(
-            "HA role {} does not serve external business traffic",
-            status.role.as_str()
-        ),
-        "role": status.role,
-        "path": path,
-    });
-    let response = Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header(CONTENT_TYPE, "application/json; charset=utf-8")
-        .body(Body::from(payload.to_string()))
-        .unwrap_or_else(|_| Response::builder().status(503).body(Body::empty()).unwrap());
-    Err(response)
-}
-
-async fn ensure_ha_allows_basic_business_status(
-    state: &Arc<AppState>,
-    path: &str,
-) -> Result<(), (StatusCode, String)> {
-    let status = state.ha.status().await;
-    if status.allows_basic_business {
-        return Ok(());
-    }
-
-    Err((
-        StatusCode::SERVICE_UNAVAILABLE,
-        format!(
-            "HA role {} does not serve external business traffic at {path}",
-            status.role.as_str()
-        ),
-    ))
-}
-
 #[derive(Clone, Debug)]
 pub struct ForwardAuthConfig {
     user_header: Option<HeaderName>,
@@ -2745,13 +2701,6 @@ async fn classify_admin_request_authentication(
     AdminRequestAuthentication::InMemory(false)
 }
 
-async fn require_full_master_write(state: &AppState) -> Result<(), (StatusCode, String)> {
-    if let Some(reason) = state.ha.block_full_write_reason().await {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, reason));
-    }
-    Ok(())
-}
-
 async fn resolve_user_session(
     state: &AppState,
     headers: &HeaderMap,
@@ -3022,10 +2971,6 @@ async fn debug_is_admin(
 }
 
 async fn health_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let status = state.ha.status().await;
-    if status.mode == tavily_hikari::HaMode::ActiveStandby && !status.allows_basic_business {
-        return (StatusCode::OK, "ok");
-    }
     if state.proxy.is_forward_proxy_xray_ready_strict().await {
         (StatusCode::OK, "ok")
     } else {

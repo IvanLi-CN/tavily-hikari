@@ -69,23 +69,6 @@ impl ImmediateSqliteTransaction {
             }
         }
     }
-
-    /// Restores a connection-level foreign-key override after a successful
-    /// rollback. If the pragma cannot be restored, the connection is removed
-    /// from the pool instead of leaking the override to an unrelated request.
-    pub(crate) async fn rollback_and_reenable_foreign_keys(self) -> Result<(), ProxyError> {
-        let mut conn = self.rollback_connection().await?;
-        match sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&mut *conn)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                conn.detach().close().await.ok();
-                Err(ProxyError::Database(err))
-            }
-        }
-    }
 }
 
 impl Deref for ImmediateSqliteTransaction {

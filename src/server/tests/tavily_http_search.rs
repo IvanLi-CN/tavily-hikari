@@ -949,7 +949,7 @@ use tower::ServiceExt;
             admin_passkey: AdminPasskeyOptions::disabled(),
             linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
             linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+            node_id: "single".to_string(),
             dev_open_admin: false,
             usage_base,
             api_key_ip_geo_origin: "https://api.country.is".to_string(),

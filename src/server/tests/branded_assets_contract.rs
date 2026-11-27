@@ -110,7 +110,7 @@ async fn branded_assets_are_served_from_assets_contract_and_favicon_remains_avai
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: linuxdo_oauth_options_for_test(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
