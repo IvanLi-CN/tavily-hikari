@@ -31,23 +31,11 @@ pub(crate) use sqlite_runtime::{
     SqliteReadSnapshot, SqliteRuntime, wait_for_owned_finishes,
 };
 
-pub(crate) struct ObservabilityOfflineGuard {
-    _lock_file: File,
-}
-
 pub(crate) const SQLITE_BUSY_TIMEOUT_DEFAULT: Duration = Duration::from_secs(5);
 pub(crate) const SQLITE_SLOW_STATEMENT_THRESHOLD: Duration = Duration::from_millis(250);
 pub(crate) const SQLITE_SLOW_OPERATION_THRESHOLD: Duration = Duration::from_secs(1);
 
 include!("upstream_usage_attempt_markers.rs");
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObservabilityOfflineProbe {
-    pub sibling_lock_path: String,
-    pub service_lock_held_exclusively: bool,
-    pub sqlite_write_probe_ok: bool,
-}
 
 pub(crate) fn sqlite_lock_sidecar_path(database_path: &str) -> String {
     sqlite_sidecar_path(database_path, "observability-migrate.lock")
@@ -122,25 +110,6 @@ pub(crate) fn acquire_schema_startup_lock(database_path: &str) -> Result<File, P
         ))
     })?;
     Ok(file)
-}
-
-pub(crate) fn acquire_observability_offline_guard(
-    database_path: &str,
-) -> Result<ObservabilityOfflineGuard, ProxyError> {
-    let lock_path = sqlite_lock_sidecar_path(database_path);
-    let lock_file = open_observability_lock_file(&lock_path, true).map_err(|err| {
-        ProxyError::Other(format!(
-            "failed to open observability offline lock file {lock_path}: {err}"
-        ))
-    })?;
-    flock_nonblocking(&lock_file, libc::LOCK_EX).map_err(|err| {
-        ProxyError::Other(format!(
-            "offline migration requires the service to be stopped; could not acquire exclusive observability service lock {lock_path}: {err}"
-        ))
-    })?;
-    Ok(ObservabilityOfflineGuard {
-        _lock_file: lock_file,
-    })
 }
 
 pub fn is_transient_sqlite_write_error(err: &ProxyError) -> bool {
@@ -849,27 +818,14 @@ pub(crate) async fn open_sqlite_pool_with_observability(
         SQLITE_BUSY_TIMEOUT_DEFAULT,
     );
 
-    let attach_context =
-        sqlite_runtime_log_context(database_path, "runtime", read_only, create_if_missing);
-    let attach_plan = instrument_db_operation(
-        "sqlite resolve observability attach plan",
-        Some(attach_context.as_str()),
-        resolve_observability_attach_plan(
-            database_path,
-            observability_database_path,
-            create_if_missing,
-            read_only,
-            SQLITE_POOL_MAX_CONNECTIONS_DEFAULT,
-        ),
-    )
-    .await?;
     let mut pool_options = SqlitePoolOptions::new()
         // Keep startup lazy so the fixed pool does not allocate three SQLite
         // page caches before foreground traffic exists. Admission observes
         // actual idle capacity once the pool has grown under load.
         .min_connections(1)
-        .max_connections(attach_plan.max_connections);
-    if let Some(observability_database_path) = attach_plan.target_path {
+        .max_connections(SQLITE_POOL_MAX_CONNECTIONS_DEFAULT);
+    if let Some(observability_database_path) = observability_database_path {
+        let observability_database_path = observability_database_path.to_string();
         pool_options = pool_options.after_connect(move |conn, _meta| {
             let observability_database_path = observability_database_path.clone();
             Box::pin(async move {
@@ -892,309 +848,6 @@ pub(crate) async fn open_sqlite_pool_with_observability(
         },
     )
     .await
-}
-
-pub(crate) const LEGACY_REQUEST_LOGS_INLINE_SIDECAR_MIGRATION_MAX_BYTES: u64 = 32 * 1024 * 1024;
-
-struct ObservabilityAttachPlan {
-    target_path: Option<String>,
-    max_connections: u32,
-}
-
-async fn resolve_observability_attach_plan(
-    core_database_path: &str,
-    observability_database_path: Option<&str>,
-    create_if_missing: bool,
-    read_only: bool,
-    default_max_connections: u32,
-) -> Result<ObservabilityAttachPlan, ProxyError> {
-    let Some(observability_database_path) = observability_database_path else {
-        return Ok(ObservabilityAttachPlan {
-            target_path: None,
-            max_connections: default_max_connections,
-        });
-    };
-
-    let options = sqlite_connect_options(
-        core_database_path,
-        create_if_missing,
-        read_only,
-        SQLITE_BUSY_TIMEOUT_DEFAULT,
-    );
-
-    let probe_context = sqlite_runtime_log_context(
-        core_database_path,
-        "observability-probe",
-        read_only,
-        create_if_missing,
-    );
-    let mut probe = instrument_db_operation(
-        "sqlite open observability attach probe",
-        Some(probe_context.as_str()),
-        async {
-            SqliteConnection::connect_with(&options)
-                .await
-                .map_err(ProxyError::Database)
-        },
-    )
-    .await?;
-    let select_context = sqlite_runtime_log_context(
-        core_database_path,
-        "observability-probe",
-        read_only,
-        create_if_missing,
-    );
-    let target_path = instrument_db_operation(
-        "sqlite select observability attach path",
-        Some(select_context.as_str()),
-        async {
-            select_observability_attach_path(
-                &mut probe,
-                core_database_path,
-                observability_database_path,
-                create_if_missing,
-                read_only,
-            )
-            .await
-            .map_err(ProxyError::Database)
-        },
-    )
-    .await?;
-    if let Some(target_path) = target_path.as_deref() {
-        configure_observability_journal_mode(
-            target_path,
-            core_database_path,
-            read_only,
-            SQLITE_BUSY_TIMEOUT_DEFAULT,
-        )
-        .await
-        .map_err(ProxyError::Database)?;
-    }
-    Ok(ObservabilityAttachPlan {
-        target_path,
-        max_connections: default_max_connections,
-    })
-}
-
-pub(crate) async fn open_sqlite_pool_forced_observability(
-    core_database_path: &str,
-    observability_database_path: Option<&str>,
-    create_if_missing: bool,
-    read_only: bool,
-    max_connections: u32,
-) -> Result<SqlitePool, ProxyError> {
-    open_sqlite_pool_forced_observability_with_busy_timeout(
-        core_database_path,
-        observability_database_path,
-        create_if_missing,
-        read_only,
-        max_connections,
-        SQLITE_BUSY_TIMEOUT_DEFAULT,
-    )
-    .await
-}
-
-pub(crate) async fn open_sqlite_pool_forced_observability_with_busy_timeout(
-    core_database_path: &str,
-    observability_database_path: Option<&str>,
-    create_if_missing: bool,
-    read_only: bool,
-    max_connections: u32,
-    busy_timeout: Duration,
-) -> Result<SqlitePool, ProxyError> {
-    let options = sqlite_connect_options(
-        core_database_path,
-        create_if_missing,
-        read_only,
-        busy_timeout,
-    );
-
-    let mut pool_options = SqlitePoolOptions::new()
-        .min_connections(1)
-        .max_connections(max_connections);
-    if let Some(observability_database_path) = observability_database_path {
-        let observability_database_path = observability_database_path.to_string();
-        pool_options = pool_options.after_connect(move |conn, _meta| {
-            let observability_database_path = observability_database_path.clone();
-            Box::pin(async move {
-                attach_observability_database(conn, &observability_database_path).await?;
-                Ok(())
-            })
-        });
-    }
-
-    if let Some(observability_database_path) = observability_database_path {
-        configure_observability_journal_mode(
-            observability_database_path,
-            core_database_path,
-            read_only,
-            busy_timeout,
-        )
-        .await
-        .map_err(ProxyError::Database)?;
-    }
-
-    let forced_context = sqlite_runtime_log_context(
-        core_database_path,
-        "forced-observability",
-        read_only,
-        create_if_missing,
-    );
-    instrument_db_operation(
-        "sqlite open forced observability pool",
-        Some(forced_context.as_str()),
-        async move {
-            pool_options
-                .connect_with(options)
-                .await
-                .map_err(ProxyError::Database)
-        },
-    )
-    .await
-}
-
-async fn select_observability_attach_path(
-    conn: &mut sqlx::SqliteConnection,
-    core_database_path: &str,
-    observability_database_path: &str,
-    create_if_missing: bool,
-    read_only: bool,
-) -> Result<Option<String>, sqlx::Error> {
-    let legacy_request_logs_exists = connection_main_table_exists(conn, "request_logs").await?;
-    Ok(planned_observability_attach_path(
-        core_database_path,
-        Some(observability_database_path),
-        legacy_request_logs_exists,
-        create_if_missing,
-        read_only,
-    ))
-}
-
-pub(crate) fn planned_observability_attach_path(
-    core_database_path: &str,
-    observability_database_path: Option<&str>,
-    legacy_request_logs_exists: bool,
-    create_if_missing: bool,
-    read_only: bool,
-) -> Option<String> {
-    let observability_database_path = observability_database_path?;
-    let sidecar_exists = std::path::Path::new(observability_database_path).exists();
-    if legacy_request_logs_exists
-        && (read_only || !legacy_request_logs_inline_sidecar_migration_allowed(core_database_path))
-    {
-        return Some(core_database_path.to_string());
-    }
-
-    if !read_only || create_if_missing || sidecar_exists {
-        return Some(observability_database_path.to_string());
-    }
-
-    None
-}
-
-async fn connection_main_table_exists(
-    conn: &mut sqlx::SqliteConnection,
-    table: &str,
-) -> Result<bool, sqlx::Error> {
-    let exists = sqlx::query_scalar::<_, i64>(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-    )
-    .bind(table)
-    .fetch_optional(&mut *conn)
-    .await?;
-    Ok(exists.is_some())
-}
-
-fn legacy_request_logs_inline_sidecar_migration_allowed(database_path: &str) -> bool {
-    match std::fs::metadata(database_path) {
-        Ok(metadata) => metadata.len() <= LEGACY_REQUEST_LOGS_INLINE_SIDECAR_MIGRATION_MAX_BYTES,
-        Err(err) => {
-            eprintln!(
-                "observability startup migration: failed to read core database size for {database_path}: {err}"
-            );
-            false
-        }
-    }
-}
-
-pub(crate) fn core_database_file_size(database_path: &str) -> Result<u64, ProxyError> {
-    std::fs::metadata(database_path)
-        .map(|metadata| metadata.len())
-        .map_err(|err| {
-            ProxyError::Other(format!(
-                "failed to stat core database {database_path}: {err}"
-            ))
-        })
-}
-
-pub(crate) fn available_disk_bytes_for_path(path: &str) -> Result<u64, ProxyError> {
-    let output = std::process::Command::new("df")
-        .arg("-k")
-        .arg(path)
-        .output()
-        .map_err(|err| ProxyError::Other(format!("failed to execute df for {path}: {err}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(ProxyError::Other(format!(
-            "df -k {path} failed with status {}: {}",
-            output.status,
-            stderr.trim()
-        )));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .ok_or_else(|| ProxyError::Other(format!("df output for {path} was empty")))?;
-    let available_kib = line
-        .split_whitespace()
-        .nth(3)
-        .ok_or_else(|| ProxyError::Other(format!("unable to parse df output for {path}: {line}")))?
-        .parse::<u64>()
-        .map_err(|err| {
-            ProxyError::Other(format!(
-                "unable to parse df available bytes for {path}: {err}"
-            ))
-        })?;
-    Ok(available_kib.saturating_mul(1024))
-}
-
-pub(crate) async fn probe_observability_offline_state(
-    database_path: &str,
-) -> Result<ObservabilityOfflineProbe, ProxyError> {
-    let sibling_lock_path = sqlite_lock_sidecar_path(database_path);
-    let service_lock_held_exclusively = match open_observability_lock_file(
-        &sibling_lock_path,
-        false,
-    ) {
-        Ok(lock_file) => match flock_nonblocking(&lock_file, libc::LOCK_EX) {
-            Ok(()) => true,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => false,
-            Err(err) => {
-                return Err(ProxyError::Other(format!(
-                    "failed to probe observability offline lock file {sibling_lock_path}: {err}"
-                )));
-            }
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-        Err(err) => {
-            return Err(ProxyError::Other(format!(
-                "failed to open observability offline probe lock file {sibling_lock_path}: {err}"
-            )));
-        }
-    };
-    let sqlite_write_probe_ok = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(database_path)
-        .is_ok();
-    Ok(ObservabilityOfflineProbe {
-        sibling_lock_path,
-        service_lock_held_exclusively,
-        sqlite_write_probe_ok,
-    })
 }
 
 async fn attach_observability_database(
@@ -2780,10 +2433,9 @@ include!("key_store_pg_plumbing.rs");
 include!("key_store_request_pause_failpoints.rs");
 include!("key_store_schema_migrations.rs");
 include!("key_store_schema_migrations_convergence.rs");
-include!("key_store_bootstrap_legacy.rs");
 include!("key_store_ha_schema.rs");
 include!("key_store_quota_schema_semantic_migration.rs");
-include!("key_store_observability_sidecar.rs");
+include!("key_store_observability_schema.rs");
 include!("key_store_public_metrics_freshness.rs");
 include!("key_store_blog_runtime.rs");
 include!("key_store_request_logs_gc.rs");

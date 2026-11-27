@@ -1188,17 +1188,6 @@ impl KeyStore {
         .bind(now)
         .bind(source_fence)
         .bind(i64::from(gc_blocking));
-        if self.uses_legacy_single_db_observability_compatibility() {
-            // The compatibility layout attaches the same file twice. BEGIN IMMEDIATE
-            // would lock those aliases against each other; this single UPSERT is
-            // already atomic and keeps the operation's short busy budget.
-            let mut conn = self.sqlite_runtime
-                .acquire_operation_connection(SqliteOperation::DashboardIntegrityWrite)
-                .await?;
-            let result = registration.execute(&mut *conn).await.map(|_| ()).map_err(Into::into);
-            conn.close().await?;
-            return result;
-        }
         let mut conn = self.begin_dashboard_rollup_integrity_short_write().await?;
         let write_result = registration
         .execute(&mut *conn)

@@ -21,8 +21,6 @@ FROM builder AS maintenance-builder
 RUN cargo build --release --locked \
     --bin billing_ledger_audit \
     --bin monthly_quota_rebase \
-    --bin mcp_search_billing_repair \
-    --bin mcp_request_log_retry_repair \
     --bin request_logs_gc_once \
     --bin ha_outbox_cleanup_once \
     --bin ha_trigger_repair_once
@@ -75,8 +73,6 @@ COPY --from=xray-downloader /usr/local/share/xray/ /payload/xray/share/
 
 COPY --from=maintenance-builder /app/target/release/billing_ledger_audit /payload/bin/billing_ledger_audit
 COPY --from=maintenance-builder /app/target/release/monthly_quota_rebase /payload/bin/monthly_quota_rebase
-COPY --from=maintenance-builder /app/target/release/mcp_search_billing_repair /payload/bin/mcp_search_billing_repair
-COPY --from=maintenance-builder /app/target/release/mcp_request_log_retry_repair /payload/bin/mcp_request_log_retry_repair
 COPY --from=maintenance-builder /app/target/release/request_logs_gc_once /payload/bin/request_logs_gc_once
 COPY --from=maintenance-builder /app/target/release/ha_outbox_cleanup_once /payload/bin/ha_outbox_cleanup_once
 COPY --from=maintenance-builder /app/target/release/ha_trigger_repair_once /payload/bin/ha_trigger_repair_once
@@ -100,8 +96,6 @@ RUN set -eux; \
       /payload/bin/tavily-hikari \
       /payload/bin/billing_ledger_audit \
       /payload/bin/monthly_quota_rebase \
-      /payload/bin/mcp_search_billing_repair \
-      /payload/bin/mcp_request_log_retry_repair \
       /payload/bin/request_logs_gc_once \
       /payload/bin/ha_outbox_cleanup_once \
       /payload/bin/ha_trigger_repair_once \
@@ -155,12 +149,6 @@ RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/billing_ledger
 RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/monthly_quota_rebase,target=/tmp/monthly_quota_rebase,ro \
     install -m 0755 -o 0 -g 0 /tmp/monthly_quota_rebase /usr/local/bin/monthly_quota_rebase \
     && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/monthly_quota_rebase /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/mcp_search_billing_repair,target=/tmp/mcp_search_billing_repair,ro \
-    install -m 0755 -o 0 -g 0 /tmp/mcp_search_billing_repair /usr/local/bin/mcp_search_billing_repair \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/mcp_search_billing_repair /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/mcp_request_log_retry_repair,target=/tmp/mcp_request_log_retry_repair,ro \
-    install -m 0755 -o 0 -g 0 /tmp/mcp_request_log_retry_repair /usr/local/bin/mcp_request_log_retry_repair \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/mcp_request_log_retry_repair /usr/local/bin /etc /tmp
 RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/request_logs_gc_once,target=/tmp/request_logs_gc_once,ro \
     install -m 0755 -o 0 -g 0 /tmp/request_logs_gc_once /usr/local/bin/request_logs_gc_once \
     && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/request_logs_gc_once /usr/local/bin /etc /tmp
