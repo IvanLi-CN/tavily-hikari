@@ -2778,8 +2778,6 @@ impl KeyStore {
 include!("key_store_bootstrap.rs");
 include!("key_store_pg_plumbing.rs");
 include!("key_store_request_pause_failpoints.rs");
-include!("key_store_schema_migrations.rs");
-include!("key_store_schema_migrations_convergence.rs");
 include!("key_store_bootstrap_legacy.rs");
 include!("key_store_ha_schema.rs");
 include!("key_store_quota_schema_semantic_migration.rs");
