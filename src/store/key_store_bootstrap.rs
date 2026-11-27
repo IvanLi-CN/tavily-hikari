@@ -2751,11 +2751,11 @@ impl KeyStore {
         let suppression_present = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM ha_outbox_suppression WHERE id = 'local')",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         if suppression_present != 0 {
             sqlx::query("DELETE FROM ha_outbox_suppression WHERE id = 'local'")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         self.seed_linuxdo_system_tags().await?;
@@ -2763,7 +2763,7 @@ impl KeyStore {
         self.backfill_linuxdo_user_tag_bindings().await?;
         self.sync_account_quota_limits_with_defaults().await?;
         match maybe_rebase_current_month_business_quota_with_pool(
-            &self.pool,
+            self.sqlite_pool()?,
             || self.backend_time.now_utc(),
             META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
             true,
