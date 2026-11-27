@@ -2439,6 +2439,7 @@ include!("key_store_request_pause_failpoints.rs");
 include!("key_store_ha_schema.rs");
 include!("key_store_quota_schema_semantic_migration.rs");
 include!("key_store_observability_schema.rs");
+include!("key_store_alert_canonical_schema.rs");
 include!("key_store_public_metrics_freshness.rs");
 include!("key_store_blog_runtime.rs");
 include!("key_store_request_logs_gc.rs");

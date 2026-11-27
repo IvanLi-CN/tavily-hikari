@@ -51,6 +51,7 @@ impl KeyStore {
         pool: &SqlitePool,
     ) -> Result<(), ProxyError> {
         Self::ensure_dashboard_rollup_gc_reaudit_schema_in_pool(pool).await?;
+        Self::ensure_alert_canonical_schema_in_pool(pool).await?;
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS observability.api_key_usage_buckets (
@@ -470,6 +471,7 @@ impl KeyStore {
         ] {
             sqlx::query(sql).execute(pool).await?;
         }
+
 
         Ok(())
     }
