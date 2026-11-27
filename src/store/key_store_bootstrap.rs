@@ -244,214 +244,6 @@ impl KeyStore {
         Ok(())
     }
 
-    async fn rebuild_api_key_maintenance_records_without_request_log_foreign_key(
-        &self,
-    ) -> Result<(), ProxyError> {
-        if !self.main_table_exists("api_key_maintenance_records").await? {
-            return Ok(());
-        }
-
-        let mut conn = self.sqlite_pool()?.acquire().await?;
-        sqlx::query("PRAGMA foreign_keys = OFF")
-            .execute(&mut *conn)
-            .await?;
-        let rebuild_result = async {
-            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-            sqlx::query("DROP TABLE IF EXISTS api_key_maintenance_records_new")
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query(
-                r#"
-                CREATE TABLE api_key_maintenance_records_new (
-                    id TEXT PRIMARY KEY,
-                    key_id TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    operation_code TEXT NOT NULL,
-                    operation_summary TEXT NOT NULL,
-                    reason_code TEXT,
-                    reason_summary TEXT,
-                    reason_detail TEXT,
-                    request_log_id INTEGER,
-                    auth_token_log_id INTEGER,
-                    auth_token_id TEXT,
-                    actor_user_id TEXT,
-                    actor_display_name TEXT,
-                    status_before TEXT,
-                    status_after TEXT,
-                    quarantine_before INTEGER NOT NULL DEFAULT 0,
-                    quarantine_after INTEGER NOT NULL DEFAULT 0,
-                    created_at INTEGER NOT NULL,
-                    FOREIGN KEY (key_id) REFERENCES api_keys(id),
-                    FOREIGN KEY (auth_token_id) REFERENCES auth_tokens(id),
-                    FOREIGN KEY (auth_token_log_id) REFERENCES auth_token_logs(id)
-                )
-                "#,
-            )
-            .execute(&mut *conn)
-            .await?;
-            sqlx::query(
-                r#"
-                INSERT INTO api_key_maintenance_records_new (
-                    id,
-                    key_id,
-                    source,
-                    operation_code,
-                    operation_summary,
-                    reason_code,
-                    reason_summary,
-                    reason_detail,
-                    request_log_id,
-                    auth_token_log_id,
-                    auth_token_id,
-                    actor_user_id,
-                    actor_display_name,
-                    status_before,
-                    status_after,
-                    quarantine_before,
-                    quarantine_after,
-                    created_at
-                )
-                SELECT
-                    id,
-                    key_id,
-                    source,
-                    operation_code,
-                    operation_summary,
-                    reason_code,
-                    reason_summary,
-                    reason_detail,
-                    request_log_id,
-                    auth_token_log_id,
-                    auth_token_id,
-                    actor_user_id,
-                    actor_display_name,
-                    status_before,
-                    status_after,
-                    quarantine_before,
-                    quarantine_after,
-                    created_at
-                FROM api_key_maintenance_records
-                "#,
-            )
-            .execute(&mut *conn)
-            .await?;
-            sqlx::query("DROP TABLE api_key_maintenance_records")
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query(
-                "ALTER TABLE api_key_maintenance_records_new RENAME TO api_key_maintenance_records",
-            )
-            .execute(&mut *conn)
-            .await?;
-            sqlx::query("COMMIT").execute(&mut *conn).await?;
-            Ok::<(), ProxyError>(())
-        }
-        .await;
-
-        if rebuild_result.is_err() {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-        }
-        let reenable = sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&mut *conn)
-            .await;
-        rebuild_result?;
-        reenable?;
-        self.ensure_api_key_maintenance_records_schema().await?;
-        Ok(())
-    }
-
-    async fn rebuild_api_key_transient_backoffs_without_request_log_foreign_key(
-        &self,
-    ) -> Result<(), ProxyError> {
-        if !self.main_table_exists("api_key_transient_backoffs").await? {
-            return Ok(());
-        }
-
-        let mut conn = self.sqlite_pool()?.acquire().await?;
-        sqlx::query("PRAGMA foreign_keys = OFF")
-            .execute(&mut *conn)
-            .await?;
-        let rebuild_result = async {
-            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-            sqlx::query("DROP TABLE IF EXISTS api_key_transient_backoffs_new")
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query(
-                r#"
-                CREATE TABLE api_key_transient_backoffs_new (
-                    key_id TEXT NOT NULL,
-                    scope TEXT NOT NULL,
-                    cooldown_until INTEGER NOT NULL,
-                    retry_after_secs INTEGER NOT NULL,
-                    reason_code TEXT,
-                    source_request_log_id INTEGER,
-                    created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    PRIMARY KEY (key_id, scope),
-                    FOREIGN KEY (key_id) REFERENCES api_keys(id)
-                )
-                "#,
-            )
-            .execute(&mut *conn)
-            .await?;
-            sqlx::query(
-                r#"
-                INSERT INTO api_key_transient_backoffs_new (
-                    key_id,
-                    scope,
-                    cooldown_until,
-                    retry_after_secs,
-                    reason_code,
-                    source_request_log_id,
-                    created_at,
-                    updated_at
-                )
-                SELECT
-                    key_id,
-                    scope,
-                    cooldown_until,
-                    retry_after_secs,
-                    reason_code,
-                    source_request_log_id,
-                    created_at,
-                    updated_at
-                FROM api_key_transient_backoffs
-                "#,
-            )
-            .execute(&mut *conn)
-            .await?;
-            sqlx::query("DROP TABLE api_key_transient_backoffs")
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query(
-                "ALTER TABLE api_key_transient_backoffs_new RENAME TO api_key_transient_backoffs",
-            )
-            .execute(&mut *conn)
-            .await?;
-            sqlx::query("COMMIT").execute(&mut *conn).await?;
-            Ok::<(), ProxyError>(())
-        }
-        .await;
-
-        if rebuild_result.is_err() {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-        }
-        let reenable = sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&mut *conn)
-            .await;
-        rebuild_result?;
-        reenable?;
-        self.ensure_api_key_transient_backoffs_schema().await?;
-        Ok(())
-    }
-
-    fn uses_legacy_single_db_observability_compatibility(&self) -> bool {
-        let Some(observability_database_path) = self.observability_database_path.as_deref() else {
-            return false;
-        };
-        sqlite_paths_match(&self.database_path, observability_database_path)
-    }
-
     async fn ensure_billing_ledger_indexes(&self) -> Result<(), ProxyError> {
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_billing_ledger_state_subject
@@ -649,15 +441,6 @@ impl KeyStore {
         )
         .await?;
         let observability_database_path = attached_database_path(&pool, "observability").await?;
-        if let Some(attached_path) = observability_database_path.as_deref()
-            && sqlite_paths_match(&layout.core_database_path, attached_path)
-            && layout.observability_database_path.as_deref() != Some(attached_path)
-        {
-            eprintln!(
-                "observability startup migration deferred: using legacy single-db request_logs for {} because inline sidecar migration exceeded the startup budget",
-                layout.core_database_path
-            );
-        }
         let store = Self {
             database_path: layout.core_database_path.clone(),
             observability_database_path,
@@ -779,15 +562,6 @@ impl KeyStore {
         )
         .await?;
         let observability_database_path = attached_database_path(&pool, "observability").await?;
-        if let Some(attached_path) = observability_database_path.as_deref()
-            && sqlite_paths_match(&layout.core_database_path, attached_path)
-            && layout.observability_database_path.as_deref() != Some(attached_path)
-        {
-            eprintln!(
-                "observability startup migration deferred: running request_logs GC against the legacy single-db layout for {}",
-                layout.core_database_path
-            );
-        }
         let store = Self {
             database_path: layout.core_database_path.clone(),
             observability_database_path,
@@ -888,7 +662,6 @@ impl KeyStore {
                 .await?;
                 store.ensure_meta_schema().await?;
                 store.ensure_users_debug_info_shared_column().await?;
-                store.migrate_legacy_observability_tables_to_sidecar().await?;
                 store.upgrade_request_logs_schema().await?;
                 store.ensure_request_logs_gc_support_indexes().await?;
                 // Standalone GC must fail closed before it can remove source logs,
@@ -2087,8 +1860,6 @@ impl KeyStore {
         .execute(self.sqlite_pool()?)
         .await?;
 
-        self.migrate_legacy_observability_tables_to_sidecar().await?;
-
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS quota_subject_locks (
@@ -2416,38 +2187,19 @@ impl KeyStore {
         self.ensure_request_logs_read_indexes().await?;
         self.migrate_log_effect_buckets().await?;
 
-        let uses_legacy_single_db_observability_compatibility =
-            self.uses_legacy_single_db_observability_compatibility();
-
-        if request_kind_schema_changed && !uses_legacy_single_db_observability_compatibility {
+        if request_kind_schema_changed {
             self.reset_request_kind_canonical_migration_v1_markers()
                 .await?;
         }
 
-        if !uses_legacy_single_db_observability_compatibility {
-            self.ensure_request_kind_canonical_migration_v1().await?;
-        }
+        self.ensure_request_kind_canonical_migration_v1().await?;
         self.ensure_request_log_catalog_rollup_schema().await?;
         self.ensure_ha_schema().await?;
-        self.ensure_observability_sidecar_startup_rebuild_not_required()
-            .await?;
-        if !uses_legacy_single_db_observability_compatibility
-            && core_database_file_size(&self.database_path).unwrap_or(u64::MAX)
-                <= LEGACY_REQUEST_LOGS_INLINE_SIDECAR_MIGRATION_MAX_BYTES
-            && self
-                .get_meta_i64(META_KEY_API_KEY_USAGE_BUCKETS_V1_DONE)
-                .await?
-                .is_none()
-        {
-            self.rebuild_observability_sidecar_derived_tables_offline(false)
-                .await?;
-        }
 
-        if !uses_legacy_single_db_observability_compatibility
-            && self
-                .get_meta_i64(META_KEY_API_KEY_CREATED_AT_BACKFILL_V1)
-                .await?
-                .is_none()
+        if self
+            .get_meta_i64(META_KEY_API_KEY_CREATED_AT_BACKFILL_V1)
+            .await?
+            .is_none()
         {
             self.backfill_api_key_created_at().await?;
             self.set_meta_i64(
@@ -2459,82 +2211,65 @@ impl KeyStore {
 
         // Backfill API key usage buckets exactly once. This enables safe request_logs retention
         // without changing the meaning of cumulative statistics.
-        if !uses_legacy_single_db_observability_compatibility {
-            let api_key_usage_buckets_v1_done = self
-                .get_meta_i64(META_KEY_API_KEY_USAGE_BUCKETS_V1_DONE)
+        let api_key_usage_buckets_v1_done = self
+            .get_meta_i64(META_KEY_API_KEY_USAGE_BUCKETS_V1_DONE)
+            .await?
+            .is_some();
+        if !api_key_usage_buckets_v1_done {
+            self.migrate_api_key_usage_buckets_v1().await?;
+            self.set_meta_i64(META_KEY_API_KEY_USAGE_BUCKETS_V1_DONE, 1)
+                .await?;
+            self.set_meta_i64(META_KEY_API_KEY_USAGE_BUCKETS_REQUEST_VALUE_V2_DONE, 1)
+                .await?;
+        } else if api_key_usage_buckets_schema_changed
+            || self
+                .get_meta_i64(META_KEY_API_KEY_USAGE_BUCKETS_REQUEST_VALUE_V2_DONE)
                 .await?
-                .is_some();
-            if !api_key_usage_buckets_v1_done {
-                self.reject_large_sidecar_startup_rebuild("api key usage bucket rebuild")
-                    .await?;
-                self.migrate_api_key_usage_buckets_v1().await?;
-                self.set_meta_i64(META_KEY_API_KEY_USAGE_BUCKETS_V1_DONE, 1)
-                    .await?;
-                self.set_meta_i64(META_KEY_API_KEY_USAGE_BUCKETS_REQUEST_VALUE_V2_DONE, 1)
-                    .await?;
-            } else if api_key_usage_buckets_schema_changed
-                || self
-                    .get_meta_i64(META_KEY_API_KEY_USAGE_BUCKETS_REQUEST_VALUE_V2_DONE)
-                    .await?
-                    .is_none()
-            {
-                self.reject_large_sidecar_startup_rebuild("api key usage bucket request-value backfill")
-                    .await?;
-                self.backfill_api_key_usage_bucket_request_value_counts_v2()
-                    .await?;
-                self.set_meta_i64(META_KEY_API_KEY_USAGE_BUCKETS_REQUEST_VALUE_V2_DONE, 1)
-                    .await?;
-            }
+                .is_none()
+        {
+            self.backfill_api_key_usage_bucket_request_value_counts_v2()
+                .await?;
+            self.set_meta_i64(META_KEY_API_KEY_USAGE_BUCKETS_REQUEST_VALUE_V2_DONE, 1)
+                .await?;
         }
 
-        if !uses_legacy_single_db_observability_compatibility
-            && dashboard_request_rollup_buckets_schema_changed
-        {
-            self.reject_large_sidecar_startup_rebuild("dashboard request rollup schema rebuild")
-                .await?;
+        if dashboard_request_rollup_buckets_schema_changed {
             self.set_meta_i64(META_KEY_DASHBOARD_REQUEST_ROLLUP_BUCKETS_V1_DONE, 0)
                 .await?;
         }
 
-        if !uses_legacy_single_db_observability_compatibility
-            && self
-                .get_meta_i64(META_KEY_DASHBOARD_REQUEST_ROLLUP_BUCKETS_V1_DONE)
-                .await?
-                != Some(1)
+        if self
+            .get_meta_i64(META_KEY_DASHBOARD_REQUEST_ROLLUP_BUCKETS_V1_DONE)
+            .await?
+            != Some(1)
         {
-            self.reject_large_sidecar_startup_rebuild("dashboard request rollup rebuild")
-                .await?;
             self.rebuild_dashboard_request_rollup_buckets().await?;
             self.set_meta_i64(META_KEY_DASHBOARD_REQUEST_ROLLUP_BUCKETS_V1_DONE, 1)
                 .await?;
         }
 
-        if !uses_legacy_single_db_observability_compatibility {
-            let request_log_catalog_rollup_retention_days = self
-                .get_system_settings()
+        let request_log_catalog_rollup_retention_days = self
+            .get_system_settings()
+            .await?
+            .request_log_retention
+            .max_log_retention_days;
+        let request_log_catalog_rollup_needs_rebuild = self
+            .get_meta_i64(META_KEY_REQUEST_LOG_CATALOG_ROLLUP_V1_DONE)
+            .await?
+            != Some(1)
+            || self
+                .get_meta_i64(META_KEY_REQUEST_LOG_CATALOG_ROLLUP_V1_RETENTION_DAYS)
                 .await?
-                .request_log_retention
-                .max_log_retention_days;
-            let request_log_catalog_rollup_needs_rebuild = self
-                .get_meta_i64(META_KEY_REQUEST_LOG_CATALOG_ROLLUP_V1_DONE)
-                .await?
-                != Some(1)
-                || self
-                    .get_meta_i64(META_KEY_REQUEST_LOG_CATALOG_ROLLUP_V1_RETENTION_DAYS)
-                    .await?
-                    != Some(request_log_catalog_rollup_retention_days);
-            if request_log_catalog_rollup_needs_rebuild {
-                self.reject_large_sidecar_startup_rebuild("request log catalog rollup rebuild")
-                    .await?;
-                self.rebuild_request_log_catalog_rollups().await?;
-                self.set_meta_i64(META_KEY_REQUEST_LOG_CATALOG_ROLLUP_V1_DONE, 1)
-                    .await?;
-                self.set_meta_i64(
-                    META_KEY_REQUEST_LOG_CATALOG_ROLLUP_V1_RETENTION_DAYS,
-                    request_log_catalog_rollup_retention_days,
-                )
+                != Some(request_log_catalog_rollup_retention_days);
+        if request_log_catalog_rollup_needs_rebuild {
+            self.rebuild_request_log_catalog_rollups().await?;
+            self.set_meta_i64(META_KEY_REQUEST_LOG_CATALOG_ROLLUP_V1_DONE, 1)
                 .await?;
-            }
+            self.set_meta_i64(
+                META_KEY_REQUEST_LOG_CATALOG_ROLLUP_V1_RETENTION_DAYS,
+                request_log_catalog_rollup_retention_days,
+            )
+            .await?;
         }
 
         // After ensuring schemas, run the data consistency migration at most once.
@@ -2542,11 +2277,10 @@ impl KeyStore {
         // migration reconciles those counters using auth_token_logs, then marks itself
         // as completed in the meta table so that future startups do not depend on
         // potentially truncated logs.
-        if !uses_legacy_single_db_observability_compatibility
-            && self
-                .get_meta_i64(META_KEY_DATA_CONSISTENCY_DONE)
-                .await?
-                .is_none()
+        if self
+            .get_meta_i64(META_KEY_DATA_CONSISTENCY_DONE)
+            .await?
+            .is_none()
         {
             self.migrate_data_consistency().await?;
             self.set_meta_i64(META_KEY_DATA_CONSISTENCY_DONE, 1).await?;
@@ -2556,11 +2290,10 @@ impl KeyStore {
         // that only exists in auth_token_logs. This ensures that downstream usage
         // rollups into token_usage_stats (which reference auth_tokens via FOREIGN KEY)
         // will not fail with constraint errors for legacy data.
-        if !uses_legacy_single_db_observability_compatibility
-            && self
-                .get_meta_i64(META_KEY_HEAL_ORPHAN_TOKENS_V1)
-                .await?
-                .is_none()
+        if self
+            .get_meta_i64(META_KEY_HEAL_ORPHAN_TOKENS_V1)
+            .await?
+            .is_none()
         {
             self.heal_orphan_auth_tokens_from_logs().await?;
         }
@@ -2569,117 +2302,115 @@ impl KeyStore {
         // Historical request counts cannot be converted safely, but clearing them would silently
         // grant fresh quota to every active subject on upgrade. Preserve existing windows and let
         // them age out naturally; new charges written after the cutover are already credits-based.
-        if !uses_legacy_single_db_observability_compatibility {
-            if self
-                .get_meta_i64(META_KEY_BUSINESS_QUOTA_CREDITS_CUTOVER_V1)
-                .await?
-                .is_none()
-            {
-                self.set_meta_i64(
-                    META_KEY_BUSINESS_QUOTA_CREDITS_CUTOVER_V1,
-                    self.backend_time.now_ts(),
-                )
-                .await?;
-            }
-
-            if self
-                .get_meta_i64(META_KEY_ACCOUNT_QUOTA_BACKFILL_V1)
-                .await?
-                .is_none()
-            {
-                self.backfill_account_quota_v1().await?;
-                self.set_meta_i64(META_KEY_ACCOUNT_QUOTA_BACKFILL_V1, 1)
-                    .await?;
-            }
-            if self
-                .get_meta_i64(META_KEY_ACCOUNT_QUOTA_INHERITS_DEFAULTS_BACKFILL_V1)
-                .await?
-                .is_none()
-            {
-                self.backfill_account_quota_inherits_defaults_v1().await?;
-                self.set_meta_i64(
-                    META_KEY_ACCOUNT_QUOTA_INHERITS_DEFAULTS_BACKFILL_V1,
-                    self.backend_time.now_ts(),
-                )
-                .await?;
-            }
-            if self
-                .get_meta_i64(META_KEY_ACCOUNT_QUOTA_ZERO_BASE_CUTOVER_V1)
-                .await?
-                .is_none()
-            {
-                self.set_meta_i64(
-                    META_KEY_ACCOUNT_QUOTA_ZERO_BASE_CUTOVER_V1,
-                    self.backend_time.now_ts(),
-                )
-                .await?;
-            }
-            if self
-                .get_meta_i64(META_KEY_ACCOUNT_BASE_ENTITLEMENT_BACKFILL_V1)
-                .await?
-                .is_none()
-            {
-                self.backfill_account_base_entitlements_from_custom_limits_v1()
-                    .await?;
-                self.set_meta_i64(
-                    META_KEY_ACCOUNT_BASE_ENTITLEMENT_BACKFILL_V1,
-                    self.backend_time.now_ts(),
-                )
-                .await?;
-            }
-            let account_usage_rollup_v1_done = self
-                .get_meta_i64(META_KEY_ACCOUNT_USAGE_ROLLUP_V1_DONE)
-                .await?
-                .unwrap_or_default();
-            if account_usage_rollup_v1_done <= 0
-                || self.account_usage_rollup_request_day_rebuild_needed().await?
-            {
-                self.rebuild_account_usage_rollup_buckets_v1().await?;
-            }
-            self.backfill_account_limit_snapshot_history_v1().await?;
-            if self
-                .get_meta_i64(META_KEY_FORCE_USER_RELOGIN_V1)
-                .await?
-                .is_none()
-            {
-                self.force_user_relogin_v1().await?;
-                self.set_meta_i64(
-                    META_KEY_FORCE_USER_RELOGIN_V1,
-                    self.backend_time.now_ts(),
-                )
-                    .await?;
-            }
-            self.seed_linuxdo_system_tags().await?;
-            if self
-                .get_meta_i64(META_KEY_LINUXDO_SYSTEM_TAG_DEFAULTS_V1)
-                .await?
-                .is_none()
-            {
-                self.backfill_linuxdo_system_tag_default_deltas_v1().await?;
-                self.set_meta_i64(
-                    META_KEY_LINUXDO_SYSTEM_TAG_DEFAULTS_V1,
-                    self.backend_time.now_ts(),
-                )
-                .await?;
-            }
-            self.sync_linuxdo_system_tag_default_deltas_with_env()
-                .await?;
-            self.backfill_linuxdo_user_tag_bindings().await?;
-            self.sync_account_quota_limits_with_defaults().await?;
-            match maybe_rebase_current_month_business_quota_with_pool(
-                self.sqlite_pool()?,
-                || self.backend_time.now_utc(),
-                META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
-                true,
+        if self
+            .get_meta_i64(META_KEY_BUSINESS_QUOTA_CREDITS_CUTOVER_V1)
+            .await?
+            .is_none()
+        {
+            self.set_meta_i64(
+                META_KEY_BUSINESS_QUOTA_CREDITS_CUTOVER_V1,
+                self.backend_time.now_ts(),
             )
-            .await
-            {
-                Ok(_) => {}
-                Err(err) if is_invalid_current_month_billing_subject_error(&err) => {
-                    eprintln!("startup monthly quota rebase skipped: {err}");
-                }
-                Err(err) => return Err(err),
+            .await?;
+        }
+
+        if self
+            .get_meta_i64(META_KEY_ACCOUNT_QUOTA_BACKFILL_V1)
+            .await?
+            .is_none()
+        {
+            self.backfill_account_quota_v1().await?;
+            self.set_meta_i64(META_KEY_ACCOUNT_QUOTA_BACKFILL_V1, 1)
+                .await?;
+        }
+        if self
+            .get_meta_i64(META_KEY_ACCOUNT_QUOTA_INHERITS_DEFAULTS_BACKFILL_V1)
+            .await?
+            .is_none()
+        {
+            self.backfill_account_quota_inherits_defaults_v1().await?;
+            self.set_meta_i64(
+                META_KEY_ACCOUNT_QUOTA_INHERITS_DEFAULTS_BACKFILL_V1,
+                self.backend_time.now_ts(),
+            )
+            .await?;
+        }
+        if self
+            .get_meta_i64(META_KEY_ACCOUNT_QUOTA_ZERO_BASE_CUTOVER_V1)
+            .await?
+            .is_none()
+        {
+            self.set_meta_i64(
+                META_KEY_ACCOUNT_QUOTA_ZERO_BASE_CUTOVER_V1,
+                self.backend_time.now_ts(),
+            )
+            .await?;
+        }
+        if self
+            .get_meta_i64(META_KEY_ACCOUNT_BASE_ENTITLEMENT_BACKFILL_V1)
+            .await?
+            .is_none()
+        {
+            self.backfill_account_base_entitlements_from_custom_limits_v1()
+                .await?;
+            self.set_meta_i64(
+                META_KEY_ACCOUNT_BASE_ENTITLEMENT_BACKFILL_V1,
+                self.backend_time.now_ts(),
+            )
+            .await?;
+        }
+        let account_usage_rollup_v1_done = self
+            .get_meta_i64(META_KEY_ACCOUNT_USAGE_ROLLUP_V1_DONE)
+            .await?
+            .unwrap_or_default();
+        if account_usage_rollup_v1_done <= 0
+            || self.account_usage_rollup_request_day_rebuild_needed().await?
+        {
+            self.rebuild_account_usage_rollup_buckets_v1().await?;
+        }
+        self.backfill_account_limit_snapshot_history_v1().await?;
+        if self
+            .get_meta_i64(META_KEY_FORCE_USER_RELOGIN_V1)
+            .await?
+            .is_none()
+        {
+            self.force_user_relogin_v1().await?;
+            self.set_meta_i64(
+                META_KEY_FORCE_USER_RELOGIN_V1,
+                self.backend_time.now_ts(),
+            )
+                .await?;
+        }
+        self.seed_linuxdo_system_tags().await?;
+        if self
+            .get_meta_i64(META_KEY_LINUXDO_SYSTEM_TAG_DEFAULTS_V1)
+            .await?
+            .is_none()
+        {
+            self.backfill_linuxdo_system_tag_default_deltas_v1().await?;
+            self.set_meta_i64(
+                META_KEY_LINUXDO_SYSTEM_TAG_DEFAULTS_V1,
+                self.backend_time.now_ts(),
+            )
+            .await?;
+        }
+        self.sync_linuxdo_system_tag_default_deltas_with_env()
+            .await?;
+        self.backfill_linuxdo_user_tag_bindings().await?;
+        self.sync_account_quota_limits_with_defaults().await?;
+        match maybe_rebase_current_month_business_quota_with_pool(
+            self.sqlite_pool()?,
+            || self.backend_time.now_utc(),
+            META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
+            true,
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(err) if is_invalid_current_month_billing_subject_error(&err) => {
+                eprintln!("startup monthly quota rebase skipped: {err}");
             }
+            Err(err) => return Err(err),
         }
 
         Ok(())

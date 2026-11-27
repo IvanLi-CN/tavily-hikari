@@ -381,11 +381,6 @@ impl KeyStore {
             return self.rebuild_server_pressure_buckets_with_cancel_pg(should_continue).await;
         }
         self.ensure_server_pressure_bucket_schema().await?;
-        if self.uses_legacy_single_db_observability_compatibility() {
-            return Ok(ServerPressureBucketsRebuildOutcome::Completed {
-                upper_bound_request_log_id: 0,
-            });
-        }
         if !self.request_logs_support_server_pressure_rebuild().await? {
             return Ok(ServerPressureBucketsRebuildOutcome::Completed {
                 upper_bound_request_log_id: 0,
@@ -619,11 +614,6 @@ impl KeyStore {
         F: Fn() -> bool,
     {
         self.ensure_server_pressure_bucket_schema().await?;
-        if self.uses_legacy_single_db_observability_compatibility() {
-            return Ok(ServerPressureBucketsRebuildOutcome::Completed {
-                upper_bound_request_log_id: 0,
-            });
-        }
         if !self.request_logs_support_server_pressure_rebuild().await? {
             return Ok(ServerPressureBucketsRebuildOutcome::Completed {
                 upper_bound_request_log_id: 0,

@@ -555,58 +555,6 @@ pub struct RequestStatisticsRecoveryReport {
     pub time_since_effective_progress_ms: u128,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObservabilitySidecarMigrationReport {
-    pub dry_run: bool,
-    pub offline_lock_acquired: bool,
-    pub sibling_lock_path: String,
-    pub sqlite_write_probe_ok: bool,
-    pub core_path: String,
-    pub sidecar_path: String,
-    pub attached_observability_path: String,
-    pub legacy_request_logs_exists: bool,
-    pub legacy_api_key_usage_buckets_exists: bool,
-    pub legacy_dashboard_request_rollup_buckets_exists: bool,
-    pub legacy_request_log_catalog_rollups_exists: bool,
-    pub large_legacy_fallback_active: bool,
-    pub large_legacy_fallback_threshold_bytes: u64,
-    pub core_file_bytes: u64,
-    pub sidecar_file_bytes_before: u64,
-    pub sidecar_file_bytes_after: u64,
-    pub available_bytes_before: u64,
-    pub available_bytes_after: u64,
-    pub source_min_request_log_id: Option<i64>,
-    pub source_max_request_log_id: Option<i64>,
-    pub source_request_log_rows: i64,
-    pub sidecar_request_log_rows_before: i64,
-    pub sidecar_request_log_rows_after: i64,
-    pub copied_request_logs: i64,
-    pub resumed_copy: bool,
-    pub already_migrated: bool,
-    pub dropped_main_request_logs: bool,
-    pub dropped_legacy_api_key_usage_buckets: bool,
-    pub dropped_legacy_dashboard_request_rollup_buckets: bool,
-    pub dropped_legacy_request_log_catalog_rollups: bool,
-    pub reset_api_key_usage_buckets_meta: bool,
-    pub reset_dashboard_request_rollup_buckets_meta: bool,
-    pub reset_request_log_catalog_rollup_meta: bool,
-    pub rebuilt_api_key_usage_buckets: bool,
-    pub rebuilt_dashboard_request_rollup_buckets: bool,
-    pub rebuilt_request_log_catalog_rollups: bool,
-    pub marked_api_key_usage_buckets_meta_complete: bool,
-    pub marked_dashboard_request_rollup_buckets_meta_complete: bool,
-    pub marked_request_log_catalog_rollup_meta_complete: bool,
-    pub startup_reopen_verified: bool,
-    pub startup_rebuild_required: bool,
-    pub derived_rebuild_elapsed_ms: u128,
-    pub child_reference_checks_passed: bool,
-    pub batch_size: i64,
-    pub batches: i64,
-    pub completed: bool,
-    pub elapsed_ms: u128,
-}
-
 pub fn format_request_logs_gc_report_message(
     report: &RequestLogsGcReport,
     passes: usize,
@@ -1347,26 +1295,6 @@ pub async fn run_ha_outbox_gc_once(
     key_store.gc_ha_outbox_with_options(options).await
 }
 
-pub async fn run_observability_sidecar_migrate(
-    database_path: &str,
-    batch_size: i64,
-    dry_run: bool,
-) -> Result<ObservabilitySidecarMigrationReport, ProxyError> {
-    crate::store::KeyStore::run_observability_sidecar_migrate(database_path, batch_size, dry_run)
-        .await
-}
-
-pub async fn verify_observability_sidecar_reopen(database_path: &str) -> Result<(), ProxyError> {
-    let _store = crate::store::KeyStore::new_with_time(database_path, BackendTime::system())
-        .await
-        .map_err(|err| {
-            ProxyError::Other(format!(
-                "observability sidecar migration completed but reopen verification failed: {err}"
-            ))
-        })?;
-    Ok(())
-}
-
 pub async fn configure_ha_write_mode(database_path: &str, mode: HaMode) -> Result<(), ProxyError> {
     let store = crate::store::KeyStore::new_with_time(database_path, BackendTime::system()).await?;
     store.configure_ha_event_writes(mode).await
@@ -1819,8 +1747,6 @@ const META_KEY_REQUEST_LOG_EFFECT_BUCKET_MIGRATION_V1_DONE: &str =
 const META_KEY_REQUEST_LOG_CATALOG_ROLLUP_V1_DONE: &str = "request_log_catalog_rollup_v1_done";
 const META_KEY_REQUEST_LOG_CATALOG_ROLLUP_V1_RETENTION_DAYS: &str =
     "request_log_catalog_rollup_v1_retention_days";
-const META_KEY_OBSERVABILITY_SIDECAR_EXPLICIT_CUTOVER_V1_DONE: &str =
-    "observability_sidecar_explicit_cutover_v1_done";
 const META_KEY_ACCOUNT_QUOTA_BACKFILL_V1: &str = "account_quota_backfill_v1";
 const META_KEY_ACCOUNT_QUOTA_INHERITS_DEFAULTS_BACKFILL_V1: &str =
     "account_quota_inherits_defaults_backfill_v1";
