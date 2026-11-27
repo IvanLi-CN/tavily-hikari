@@ -137,9 +137,7 @@ unexpected SQLite file growth, keep the recovery flow consistent:
 4. confirm `database is locked` is no longer continuously spiking in logs
 5. use `request_logs_gc_once` first for request-log backlog
 6. repair HA triggers first, then use `ha_outbox_cleanup_once` or `scripts/ha-outbox-maintenance.sh` for HA outbox backlog
-7. run `db_compaction_once` only when `reclaimable_bytes >= 512MB` or you are explicitly in a
-   maintenance window
-8. clean temporary snapshots, offline backup intermediates, and dangling images after the
+7. clean temporary snapshots, offline backup intermediates, and dangling images after the
    maintenance pass
 
 The operator CLIs inside the image are:
@@ -148,8 +146,6 @@ The operator CLIs inside the image are:
 request_logs_gc_once --json
 ha_outbox_cleanup_once --json
 ha_trigger_repair_once --json
-db_compaction_once --json
-db_compaction_once --json --force
 ```
 
 For large offline validation or cleanup rehearsal, export a full read-only snapshot set from 101
@@ -169,9 +165,7 @@ Notes:
   deletions. The online `ha_outbox_gc` scheduler is intentionally lighter and handles freshness
   cleanup only
 - `scripts/ha-outbox-maintenance.sh` is the operator wrapper that keeps the order as “repair +
-  cleanup first, compaction only if needed”
-- `db_compaction_once` shrinks SQLite files and honors the reclaimable-space threshold by default
-- `db_compaction_once --force` is only for an explicit maintenance window
+  cleanup first”
 - offline validation input must be the full DB set: `tavily_proxy.db` plus
   `tavily_proxy-observability.db`, not the main DB alone
 

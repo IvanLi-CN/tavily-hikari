@@ -884,10 +884,10 @@ async fn abandon_active_scheduled_jobs_abandons_queued_and_running_rows() {
             .await
             .expect("fetch abandoned rows");
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].0, queued.job_id);
+    assert_eq!(rows[0].0, queued_id);
     assert_eq!(rows[0].1, "abandoned");
     assert!(rows[0].2.is_some());
-    assert_eq!(rows[1].0, running);
+    assert_eq!(rows[1].0, running_id);
     assert_eq!(rows[1].1, "abandoned");
     assert!(rows[1].2.is_some());
 
