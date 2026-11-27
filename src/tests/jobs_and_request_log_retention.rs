@@ -639,7 +639,7 @@ async fn scheduled_job_claim_serializes_concurrent_duplicate_triggers() {
     assert_eq!(claimed.len(), 1);
 
     let running_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'db_compaction' AND status = 'running'")
+        sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'request_logs_gc' AND status = 'running'")
             .fetch_one(&proxy.key_store.pool)
             .await
             .expect("count running jobs");
@@ -862,15 +862,36 @@ async fn abandon_active_scheduled_jobs_abandons_queued_and_running_rows() {
         .await
         .expect("proxy created");
 
-    let queued = proxy
-        .scheduled_job_enqueue("request_logs_gc", "manual", None, 1)
-        .await
-        .expect("enqueue manual job");
-    let running = proxy
-        .scheduled_job_claim("request_logs_gc", "auto", None, 1)
-        .await
-        .expect("claim running job")
-        .expect("running job created");
+    // Insert the rows directly so the test pins `abandon_active_scheduled_jobs` itself instead of
+    // depending on enqueue/claim coalescing rules. `idx_scheduled_jobs_active_identity` allows one
+    // active row per `(job_type, key_id)`, so the two rows use distinct types; neither is one of
+    // the durable catch-up types (`ha_outbox_gc`, `request_logs_gc`) that return to `queued`.
+    let now = proxy.backend_time.now_ts();
+    let queued_id = sqlx::query(
+        r#"
+        INSERT INTO scheduled_jobs
+            (job_type, trigger_source, status, queued_at, available_at, claim_generation)
+        VALUES ('upstream_reconciliation', 'manual', 'queued', ?, 0, 0)
+        "#,
+    )
+    .bind(now)
+    .execute(&proxy.key_store.pool)
+    .await
+    .expect("insert queued row")
+    .last_insert_rowid();
+    let running_id = sqlx::query(
+        r#"
+        INSERT INTO scheduled_jobs
+            (job_type, trigger_source, status, queued_at, available_at, claim_generation, started_at)
+        VALUES ('upstream_reconciliation_research_drain', 'auto', 'running', ?, 0, 1, ?)
+        "#,
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&proxy.key_store.pool)
+    .await
+    .expect("insert running row")
+    .last_insert_rowid();
 
     let abandoned = proxy
         .abandon_active_scheduled_jobs()
@@ -905,7 +926,7 @@ async fn abandoned_running_scheduled_jobs_unblocks_future_claims() {
         .expect("proxy created");
 
     let stale_job_id = proxy
-        .scheduled_job_claim("request_logs_gc", "auto", None, 1)
+        .scheduled_job_claim("mcp_sessions_gc", "auto", None, 1)
         .await
         .expect("claim stale job")
         .expect("stale job claimed");
@@ -923,7 +944,7 @@ async fn abandoned_running_scheduled_jobs_unblocks_future_claims() {
     assert_eq!(status, "abandoned");
 
     let next_job_id = proxy
-        .scheduled_job_claim("request_logs_gc", "manual", None, 1)
+        .scheduled_job_claim("mcp_sessions_gc", "manual", None, 1)
         .await
         .expect("claim after abandoned")
         .expect("new job claimed");
