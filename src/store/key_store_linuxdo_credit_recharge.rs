@@ -75,13 +75,13 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_linuxdo_credit_recharge_orders_user_time
                ON linuxdo_credit_recharge_orders(user_id, created_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         for (column, ty) in [
             ("quote_month_start", "INTEGER NOT NULL DEFAULT 0"),
@@ -107,7 +107,7 @@ impl KeyStore {
                 sqlx::query(&format!(
                     "ALTER TABLE linuxdo_credit_recharge_orders ADD COLUMN {column} {ty}"
                 ))
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             }
         }
@@ -115,25 +115,25 @@ impl KeyStore {
             r#"CREATE INDEX IF NOT EXISTS idx_linuxdo_credit_recharge_orders_status_time
                ON linuxdo_credit_recharge_orders(status, created_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_linuxdo_credit_recharge_orders_pay_expiry
                ON linuxdo_credit_recharge_orders(status, pay_expires_at ASC, created_at ASC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_linuxdo_credit_recharge_orders_cancel_after
                ON linuxdo_credit_recharge_orders(status, cancel_after_at ASC, created_at ASC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_linuxdo_credit_recharge_orders_system_refund_retry
                ON linuxdo_credit_recharge_orders(status, refund_actor, refund_retry_after_at ASC, created_at ASC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -153,7 +153,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -176,26 +176,26 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_account_entitlements_user_scope_month
                ON account_entitlements(user_id, scope_kind, month_start DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE UNIQUE INDEX IF NOT EXISTS idx_account_entitlements_recharge_source_month
                ON account_entitlements(source_kind, source_id, month_start)
                WHERE source_kind = 'recharge'"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_linuxdo_credit_recharge_entitlements_user_month
                ON linuxdo_credit_recharge_entitlements(user_id, month_start)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         for (column, ty) in [
             ("hourly_delta", "INTEGER NOT NULL DEFAULT 0"),
@@ -209,7 +209,7 @@ impl KeyStore {
                 sqlx::query(&format!(
                     "ALTER TABLE linuxdo_credit_recharge_entitlements ADD COLUMN {column} {ty}"
                 ))
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             }
         }
@@ -242,7 +242,7 @@ impl KeyStore {
             FROM linuxdo_credit_recharge_entitlements
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -259,7 +259,7 @@ impl KeyStore {
             ORDER BY created_at ASC, out_trade_no ASC
             "#,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         for row in rows {
             let out_trade_no: String = row.try_get("out_trade_no")?;
@@ -306,7 +306,7 @@ impl KeyStore {
             .bind(snapshot.to_string())
             .bind(self.backend_time.now_ts())
             .bind(out_trade_no)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         Ok(())
@@ -326,7 +326,7 @@ impl KeyStore {
         )
         .bind(LINUXDO_CREDIT_RECHARGE_PAY_EXPIRE_SECS)
         .bind(LINUXDO_CREDIT_RECHARGE_CANCEL_AFTER_SECS)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -345,7 +345,7 @@ impl KeyStore {
             ORDER BY id ASC
             "#,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         for row in rows {
             let entitlement_id: i64 = row.try_get("id")?;
@@ -361,7 +361,7 @@ impl KeyStore {
             .bind(delta.daily_delta)
             .bind(delta.monthly_delta)
             .bind(entitlement_id)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         Ok(())
@@ -484,7 +484,7 @@ impl KeyStore {
         .bind(order.refund_attempts)
         .bind(order.last_notify_at)
         .bind(&order.last_error)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -514,7 +514,7 @@ impl KeyStore {
         .bind(payment_url)
         .bind(updated_at)
         .bind(out_trade_no)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -542,7 +542,7 @@ impl KeyStore {
         .bind(updated_at)
         .bind(out_trade_no)
         .bind(LINUXDO_CREDIT_RECHARGE_STATUS_PENDING)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -565,7 +565,7 @@ impl KeyStore {
             "#,
         )
         .bind(out_trade_no)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         row.as_ref()
             .map(Self::linuxdo_credit_recharge_order_from_row)
@@ -593,7 +593,7 @@ impl KeyStore {
         )
         .bind(user_id)
         .bind(limit.clamp(1, 100))
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         rows.iter()
             .map(Self::linuxdo_credit_recharge_order_from_row)
@@ -607,7 +607,7 @@ impl KeyStore {
         let count = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM linuxdo_credit_recharge_orders LIMIT 1",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(count > 0)
     }
@@ -633,7 +633,7 @@ impl KeyStore {
         );
         builder
             .build_query_scalar()
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await
             .map_err(ProxyError::Database)
     }
@@ -659,7 +659,7 @@ impl KeyStore {
         );
         builder
             .build_query_scalar()
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await
             .map_err(ProxyError::Database)
     }
@@ -699,7 +699,7 @@ impl KeyStore {
         builder.push_bind(query.per_page.clamp(1, 100));
         builder.push(" OFFSET ");
         builder.push_bind((query.page.max(1) - 1) * query.per_page.clamp(1, 100));
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.sqlite_pool()?).await?;
         rows.iter()
             .map(|row| {
                 Ok(LinuxDoCreditRechargeAdminOrder {
@@ -748,7 +748,7 @@ impl KeyStore {
         builder.push_bind(query.per_page.clamp(1, 100));
         builder.push(" OFFSET ");
         builder.push_bind((query.page.max(1) - 1) * query.per_page.clamp(1, 100));
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.sqlite_pool()?).await?;
         rows.iter()
             .map(|row| {
                 Ok(LinuxDoCreditRechargeAdminUserGroup {
@@ -779,7 +779,7 @@ impl KeyStore {
                 .expire_due_linuxdo_credit_recharge_orders_pg(expired_at, limit)
                 .await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let rows = sqlx::query(
             r#"
             SELECT out_trade_no
@@ -830,7 +830,7 @@ impl KeyStore {
                 .cancel_due_linuxdo_credit_recharge_orders_pg(cancelled_at, limit)
                 .await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let rows = sqlx::query(
             r#"
             SELECT out_trade_no
@@ -914,7 +914,7 @@ impl KeyStore {
         .bind(LINUXDO_CREDIT_RECHARGE_STATUS_REFUNDING)
         .bind(LINUXDO_CREDIT_RECHARGE_SYSTEM_REFUND_ACTOR)
         .bind(now)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(due > 0)
     }
@@ -955,7 +955,7 @@ impl KeyStore {
         .bind(LINUXDO_CREDIT_RECHARGE_SYSTEM_REFUND_ACTOR)
         .bind(now)
         .bind(limit.clamp(1, 100))
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         rows.iter()
             .map(Self::linuxdo_credit_recharge_order_from_row)
@@ -998,7 +998,7 @@ impl KeyStore {
         .bind(out_trade_no)
         .bind(LINUXDO_CREDIT_RECHARGE_STATUS_REFUNDING)
         .bind(LINUXDO_CREDIT_RECHARGE_SYSTEM_REFUND_ACTOR)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if result.rows_affected() != 1 {
             return Err(ProxyError::Other(
@@ -1027,7 +1027,7 @@ impl KeyStore {
                 )
                 .await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let row = sqlx::query(
             r#"
             SELECT *
@@ -1268,7 +1268,7 @@ impl KeyStore {
                 )
                 .await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let row = sqlx::query(
             r#"
             SELECT *
@@ -1363,7 +1363,7 @@ impl KeyStore {
         .bind("external refund succeeded; local finalize pending")
         .bind(out_trade_no)
         .bind(LINUXDO_CREDIT_RECHARGE_STATUS_REFUNDING)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if result.rows_affected() != 1 {
             return Err(ProxyError::Other(
@@ -1385,7 +1385,7 @@ impl KeyStore {
                 .reserve_linuxdo_credit_recharge_order_refund_pg(out_trade_no, reserved_at)
                 .await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let row = sqlx::query(
             r#"
             SELECT *
@@ -1477,7 +1477,7 @@ impl KeyStore {
         .bind(message)
         .bind(out_trade_no)
         .bind(LINUXDO_CREDIT_RECHARGE_STATUS_REFUNDING)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -1509,7 +1509,7 @@ impl KeyStore {
         .bind(ACCOUNT_ENTITLEMENT_SCOPE_MONTH)
         .bind(ACCOUNT_ENTITLEMENT_SOURCE_KIND_RECHARGE)
         .bind(month_start)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(LinuxDoCreditRechargeQuotaDelta {
             hourly_delta: row.try_get("hourly_delta")?,
@@ -1547,7 +1547,7 @@ impl KeyStore {
             }
         }
         builder.push(") GROUP BY user_id");
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.sqlite_pool()?).await?;
         let mut map = HashMap::new();
         for row in rows {
             map.insert(
@@ -1590,7 +1590,7 @@ impl KeyStore {
         )
         .bind(user_id)
         .bind(ACCOUNT_ENTITLEMENT_SCOPE_MONTH)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(AccountEntitlementSummary {
             current_month_start,
@@ -1624,7 +1624,7 @@ impl KeyStore {
         .bind(user_id)
         .bind(ACCOUNT_ENTITLEMENT_SCOPE_MONTH)
         .bind(ACCOUNT_ENTITLEMENT_SOURCE_KIND_RECHARGE)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(LinuxDoCreditRechargeSummary {
             current_month_start,
@@ -1678,7 +1678,7 @@ impl KeyStore {
         }
         builder.push(" ORDER BY month_start DESC, id DESC LIMIT ");
         builder.push_bind(limit.clamp(1, 100));
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.sqlite_pool()?).await?;
         rows.iter()
             .map(Self::account_entitlement_from_row)
             .collect()
@@ -1721,7 +1721,7 @@ impl KeyStore {
         .bind(ACCOUNT_ENTITLEMENT_SCOPE_MONTH)
         .bind(ACCOUNT_ENTITLEMENT_SOURCE_KIND_RECHARGE)
         .bind(limit.clamp(1, 100))
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         rows.iter()
             .map(|row| {
@@ -1806,7 +1806,7 @@ impl KeyStore {
         .bind(ACCOUNT_ENTITLEMENT_SCOPE_MONTH)
         .bind(start_month)
         .bind(end_month)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         rows.iter()
@@ -1884,7 +1884,7 @@ impl KeyStore {
         .bind(&record.actor_user_id)
         .bind(&record.actor_display_name)
         .bind(record.created_at)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         let mut created = record.clone();
         created.id = insert.last_insert_rowid();
@@ -1927,7 +1927,7 @@ impl KeyStore {
         .bind(user_id)
         .bind(ACCOUNT_ENTITLEMENT_SCOPE_MONTH)
         .bind(month_start)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(LinuxDoCreditRechargeQuotaDelta {
             hourly_delta: row.0,
@@ -1989,7 +1989,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, String, i64, i64, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let mut map: HashMap<
             String,
@@ -2039,7 +2039,7 @@ impl KeyStore {
         )
         .bind(user_id)
         .bind(scope_kind)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(LinuxDoCreditRechargeQuotaDelta {
             hourly_delta: row.0,

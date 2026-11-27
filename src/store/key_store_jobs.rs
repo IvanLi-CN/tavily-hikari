@@ -192,7 +192,7 @@ impl KeyStore {
             ON scheduled_jobs(COALESCE(started_at, queued_at) DESC, id DESC)
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -200,7 +200,7 @@ impl KeyStore {
             ON scheduled_jobs(status, available_at ASC, queued_at ASC, id ASC)
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -209,7 +209,7 @@ impl KeyStore {
             WHERE status = 'queued' OR status = 'running'
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -259,7 +259,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE scheduled_jobs ADD COLUMN available_at INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         if !self
@@ -269,14 +269,14 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE scheduled_jobs ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         self.create_scheduled_jobs_indexes().await
     }
 
     async fn rebuild_scheduled_jobs_table(&self) -> Result<(), ProxyError> {
-        let mut raw_conn = self.pool.acquire().await?;
+        let mut raw_conn = self.sqlite_pool()?.acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *raw_conn)
             .await?;
@@ -391,13 +391,13 @@ impl KeyStore {
 
     pub(crate) async fn sqlite_db_stats(&self) -> Result<SqliteDbStats, ProxyError> {
         let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
         let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
         let freelist_count: i64 = sqlx::query_scalar("PRAGMA freelist_count")
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
         let database_bytes = std::fs::metadata(&self.database_path)
             .map(|meta| meta.len())
@@ -434,7 +434,7 @@ impl KeyStore {
 
     pub(crate) async fn compact_sqlite_database(&self) -> Result<SqliteDbStats, ProxyError> {
         sqlx::query("PRAGMA main.wal_checkpoint(TRUNCATE)")
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         if self
             .observability_database_path
@@ -443,12 +443,12 @@ impl KeyStore {
             .is_some()
         {
             sqlx::query("PRAGMA observability.wal_checkpoint(TRUNCATE)")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
-        sqlx::query("VACUUM").execute(&self.pool).await?;
+        sqlx::query("VACUUM").execute(self.sqlite_pool()?).await?;
         sqlx::query("PRAGMA main.wal_checkpoint(TRUNCATE)")
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         if self
             .observability_database_path
@@ -457,7 +457,7 @@ impl KeyStore {
             .is_some()
         {
             sqlx::query("PRAGMA observability.wal_checkpoint(TRUNCATE)")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         self.sqlite_db_stats().await
@@ -478,7 +478,7 @@ impl KeyStore {
         &self,
     ) -> Result<(SqliteWalCheckpointStats, Option<SqliteWalCheckpointStats>), ProxyError> {
         let main = sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA main.wal_checkpoint(PASSIVE)")
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await
             .map(
                 |(busy, log_frames, checkpointed_frames)| SqliteWalCheckpointStats {
@@ -494,7 +494,7 @@ impl KeyStore {
             .filter(|path| !sqlite_paths_match(&self.database_path, path))
             .map(|_| async {
                 sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA observability.wal_checkpoint(PASSIVE)")
-                    .fetch_one(&self.pool)
+                    .fetch_one(self.sqlite_pool()?)
                     .await
                     .map(
                         |(busy, log_frames, checkpointed_frames)| SqliteWalCheckpointStats {
@@ -598,7 +598,7 @@ impl KeyStore {
         }
 
         let started_at = self.backend_time.now_ts();
-        let mut conn = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut conn = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         let result: Result<_, ProxyError> = async {
             if let Some((job_id, status, _current_trigger_source)) =
                 Self::scheduled_job_lookup_active_locked(&mut conn, job_type, key_id).await?
@@ -761,9 +761,7 @@ impl KeyStore {
             .await;
         }
 
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(operation)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(operation)
             .await?;
         let lookup = sqlx::query_as::<_, (i64, String, String)>(
             r#"
@@ -881,7 +879,7 @@ impl KeyStore {
         }
 
         let queued_at = self.backend_time.now_ts();
-        let mut conn = match self.sqlite_runtime.begin_immediate(operation).await {
+        let mut conn = match self.sqlite_runtime()?.begin_immediate(operation).await {
             Ok(conn) => conn,
             Err(err) if crate::is_transient_sqlite_write_error(&err) => {
                 if let Some((job_id, status, trigger_source)) = active_representative {
@@ -1162,7 +1160,7 @@ impl KeyStore {
             && message
                 .and_then(crate::ResearchDrainDeferReason::from_scheduled_job_message)
                 .is_some_and(crate::ResearchDrainDeferReason::preserves_research_wait_anchor);
-        let mut conn = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut conn = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         let result: Result<_, ProxyError> = async {
             // `queued_at` is the durable fairness anchor for a Research drain
             // that is otherwise ready but temporarily yields to foreground work
@@ -1349,9 +1347,7 @@ impl KeyStore {
             LIMIT ?
             "#
         );
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let result =
             sqlx::query_as::<_, (i64, String, String, Option<String>, i64, i64, i64, i64)>(&query)
@@ -1513,9 +1509,7 @@ impl KeyStore {
             query = query.bind(*job_type);
         }
 
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let result = query
             .fetch_optional(&mut *conn)
@@ -1651,9 +1645,7 @@ impl KeyStore {
             LIMIT 1
             "#,
         );
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let result =
             sqlx::query_as::<_, (i64, String, String, Option<String>, i64, i64, i64, i64)>(&query)
@@ -1716,9 +1708,7 @@ impl KeyStore {
             .await;
         }
 
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let result = sqlx::query_scalar(
             "SELECT MIN(available_at) FROM scheduled_jobs WHERE status = 'queued'",
@@ -1848,7 +1838,7 @@ impl KeyStore {
         }
 
         let started_at = self.backend_time.now_ts();
-        let mut conn = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut conn = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         let result: Result<_, ProxyError> = async {
             let updated = sqlx::query(
                 r#"
@@ -2072,7 +2062,7 @@ impl KeyStore {
             "#,
         )
         .bind(job_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await
         .map(|row| {
             row.map(
@@ -2135,9 +2125,7 @@ impl KeyStore {
             .await;
         }
 
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let current: i64 = sqlx::query_scalar(
             r#"
@@ -2222,7 +2210,7 @@ impl KeyStore {
         }
 
         let now = self.backend_time.now_ts();
-        let mut conn = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut conn = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         let result: Result<_, ProxyError> = async {
             Self::abandon_stale_quota_sync_job_locked(&mut conn, job_type, key_id, now).await?;
             if Self::scheduled_job_lookup_active_locked(&mut conn, job_type, key_id)
@@ -2350,7 +2338,7 @@ impl KeyStore {
         }
 
         let now = self.backend_time.now_ts();
-        let mut conn = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut conn = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         let result = sqlx::query(
             r#"
                 UPDATE scheduled_jobs
@@ -2484,7 +2472,7 @@ impl KeyStore {
         }
 
         let now = self.backend_time.now_ts();
-        let mut conn = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut conn = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         let result = sqlx::query(
             r#"UPDATE scheduled_jobs
                SET status = 'queued',
@@ -2572,7 +2560,7 @@ impl KeyStore {
             .await;
         }
         let finished_at = self.backend_time.now_ts();
-        let mut conn = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut conn = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         let result = sqlx::query(
             r#"UPDATE scheduled_jobs SET status = ?, message = ?, finished_at = ? WHERE id = ?"#,
         )
@@ -2633,7 +2621,7 @@ impl KeyStore {
             .await;
         }
         let finished_at = self.backend_time.now_ts();
-        let mut conn = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut conn = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         let write_result = match sqlx::query(
             r#"UPDATE scheduled_jobs
                SET status = ?, message = ?, finished_at = ?
@@ -2687,7 +2675,7 @@ impl KeyStore {
             }
             .await;
         }
-        let mut conn = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut conn = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         let result = sqlx::query(r#"UPDATE scheduled_jobs SET message = ? WHERE id = ?"#)
             .bind(message)
             .bind(job_id)

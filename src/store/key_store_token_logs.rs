@@ -171,7 +171,7 @@ impl KeyStore {
         }
         builder.push(" ORDER BY auth_token_logs.created_at DESC, auth_token_logs.id DESC LIMIT ");
         builder.push_bind(limit);
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.sqlite_pool()?).await?;
 
         Ok(rows
             .into_iter()
@@ -362,7 +362,7 @@ impl KeyStore {
         .bind(TOKEN_USAGE_STATS_BUCKET_SECS)
         .bind(since)
         .bind(end_exclusive)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         let mut total_requests = 0;
@@ -715,7 +715,7 @@ impl KeyStore {
         }
         rows_query.push_bind(query_limit);
 
-        let mut rows = rows_query.build().fetch_all(&self.pool).await?;
+        let mut rows = rows_query.build().fetch_all(self.sqlite_pool()?).await?;
         let has_more = rows.len() as i64 > page_size;
         if has_more {
             rows.truncate(page_size as usize);
@@ -919,7 +919,7 @@ impl KeyStore {
         }
         let total: i64 = total_query
             .build_query_scalar()
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
 
         let mut rows_query = QueryBuilder::<Sqlite>::new(
@@ -1003,7 +1003,7 @@ impl KeyStore {
         rows_query.push_bind(per_page);
         rows_query.push(" OFFSET ");
         rows_query.push_bind(offset);
-        let rows = rows_query.build().fetch_all(&self.pool).await?;
+        let rows = rows_query.build().fetch_all(self.sqlite_pool()?).await?;
 
         let items = rows
             .into_iter()
@@ -1161,7 +1161,7 @@ impl KeyStore {
         }
         query.push(" GROUP BY 1 ORDER BY count DESC, value ASC");
 
-        let rows = query.build().fetch_all(&self.pool).await?;
+        let rows = query.build().fetch_all(self.sqlite_pool()?).await?;
         rows.into_iter()
             .map(|row| -> Result<LogFacetOption, sqlx::Error> {
                 Ok(LogFacetOption {
@@ -1240,7 +1240,7 @@ impl KeyStore {
         );
         query.push(" GROUP BY 1 ORDER BY count DESC, value ASC");
 
-        let rows = query.build().fetch_all(&self.pool).await?;
+        let rows = query.build().fetch_all(self.sqlite_pool()?).await?;
         rows.into_iter()
             .map(|row| -> Result<LogFacetOption, sqlx::Error> {
                 Ok(LogFacetOption {
@@ -1326,7 +1326,7 @@ impl KeyStore {
 
         let stored_options = stored_query
             .build_query_as::<RequestKindOptionRow>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let legacy_label_sql = canonical_request_kind_label_sql(&legacy_request_kind_sql);
         let mut legacy_query = QueryBuilder::<Sqlite>::new(format!(
@@ -1360,7 +1360,7 @@ impl KeyStore {
 
         let legacy_options = legacy_query
             .build_query_as::<RequestKindOptionRow>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let mut options_by_key = BTreeMap::<String, (String, bool, bool, i64)>::new();
         for (key, label, request_count, has_billable, has_non_billable) in
@@ -1450,7 +1450,7 @@ impl KeyStore {
         .bind(token_id)
         .bind(TOKEN_USAGE_STATS_BUCKET_SECS)
         .bind(window_start)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         Ok(rows
@@ -1522,7 +1522,7 @@ impl KeyStore {
             .bind(TOKEN_USAGE_STATS_BUCKET_SECS)
             .bind(since)
             .bind(until)
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
 
             Ok(rows
@@ -1561,7 +1561,7 @@ impl KeyStore {
             .bind(TOKEN_USAGE_STATS_BUCKET_SECS)
             .bind(since)
             .bind(until)
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
 
             let mut by_day: HashMap<i64, (i64, i64, i64)> = HashMap::new();
@@ -1616,7 +1616,7 @@ impl KeyStore {
         .bind(now_ts)
         .bind(STATUS_EXHAUSTED)
         .bind(month_start)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         Ok(())
@@ -1640,7 +1640,7 @@ impl KeyStore {
         .bind(key)
         .bind(STATUS_DISABLED)
         .bind(STATUS_EXHAUSTED)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(res.rows_affected() > 0)
     }
@@ -1661,7 +1661,7 @@ impl KeyStore {
         .bind(now)
         .bind(key)
         .bind(STATUS_EXHAUSTED)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(res.rows_affected() > 0)
     }
@@ -1697,7 +1697,7 @@ impl KeyStore {
         .bind(reason_summary)
         .bind(reason_detail)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         if insert_result.rows_affected() == 0 {
@@ -1713,7 +1713,7 @@ impl KeyStore {
             .bind(reason_summary)
             .bind(reason_detail)
             .bind(key_id)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
             return Ok(false);
         }
@@ -1738,7 +1738,7 @@ impl KeyStore {
         )
         .bind(now)
         .bind(key_id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(res.rows_affected() > 0)
     }
@@ -1770,7 +1770,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_scalar::<String>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         Ok(rows.into_iter().collect())
     }
@@ -1902,9 +1902,7 @@ impl KeyStore {
                 .add_or_undelete_key_with_status_in_group_once_pg(api_key, input)
                 .await;
         }
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate_before(SqliteOperation::AdminMutation, input.deadline)
+        let mut tx = self.sqlite_runtime()?.begin_immediate_before(SqliteOperation::AdminMutation, input.deadline)
             .await?;
         let now = self.backend_time.now_ts();
 
@@ -2071,7 +2069,7 @@ impl KeyStore {
             return self.soft_delete_key_by_id_pg(key_id).await;
         }
         let now = self.backend_time.now_ts();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         sqlx::query("UPDATE api_keys SET deleted_at = ? WHERE id = ?")
             .bind(now)
             .bind(key_id)
@@ -2103,7 +2101,7 @@ impl KeyStore {
         .bind(STATUS_DISABLED)
         .bind(now)
         .bind(key_id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -2125,7 +2123,7 @@ impl KeyStore {
         .bind(key_id)
         .bind(STATUS_DISABLED)
         .bind(STATUS_EXHAUSTED)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -2143,7 +2141,7 @@ impl KeyStore {
         )
         .bind(timestamp)
         .bind(key)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -2168,7 +2166,7 @@ impl KeyStore {
         Self::push_api_key_region_filters(&mut builder, regions);
         builder.push(" GROUP BY value ORDER BY value ASC");
 
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.sqlite_pool()?).await?;
         rows.into_iter()
             .map(|row| {
                 Ok(ApiKeyFacetCount {
@@ -2206,7 +2204,7 @@ impl KeyStore {
         Self::push_api_key_region_filters(&mut builder, regions);
         builder.push(" GROUP BY value ORDER BY value ASC");
 
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.sqlite_pool()?).await?;
         rows.into_iter()
             .map(|row| {
                 Ok(ApiKeyFacetCount {
@@ -2239,7 +2237,7 @@ impl KeyStore {
         builder.push(" AND TRIM(COALESCE(ak.registration_region, '')) != ''");
         builder.push(" GROUP BY value ORDER BY value ASC");
 
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.sqlite_pool()?).await?;
         rows.into_iter()
             .map(|row| {
                 Ok(ApiKeyFacetCount {
@@ -2264,7 +2262,7 @@ impl KeyStore {
             "{} ORDER BY CASE WHEN ak.status = 'active' THEN 0 ELSE 1 END ASC, COALESCE(ak.last_used_at, 0) DESC, ak.id ASC",
             Self::api_key_metrics_query(include_quarantine_detail),
         );
-        let rows = sqlx::query(&query).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(&query).fetch_all(self.sqlite_pool()?).await?;
         rows.into_iter()
             .map(Self::map_api_key_metrics_row)
             .collect::<Result<Vec<_>, _>>()
@@ -2290,7 +2288,7 @@ impl KeyStore {
         items_builder.push(" LIMIT ").push_bind(limit);
         items_builder
             .build()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?
             .into_iter()
             .map(Self::map_api_key_metrics_row)
@@ -2321,7 +2319,7 @@ impl KeyStore {
         )
         .bind(STATUS_EXHAUSTED)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::from)
     }
@@ -2369,7 +2367,7 @@ impl KeyStore {
         Self::push_api_key_region_filters(&mut count_builder, &regions);
         let total = count_builder
             .build_query_scalar::<i64>()
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
         let total_pages = ((total + per_page - 1) / per_page).max(1);
         let page = requested_page.min(total_pages);
@@ -2387,7 +2385,7 @@ impl KeyStore {
         items_builder.push(" OFFSET ").push_bind(offset);
         let items = items_builder
             .build()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?
             .into_iter()
             .map(Self::map_api_key_metrics_row)
@@ -2428,7 +2426,7 @@ impl KeyStore {
         builder.push_bind(key_id);
         builder.push(" LIMIT 1");
 
-        let row = builder.build().fetch_optional(&self.pool).await?;
+        let row = builder.build().fetch_optional(self.sqlite_pool()?).await?;
 
         row.map(Self::map_api_key_metrics_row)
             .transpose()
@@ -2502,7 +2500,7 @@ impl KeyStore {
             .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
             .bind(since)
             .bind(limit)
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?
         } else {
             sqlx::query(
@@ -2560,7 +2558,7 @@ impl KeyStore {
             )
             .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
             .bind(limit)
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?
         };
 
@@ -2589,7 +2587,7 @@ impl KeyStore {
 
         builder
             .build_query_scalar::<Option<i64>>()
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.sqlite_pool()?)
             .await
             .map(|value| value.flatten())
             .map_err(ProxyError::from)
@@ -2618,7 +2616,7 @@ impl KeyStore {
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(since)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::from)
     }
@@ -2654,7 +2652,7 @@ impl KeyStore {
         builder
             .push(" AND client_ip IS NOT NULL AND TRIM(client_ip) != '' GROUP BY request_user_id");
 
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.sqlite_pool()?).await?;
         let mut result = HashMap::new();
         for row in rows {
             let user_id: String = row.try_get("request_user_id")?;
@@ -2687,7 +2685,7 @@ impl KeyStore {
         .bind(since)
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(row_limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         rows.into_iter()
@@ -2719,7 +2717,7 @@ impl KeyStore {
         .bind(since)
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(row_limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         rows.into_iter()
@@ -2768,7 +2766,7 @@ impl KeyStore {
         .bind(MCP_GATEWAY_MODE_REBALANCE)
         .bind("mcp")
         .bind(row_limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         let mut items = Vec::with_capacity(rows.len());
@@ -2969,7 +2967,7 @@ impl KeyStore {
         )
         .bind(log_id)
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         .map(Self::map_request_log_bodies_row)
         .transpose()
@@ -2998,7 +2996,7 @@ impl KeyStore {
         .bind(log_id)
         .bind(key_id)
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         .map(Self::map_request_log_bodies_row)
         .transpose()
@@ -3030,7 +3028,7 @@ impl KeyStore {
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(log_id)
         .bind(token_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         .map(Self::map_request_log_bodies_row)
         .transpose()

@@ -2029,7 +2029,7 @@ impl UserBusinessCalls1hWindow {
         let upper_bound_request_log_id = sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE(MAX(id), 0) FROM observability.request_logs",
         )
-        .fetch_one(&self.store.pool)
+        .fetch_one(self.store.sqlite_pool()?)
         .await?;
         if upper_bound_request_log_id == 0 {
             self.backend
@@ -2064,7 +2064,7 @@ impl UserBusinessCalls1hWindow {
             .bind(cursor_created_at)
             .bind(cursor_id)
             .bind(upper_bound_request_log_id)
-            .fetch_all(&self.store.pool)
+            .fetch_all(self.store.sqlite_pool()?)
             .await?;
             if rows.is_empty() {
                 break;
@@ -2305,9 +2305,9 @@ impl TavilyProxy {
     #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     pub fn disable_test_admission_bypass_for_test(&self) {
-        self.key_store
-            .sqlite_runtime
-            .disable_test_admission_bypass();
+        if let Some(runtime) = self.key_store.sqlite_runtime.as_ref() {
+            runtime.disable_test_admission_bypass();
+        }
     }
 
     #[cfg(test)]

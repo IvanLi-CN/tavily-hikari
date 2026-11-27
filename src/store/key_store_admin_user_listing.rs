@@ -52,7 +52,7 @@ impl KeyStore {
         Self::push_admin_user_filters(&mut count_builder, tag_id, search.as_deref(), active_since);
         let total = count_builder
             .build_query_scalar::<i64>()
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
         let monthly_broken_base_limit = self.fetch_user_blocked_key_base_limit().await?;
 
@@ -285,7 +285,7 @@ impl KeyStore {
                 Option<i64>,
                 i64,
             )>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let items = rows
             .into_iter()

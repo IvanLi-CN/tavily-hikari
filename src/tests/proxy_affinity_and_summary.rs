@@ -124,7 +124,7 @@ async fn add_or_undelete_key_with_hint_only_direct_affinity_does_not_persist() {
         "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
     )
     .bind(&key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("query direct hint affinity row");
     assert!(
@@ -145,7 +145,7 @@ async fn add_or_undelete_key_with_hint_only_direct_affinity_does_not_persist() {
         "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
     )
     .bind(&key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("query direct hint affinity row after plan build");
     assert!(
@@ -156,7 +156,7 @@ async fn add_or_undelete_key_with_hint_only_direct_affinity_does_not_persist() {
     let marker_updated_at_before: i64 =
         sqlx::query_scalar("SELECT updated_at FROM forward_proxy_key_affinity WHERE key_id = ?")
             .bind(&key_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("query marker timestamp before repeat plan build");
     let _ = proxy
@@ -166,7 +166,7 @@ async fn add_or_undelete_key_with_hint_only_direct_affinity_does_not_persist() {
     let marker_updated_at_after: i64 =
         sqlx::query_scalar("SELECT updated_at FROM forward_proxy_key_affinity WHERE key_id = ?")
             .bind(&key_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("query marker timestamp after repeat plan build");
     assert_eq!(
@@ -182,7 +182,7 @@ async fn add_or_undelete_key_with_hint_only_direct_affinity_does_not_persist() {
         "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
     )
     .bind(&key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("query learned affinity after first successful routed request");
     assert_eq!(
@@ -284,7 +284,7 @@ async fn add_or_undelete_plain_key_without_registration_metadata_still_synthesiz
         "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
     )
     .bind(&key_id)
-    .fetch_optional(&proxy.key_store.pool)
+    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("query affinity before runtime reconciliation");
     assert!(
@@ -305,7 +305,7 @@ async fn add_or_undelete_plain_key_without_registration_metadata_still_synthesiz
         "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
     )
     .bind(&key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("query synthesized affinity after runtime reconciliation");
     assert!(
@@ -322,7 +322,7 @@ async fn add_or_undelete_plain_key_without_registration_metadata_still_synthesiz
             "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
         )
         .bind(&key_id)
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("query promoted affinity");
         assert_eq!(
@@ -394,7 +394,7 @@ async fn add_or_undelete_key_with_stale_hint_only_proxy_affinity_clears_existing
         "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
     )
     .bind(&key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("query affinity row after stale refresh");
     assert!(
@@ -464,7 +464,7 @@ async fn add_or_undelete_key_with_hint_only_proxy_affinity_preserves_existing_re
         "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
     )
     .bind(&key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("query affinity row after hint-only refresh");
     assert_eq!(
@@ -798,7 +798,7 @@ async fn proxy_http_search_marks_key_exhausted_on_quota_status() {
     let store = proxy.key_store.clone();
     let (status,): (String,) = sqlx::query_as("SELECT status FROM api_keys WHERE api_key = ?")
         .bind(expected_api_key)
-        .fetch_one(&store.pool)
+        .fetch_one(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("key row exists");
     assert_eq!(status, STATUS_EXHAUSTED);
@@ -955,7 +955,7 @@ async fn proxy_http_json_endpoint_quarantines_key_on_401_deactivated() {
     let store = proxy.key_store.clone();
     let (status,): (String,) = sqlx::query_as("SELECT status FROM api_keys WHERE api_key = ?")
         .bind(expected_api_key)
-        .fetch_one(&store.pool)
+        .fetch_one(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("key row exists");
     assert_eq!(status, STATUS_ACTIVE);
@@ -965,7 +965,7 @@ async fn proxy_http_json_endpoint_quarantines_key_on_401_deactivated() {
            WHERE key_id = (SELECT id FROM api_keys WHERE api_key = ?) AND cleared_at IS NULL"#,
     )
     .bind(expected_api_key)
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("quarantine row exists");
     let source: String = quarantine_row.try_get("source").expect("source");
@@ -1040,7 +1040,7 @@ async fn proxy_request_quarantines_key_on_mcp_unauthorized() {
            WHERE key_id = (SELECT id FROM api_keys WHERE api_key = ?) AND cleared_at IS NULL"#,
     )
     .bind(expected_api_key)
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count quarantine rows");
     assert_eq!(quarantine_count, 1);
@@ -1106,7 +1106,7 @@ async fn proxy_request_quarantines_key_on_mcp_error_body_without_http_status() {
            WHERE key_id = (SELECT id FROM api_keys WHERE api_key = ?) AND cleared_at IS NULL"#,
     )
     .bind(expected_api_key)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count quarantine rows");
     assert_eq!(quarantine_count, 1);
@@ -1133,7 +1133,7 @@ async fn research_result_keeps_affinity_when_original_key_is_quarantined() {
     let rows = sqlx::query_as::<_, (String, String)>(
         "SELECT id, api_key FROM api_keys ORDER BY api_key ASC",
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fetch keys");
     let (affinity_key_id, _other_key_id) =
@@ -1206,7 +1206,7 @@ async fn quarantined_keys_are_excluded_until_admin_clears_them() {
     let rows = sqlx::query_as::<_, (String, String)>(
         "SELECT id, api_key FROM api_keys ORDER BY api_key ASC",
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fetch keys");
     let (first_id, _first_secret) = rows
@@ -1284,7 +1284,7 @@ async fn unknown_403_transient_backoff_is_reported_as_temporary_isolated_key() {
     let rows = sqlx::query_as::<_, (String, String)>(
         "SELECT id, api_key FROM api_keys ORDER BY api_key ASC",
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fetch keys");
     let isolated_id = rows
@@ -1386,7 +1386,7 @@ async fn quarantine_key_by_id_is_safe_under_concurrent_calls() {
     .expect("proxy created");
 
     let key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("seeded key id");
     let store = proxy.key_store.clone();
@@ -1430,7 +1430,7 @@ async fn quarantine_key_by_id_is_safe_under_concurrent_calls() {
         "SELECT COUNT(*) FROM api_key_quarantines WHERE key_id = ? AND cleared_at IS NULL",
     )
     .bind(&key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count quarantine rows");
     assert_eq!(quarantine_count, 1);
@@ -1452,7 +1452,7 @@ async fn quarantine_key_by_id_preserves_original_created_at() {
     .expect("proxy created");
 
     let key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("seeded key id");
 
@@ -1472,7 +1472,7 @@ async fn quarantine_key_by_id_preserves_original_created_at() {
         "SELECT created_at FROM api_key_quarantines WHERE key_id = ? AND cleared_at IS NULL",
     )
     .bind(&key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("first created_at");
 
@@ -1492,7 +1492,7 @@ async fn quarantine_key_by_id_preserves_original_created_at() {
         "SELECT created_at FROM api_key_quarantines WHERE key_id = ? AND cleared_at IS NULL",
     )
     .bind(&key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("second created_at");
     assert_eq!(second_created_at, first_created_at);
@@ -1519,7 +1519,7 @@ async fn list_keys_pending_quota_sync_skips_quarantined_keys() {
     let rows = sqlx::query_as::<_, (String, String)>(
         "SELECT id, api_key FROM api_keys ORDER BY api_key ASC",
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fetch keys");
     let (quarantined_id, active_id) =
@@ -1576,7 +1576,7 @@ async fn list_keys_pending_hot_quota_sync_only_returns_recent_stale_keys() {
     let rows = sqlx::query_as::<_, (String, String)>(
         "SELECT id, api_key FROM api_keys ORDER BY api_key ASC",
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fetch keys");
     let now = Utc::now().timestamp();
@@ -1591,7 +1591,7 @@ async fn list_keys_pending_hot_quota_sync_only_returns_recent_stale_keys() {
                 .bind(now - 2 * 60 * 60)
                 .bind(STATUS_ACTIVE)
                 .bind(&id)
-                .execute(&proxy.key_store.pool)
+                .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
                 .await
                 .expect("mark stale recent key");
             }
@@ -1603,7 +1603,7 @@ async fn list_keys_pending_hot_quota_sync_only_returns_recent_stale_keys() {
                 .bind(now - 5 * 60)
                 .bind(STATUS_ACTIVE)
                 .bind(&id)
-                .execute(&proxy.key_store.pool)
+                .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
                 .await
                 .expect("mark fresh recent key");
             }
@@ -1615,7 +1615,7 @@ async fn list_keys_pending_hot_quota_sync_only_returns_recent_stale_keys() {
                 .bind(now - 3 * 60 * 60)
                 .bind(STATUS_ACTIVE)
                 .bind(&id)
-                .execute(&proxy.key_store.pool)
+                .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
                 .await
                 .expect("mark cold key");
             }
@@ -1627,7 +1627,7 @@ async fn list_keys_pending_hot_quota_sync_only_returns_recent_stale_keys() {
                 .bind(now - 3 * 60 * 60)
                 .bind(STATUS_EXHAUSTED)
                 .bind(&id)
-                .execute(&proxy.key_store.pool)
+                .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
                 .await
                 .expect("mark exhausted key");
             }
@@ -1643,7 +1643,7 @@ async fn list_keys_pending_hot_quota_sync_only_returns_recent_stale_keys() {
 
     let api_key: String = sqlx::query_scalar("SELECT api_key FROM api_keys WHERE id = ?")
         .bind(&pending[0])
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("resolve selected key");
     assert_eq!(api_key, "tvly-hot-sync-a");
@@ -1670,7 +1670,7 @@ async fn summary_quota_totals_exclude_quarantined_keys() {
     let rows = sqlx::query_as::<_, (String, String)>(
         "SELECT id, api_key FROM api_keys ORDER BY api_key ASC",
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fetch keys");
     let (quarantined_id, active_id) =
@@ -2020,7 +2020,7 @@ async fn user_dashboard_summary_daily_quota_includes_legacy_hour_buckets() {
     .bind(day_window.start)
     .bind(GRANULARITY_HOUR)
     .bind(6_i64)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed account usage buckets");
 
@@ -2065,7 +2065,7 @@ async fn token_quota_snapshot_daily_usage_uses_server_local_day_boundary() {
     .bind(today_start)
     .bind(GRANULARITY_DAY)
     .bind(4_i64)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed token daily quota buckets");
 
@@ -2114,7 +2114,7 @@ async fn token_quota_snapshot_daily_usage_includes_legacy_hour_buckets_during_cu
     .bind(next_day_start)
     .bind(GRANULARITY_HOUR)
     .bind(99_i64)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed cutover quota buckets");
 
@@ -2158,7 +2158,7 @@ async fn summary_windows_count_distinct_upstream_exhausted_keys() {
     .bind("summary-window-extra-key")
     .bind("tvly-summary-window-extra-key")
     .bind(Utc::now().timestamp())
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert extra key");
 
@@ -2171,7 +2171,7 @@ async fn summary_windows_count_distinct_upstream_exhausted_keys() {
     .bind("summary-window-month-key")
     .bind("tvly-summary-window-month-key")
     .bind(Utc::now().timestamp())
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert month key");
 

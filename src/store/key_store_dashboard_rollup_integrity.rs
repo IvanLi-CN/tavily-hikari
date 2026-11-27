@@ -142,27 +142,27 @@ impl DashboardRollupIntegrityWorkItem {
 
 impl KeyStore {
     pub(crate) fn dashboard_overview_refresh_defer_reason(&self) -> Option<SqliteAdmissionDeferReason> {
-        self.sqlite_runtime.dashboard_read_defer_reason()
+        self.sqlite_runtime.as_ref()?.dashboard_read_defer_reason()
     }
 
     pub(crate) fn try_admit_dashboard_rollup_integrity(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
+        self.sqlite_runtime_or_defer()?
             .try_admit_maintenance_bulk(SqliteOperation::DashboardIntegrityWrite)
     }
 
     pub(crate) fn try_admit_dashboard_rollup_integrity_recovery(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
+        self.sqlite_runtime_or_defer()?
             .try_admit_bounded_recovery_bulk(SqliteOperation::DashboardIntegrityWrite)
     }
 
     pub(crate) fn try_admit_dashboard_rollup_integrity_exclusive_recovery(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
+        self.sqlite_runtime_or_defer()?
             .try_admit_exclusive_recovery_bulk(SqliteOperation::DashboardIntegrityWrite)
     }
 
@@ -174,7 +174,7 @@ impl KeyStore {
         }
         let source_fence_id: i64 =
             sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM request_logs")
-                .fetch_one(&self.pool)
+                .fetch_one(self.sqlite_pool()?)
                 .await?;
         let now = self.backend_time.now_ts();
         let empty_counts = serde_json::to_string(&BTreeMap::<i64, DashboardRequestRollupCounts>::new())
@@ -201,7 +201,7 @@ impl KeyStore {
         .bind(source_fence_id)
         .bind(empty_counts)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -212,9 +212,7 @@ impl KeyStore {
         if self.pg_pool.is_some() {
             return self.dashboard_rollup_integrity_status_pg().await;
         }
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::DashboardIntegrityWrite)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::DashboardIntegrityWrite)
             .await?;
         let result = async {
             let now = self.backend_time.now_ts();
@@ -487,7 +485,7 @@ impl KeyStore {
         )
         .bind(range_start)
         .bind(range_end)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await
         .map_err(Into::into)
     }
@@ -646,14 +644,14 @@ impl KeyStore {
             "SELECT source_fence FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ? AND status = 'pending'",
         )
         .bind(day_start)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         .map(|row| row.try_get("source_fence"))
         .transpose()?;
         match persisted {
             Some(Some(source_fence)) => Ok(source_fence),
             Some(None) => sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM request_logs")
-                .fetch_one(&self.pool)
+                .fetch_one(self.sqlite_pool()?)
                 .await
                 .map_err(Into::into),
             None => Ok(fallback),
@@ -672,7 +670,7 @@ impl KeyStore {
             "SELECT cursor FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ? AND status = 'pending'",
         )
         .bind(day_start)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         if let Some(cursor) = cursor {
             return Ok(cursor);
@@ -681,7 +679,7 @@ impl KeyStore {
             "SELECT 1 FROM dashboard_rollup_daily_seals WHERE bucket_start = ?",
         )
         .bind(day_start)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         Ok(sealed.map(|_| day_end).unwrap_or(day_start))
     }
@@ -706,7 +704,7 @@ impl KeyStore {
             "SELECT source_fence, source_version, durable_source_version FROM dashboard_rollup_daily_seals WHERE bucket_start = ?",
         )
         .bind(day_start)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         let Some((sealed_fence, sealed_version, sealed_durable_source_version)) = sealed else {
             return Ok(false);
@@ -717,7 +715,7 @@ impl KeyStore {
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(day_start)
         .bind(day_end)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         let (current_durable_source_version, current_version) = self
             .dashboard_rollup_integrity_source_versions(day_start, day_end)
@@ -762,13 +760,13 @@ impl KeyStore {
         )
         .bind(day_end)
         .bind(day_start)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         let pending_reaudit: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM dashboard_rollup_integrity_day_reaudits WHERE status = 'pending' AND bucket_start = ?",
         )
         .bind(day_start)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(pending_work == 0 && pending_reaudit == 0)
     }
@@ -786,7 +784,7 @@ impl KeyStore {
             "SELECT COALESCE((SELECT source_fence FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?), (SELECT MAX(id) FROM request_logs), 0)",
         )
         .bind(day_start)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM request_logs WHERE created_at >= ? AND created_at < ? AND created_at < ? AND id <= ?",
@@ -795,7 +793,7 @@ impl KeyStore {
         .bind(day_end)
         .bind(threshold)
         .bind(source_fence)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await
         .map_err(Into::into)
     }
@@ -830,7 +828,7 @@ impl KeyStore {
         .bind(day_end)
         .bind(day_start)
         .bind(now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         row.map(|row| {
             let counts_json: String = row.try_get("counts_json")?;
@@ -874,7 +872,7 @@ impl KeyStore {
             "SELECT bucket_end, cursor FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ? AND status = 'pending'",
         )
         .bind(day_start)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         else {
             return Ok(None);
@@ -892,7 +890,7 @@ impl KeyStore {
             "SELECT status, recovery, range_end, source_fence, source_version, durable_source_version FROM dashboard_rollup_integrity_work_items WHERE range_start = ?",
         )
         .bind(cursor)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         {
             let status: String = existing.try_get("status")?;
@@ -926,7 +924,7 @@ impl KeyStore {
                 .bind(next_cursor)
                 .bind(now)
                 .bind(day_start)
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
                 return Ok(None);
             }
@@ -1013,7 +1011,7 @@ impl KeyStore {
         .bind(latest_closed)
         .bind(hot_start)
         .bind(latest_closed)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await
         .map_err(Into::into)
     }
@@ -1036,7 +1034,7 @@ impl KeyStore {
                 )
             )"#,
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await
         .map_err(Into::into)
     }
@@ -1079,7 +1077,7 @@ impl KeyStore {
         let current: Option<(i64, String)> = sqlx::query_as(
             "SELECT version, status FROM dashboard_rollup_rebalance_recovery WHERE id = 1",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         if current
             .as_ref()
@@ -1100,10 +1098,10 @@ impl KeyStore {
             "#,
         )
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         let source_fence: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM request_logs")
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
         let (status, range_start, range_end, cursor) = if let (Some(minimum), Some(maximum)) = (minimum, maximum) {
             let range_start = minimum - minimum.rem_euclid(DASHBOARD_ROLLUP_INTEGRITY_WORK_SECS);
@@ -1168,7 +1166,7 @@ impl KeyStore {
         let Some(row) = sqlx::query(
             "SELECT status, range_start, range_end, source_fence, cursor FROM dashboard_rollup_rebalance_recovery WHERE id = 1",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         else {
             return Ok(None);
@@ -1188,7 +1186,7 @@ impl KeyStore {
             "SELECT status, source_fence FROM dashboard_rollup_integrity_work_items WHERE range_start = ?",
         )
         .bind(cursor)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         {
             let existing_status: String = existing.try_get("status")?;
@@ -1203,7 +1201,7 @@ impl KeyStore {
                 )
                 .bind(next_cursor)
                 .bind(now)
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
                 return Ok(None);
             }
@@ -1281,7 +1279,7 @@ impl KeyStore {
             FROM dashboard_rollup_integrity_state WHERE id = 1
             "#,
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         let hot_cursor: i64 = row.try_get("hot_cursor")?;
         let hot_fence: i64 = row.try_get("hot_fence")?;
@@ -1309,14 +1307,14 @@ impl KeyStore {
         .bind(now)
         .bind(claimed_probe_day_start)
         .bind(claimed_probe_day_start)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         let latest_closed = now - now.rem_euclid(DASHBOARD_ROLLUP_INTEGRITY_WORK_SECS);
         let oldest: Option<i64> = sqlx::query_scalar(
             "SELECT MIN(created_at) FROM request_logs WHERE visibility = ?",
         )
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         let history_due = last_history_attempt_at
             .map(|attempted| now.saturating_sub(attempted) >= 60)
@@ -1354,7 +1352,7 @@ impl KeyStore {
         )
         .bind(hot_start)
         .bind(latest_closed)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         let initial_hot_page_due = hot_cursor < hot_fence && !pending_hot_page;
         let hot_page_due = new_hot_segment_due || initial_hot_page_due;
@@ -1442,7 +1440,7 @@ impl KeyStore {
         // with an old created_at are checked by the next rolling hot pass.
         let source_fence_id: i64 =
             sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM request_logs")
-                .fetch_one(&self.pool)
+                .fetch_one(self.sqlite_pool()?)
                 .await?;
         let (durable_source_version, source_version) = self
             .dashboard_rollup_integrity_source_versions(range_start, range_end)

@@ -7,9 +7,11 @@ async fn scheduled_job_start_respects_control_transaction_budget_under_sqlite_wr
     let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
         .await
         .expect("proxy created");
-    let release =
-        hold_sqlite_write_lock_for_test_for(&proxy.key_store.pool, Duration::from_millis(500))
-            .await;
+    let release = hold_sqlite_write_lock_for_test_for(
+        proxy.key_store.sqlite_pool().expect("sqlite pool"),
+        Duration::from_millis(500),
+    )
+    .await;
     let job_type = format!(
         "sqlite_lock_retry_test_{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
@@ -49,9 +51,11 @@ async fn admin_api_key_mutation_yields_to_sqlite_writer_and_recovers() {
     let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
         .await
         .expect("proxy created");
-    let release =
-        hold_sqlite_write_lock_for_test_for(&proxy.key_store.pool, Duration::from_millis(500))
-            .await;
+    let release = hold_sqlite_write_lock_for_test_for(
+        proxy.key_store.sqlite_pool().expect("sqlite pool"),
+        Duration::from_millis(500),
+    )
+    .await;
 
     let started = Instant::now();
     let error = tokio::time::timeout(
@@ -100,7 +104,9 @@ async fn scheduled_job_enqueue_reuses_ha_gc_representative_under_writer_lock() {
         .scheduled_job_enqueue("ha_outbox_gc", "scheduler", None, 1)
         .await
         .expect("enqueue HA GC representative");
-    let mut immediate_conn = begin_held_sqlite_write_lock_for_test(&proxy.key_store.pool).await;
+    let mut immediate_conn =
+        begin_held_sqlite_write_lock_for_test(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .await;
 
     let started = Instant::now();
     let reused = proxy
@@ -137,19 +143,22 @@ async fn foreground_manual_enqueue_waits_for_short_pool_pressure() {
         .expect("proxy created");
     let first = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("hold first pool connection");
     let second = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("hold second pool connection");
     let third = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("hold third pool connection");
@@ -183,19 +192,22 @@ async fn scheduler_queue_reads_defer_before_waiting_behind_a_saturated_pool() {
         .expect("proxy created");
     let first = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("first connection");
     let second = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("second connection");
     let third = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("third connection");
@@ -238,7 +250,8 @@ async fn reconciliation_candidate_preparation_defers_before_a_saturated_pool() {
         .expect("proxy created");
     proxy
         .key_store
-        .sqlite_runtime
+        .sqlite_runtime()
+        .expect("sqlite runtime")
         .disable_test_admission_bypass();
     let queued = proxy
         .scheduled_job_enqueue("upstream_reconciliation", "scheduler", None, 1)
@@ -251,19 +264,22 @@ async fn reconciliation_candidate_preparation_defers_before_a_saturated_pool() {
         .expect("representative became running");
     let first = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("first connection");
     let second = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("second connection");
     let third = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("third connection");
@@ -297,7 +313,7 @@ async fn reconciliation_candidate_preparation_defers_before_a_saturated_pool() {
     drop((third, second, first));
     let status: String = sqlx::query_scalar("SELECT status FROM scheduled_jobs WHERE id = ?")
         .bind(claimed.id)
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("read claimed representative after typed defer");
     assert_eq!(
@@ -328,19 +344,22 @@ async fn reconciliation_claim_fence_and_run_marker_use_control_budget() {
         .expect("representative became running");
     let first = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("first connection");
     let second = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("second connection");
     let third = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("third connection");

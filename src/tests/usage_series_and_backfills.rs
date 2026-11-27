@@ -70,7 +70,7 @@ async fn request_stats_coalescer_flushes_rate5m_series_after_background_persist(
     sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
         .bind(chart_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate user creation");
     proxy
@@ -309,7 +309,7 @@ async fn request_stats_coalescer_flush_preserves_secondary_success_rate5m_rollup
         .bind(&user.user_id)
         .bind(secondary_request_log_id)
         .bind(primary_request_log_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("align batch token log ownership and time");
 
@@ -434,7 +434,7 @@ async fn account_usage_rollup_rebuild_backfills_full_month_chart_horizon() {
     .bind(format!("account:{}", user.user_id))
     .bind(BILLING_STATE_CHARGED)
     .bind(&user.user_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert old monthly account log");
 
@@ -603,7 +603,7 @@ async fn user_dashboard_overview_quota_progress_preserves_future_slots_and_utc_m
     sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
         .bind(current_hour_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate user creation");
 
@@ -635,7 +635,7 @@ async fn user_dashboard_overview_quota_progress_preserves_future_slots_and_utc_m
         .bind(format!("account:{}", user.user_id))
         .bind(BILLING_STATE_CHARGED)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert charged quota log");
     }
@@ -787,7 +787,7 @@ async fn account_limit_snapshot_backfill_preserves_history_for_existing_custom_r
         .await
         .expect("set custom request rate");
     sqlx::query("DELETE FROM request_rate_limit_snapshots")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request snapshots");
 
@@ -797,7 +797,7 @@ async fn account_limit_snapshot_backfill_preserves_history_for_existing_custom_r
     sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
         .bind(chart_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate user creation");
     proxy
@@ -810,7 +810,7 @@ async fn account_limit_snapshot_backfill_preserves_history_for_existing_custom_r
         .expect("set rate5m coverage start");
     sqlx::query("DELETE FROM meta WHERE key = ?")
         .bind(META_KEY_ACCOUNT_LIMIT_SNAPSHOT_BACKFILL_V1)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear snapshot backfill marker");
 
@@ -861,7 +861,7 @@ async fn account_limit_snapshot_backfill_treats_absent_request_limit_setting_as_
 
     let default_limit = request_rate_limit();
     sqlx::query("DELETE FROM request_rate_limit_snapshots")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request snapshots");
 
@@ -871,7 +871,7 @@ async fn account_limit_snapshot_backfill_treats_absent_request_limit_setting_as_
     sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
         .bind(chart_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate user creation");
     proxy
@@ -884,7 +884,7 @@ async fn account_limit_snapshot_backfill_treats_absent_request_limit_setting_as_
         .expect("set rate5m coverage start");
     sqlx::query("DELETE FROM meta WHERE key = ?")
         .bind(META_KEY_ACCOUNT_LIMIT_SNAPSHOT_BACKFILL_V1)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear snapshot backfill marker");
 
@@ -945,7 +945,7 @@ async fn account_limit_snapshot_backfill_treats_persisted_default_request_limit_
         .await
         .expect("persist default request rate");
     sqlx::query("DELETE FROM request_rate_limit_snapshots")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request snapshots");
 
@@ -955,7 +955,7 @@ async fn account_limit_snapshot_backfill_treats_persisted_default_request_limit_
     sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
         .bind(chart_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate user creation");
     proxy
@@ -968,7 +968,7 @@ async fn account_limit_snapshot_backfill_treats_persisted_default_request_limit_
         .expect("set rate5m coverage start");
     sqlx::query("DELETE FROM meta WHERE key = ?")
         .bind(META_KEY_ACCOUNT_LIMIT_SNAPSHOT_BACKFILL_V1)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear snapshot backfill marker");
 
@@ -1060,7 +1060,7 @@ async fn admin_user_usage_series_business_calls_1h_ignores_legacy_rollup_coverag
     sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
         .bind(start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate user creation");
 
@@ -1114,12 +1114,12 @@ async fn admin_user_usage_series_business_calls_1h_applies_snapshot_limit_per_fi
     sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
         .bind(signup_at)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate user creation");
     sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = ?")
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear auto quota snapshots");
     sqlx::query(
@@ -1133,7 +1133,7 @@ async fn admin_user_usage_series_business_calls_1h_applies_snapshot_limit_per_fi
     .bind(120_i64)
     .bind(300_i64)
     .bind(2_000_i64)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed deterministic quota snapshot");
 
@@ -1259,18 +1259,18 @@ async fn account_limit_snapshot_backfill_treats_unchanged_default_quota_as_long_
     sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
         .bind(chart_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate user creation");
 
     sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = ?")
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear quota snapshots");
     sqlx::query("DELETE FROM account_quota_limits WHERE user_id = ?")
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear quota row");
     proxy
@@ -1283,7 +1283,7 @@ async fn account_limit_snapshot_backfill_treats_unchanged_default_quota_as_long_
         .expect("set quota1h coverage start");
     sqlx::query("DELETE FROM meta WHERE key = ?")
         .bind(META_KEY_ACCOUNT_LIMIT_SNAPSHOT_BACKFILL_V1)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear snapshot backfill marker");
 
@@ -1338,7 +1338,7 @@ async fn account_limit_snapshot_backfill_preserves_gaps_for_existing_custom_quot
     sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
         .bind(chart_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate user creation");
 
@@ -1348,7 +1348,7 @@ async fn account_limit_snapshot_backfill_preserves_gaps_for_existing_custom_quot
         .expect("set custom quota");
     sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = ?")
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear quota snapshots");
     proxy
@@ -1361,7 +1361,7 @@ async fn account_limit_snapshot_backfill_preserves_gaps_for_existing_custom_quot
         .expect("set quota1h coverage start");
     sqlx::query("DELETE FROM meta WHERE key = ?")
         .bind(META_KEY_ACCOUNT_LIMIT_SNAPSHOT_BACKFILL_V1)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear snapshot backfill marker");
 
@@ -1504,7 +1504,7 @@ async fn monthly_blocked_key_count_excludes_quota_exhausted_and_counts_only_bloc
     sqlx::query("UPDATE api_keys SET status = ? WHERE id = ?")
         .bind(STATUS_EXHAUSTED)
         .bind(&exhausted_key_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("mark key exhausted");
     sqlx::query(
@@ -1523,7 +1523,7 @@ async fn monthly_blocked_key_count_excludes_quota_exhausted_and_counts_only_bloc
     .bind("blocked-count-quota-then-blocked")
     .bind(&quota_then_blocked_key_id)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed quarantines");
 
@@ -1570,7 +1570,7 @@ async fn monthly_blocked_key_count_excludes_quota_exhausted_and_counts_only_bloc
         .bind(reason_code)
         .bind(reason_summary)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("seed subject key breakage");
     }
@@ -1663,7 +1663,7 @@ async fn startup_does_not_backfill_request_log_user_snapshots() {
         .expect("record linked token attempt");
     sqlx::query("UPDATE request_logs SET request_user_id = NULL WHERE id = ?")
         .bind(request_log_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request user id");
     drop(proxy);
@@ -1674,7 +1674,7 @@ async fn startup_does_not_backfill_request_log_user_snapshots() {
     let request_user_id: Option<String> =
         sqlx::query_scalar("SELECT request_user_id FROM request_logs WHERE id = ?")
             .bind(request_log_id)
-            .fetch_one(&reopened.key_store.pool)
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("reload request user id after startup");
     assert_eq!(request_user_id, None);
@@ -1753,16 +1753,16 @@ async fn request_user_id_backfill_runs_in_resumable_batches() {
 
     sqlx::query("UPDATE request_logs SET created_at = ?")
         .bind(Utc::now().timestamp() - 120)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("age request logs past backfill stability grace");
     sqlx::query("UPDATE request_logs SET request_user_id = NULL")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request user snapshots");
 
     let first = crate::store::run_request_user_id_backfill_with_pool(
-        &proxy.key_store.pool,
+        proxy.key_store.sqlite_pool().expect("sqlite pool"),
         2,
         &proxy.key_store.backend_time,
     )
@@ -1780,13 +1780,13 @@ async fn request_user_id_backfill_runs_in_resumable_batches() {
         "#,
     )
     .bind(&user.user_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count filled request logs after first batch");
     assert_eq!(filled_after_first, 2);
 
     let second = crate::store::run_request_user_id_backfill_with_pool(
-        &proxy.key_store.pool,
+        proxy.key_store.sqlite_pool().expect("sqlite pool"),
         2,
         &proxy.key_store.backend_time,
     )
@@ -1804,7 +1804,7 @@ async fn request_user_id_backfill_runs_in_resumable_batches() {
         "#,
     )
     .bind(&user.user_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count filled request logs after second batch");
     assert_eq!(filled_after_second, 3);
@@ -1844,7 +1844,7 @@ async fn admin_user_usage_series_rate5m_uses_historical_request_limit_snapshots(
         .await
         .expect("set current request rate");
     sqlx::query("DELETE FROM request_rate_limit_snapshots")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear auto request snapshots");
 
@@ -1854,7 +1854,7 @@ async fn admin_user_usage_series_rate5m_uses_historical_request_limit_snapshots(
     sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
         .bind(start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate user creation");
     sqlx::query(
@@ -1865,7 +1865,7 @@ async fn admin_user_usage_series_rate5m_uses_historical_request_limit_snapshots(
     .bind(80)
     .bind(start + 200 * SECS_PER_FIVE_MINUTES + 120)
     .bind(120)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed deterministic request rate snapshots");
 
@@ -1918,7 +1918,7 @@ async fn admin_user_usage_series_business_calls_1h_uses_historical_limit_snapsho
         .expect("update current business quota");
     sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = ?")
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear auto snapshots");
 
@@ -1928,7 +1928,7 @@ async fn admin_user_usage_series_business_calls_1h_uses_historical_limit_snapsho
     sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
         .bind(start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate user creation");
     sqlx::query(
@@ -1951,7 +1951,7 @@ async fn admin_user_usage_series_business_calls_1h_uses_historical_limit_snapsho
     .bind(600)
     .bind(6_000)
     .bind(60_000)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed deterministic business calls quota snapshots");
 
@@ -2036,7 +2036,7 @@ async fn account_usage_rollup_rebuild_preserves_request_time_user_binding() {
         "#,
     )
     .bind(&token.id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read stored request owner snapshot");
     assert_eq!(
@@ -2054,7 +2054,7 @@ async fn account_usage_rollup_rebuild_preserves_request_time_user_binding() {
     .bind(&second_user.user_id)
     .bind(created_at + 1)
     .bind(&token.id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("rebind token to second user");
     proxy
@@ -2149,7 +2149,7 @@ async fn account_usage_rollup_rebuild_uses_current_binding_for_pre_migration_req
         "#,
     )
     .bind(&token.id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("load pre-migration request log");
     sqlx::query(
@@ -2161,7 +2161,7 @@ async fn account_usage_rollup_rebuild_uses_current_binding_for_pre_migration_req
         "#,
     )
     .bind(&token.id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("strip request-time ownership to simulate pre-migration rows");
 
@@ -2216,7 +2216,7 @@ async fn account_usage_rollup_rebuild_zero_fills_inactive_rate5m_window() {
     sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
         .bind(window_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("backdate user creation");
 
@@ -2282,7 +2282,7 @@ async fn account_usage_rollup_rebuild_clears_stale_rate5m_buckets_without_logs()
     .bind(stale_bucket_start)
     .bind(9_i64)
     .bind(Utc::now().timestamp())
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert stale rate5m rollup");
 
@@ -2433,19 +2433,19 @@ async fn account_usage_rollup_rebuild_preserves_mcp_batch_successes_when_request
         .bind(&user.user_id)
         .bind(secondary_request_log_id)
         .bind(primary_request_log_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("align batch token log ownership and time");
     sqlx::query("UPDATE request_logs SET request_body = NULL WHERE id IN (?, ?)")
         .bind(secondary_request_log_id)
         .bind(primary_request_log_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear request bodies to force stored fallback");
     let secondary_request_log_row: (String, Option<Vec<u8>>) =
         sqlx::query_as("SELECT request_kind_key, request_body FROM request_logs WHERE id = ?")
             .bind(secondary_request_log_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("load linked secondary request log row");
     assert_eq!(secondary_request_log_row.0, "mcp:batch");
@@ -2453,7 +2453,7 @@ async fn account_usage_rollup_rebuild_preserves_mcp_batch_successes_when_request
     let primary_request_log_row: (String, Option<Vec<u8>>) =
         sqlx::query_as("SELECT request_kind_key, request_body FROM request_logs WHERE id = ?")
             .bind(primary_request_log_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("load linked primary request log row");
     assert_eq!(primary_request_log_row.0, "mcp:batch");
@@ -2606,7 +2606,7 @@ async fn account_usage_rollup_rebuild_uses_request_body_for_non_billable_mcp_bat
     .bind(created_at)
     .bind(&user.user_id)
     .bind(request_log_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("align token log ownership and time");
 
@@ -2831,7 +2831,7 @@ async fn user_rankings_partial_range_counts_non_billable_mcp_batch_by_request_bo
     .bind(partial_created_at)
     .bind(&valuable_user.user_id)
     .bind(valuable_request_log_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("align valuable token log");
     sqlx::query(
@@ -2840,7 +2840,7 @@ async fn user_rankings_partial_range_counts_non_billable_mcp_batch_by_request_bo
     .bind(partial_created_at)
     .bind(&other_user.user_id)
     .bind(other_request_log_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("align other token log");
 

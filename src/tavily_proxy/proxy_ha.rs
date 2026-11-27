@@ -141,22 +141,23 @@ impl TavilyProxy {
     }
 
     pub async fn shutdown_sqlite_maintenance_bulk(&self, timeout: Duration) -> bool {
-        self.key_store
-            .sqlite_runtime
-            .shutdown_maintenance_bulk(timeout)
-            .await
+        match self.key_store.sqlite_runtime.as_ref() {
+            Some(runtime) => runtime.shutdown_maintenance_bulk(timeout).await,
+            None => true,
+        }
     }
 
     pub fn begin_sqlite_maintenance_run_shutdown(&self) {
-        self.key_store
-            .sqlite_runtime
-            .begin_maintenance_run_shutdown();
+        if let Some(runtime) = self.key_store.sqlite_runtime.as_ref() {
+            runtime.begin_maintenance_run_shutdown();
+        }
     }
 
     pub(crate) fn sqlite_maintenance_runs_shutting_down(&self) -> bool {
         self.key_store
             .sqlite_runtime
-            .maintenance_runs_shutting_down()
+            .as_ref()
+            .is_some_and(SqliteRuntime::maintenance_runs_shutting_down)
     }
 
     pub fn preflight_reconciliation_projection_admission(&self) -> Result<(), &'static str> {

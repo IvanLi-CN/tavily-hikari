@@ -20,7 +20,7 @@ async fn scheduled_job_aging_prevents_request_logs_gc_from_starving_ha_gc() {
     sqlx::query("UPDATE scheduled_jobs SET queued_at = ? WHERE id = ?")
         .bind(aged_at)
         .bind(ha_gc.job_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("age HA outbox gc job");
 
@@ -56,7 +56,7 @@ async fn aged_reconciliation_is_discoverable_beyond_the_dequeue_page() {
         .bind(&key_id)
         .bind(format!("tvly-{key_id}"))
         .bind(now)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("create queued quota key");
         proxy
@@ -72,7 +72,7 @@ async fn aged_reconciliation_is_discoverable_beyond_the_dequeue_page() {
         .bind(now - 121)
         .bind(now - 121)
         .bind(reconciliation.job_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("age reconciliation representative");
 
@@ -114,7 +114,7 @@ async fn blocked_remote_queue_page_does_not_hide_local_ha_gc_work() {
         .bind(&key_id)
         .bind(format!("tvly-{key_id}"))
         .bind(Utc::now().timestamp())
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("create remote job key");
         proxy
@@ -206,7 +206,7 @@ async fn ha_gc_continuation_finishes_job_and_requeues_atomically() {
     let (queued_at, queued_available_at): (i64, i64) =
         sqlx::query_as("SELECT queued_at, available_at FROM scheduled_jobs WHERE id = ?")
             .bind(continuation.job_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read continuation availability");
     assert_eq!(queued_available_at, available_at);
@@ -218,7 +218,7 @@ async fn ha_gc_continuation_finishes_job_and_requeues_atomically() {
         "SELECT next_retry_at, last_defer_reason, last_continuation_delay_secs \
          FROM ha_outbox_gc_channel_state WHERE channel = 'control'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read persisted GC continuation diagnostics");
     assert_eq!(next_retry_at, None);
@@ -378,7 +378,7 @@ async fn running_ha_gc_is_requeued_after_restart() {
     let available_at: i64 =
         sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = ?")
             .bind(job_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read recovered availability");
     assert!(
@@ -411,7 +411,7 @@ async fn stale_claim_generation_cannot_finish_reclaimed_job() {
         "UPDATE scheduled_jobs SET status = 'queued', started_at = NULL, available_at = 0, claim_generation = claim_generation + 1 WHERE id = ?",
     )
     .bind(queued.job_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("simulate stale recovery");
     let second = proxy
@@ -460,7 +460,7 @@ async fn stale_claim_cannot_be_misreported_as_a_non_running_job_when_requeueing(
         "UPDATE scheduled_jobs SET status = 'queued', started_at = NULL, available_at = 0, claim_generation = claim_generation + 1 WHERE id = ?",
     )
     .bind(queued.job_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("simulate stale recovery");
     let _second = proxy
@@ -510,7 +510,7 @@ async fn stale_reaper_recovers_ha_gc_once_with_delay() {
     sqlx::query("UPDATE scheduled_jobs SET started_at = ? WHERE id = ?")
         .bind(Utc::now().timestamp() - 121)
         .bind(queued.job_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("age running job");
     assert_eq!(
@@ -536,7 +536,7 @@ async fn stale_reaper_recovers_ha_gc_once_with_delay() {
     let available_at: i64 =
         sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = ?")
             .bind(queued.job_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read retry time");
     assert!(available_at >= Utc::now().timestamp() + 29);
@@ -571,13 +571,13 @@ async fn stale_reaper_recovers_short_control_jobs_and_request_log_continuations(
     sqlx::query("UPDATE scheduled_jobs SET started_at = ? WHERE id = ?")
         .bind(now - 301)
         .bind(control.job_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("age short control job");
     sqlx::query("UPDATE scheduled_jobs SET started_at = ? WHERE id = ?")
         .bind(now - 121)
         .bind(request_logs.job_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("age unresolved request-log continuation");
 
@@ -593,7 +593,7 @@ async fn stale_reaper_recovers_short_control_jobs_and_request_log_continuations(
     )
     .bind(control.job_id)
     .bind(request_logs.job_id)
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read recovered rows");
     assert_eq!(recovered[0].0, control.job_id);
@@ -634,7 +634,7 @@ async fn request_log_body_gc_candidate_query_uses_time_cursor_index() {
         "#,
     )
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed body-less request logs");
     sqlx::query(
@@ -647,7 +647,7 @@ async fn request_log_body_gc_candidate_query_uses_time_cursor_index() {
     )
     .bind(br#"{"query":"index"}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed body-bearing request log");
     let plan = sqlx::query(
@@ -661,7 +661,7 @@ async fn request_log_body_gc_candidate_query_uses_time_cursor_index() {
         LIMIT 100
         "#,
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("explain request log body GC candidate query");
     let details = plan

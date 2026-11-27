@@ -5,7 +5,7 @@ impl KeyStore {
         }
 
         let rows = sqlx::query("PRAGMA table_info(admin_passkey_credentials)")
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let scope_is_first = rows.iter().any(|row| {
             row.try_get::<String, _>("name").ok().as_deref() == Some("scope_id")
@@ -19,7 +19,7 @@ impl KeyStore {
     }
 
     async fn rebuild_admin_passkey_tables_for_scopes(&self) -> Result<(), ProxyError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *conn)
             .await?;
@@ -128,7 +128,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -146,7 +146,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if !self
             .table_column_exists("admin_passkey_credentials", "scope_id")
@@ -155,7 +155,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE admin_passkey_credentials ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'legacy'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -170,7 +170,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if !self
             .table_column_exists("admin_passkey_reset_tokens", "scope_id")
@@ -179,7 +179,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE admin_passkey_reset_tokens ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'legacy'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -197,7 +197,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if !self
             .table_column_exists("admin_passkey_challenges", "scope_id")
@@ -206,7 +206,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE admin_passkey_challenges ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'legacy'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -222,7 +222,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if !self
             .table_column_exists("admin_passkey_sessions", "scope_id")
@@ -231,7 +231,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE admin_passkey_sessions ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'legacy'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -249,7 +249,7 @@ impl KeyStore {
             r#"CREATE INDEX IF NOT EXISTS idx_admin_passkey_sessions_scope_active
                ON admin_passkey_sessions(scope_id, expires_at, revoked_at)"#,
         ] {
-            sqlx::query(sql).execute(&self.pool).await?;
+            sqlx::query(sql).execute(self.sqlite_pool()?).await?;
         }
         Ok(())
     }

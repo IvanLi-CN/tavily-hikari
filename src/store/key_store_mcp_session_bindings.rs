@@ -178,7 +178,7 @@ impl KeyStore {
         Self::push_admin_mcp_session_binding_filters(&mut total_builder, query, now, false);
         let total = total_builder
             .build_query_scalar::<i64>()
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
 
         let mut active_matching_builder =
@@ -191,7 +191,7 @@ impl KeyStore {
         );
         let active_matching_count = active_matching_builder
             .build_query_scalar::<i64>()
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
 
         let mut rows_builder = QueryBuilder::<Sqlite>::new(
@@ -216,7 +216,7 @@ impl KeyStore {
                 Option<i64>,
                 Option<String>,
             )>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
 
         Ok(AdminMcpSessionBindingsPage {
@@ -326,7 +326,7 @@ impl KeyStore {
         }
         builder.push(")");
 
-        Ok(builder.build().execute(&self.pool).await?.rows_affected() as i64)
+        Ok(builder.build().execute(self.sqlite_pool()?).await?.rows_affected() as i64)
     }
 
     pub(crate) async fn revoke_admin_filtered_mcp_session_bindings(
@@ -362,6 +362,6 @@ impl KeyStore {
         builder.push_bind(now);
         builder.push(" WHERE ");
         Self::push_admin_mcp_session_binding_filters(&mut builder, query, now, true);
-        Ok(builder.build().execute(&self.pool).await?.rows_affected() as i64)
+        Ok(builder.build().execute(self.sqlite_pool()?).await?.rows_affected() as i64)
     }
 }

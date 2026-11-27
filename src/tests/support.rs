@@ -110,6 +110,12 @@ pub(super) fn temp_db_path(prefix: &str) -> PathBuf {
     dir.join(format!("{prefix}.db"))
 }
 
+/// SQLite pool of a store under test. Tests that exercise the SQLite dialect hold a real
+/// pool, so an absent one is a broken fixture rather than a condition to handle.
+pub(super) fn test_sqlite_pool(store: &KeyStore) -> &SqlitePool {
+    store.sqlite_pool().expect("sqlite pool")
+}
+
 fn cleanup_stale_test_db_dirs() {
     let tmp_dir = std::env::temp_dir();
     let Ok(entries) = std::fs::read_dir(&tmp_dir) else {
@@ -222,7 +228,7 @@ pub(super) async fn insert_summary_window_bucket(
     .bind(success_count)
     .bind(error_count + quota_exhausted_count)
     .bind(bucket_start + 60)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert summary window bucket");
 }
@@ -268,7 +274,7 @@ pub(super) async fn insert_dashboard_summary_rollup_day_bucket(
     .bind(error_count + quota_exhausted_count)
     .bind(total_requests)
     .bind(bucket_start + 60)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert dashboard summary rollup day bucket");
 }
@@ -325,7 +331,7 @@ pub(super) async fn insert_summary_window_logs_with_visibility(
         .bind(outcome)
         .bind(visibility)
         .bind(created_at + offset as i64)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert summary window log");
     }
@@ -407,7 +413,7 @@ pub(super) async fn insert_dashboard_hourly_log(
     .bind(seed.visibility)
     .bind(seed.failure_kind)
     .bind(seed.created_at)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert dashboard hourly log");
 
@@ -456,7 +462,7 @@ pub(super) async fn insert_summary_window_charged_logs(
         .bind(credits)
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(created_at + offset as i64)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert summary window charged log");
     }
@@ -512,7 +518,7 @@ pub(super) async fn insert_summary_window_maintenance_record(
     .bind(reason_code)
     .bind(reason_summary)
     .bind(created_at)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert summary window maintenance record");
 }
@@ -542,7 +548,7 @@ pub(super) async fn insert_auth_token_metric_log(
     .bind(token_id)
     .bind(result_status)
     .bind(created_at)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert auth token metric log");
 }
@@ -683,4 +689,28 @@ pub(super) async fn ensure_quota_subject_lock_schema_for_test(pool: &SqlitePool)
     .execute(pool)
     .await
     .expect("create quota_subject_locks expires index");
+}
+
+pub(super) async fn seed_request_log_for_gc(pool: &SqlitePool, created_at: i64, path: &str) -> i64 {
+    let insert = sqlx::query(
+        r#"
+        INSERT INTO observability.request_logs (
+            api_key_id,
+            auth_token_id,
+            method,
+            path,
+            result_status,
+            visibility,
+            created_at
+        )
+        VALUES (NULL, NULL, 'POST', ?, 'success', ?, ?)
+        "#,
+    )
+    .bind(path)
+    .bind("visible")
+    .bind(created_at)
+    .execute(pool)
+    .await
+    .expect("seed request log");
+    insert.last_insert_rowid()
 }

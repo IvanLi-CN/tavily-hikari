@@ -171,7 +171,7 @@ impl KeyStore {
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(start_at)
         .bind(end_at)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         let totals = rows.into_iter().collect::<HashMap<_, _>>();
@@ -272,7 +272,7 @@ impl KeyStore {
         .bind(bucket_kind.as_str())
         .bind(bucket_start_at_least)
         .bind(bucket_start_before)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         Ok(rows.into_iter().collect())
@@ -379,7 +379,7 @@ impl KeyStore {
                 .bind(start_at)
                 .bind(end_at)
                 .bind(OUTCOME_SUCCESS)
-                .fetch_all(&self.pool)
+                .fetch_all(self.sqlite_pool()?)
                 .await?;
 
                 for (user_id, value) in rows {
@@ -421,7 +421,7 @@ impl KeyStore {
                 .bind(start_at)
                 .bind(end_at)
                 .bind(OUTCOME_SUCCESS)
-                .fetch_all(&self.pool)
+                .fetch_all(self.sqlite_pool()?)
                 .await?;
 
                 for (user_id, value) in rows {
@@ -468,7 +468,7 @@ impl KeyStore {
                 .bind(BILLING_STATE_CHARGED)
                 .bind(start_at)
                 .bind(end_at)
-                .fetch_all(&self.pool)
+                .fetch_all(self.sqlite_pool()?)
                 .await?;
 
                 for (user_id, value) in rows {
@@ -669,7 +669,7 @@ impl KeyStore {
         }
         separated.push_unseparated(")");
 
-        let rows = builder.build().fetch_all(&self.pool).await?;
+        let rows = builder.build().fetch_all(self.sqlite_pool()?).await?;
         let mut by_id: HashMap<String, UserRankingIdentity> = HashMap::new();
         for row in rows {
             let user_id: String = row.try_get("id")?;

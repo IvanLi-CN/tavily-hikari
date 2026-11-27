@@ -53,7 +53,7 @@ async fn reconciliation_source_updates_rederive_current_group_identity() {
             .bind(billing_subject)
             .bind(period_start)
             .bind(period_end)
-            .execute(&proxy.key_store.pool)
+            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("insert reconciliation source row");
     }
@@ -65,7 +65,7 @@ async fn reconciliation_source_updates_rederive_current_group_identity() {
     .bind(token_id)
     .bind(&first_key_id)
     .bind(period_code)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("move lexically first source row into a new token group");
 
@@ -76,7 +76,7 @@ async fn reconciliation_source_updates_rederive_current_group_identity() {
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read rederived old source group");
     assert_eq!(
@@ -97,7 +97,7 @@ async fn reconciliation_source_updates_rederive_current_group_identity() {
          WHERE token_id = 'source-identity-next-token' AND period_code = ?",
     )
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read rederived new source group");
     assert_eq!(
@@ -166,7 +166,7 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
             .bind(billing_subject)
             .bind(period_start)
             .bind(period_end)
-            .execute(&proxy.key_store.pool)
+            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("insert reconciliation source row");
     }
@@ -177,7 +177,7 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read initial work generation");
     for key_id in [&first_key_id, &second_key_id] {
@@ -190,7 +190,7 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
         .bind(period_code)
         .bind(initial_generation)
         .bind(key_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("record prior-generation observation");
     }
@@ -202,7 +202,7 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
     .bind(token_id)
     .bind(&first_key_id)
     .bind(period_code)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("remove one source Key");
 
@@ -213,7 +213,7 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read rederived source group after key removal");
     assert_eq!(
@@ -237,7 +237,7 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read current-generation observations");
     assert_eq!(
@@ -252,7 +252,7 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
     .bind(token_id)
     .bind(&second_key_id)
     .bind(period_code)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("remove final source Key");
     let empty_group_generation: i64 = sqlx::query_scalar(
@@ -261,7 +261,7 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read fenced empty source group");
     assert_eq!(empty_group_generation, initial_generation + 2);
@@ -280,7 +280,7 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&reopened.key_store.pool)
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read fenced generation after restart");
     assert_eq!(persisted_generation, empty_group_generation);
@@ -335,7 +335,7 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
             .bind(&candidate.billing_subject)
             .bind(candidate.period_start)
             .bind(candidate.period_end)
-            .execute(&proxy.key_store.pool)
+            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("insert reconciliation source row");
     }
@@ -345,7 +345,7 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
     )
     .bind(&candidate.token_id)
     .bind(&candidate.period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read initial work generation");
     proxy
@@ -378,7 +378,7 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
     .bind(&candidate.token_id)
     .bind(&first_key_id)
     .bind(&candidate.period_code)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("change one Key's logical source identity");
     let next_generation: i64 = sqlx::query_scalar(
@@ -387,7 +387,7 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
     )
     .bind(&candidate.token_id)
     .bind(&candidate.period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read reopened work generation");
     assert_eq!(next_generation, current_generation + 1);
@@ -423,7 +423,7 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
         .bind(&candidate.billing_subject)
         .bind(candidate.period_start)
         .bind(candidate.period_end)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("add a Key to the logical source set");
     let key_set_generation: i64 = sqlx::query_scalar(
@@ -432,7 +432,7 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
     )
     .bind(&candidate.token_id)
     .bind(&candidate.period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read work generation after Key set change");
     assert_eq!(key_set_generation, next_generation + 1);
@@ -462,7 +462,7 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
     .bind(changed_billing_subject)
     .bind(&candidate.token_id)
     .bind(&candidate.period_code)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("change the candidate-global logical source identity");
     let globally_changed_candidate = UpstreamReconciliationCandidate {
@@ -475,7 +475,7 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
     )
     .bind(&candidate.token_id)
     .bind(&candidate.period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read work generation after candidate identity change");
     assert!(
@@ -523,7 +523,7 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
     .bind(&candidate.token_id)
     .bind(&candidate.period_code)
     .bind(&third_key_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("simulate a legacy observation without source identity");
     let legacy_observations = proxy

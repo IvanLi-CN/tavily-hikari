@@ -78,7 +78,7 @@ async fn fetch_scalar(store: &KeyStore, backend: Backend, sql: &str, binds: &[Bi
                 };
             }
             query
-                .fetch_one(&store.pool)
+                .fetch_one(store.sqlite_pool().expect("sqlite pool"))
                 .await
                 .unwrap_or_else(|err| panic!("sqlite scalar `{sql}`: {err}"))
         }
@@ -115,7 +115,7 @@ async fn fetch_pairs(
                 };
             }
             query
-                .fetch_all(&store.pool)
+                .fetch_all(store.sqlite_pool().expect("sqlite pool"))
                 .await
                 .unwrap_or_else(|err| panic!("sqlite rows `{sql}`: {err}"))
         }
@@ -152,7 +152,7 @@ async fn execute_statement(
                 };
             }
             query
-                .execute(&store.pool)
+                .execute(store.sqlite_pool().expect("sqlite pool"))
                 .await
                 .unwrap_or_else(|err| panic!("sqlite execute `{sql}`: {err}"))
                 .rows_affected()

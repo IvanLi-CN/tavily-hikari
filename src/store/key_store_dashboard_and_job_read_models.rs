@@ -27,7 +27,7 @@ impl KeyStore {
         )
         .bind(STATUS_EXHAUSTED)
         .bind(threshold)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         Ok(rows)
     }
@@ -94,7 +94,7 @@ impl KeyStore {
         .bind(STATUS_EXHAUSTED)
         .bind(active_since)
         .bind(stale_before)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         Ok(rows)
     }
@@ -158,7 +158,7 @@ impl KeyStore {
                 LIMIT ?"#,
         )
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         let items = rows
             .into_iter()
@@ -245,7 +245,7 @@ impl KeyStore {
             "#,
         )
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::from)
     }
@@ -287,7 +287,7 @@ impl KeyStore {
 
         let count_query = format!("SELECT COUNT(*) FROM scheduled_jobs {}", count_where_clause);
         let total: i64 = sqlx::query_scalar(&count_query)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
         let group_counts = self.fetch_recent_job_group_counts().await?;
 
@@ -318,7 +318,7 @@ impl KeyStore {
         let rows = sqlx::query(&select_query)
             .bind(per_page)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
 
         let items = rows
@@ -455,7 +455,7 @@ impl KeyStore {
             FROM scheduled_jobs
             "#,
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
 
         Ok(JobGroupCounts {
@@ -582,7 +582,7 @@ impl KeyStore {
         if self.pg_pool.is_some() {
             return self.fetch_summary_without_flush_pg().await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let summary = Self::fetch_summary_without_flush_tx(&mut tx).await?;
         tx.commit().await?;
         Ok(summary)

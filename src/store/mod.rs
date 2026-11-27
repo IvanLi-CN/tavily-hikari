@@ -2735,11 +2735,16 @@ pub(crate) struct KeyStore {
     pub(crate) database_path: String,
     pub(crate) observability_database_path: Option<String>,
     pub(crate) _observability_lock: Option<File>,
-    pub(crate) pool: SqlitePool,
+    /// SQLite pool for the modules that still serve the SQLite dialect. Absent on a
+    /// PostgreSQL-only process; reach it through [`KeyStore::sqlite_pool`].
+    pub(crate) pool: Option<SqlitePool>,
     /// PostgreSQL pool used by the storage modules that have already been ported. The
     /// SQLite pool keeps serving until the cutover wave; see the migration spec.
     pub(crate) pg_pool: Option<sqlx::PgPool>,
-    pub(crate) sqlite_runtime: SqliteRuntime,
+    /// SQLite workload runtime that owns the shared pool's admission and metrics. Optional
+    /// for the same reason as [`KeyStore::pool`]; reach it through
+    /// [`KeyStore::sqlite_runtime`].
+    pub(crate) sqlite_runtime: Option<SqliteRuntime>,
     pub(crate) backend_time: BackendTime,
     pub(crate) token_binding_cache: RwLock<HashMap<String, TokenBindingCacheEntry>>,
     pub(crate) account_quota_resolution_cache:

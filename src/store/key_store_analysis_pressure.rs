@@ -19,14 +19,14 @@ impl KeyStore {
     pub(crate) fn try_admit_server_pressure_rebuild(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
+        self.sqlite_runtime_or_defer()?
             .try_admit_maintenance_bulk(SqliteOperation::ServerPressureRebuild)
     }
 
     pub(crate) fn try_admit_observability_deferred_write(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
+        self.sqlite_runtime_or_defer()?
             .try_admit_maintenance_bulk(SqliteOperation::ObservabilityDeferredWrite)
     }
 
@@ -41,9 +41,7 @@ impl KeyStore {
             return Ok(());
         }
         let updated_at = self.backend_time.now_ts();
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ObservabilityDeferredWrite)
+        let mut tx = self.sqlite_runtime()?.begin_immediate(SqliteOperation::ObservabilityDeferredWrite)
             .await?;
         let generation = sqlx::query_scalar::<_, i64>(
             "SELECT active_generation FROM observability.server_pressure_rebuild_state WHERE singleton = 1",
@@ -137,7 +135,7 @@ impl KeyStore {
                 "SELECT 1 FROM observability.pragma_table_info('request_logs') WHERE name = ? LIMIT 1",
             )
             .bind(column)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.sqlite_pool()?)
             .await?;
             if exists.is_none() {
                 return Ok(false);
@@ -192,7 +190,7 @@ impl KeyStore {
         .bind(request_log_id)
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(OUTCOME_QUOTA_EXHAUSTED)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await
         .map(|row| {
             row.map(
@@ -263,20 +261,20 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         let has_generation = sqlx::query_scalar::<_, i64>(
             "SELECT 1 FROM observability.pragma_table_info('server_pressure_buckets') WHERE name = 'generation' LIMIT 1",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         .is_some();
         if !has_generation {
             sqlx::query(
                 "ALTER TABLE observability.server_pressure_buckets ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -294,7 +292,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -305,7 +303,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -315,7 +313,7 @@ impl KeyStore {
             ON CONFLICT(singleton) DO NOTHING
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         for sql in [
@@ -326,7 +324,7 @@ impl KeyStore {
             r#"CREATE INDEX IF NOT EXISTS observability.idx_server_pressure_buckets_generation_kind_time
                ON server_pressure_buckets(generation, bucket_kind, bucket_start DESC)"#,
         ] {
-            sqlx::query(sql).execute(&self.pool).await?;
+            sqlx::query(sql).execute(self.sqlite_pool()?).await?;
         }
 
         Ok(())
@@ -412,7 +410,7 @@ impl KeyStore {
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(hour_since)
         .bind(OUTCOME_QUOTA_EXHAUSTED)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         if !should_continue() {
             return Ok(ServerPressureBucketsRebuildOutcome::Cancelled);
@@ -420,9 +418,7 @@ impl KeyStore {
 
         // Allocate a private staging generation before scanning. The active
         // generation remains visible until the final short publish transaction.
-        let mut generation_tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ServerPressureRebuild)
+        let mut generation_tx = self.sqlite_runtime()?.begin_immediate(SqliteOperation::ServerPressureRebuild)
             .await?;
         let generation = sqlx::query_scalar::<_, i64>(
             r#"
@@ -470,7 +466,7 @@ impl KeyStore {
             .bind(upper_bound_request_log_id)
             .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
             .bind(OUTCOME_QUOTA_EXHAUSTED)
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
             if rows.is_empty() {
                 break;
@@ -505,9 +501,7 @@ impl KeyStore {
                 counts.0 += success;
                 counts.1 += failure;
             }
-            let mut stage_tx = self
-                .sqlite_runtime
-                .begin_immediate(SqliteOperation::ServerPressureRebuild)
+            let mut stage_tx = self.sqlite_runtime()?.begin_immediate(SqliteOperation::ServerPressureRebuild)
                 .await?;
             for ((bucket_kind, bucket_start, bucket_secs), (success_count, failure_count)) in buckets {
                 sqlx::query(
@@ -538,9 +532,7 @@ impl KeyStore {
         if !should_continue() {
             return Ok(ServerPressureBucketsRebuildOutcome::Cancelled);
         }
-        let mut publish_tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ServerPressureRebuild)
+        let mut publish_tx = self.sqlite_runtime()?.begin_immediate(SqliteOperation::ServerPressureRebuild)
             .await?;
         let publish = async {
             sqlx::query(
@@ -919,7 +911,7 @@ impl KeyStore {
         .bind(bucket_kind)
         .bind(since)
         .bind(until)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         Ok(rows

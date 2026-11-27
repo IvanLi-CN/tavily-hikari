@@ -28,9 +28,7 @@ impl KeyStore {
         }
         builder.push(")");
 
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let rows_result = builder
             .build_query_as::<(String, i64, i64)>()

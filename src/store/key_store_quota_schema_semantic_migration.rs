@@ -10,7 +10,7 @@ impl KeyStore {
         sqlx::query_scalar::<_, String>(&format!(
             "SELECT name FROM pragma_table_info('{table}', 'main')"
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await
         .map(|rows| rows.into_iter().collect())
         .map_err(ProxyError::Database)
@@ -78,7 +78,7 @@ impl KeyStore {
             "CAST(strftime('%s', 'now') AS INTEGER)".to_string()
         };
 
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *conn)
             .await?;
@@ -180,7 +180,7 @@ impl KeyStore {
         let daily_credits_delta = select_expr("daily_credits_delta", "daily_delta");
         let monthly_credits_delta = select_expr("monthly_credits_delta", "monthly_delta");
 
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *conn)
             .await?;
@@ -288,7 +288,7 @@ impl KeyStore {
         let daily_credits_limit = select_expr("daily_credits_limit", "daily_limit");
         let monthly_credits_limit = select_expr("monthly_credits_limit", "monthly_limit");
 
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *conn)
             .await?;

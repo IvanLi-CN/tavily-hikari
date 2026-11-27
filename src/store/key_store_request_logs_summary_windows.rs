@@ -62,7 +62,7 @@ impl KeyStore {
         if self.pg_pool.is_some() {
             return self.fetch_dashboard_rollup_freshness_signature_without_flush_pg(range_start).await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let signature =
             Self::fetch_dashboard_rollup_freshness_signature_without_flush_tx(&mut tx, range_start)
                 .await?;
@@ -91,7 +91,7 @@ impl KeyStore {
         sqlx::query_scalar::<_, Option<i64>>(
             "SELECT MAX(captured_at) FROM api_key_quota_sync_samples",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::Database)
     }
@@ -133,7 +133,7 @@ impl KeyStore {
             "#,
         )
         .bind(range_start)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok([
             row.try_get("key_count")?,
@@ -184,7 +184,7 @@ impl KeyStore {
             "#,
         )
         .bind(range_start)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok([
             row.try_get("quarantine_count")?,
@@ -244,7 +244,7 @@ impl KeyStore {
         .bind(OUTCOME_QUOTA_EXHAUSTED)
         .bind(range_start)
         .bind(range_end)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok([
             row.try_get("exhausted_count")?,
@@ -339,7 +339,7 @@ impl KeyStore {
         .bind(window_start)
         .bind(window_end)
         .bind(window_start)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok([
             row.try_get("sample_count")?,
@@ -443,7 +443,7 @@ impl KeyStore {
         .bind(hot_active_since)
         .bind(hot_stale_before)
         .bind(cold_stale_before)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::from)
     }
@@ -621,7 +621,7 @@ impl KeyStore {
         if self.pg_pool.is_some() {
             return self.fetch_summary_windows_pg(bounds).await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let windows = Self::fetch_summary_windows_tx(&mut tx, bounds).await?;
         tx.commit().await?;
         Ok(windows)
@@ -888,7 +888,7 @@ impl KeyStore {
         if self.pg_pool.is_some() {
             return self.fetch_dashboard_hourly_request_window_pg(current_bucket_start, bucket_seconds, visible_buckets, retained_buckets).await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let window = Self::fetch_dashboard_hourly_request_window_tx(
             &mut tx,
             current_bucket_start,
@@ -944,7 +944,7 @@ impl KeyStore {
         }
         let pending_dashboard_rollup_signature =
             self.request_stats_coalescer.pending_dashboard_freshness_signature().await;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let summary_windows = Self::fetch_summary_windows_tx(&mut tx, bounds).await?;
         #[cfg(debug_assertions)]
         self.wait_for_dashboard_overview_read_pause_if_installed().await;
@@ -1060,7 +1060,7 @@ impl KeyStore {
         .bind(OUTCOME_SUCCESS)
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(scan_floor)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
 
         Ok(SuccessBreakdown {

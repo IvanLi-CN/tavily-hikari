@@ -85,7 +85,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     .bind(now - 86_400)
     .bind(now - 20_000)
     .bind("tvly-blog-runtime-test-seed")
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("set seed key quota history");
     sqlx::query(
@@ -109,21 +109,21 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     .bind(now - 20_000)
     .bind(now - 86_400)
     .bind(now - 20_000)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert lifecycle quota fixtures");
     sqlx::query("UPDATE api_keys SET deleted_at = ? WHERE id = 'blog-runtime-deleted'")
         .bind(now - 3_600)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("delete historical key");
     sqlx::query("UPDATE api_key_membership_history_state SET tracked_from = ? WHERE singleton = 1")
         .bind(history_start)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("set deterministic lifecycle tracking start");
     sqlx::query("DELETE FROM api_key_membership_intervals")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear initial lifecycle intervals");
     sqlx::query(
@@ -147,7 +147,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     .bind(now - 86_400)
     .bind(now - 3_600)
     .bind(now - 1_800)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed complete and interrupted lifecycle intervals");
     sqlx::query(
@@ -160,7 +160,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
         "#,
     )
     .bind(now - 36_000)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("quarantine key");
     sqlx::query(
@@ -177,14 +177,14 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     .bind(now - 3_600)
     .bind(now - 20_000)
     .bind(now - 600)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert historical quota samples");
     sqlx::query(
         "UPDATE api_keys SET quota_limit = 850, quota_remaining = 100, quota_synced_at = ? WHERE id = 'blog-runtime-reimported'",
     )
     .bind(now - 600)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("set reimported key quota snapshot");
 
@@ -207,7 +207,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     .bind(now)
     .bind(second_hour_minute)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert minute rollups");
     sqlx::query(
@@ -224,7 +224,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     .bind(now)
     .bind(today_start - 86_400 + 15 * 60)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert minute rollups across UTC date boundaries");
     // Deliberately conflicting day rollups ensure this public read uses UTC minute buckets.
@@ -245,7 +245,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     .bind(now)
     .bind(today_start)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert daily rollups");
 
@@ -310,7 +310,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     );
 
     sqlx::query("UPDATE api_keys SET quota_synced_at = NULL WHERE id = 'blog-runtime-active-a'")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("mark one eligible quota snapshot unsynced");
     let partially_unknown = proxy
@@ -326,7 +326,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     assert_eq!(partially_unknown.total_quota_limit, None);
 
     sqlx::query("UPDATE api_keys SET quota_synced_at = 0 WHERE id = 'blog-runtime-active-a'")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("mark a zero timestamp quota snapshot unsynced");
     let zero_timestamp = proxy
@@ -345,7 +345,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
         "UPDATE api_keys SET quota_limit = NULL, quota_synced_at = ? WHERE id = 'blog-runtime-active-a'",
     )
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("mark a missing quota limit unknown");
     let missing_limit = proxy
@@ -371,7 +371,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
           )
         "#,
     )
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("mark every eligible quota unknown");
     let all_unknown = proxy
@@ -397,7 +397,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
         "#,
     )
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("remove every eligible key");
     let empty_pool = proxy
@@ -434,7 +434,7 @@ async fn public_blog_runtime_tracks_key_reimport_membership_intervals() {
         .expect("reimport key");
     let key_id = sqlx::query_scalar::<_, String>("SELECT id FROM api_keys WHERE api_key = ?")
         .bind(&key)
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("find key id");
     proxy
@@ -457,7 +457,7 @@ async fn public_blog_runtime_tracks_key_reimport_membership_intervals() {
         "#,
     )
     .bind(&key)
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read key membership intervals");
 

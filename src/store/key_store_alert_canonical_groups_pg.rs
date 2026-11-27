@@ -203,8 +203,7 @@ impl KeyStore {
                 reason: "groups_build_replaced".to_string(),
             });
         }
-        self.sqlite_runtime
-            .record_admin_alerts_canonical_group_defer();
+        self.sqlite_runtime()?.record_admin_alerts_canonical_group_defer();
         Ok(())
     }
 
@@ -315,8 +314,7 @@ impl KeyStore {
         }
         tx.commit().await.map_err(ProxyError::Database)?;
         self.record_admin_alerts_warm_slice();
-        self.sqlite_runtime
-            .record_admin_alerts_canonical_group_build_slice();
+        self.sqlite_runtime()?.record_admin_alerts_canonical_group_build_slice();
         Ok(())
     }
 }
@@ -506,8 +504,7 @@ impl KeyStore {
             tx.commit().await.map_err(ProxyError::Database)?;
             expected_cursor = chunk_cursor;
             self.record_admin_alerts_warm_slice();
-            self.sqlite_runtime
-                .record_admin_alerts_canonical_group_build_slice();
+            self.sqlite_runtime()?.record_admin_alerts_canonical_group_build_slice();
         }
         Ok(())
     }
@@ -646,8 +643,7 @@ impl KeyStore {
         }
         tx.commit().await.map_err(ProxyError::Database)?;
         self.record_admin_alerts_warm_slice();
-        self.sqlite_runtime
-            .record_admin_alerts_canonical_group_build_slice();
+        self.sqlite_runtime()?.record_admin_alerts_canonical_group_build_slice();
         Ok(())
     }
 
@@ -740,8 +736,7 @@ impl KeyStore {
         }
         tx.commit().await.map_err(ProxyError::Database)?;
         self.record_admin_alerts_warm_slice();
-        self.sqlite_runtime
-            .record_admin_alerts_canonical_group_reduction_slice();
+        self.sqlite_runtime()?.record_admin_alerts_canonical_group_reduction_slice();
         Ok(())
     }
 }
@@ -1132,8 +1127,7 @@ impl KeyStore {
         }
         tx.commit().await.map_err(ProxyError::Database)?;
         self.record_admin_alerts_warm_slice();
-        self.sqlite_runtime
-            .record_admin_alerts_canonical_group_reduction_slice();
+        self.sqlite_runtime()?.record_admin_alerts_canonical_group_reduction_slice();
         Ok(())
     }
 
@@ -1191,8 +1185,7 @@ impl KeyStore {
         }
         tx.commit().await.map_err(ProxyError::Database)?;
         self.record_admin_alerts_warm_slice();
-        self.sqlite_runtime
-            .record_admin_alerts_canonical_group_build_slice();
+        self.sqlite_runtime()?.record_admin_alerts_canonical_group_build_slice();
         Ok(())
     }
 }
@@ -1254,8 +1247,7 @@ impl KeyStore {
             });
         }
         tx.commit().await.map_err(ProxyError::Database)?;
-        self.sqlite_runtime
-            .record_admin_alerts_canonical_group_publish();
+        self.sqlite_runtime()?.record_admin_alerts_canonical_group_publish();
         Ok(())
     }
 

@@ -114,9 +114,7 @@ impl<'a> ReconciliationProjectionController<'a> {
     ) -> Result<bool, ProxyError> {
         let now = self.store.backend_time.now_ts();
         let mut tx = self
-            .store
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ReconciliationProjection)
+            .store.sqlite_runtime()?.begin_immediate(SqliteOperation::ReconciliationProjection)
             .await?;
         let write_result: Result<_, ProxyError> = async {
             if let Some((job_id, claim_generation)) = claimed_job
@@ -166,9 +164,7 @@ impl<'a> ReconciliationProjectionController<'a> {
         claimed_job: Option<(i64, i64)>,
     ) -> Result<ReconciliationProjectionSliceOutcome, ProxyError> {
         let mut state_connection = self
-            .store
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+            .store.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let state_result: Result<ReconciliationProjectionStateRow, sqlx::Error> = sqlx::query_as(
             r#"SELECT cursor_token_id, cursor_key_id, cursor_period_code,
@@ -200,9 +196,7 @@ impl<'a> ReconciliationProjectionController<'a> {
             RECONCILIATION_PROJECTION_MAX_BATCH,
         );
         let mut snapshot = self
-            .store
-            .sqlite_runtime
-            .begin_reconciliation_read(ReconciliationReadKind::HistoricalProjection)
+            .store.sqlite_runtime()?.begin_reconciliation_read(ReconciliationReadKind::HistoricalProjection)
             .await?;
         let rows_result = sqlx::query_as(
             r#"SELECT u.token_id AS token_id, u.period_code AS period_code,
@@ -243,9 +237,7 @@ impl<'a> ReconciliationProjectionController<'a> {
             .map(|row| (row.token_id.clone(), String::new(), row.period_code.clone()))
         else {
             let mut tx = self
-                .store
-                .sqlite_runtime
-                .begin_immediate(SqliteOperation::ReconciliationProjection)
+                .store.sqlite_runtime()?.begin_immediate(SqliteOperation::ReconciliationProjection)
                 .await?;
             let write_result: Result<_, ProxyError> = async {
                 if !Self::claim_is_current(&mut tx, claimed_job).await? {
@@ -288,9 +280,7 @@ impl<'a> ReconciliationProjectionController<'a> {
             return match write_result {
                 Ok(ReconciliationProjectionWriteStatus::Advanced) => {
                     tx.finish(Ok(())).await?;
-                    self.store
-                        .sqlite_runtime
-                        .record_committed_maintenance_progress(false, 0, true);
+                    self.store.sqlite_runtime()?.record_committed_maintenance_progress(false, 0, true);
                     Ok(ReconciliationProjectionSliceOutcome::Advanced {
                         scanned_rows: 0,
                         completed: true,
@@ -344,9 +334,7 @@ impl<'a> ReconciliationProjectionController<'a> {
             .collect::<Vec<_>>();
 
         let mut tx = self
-            .store
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ReconciliationProjection)
+            .store.sqlite_runtime()?.begin_immediate(SqliteOperation::ReconciliationProjection)
             .await?;
         let write_started = std::time::Instant::now();
         let write_result: Result<_, ProxyError> = async {
@@ -529,9 +517,7 @@ impl<'a> ReconciliationProjectionController<'a> {
         match write_result {
             Ok(ReconciliationProjectionWriteStatus::Advanced) => {
                 tx.finish(Ok(())).await?;
-                self.store
-                    .sqlite_runtime
-                    .record_committed_maintenance_progress(true, rows.len() as u64, false);
+                self.store.sqlite_runtime()?.record_committed_maintenance_progress(true, rows.len() as u64, false);
                 Ok(ReconciliationProjectionSliceOutcome::Advanced {
                     scanned_rows: rows.len() as i64,
                     completed: false,

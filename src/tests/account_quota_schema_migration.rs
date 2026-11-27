@@ -186,7 +186,7 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
 
     let pragma_rows: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('account_quota_limits')")
-            .fetch_all(&proxy_after.key_store.pool)
+            .fetch_all(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("quota limits pragma");
     assert!(pragma_rows.contains(&"business_calls_1h_limit".to_string()));
@@ -199,7 +199,7 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
 
     let snapshot_pragma_rows: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('account_quota_limit_snapshots')")
-            .fetch_all(&proxy_after.key_store.pool)
+            .fetch_all(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("snapshot pragma");
     assert!(snapshot_pragma_rows.contains(&"business_calls_1h_limit".to_string()));
@@ -209,7 +209,7 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
 
     let tag_pragma_rows: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('user_tags')")
-            .fetch_all(&proxy_after.key_store.pool)
+            .fetch_all(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("tag pragma");
     assert!(tag_pragma_rows.contains(&"business_calls_1h_delta".to_string()));
@@ -234,7 +234,7 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
         "#,
     )
     .bind(&user.user_id)
-    .fetch_one(&proxy_after.key_store.pool)
+    .fetch_one(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read migrated quota limits");
     assert_eq!(migrated_limits, (12, 345, 6789, 7, 2, 0));
@@ -251,7 +251,7 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
     )
     .bind(&user.user_id)
     .bind(changed_at)
-    .fetch_one(&proxy_after.key_store.pool)
+    .fetch_one(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read migrated quota snapshot");
     assert_eq!(migrated_snapshot, (12, 345, 6789));
@@ -382,7 +382,12 @@ async fn startup_quota_schema_migration_is_idempotent() {
     let first_rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM account_quota_limits WHERE user_id = ?")
             .bind(&user.user_id)
-            .fetch_one(&proxy_after_first.key_store.pool)
+            .fetch_one(
+                proxy_after_first
+                    .key_store
+                    .sqlite_pool()
+                    .expect("sqlite pool"),
+            )
             .await
             .expect("count quota rows after first migration");
     assert_eq!(first_rows, 1);
@@ -404,7 +409,12 @@ async fn startup_quota_schema_migration_is_idempotent() {
         "#,
     )
     .bind(&user.user_id)
-    .fetch_one(&proxy_after_second.key_store.pool)
+    .fetch_one(
+        proxy_after_second
+            .key_store
+            .sqlite_pool()
+            .expect("sqlite pool"),
+    )
     .await
     .expect("read migrated limits after second reopen");
     assert_eq!(second_limits, (0, 0, 0, 1));
@@ -416,14 +426,24 @@ async fn startup_quota_schema_migration_is_idempotent() {
         "#,
     )
     .bind(&user.user_id)
-    .fetch_one(&proxy_after_second.key_store.pool)
+    .fetch_one(
+        proxy_after_second
+            .key_store
+            .sqlite_pool()
+            .expect("sqlite pool"),
+    )
     .await
     .expect("count migrated base entitlements");
     assert_eq!(migrated_base_rows, 0);
     let second_rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM account_quota_limits WHERE user_id = ?")
             .bind(&user.user_id)
-            .fetch_one(&proxy_after_second.key_store.pool)
+            .fetch_one(
+                proxy_after_second
+                    .key_store
+                    .sqlite_pool()
+                    .expect("sqlite pool"),
+            )
             .await
             .expect("count quota rows after second migration");
     assert_eq!(second_rows, 1);

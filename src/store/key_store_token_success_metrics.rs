@@ -33,7 +33,7 @@ impl KeyStore {
         .bind(day_end)
         .bind(token_id)
         .bind(scan_floor)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
 
         Ok((

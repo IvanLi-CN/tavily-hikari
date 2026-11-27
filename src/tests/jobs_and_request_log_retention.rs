@@ -18,8 +18,8 @@ async fn quota_subject_lock_retries_transient_sqlite_write_lock() {
         database_path: db_path.to_string_lossy().into_owned(),
         observability_database_path: None,
         _observability_lock: None,
-        sqlite_runtime: SqliteRuntime::new(pool.clone()),
-        pool,
+        sqlite_runtime: Some(SqliteRuntime::new(pool.clone())),
+        pool: Some(pool),
         pg_pool: None,
         backend_time: BackendTime::system(),
         token_binding_cache: RwLock::new(std::collections::HashMap::new()),
@@ -44,9 +44,10 @@ async fn quota_subject_lock_retries_transient_sqlite_write_lock() {
             std::collections::HashSet::new(),
         ),
     };
-    ensure_quota_subject_lock_schema_for_test(&store.pool).await;
+    ensure_quota_subject_lock_schema_for_test(test_sqlite_pool(&store)).await;
     let release =
-        hold_sqlite_write_lock_for_test_for(&store.pool, Duration::from_millis(120)).await;
+        hold_sqlite_write_lock_for_test_for(test_sqlite_pool(&store), Duration::from_millis(120))
+            .await;
 
     let lease = store
         .acquire_quota_subject_lock(
@@ -79,7 +80,7 @@ async fn abandon_running_scheduled_jobs_defers_to_the_next_stale_recovery_after_
         .scheduled_job_start("sqlite_lock_retry_test", None, 1)
         .await
         .expect("scheduled job starts");
-    let release = hold_sqlite_write_lock_for_test(&proxy.key_store.pool).await;
+    let release = hold_sqlite_write_lock_for_test(test_sqlite_pool(&proxy.key_store)).await;
 
     let started = Instant::now();
     let err = proxy
@@ -105,7 +106,7 @@ async fn abandon_running_scheduled_jobs_defers_to_the_next_stale_recovery_after_
 
     let status: String = sqlx::query_scalar("SELECT status FROM scheduled_jobs WHERE id = ?")
         .bind(job_id)
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("read job status");
     assert_eq!(status, "abandoned");
@@ -137,7 +138,7 @@ async fn scheduled_job_claim_records_trigger_source_and_rejects_duplicate_runnin
     let trigger_source: String =
         sqlx::query_scalar("SELECT trigger_source FROM scheduled_jobs WHERE id = ?")
             .bind(job_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("read trigger source");
     assert_eq!(trigger_source, "manual");
@@ -198,7 +199,7 @@ async fn scheduled_job_claim_abandons_stale_quota_sync_running_job() {
     .bind(&key_id)
     .bind(stale_started_at)
     .bind(stale_started_at)
-    .execute(&proxy.key_store.pool)
+    .execute(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("insert stale quota sync job");
 
@@ -212,7 +213,7 @@ async fn scheduled_job_claim_abandons_stale_quota_sync_running_job() {
         "SELECT status, message FROM scheduled_jobs WHERE key_id = ? ORDER BY id ASC",
     )
     .bind(&key_id)
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("fetch quota sync rows");
     assert_eq!(rows.len(), 2);
@@ -284,13 +285,13 @@ async fn auth_token_logs_gc_runs_passive_checkpoint_after_deletes() {
         .bind(&user.user_id)
         .bind(stale_created_at + offset)
         .bind(format!("account:{}", user.user_id))
-        .execute(&proxy.key_store.pool)
+        .execute(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("insert stale auth token log");
     }
 
     let before_gc: (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(NOOP)")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("read wal checkpoint stats before gc");
     assert!(
@@ -305,13 +306,13 @@ async fn auth_token_logs_gc_runs_passive_checkpoint_after_deletes() {
     assert_eq!(deleted, 8);
 
     let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auth_token_logs")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("count remaining auth token logs");
     assert_eq!(remaining, 0);
 
     let after_gc: (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(NOOP)")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("read wal checkpoint stats after gc");
     assert_eq!(
@@ -407,7 +408,7 @@ async fn auth_token_logs_gc_keeps_exact_configured_local_day_count() {
         .bind(&user.user_id)
         .bind(created_at)
         .bind(format!("account:{}", user.user_id))
-        .execute(&proxy.key_store.pool)
+        .execute(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("insert auth token log");
     }
@@ -421,7 +422,7 @@ async fn auth_token_logs_gc_keeps_exact_configured_local_day_count() {
 
     let remaining_created_at: Vec<i64> =
         sqlx::query_scalar("SELECT created_at FROM auth_token_logs ORDER BY created_at ASC")
-            .fetch_all(&proxy.key_store.pool)
+            .fetch_all(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("load remaining auth token logs");
     assert_eq!(remaining_created_at, vec![current_day_created_at]);
@@ -466,7 +467,7 @@ async fn scheduled_job_claim_keeps_fresh_quota_sync_running_job() {
         "SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'quota_sync' AND status = 'running' AND key_id = ?",
     )
     .bind(&key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("count fresh running jobs");
     assert_eq!(running_count, 1);
@@ -516,7 +517,7 @@ async fn scheduled_job_claim_abandons_stale_hot_quota_sync_running_job() {
     .bind(&key_id)
     .bind(stale_started_at)
     .bind(stale_started_at)
-    .execute(&proxy.key_store.pool)
+    .execute(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("insert stale hot quota sync job");
 
@@ -530,7 +531,7 @@ async fn scheduled_job_claim_abandons_stale_hot_quota_sync_running_job() {
         "SELECT status, message FROM scheduled_jobs WHERE key_id = ? ORDER BY id ASC",
     )
     .bind(&key_id)
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("fetch hot quota sync rows");
     assert_eq!(rows.len(), 2);
@@ -587,7 +588,7 @@ async fn scheduled_job_claim_reclaims_only_quota_sync_job_types() {
     )
     .bind(stale_started_at)
     .bind(stale_started_at)
-    .execute(&proxy.key_store.pool)
+    .execute(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("insert unrelated stale running job");
 
@@ -599,7 +600,7 @@ async fn scheduled_job_claim_reclaims_only_quota_sync_job_types() {
 
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT job_type, status FROM scheduled_jobs ORDER BY id ASC")
-            .fetch_all(&proxy.key_store.pool)
+            .fetch_all(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("fetch scheduled job rows");
     assert_eq!(rows.len(), 2);
@@ -640,7 +641,7 @@ async fn scheduled_job_claim_serializes_concurrent_duplicate_triggers() {
 
     let running_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'request_logs_gc' AND status = 'running'")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("count running jobs");
     assert_eq!(running_count, 1);
@@ -687,7 +688,7 @@ async fn scheduled_job_enqueue_coalesces_duplicate_queue_and_promotes_manual_sou
         "SELECT trigger_source, started_at, queued_at FROM scheduled_jobs WHERE id = ?",
     )
     .bind(first.job_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("fetch queued row");
     assert_eq!(row.0, "manual");
@@ -726,7 +727,7 @@ async fn scheduled_job_enqueue_coalesces_running_job_and_promotes_manual_source(
     let row: (String, String) =
         sqlx::query_as("SELECT status, trigger_source FROM scheduled_jobs WHERE id = ?")
             .bind(running_job_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("fetch running row after manual coalesce");
     assert_eq!(row.0, "running");
@@ -750,7 +751,8 @@ async fn scheduled_job_enqueue_coalesces_running_manual_job_without_waiting_for_
         .await
         .expect("claim manual gc job")
         .expect("manual gc job created");
-    let mut immediate_conn = begin_held_sqlite_write_lock_for_test(&proxy.key_store.pool).await;
+    let mut immediate_conn =
+        begin_held_sqlite_write_lock_for_test(test_sqlite_pool(&proxy.key_store)).await;
 
     let started = Instant::now();
     let manual = proxy
@@ -802,7 +804,7 @@ async fn scheduled_job_mark_running_sets_started_at_after_queue_time() {
     let after: (String, i64, i64) =
         sqlx::query_as("SELECT status, queued_at, started_at FROM scheduled_jobs WHERE id = ?")
             .bind(queued.job_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("fetch running row");
     assert_eq!(after.0, "running");
@@ -826,7 +828,8 @@ async fn scheduled_job_enqueue_reuses_upstream_reconciliation_without_waiting_fo
         .await
         .expect("claim upstream reconciliation job")
         .expect("upstream reconciliation job created");
-    let mut immediate_conn = begin_held_sqlite_write_lock_for_test(&proxy.key_store.pool).await;
+    let mut immediate_conn =
+        begin_held_sqlite_write_lock_for_test(test_sqlite_pool(&proxy.key_store)).await;
 
     let started = Instant::now();
     let reused = proxy
@@ -875,7 +878,7 @@ async fn abandon_active_scheduled_jobs_abandons_queued_and_running_rows() {
         "#,
     )
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("insert queued row")
     .last_insert_rowid();
@@ -888,7 +891,7 @@ async fn abandon_active_scheduled_jobs_abandons_queued_and_running_rows() {
     )
     .bind(now)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("insert running row")
     .last_insert_rowid();
@@ -901,7 +904,7 @@ async fn abandon_active_scheduled_jobs_abandons_queued_and_running_rows() {
 
     let rows: Vec<(i64, String, Option<i64>)> =
         sqlx::query_as("SELECT id, status, finished_at FROM scheduled_jobs ORDER BY id ASC")
-            .fetch_all(&proxy.key_store.pool)
+            .fetch_all(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("fetch abandoned rows");
     assert_eq!(rows.len(), 2);
@@ -938,7 +941,7 @@ async fn abandoned_running_scheduled_jobs_unblocks_future_claims() {
 
     let status: String = sqlx::query_scalar("SELECT status FROM scheduled_jobs WHERE id = ?")
         .bind(stale_job_id)
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("read abandoned status");
     assert_eq!(status, "abandoned");
@@ -985,13 +988,13 @@ async fn startup_linuxdo_tag_backfill_does_not_rewrite_correct_binding() {
            LIMIT 1"#,
     )
     .bind(&user.user_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("read binding timestamp before restart");
     let snapshot_count_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM account_quota_limit_snapshots WHERE user_id = ?")
             .bind(&user.user_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("read snapshot count before restart");
     drop(proxy);
@@ -1007,13 +1010,13 @@ async fn startup_linuxdo_tag_backfill_does_not_rewrite_correct_binding() {
            LIMIT 1"#,
     )
     .bind(&user.user_id)
-    .fetch_one(&proxy_after.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy_after.key_store))
     .await
     .expect("read binding timestamp after restart");
     let snapshot_count_after: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM account_quota_limit_snapshots WHERE user_id = ?")
             .bind(&user.user_id)
-            .fetch_one(&proxy_after.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy_after.key_store))
             .await
             .expect("read snapshot count after restart");
     assert_eq!(binding_updated_at_after, binding_updated_at_before);
@@ -1054,18 +1057,18 @@ async fn linuxdo_tag_binding_refresh_rewrites_correct_binding_periodically() {
     )
     .bind(old_updated_at)
     .bind(&user.user_id)
-    .execute(&proxy.key_store.pool)
+    .execute(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("backdate binding timestamp");
     sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = ?")
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("clear snapshots before refresh");
     let snapshot_count_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM account_quota_limit_snapshots WHERE user_id = ?")
             .bind(&user.user_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("read snapshot count before refresh");
 
@@ -1084,13 +1087,13 @@ async fn linuxdo_tag_binding_refresh_rewrites_correct_binding_periodically() {
            LIMIT 1"#,
     )
     .bind(&user.user_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("read binding timestamp after refresh");
     let snapshot_count_after: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM account_quota_limit_snapshots WHERE user_id = ?")
             .bind(&user.user_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("read snapshot count after refresh");
     assert!(binding_updated_at_after > old_updated_at);
@@ -1105,30 +1108,6 @@ async fn linuxdo_tag_binding_refresh_rewrites_correct_binding_periodically() {
     );
 
     let _ = std::fs::remove_file(db_path);
-}
-
-pub(super) async fn seed_request_log_for_gc(pool: &SqlitePool, created_at: i64, path: &str) -> i64 {
-    let insert = sqlx::query(
-        r#"
-        INSERT INTO observability.request_logs (
-            api_key_id,
-            auth_token_id,
-            method,
-            path,
-            result_status,
-            visibility,
-            created_at
-        )
-        VALUES (NULL, NULL, 'POST', ?, 'success', ?, ?)
-        "#,
-    )
-    .bind(path)
-    .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-    .bind(created_at)
-    .execute(pool)
-    .await
-    .expect("seed request log");
-    insert.last_insert_rowid()
 }
 
 async fn prepare_request_log_body_gc(_proxy: &TavilyProxy) {
@@ -1303,7 +1282,7 @@ async fn request_log_policy_drops_non_business_body_but_keeps_metadata() {
     .await
     .expect("proxy created");
     let key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("fetch key id");
 
@@ -1374,7 +1353,7 @@ async fn request_log_policy_drops_non_business_body_but_keeps_metadata() {
     );
 
     read_pool.close().await;
-    proxy.key_store.pool.close().await;
+    test_sqlite_pool(&proxy.key_store).close().await;
     let _ = std::fs::remove_file(db_path);
 }
 
@@ -1391,7 +1370,7 @@ async fn request_log_policy_preserves_batch_non_business_classification_without_
     .await
     .expect("proxy created");
     let key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("fetch key id");
 
@@ -1437,7 +1416,7 @@ async fn request_log_policy_preserves_batch_non_business_classification_without_
         "SELECT request_body, counts_business_quota, request_kind_key FROM observability.request_logs WHERE id = ?",
     )
     .bind(log_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("fetch stored batch request log");
     assert!(stored.0.is_none());
@@ -1566,7 +1545,7 @@ async fn request_log_policy_keeps_debug_shared_business_body() {
         "SELECT request_body, body_cleaned_reason FROM observability.request_logs WHERE id = ?",
     )
     .bind(log_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("fetch request log body");
     assert_eq!(row.0.as_deref(), Some(request_body.as_slice()));
@@ -1617,7 +1596,7 @@ async fn request_log_policy_applies_heavy_usage_business_body_days() {
     .bind(day_bucket)
     .bind(GRANULARITY_DAY)
     .bind(80_i64)
-    .execute(&proxy.key_store.pool)
+    .execute(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("seed heavy usage bucket");
     let mut settings = proxy.get_system_settings().await.expect("load settings");
@@ -1672,7 +1651,7 @@ async fn request_log_policy_applies_heavy_usage_business_body_days() {
         "SELECT request_body, request_body_bytes, body_cleaned_reason FROM observability.request_logs WHERE id = ?",
     )
     .bind(log_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("fetch request log body metadata");
     assert!(row.0.is_some());
@@ -1694,7 +1673,7 @@ async fn request_log_policy_applies_heavy_usage_business_body_days() {
         "SELECT request_body, body_cleaned_reason FROM observability.request_logs WHERE id = ?",
     )
     .bind(log_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("fetch cleaned heavy usage body");
     assert!(row.0.is_none());
@@ -1746,7 +1725,7 @@ async fn request_logs_gc_clears_expired_body_without_deleting_visible_row() {
     .bind(br#"{"ok":true}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(old_ts)
-    .execute(&proxy.key_store.pool)
+    .execute(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("seed old request log body");
     let log_id = insert.last_insert_rowid();
@@ -1767,7 +1746,7 @@ async fn request_logs_gc_clears_expired_body_without_deleting_visible_row() {
         "SELECT request_body, response_body, body_cleaned_reason FROM observability.request_logs WHERE id = ?",
     )
     .bind(log_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("fetch cleaned request log row");
     assert!(row.0.is_none());
@@ -1807,11 +1786,11 @@ async fn request_logs_gc_skips_body_cleanup_for_rows_past_row_retention() {
     .bind(br#"{"query":"row retention wins"}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(old_ts)
-    .execute(&proxy.key_store.pool)
+    .execute(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("seed request log beyond row retention");
     let log_id = insert.last_insert_rowid();
-    seal_request_log_day_for_gc(&proxy.key_store.pool, old_ts).await;
+    seal_request_log_day_for_gc(test_sqlite_pool(&proxy.key_store), old_ts).await;
 
     let report = proxy
         .gc_request_logs_with_options(RequestLogsGcOptions {
@@ -1828,7 +1807,7 @@ async fn request_logs_gc_skips_body_cleanup_for_rows_past_row_retention() {
     let remaining: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM observability.request_logs WHERE id = ?")
             .bind(log_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("count old request log rows");
     assert_eq!(remaining, 0);
@@ -1871,7 +1850,7 @@ async fn user_debug_info_shared_caches_enabled_lookup_until_local_update() {
 
     sqlx::query("UPDATE users SET debug_info_shared = 0 WHERE id = ?")
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("simulate remote debug sharing opt-out");
     assert!(
@@ -1931,7 +1910,7 @@ async fn request_logs_gc_reevaluates_persisted_body_retention_days_after_policy_
     .bind(br#"{"ok":true}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(now)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("seed persisted old-policy body");
 
@@ -1959,7 +1938,7 @@ async fn request_logs_gc_reevaluates_persisted_body_retention_days_after_policy_
             "SELECT request_body, body_cleaned_reason, body_retention_days, body_retention_profile FROM observability.request_logs WHERE id = ?",
         )
         .bind(log_id)
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("fetch cleaned body");
         if row.0.is_none() {
@@ -2034,7 +2013,7 @@ async fn request_logs_gc_honors_debug_sharing_opt_out_for_persisted_debug_profil
     .bind(br#"{"ok":true}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(now)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("seed debug-profile body");
 
@@ -2058,7 +2037,7 @@ async fn request_logs_gc_honors_debug_sharing_opt_out_for_persisted_debug_profil
         "SELECT request_body, body_cleaned_reason FROM observability.request_logs WHERE id = ?",
     )
     .bind(log_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("fetch cleaned opt-out row");
     assert!(row.0.is_none());
@@ -2134,7 +2113,7 @@ async fn request_logs_gc_scans_past_unexpired_body_to_clear_later_expired_body()
     .bind(br#"{"ok":true}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(now - SECS_PER_DAY)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("seed unexpired debug body");
     let expired_id: i64 = sqlx::query_scalar(
@@ -2150,7 +2129,7 @@ async fn request_logs_gc_scans_past_unexpired_body_to_clear_later_expired_body()
     .bind(br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(now)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("seed later expired non-business body");
 
@@ -2168,14 +2147,14 @@ async fn request_logs_gc_scans_past_unexpired_body_to_clear_later_expired_body()
     let unexpired_body: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT request_body FROM observability.request_logs WHERE id = ?")
             .bind(unexpired_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("fetch unexpired body");
     let expired: (Option<Vec<u8>>, Option<String>) = sqlx::query_as(
         "SELECT request_body, body_cleaned_reason FROM observability.request_logs WHERE id = ?",
     )
     .bind(expired_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("fetch expired body");
     assert!(unexpired_body.is_some());
@@ -2198,7 +2177,7 @@ async fn request_logs_gc_scans_past_unexpired_body_to_clear_later_expired_body()
     .bind(br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(now + SECS_PER_MINUTE)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("seed another expired non-business body");
     manual_clock.advance_wall(Duration::from_secs(SECS_PER_MINUTE as u64 + 1));
@@ -2217,7 +2196,7 @@ async fn request_logs_gc_scans_past_unexpired_body_to_clear_later_expired_body()
     let second_expired_body: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT request_body FROM observability.request_logs WHERE id = ?")
             .bind(second_expired_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("fetch second expired body");
     assert!(second_expired_body.is_none());
@@ -2283,7 +2262,7 @@ async fn request_logs_gc_resumes_body_scan_after_unexpired_scan_limit() {
         .bind(br#"{"ok":true}"#.as_slice())
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(now - SECS_PER_DAY + idx)
-        .execute(&proxy.key_store.pool)
+        .execute(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("seed unexpired debug body");
     }
@@ -2301,7 +2280,7 @@ async fn request_logs_gc_resumes_body_scan_after_unexpired_scan_limit() {
     .bind(br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(now + 1)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("seed expired non-business body");
 
@@ -2320,7 +2299,7 @@ async fn request_logs_gc_resumes_body_scan_after_unexpired_scan_limit() {
     let retained_body: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT request_body FROM observability.request_logs WHERE id = ?")
             .bind(expired_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("fetch expired body before resumed gc");
     assert!(retained_body.is_some());
@@ -2341,7 +2320,7 @@ async fn request_logs_gc_resumes_body_scan_after_unexpired_scan_limit() {
     let cleaned_body: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT request_body FROM observability.request_logs WHERE id = ?")
             .bind(expired_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("fetch expired body after resumed gc");
     assert!(cleaned_body.is_none());
@@ -2375,7 +2354,7 @@ async fn request_logs_gc_restarts_body_scan_when_cursor_restart_time_is_due() {
     .bind(br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(now)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("seed zero-day body before stale cursor");
 
@@ -2405,7 +2384,7 @@ async fn request_logs_gc_restarts_body_scan_when_cursor_restart_time_is_due() {
         "SELECT request_body, body_cleaned_reason FROM observability.request_logs WHERE id = ?",
     )
     .bind(expired_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("fetch restarted cursor row");
     assert!(row.0.is_none());
@@ -2475,7 +2454,7 @@ async fn request_logs_gc_continues_when_body_scan_only_advances_cursor() {
         .bind(br#"{"ok":true}"#.as_slice())
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(now - SECS_PER_DAY + idx)
-        .execute(&proxy.key_store.pool)
+        .execute(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("seed unexpired debug body");
     }
@@ -2493,7 +2472,7 @@ async fn request_logs_gc_continues_when_body_scan_only_advances_cursor() {
     .bind(br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(now + 1)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("seed expired non-business body");
 
@@ -2517,7 +2496,7 @@ async fn request_logs_gc_continues_when_body_scan_only_advances_cursor() {
     let cleaned_body: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT request_body FROM observability.request_logs WHERE id = ?")
             .bind(expired_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("fetch expired body after continued gc");
     assert!(cleaned_body.is_none());
@@ -2589,7 +2568,7 @@ async fn request_logs_gc_preserves_cursor_until_retained_bodies_expire() {
         .bind(br#"{"ok":true}"#.as_slice())
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(last_created_at)
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("seed retained body");
     }
@@ -2674,7 +2653,7 @@ async fn standalone_request_logs_gc_upgrades_legacy_body_metadata_columns() {
         "body_cleaned_at",
     ] {
         sqlx::query(&format!("ALTER TABLE request_logs DROP COLUMN {column}"))
-            .execute(&proxy.key_store.pool)
+            .execute(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("drop request log body metadata column");
     }
@@ -2692,15 +2671,15 @@ async fn standalone_request_logs_gc_upgrades_legacy_body_metadata_columns() {
     .bind(br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(old_ts)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("seed legacy request log body");
     sqlx::query("DROP TRIGGER IF EXISTS trg_request_logs_canonical_request_kind_update")
-        .execute(&proxy.key_store.pool)
+        .execute(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("drop canonical request kind update trigger");
     sqlx::query("DROP TRIGGER IF EXISTS trg_request_logs_canonical_request_kind_insert")
-        .execute(&proxy.key_store.pool)
+        .execute(test_sqlite_pool(&proxy.key_store))
         .await
         .expect("drop canonical request kind insert trigger");
     sqlx::query(
@@ -2708,7 +2687,7 @@ async fn standalone_request_logs_gc_upgrades_legacy_body_metadata_columns() {
             request_kind_label = 'Legacy tools list', request_kind_detail = NULL WHERE id = ?",
     )
     .bind(log_id)
-    .execute(&proxy.key_store.pool)
+    .execute(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("mark request log as legacy request kind");
     drop(proxy);
@@ -2916,14 +2895,28 @@ async fn request_logs_gc_bounded_deletes_old_rows_and_preserves_recent_rows() {
     let now = Utc::now().timestamp();
     let old_ts = now - 40 * 24 * 60 * 60;
     let recent_ts = now - 2 * 24 * 60 * 60;
-    let old_id = seed_request_log_for_gc(&proxy.key_store.pool, old_ts, "/api/tavily/search").await;
-    seal_request_log_day_for_gc(&proxy.key_store.pool, old_ts).await;
-    let recent_id =
-        seed_request_log_for_gc(&proxy.key_store.pool, recent_ts, "/api/tavily/search").await;
-    seed_auth_token_log_reference_for_gc(&proxy.key_store.pool, "tok-gc-ref", old_id, recent_ts)
-        .await;
-    seed_request_log_rollup_for_gc(&proxy.key_store.pool, old_ts).await;
-    seed_request_log_rollup_for_gc(&proxy.key_store.pool, recent_ts).await;
+    let old_id = seed_request_log_for_gc(
+        test_sqlite_pool(&proxy.key_store),
+        old_ts,
+        "/api/tavily/search",
+    )
+    .await;
+    seal_request_log_day_for_gc(test_sqlite_pool(&proxy.key_store), old_ts).await;
+    let recent_id = seed_request_log_for_gc(
+        test_sqlite_pool(&proxy.key_store),
+        recent_ts,
+        "/api/tavily/search",
+    )
+    .await;
+    seed_auth_token_log_reference_for_gc(
+        test_sqlite_pool(&proxy.key_store),
+        "tok-gc-ref",
+        old_id,
+        recent_ts,
+    )
+    .await;
+    seed_request_log_rollup_for_gc(test_sqlite_pool(&proxy.key_store), old_ts).await;
+    seed_request_log_rollup_for_gc(test_sqlite_pool(&proxy.key_store), recent_ts).await;
 
     let report = proxy
         .gc_request_logs_with_options(RequestLogsGcOptions {
@@ -2941,13 +2934,13 @@ async fn request_logs_gc_bounded_deletes_old_rows_and_preserves_recent_rows() {
     let old_exists: Option<i64> =
         sqlx::query_scalar("SELECT id FROM observability.request_logs WHERE id = ?")
             .bind(old_id)
-            .fetch_optional(&proxy.key_store.pool)
+            .fetch_optional(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("query old log");
     let recent_exists: Option<i64> =
         sqlx::query_scalar("SELECT id FROM observability.request_logs WHERE id = ?")
             .bind(recent_id)
-            .fetch_optional(&proxy.key_store.pool)
+            .fetch_optional(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("query recent log");
     assert!(old_exists.is_none());
@@ -2955,7 +2948,7 @@ async fn request_logs_gc_bounded_deletes_old_rows_and_preserves_recent_rows() {
     let retained_auth_log_ref: Option<i64> = sqlx::query_scalar(
         "SELECT request_log_id FROM auth_token_logs WHERE token_id = 'tok-gc-ref'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("query retained auth token log reference");
     assert_eq!(retained_auth_log_ref, None);
@@ -2978,10 +2971,10 @@ async fn request_logs_gc_bounded_reports_partial_and_resumes() {
     prepare_request_log_body_gc(&proxy).await;
     let old_ts = Utc::now().timestamp() - 40 * 24 * 60 * 60;
     for idx in 0..3 {
-        seed_request_log_for_gc(&proxy.key_store.pool, old_ts + idx, "/mcp").await;
-        seed_request_log_rollup_for_gc(&proxy.key_store.pool, old_ts + idx).await;
+        seed_request_log_for_gc(test_sqlite_pool(&proxy.key_store), old_ts + idx, "/mcp").await;
+        seed_request_log_rollup_for_gc(test_sqlite_pool(&proxy.key_store), old_ts + idx).await;
     }
-    seal_request_log_day_for_gc(&proxy.key_store.pool, old_ts).await;
+    seal_request_log_day_for_gc(test_sqlite_pool(&proxy.key_store), old_ts).await;
 
     let first = proxy
         .gc_request_logs_with_options(RequestLogsGcOptions {
@@ -3027,13 +3020,13 @@ async fn request_logs_gc_retries_transient_sqlite_write_lock() {
         .expect("proxy created");
     prepare_request_log_body_gc(&proxy).await;
     let old_ts = Utc::now().timestamp() - 40 * 24 * 60 * 60;
-    let old_id = seed_request_log_for_gc(&proxy.key_store.pool, old_ts, "/mcp").await;
-    seal_request_log_day_for_gc(&proxy.key_store.pool, old_ts).await;
+    let old_id = seed_request_log_for_gc(test_sqlite_pool(&proxy.key_store), old_ts, "/mcp").await;
+    seal_request_log_day_for_gc(test_sqlite_pool(&proxy.key_store), old_ts).await;
     let threshold =
         request_logs_retention_threshold_utc_ts(effective_request_logs_retention_days());
     assert!(old_ts < threshold);
 
-    let release = hold_sqlite_write_lock_for_test(&proxy.key_store.pool).await;
+    let release = hold_sqlite_write_lock_for_test(test_sqlite_pool(&proxy.key_store)).await;
     let report = proxy
         .gc_request_logs_with_options(RequestLogsGcOptions {
             batch_size: 10,
@@ -3049,7 +3042,7 @@ async fn request_logs_gc_retries_transient_sqlite_write_lock() {
     let old_exists: Option<i64> =
         sqlx::query_scalar("SELECT id FROM observability.request_logs WHERE id = ?")
             .bind(old_id)
-            .fetch_optional(&proxy.key_store.pool)
+            .fetch_optional(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("query old log after locked gc");
     assert!(old_exists.is_none());
@@ -3090,11 +3083,11 @@ async fn request_logs_gc_body_cleanup_retries_transient_sqlite_write_lock() {
     .bind(br#"{"ok":true}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(Utc::now().timestamp())
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(test_sqlite_pool(&proxy.key_store))
     .await
     .expect("seed request log body");
 
-    let release = hold_sqlite_write_lock_for_test(&proxy.key_store.pool).await;
+    let release = hold_sqlite_write_lock_for_test(test_sqlite_pool(&proxy.key_store)).await;
     let report = proxy
         .gc_request_logs_with_options(RequestLogsGcOptions {
             batch_size: 10,
@@ -3110,7 +3103,7 @@ async fn request_logs_gc_body_cleanup_retries_transient_sqlite_write_lock() {
     let body: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT request_body FROM observability.request_logs WHERE id = ?")
             .bind(log_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(test_sqlite_pool(&proxy.key_store))
             .await
             .expect("fetch cleaned request log body");
     assert!(body.is_none());

@@ -118,7 +118,7 @@ impl KeyStore {
     pub(crate) fn try_admit_ha_outbox_gc(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
+        self.sqlite_runtime_or_defer()?
             .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
     }
 
@@ -131,9 +131,7 @@ impl KeyStore {
         foreground_rps: i64,
         started: Instant,
     ) -> Result<HaOutboxGcReport, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::HaOutboxGc)
+        let mut conn = self.sqlite_runtime()?.begin_immediate(SqliteOperation::HaOutboxGc)
             .await?;
         let result = async {
             let now = self.backend_time.now_ts();
@@ -225,9 +223,7 @@ impl KeyStore {
             .backend_time
             .now_ts()
             .saturating_sub(crate::HA_OUTBOX_GC_IDLE_DISCOVERY_SECS);
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::HaOutboxGcWatchdog)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::HaOutboxGcWatchdog)
             .await?;
         let result: Result<bool, ProxyError> = async {
             let state: Option<(i64, i64)> = sqlx::query_as(
@@ -310,8 +306,7 @@ impl KeyStore {
         let started = Instant::now();
         let deadline = started + Duration::from_secs(options.max_runtime_secs.max(1));
         let mut pooled_conn = Some(
-            self.sqlite_runtime
-                .acquire_operation_connection(SqliteOperation::HaOutboxGc)
+            self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::HaOutboxGc)
                 .await?,
         );
         let result = async {
@@ -907,8 +902,7 @@ impl KeyStore {
             false
         };
         if connection_closed && deleted_rows > 0 {
-            self.sqlite_runtime
-                .release_bulk_heap_after_connection_close();
+            self.sqlite_runtime()?.release_bulk_heap_after_connection_close();
         }
         result
     }

@@ -22,7 +22,7 @@ impl KeyStore {
             ORDER BY aql.user_id ASC
             "#,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         if rows.is_empty() {
             return Ok(());
@@ -31,7 +31,7 @@ impl KeyStore {
         let cutover_at = self.account_quota_zero_base_cutover_at().await?;
         let now = self.backend_time.now_ts();
         let mut touched_user_ids = Vec::new();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         for (
             user_id,
             business_calls_1h_limit,

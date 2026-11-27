@@ -612,7 +612,7 @@ async fn online_ha_gc_does_not_steal_an_active_channel_claim() {
     let control_generation: i64 = sqlx::query_scalar(
         "SELECT claim_generation FROM ha_outbox_gc_channel_state WHERE channel = 'control'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read active control generation");
     assert_eq!(control_generation, 9);
@@ -1109,7 +1109,12 @@ async fn online_ha_gc_uses_a_short_continuation_while_a_large_debt_is_draining()
     sqlx::query(
         "UPDATE ha_outbox_gc_channel_state SET next_retry_at = NULL WHERE channel = 'control'",
     )
-    .execute(&recovered_proxy.key_store.pool)
+    .execute(
+        recovered_proxy
+            .key_store
+            .sqlite_pool()
+            .expect("sqlite pool"),
+    )
     .await
     .expect("make persisted control continuation eligible");
     assert_eq!(

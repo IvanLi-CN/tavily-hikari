@@ -82,9 +82,7 @@ impl KeyStore {
             }
             .await;
         }
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let result = sqlx::query_as::<_, ReconciliationControlStateRow>(
             r#"SELECT mode, activation_period_code, activation_period_start, legacy_active,
@@ -222,7 +220,7 @@ impl KeyStore {
         }
 
         let now = self.backend_time.now_ts();
-        let mut tx = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut tx = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         let result: Result<_, ProxyError> = async {
             let (
                 mode,
@@ -353,7 +351,7 @@ impl KeyStore {
             .await;
         }
         let now = self.backend_time.now_ts();
-        let mut tx = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut tx = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         let result: Result<_, ProxyError> = async {
             sqlx::query(
                 r#"INSERT INTO meta (key, value) VALUES (?, '0')

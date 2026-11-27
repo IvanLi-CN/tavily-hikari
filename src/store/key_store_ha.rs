@@ -89,7 +89,7 @@ impl KeyStore {
         .bind(origin_group_id)
         .bind(message)
         .bind(self.backend_time.now_ts())
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -105,7 +105,7 @@ impl KeyStore {
              WHERE id = 'local'
             "#,
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         let Some((source_kind, direct_origin_scheme, direct_origin_host, direct_origin_port, origin_group_id)) = row else {
             return Ok(None);
@@ -137,7 +137,7 @@ impl KeyStore {
     pub(crate) async fn get_persisted_ha_node_role(&self) -> Result<Option<HaNodeRole>, ProxyError> {
         let raw: Option<String> =
             sqlx::query_scalar("SELECT role FROM ha_node_state WHERE id = 'local'")
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.sqlite_pool()?)
                 .await?;
         Ok(raw.as_deref().and_then(parse_ha_node_role))
     }
@@ -170,7 +170,7 @@ impl KeyStore {
         .bind(watermark)
         .bind(self.backend_time.now_ts())
         .bind(detail)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -267,7 +267,7 @@ impl KeyStore {
         &self,
         channel: HaSyncChannel,
     ) -> Result<usize, ProxyError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         Self::count_ha_baseline_rows_on_conn(&mut conn, channel).await
     }
 
@@ -275,7 +275,7 @@ impl KeyStore {
         &self,
         channel: HaSyncChannel,
     ) -> Result<i64, ProxyError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         Self::ha_channel_high_watermark_on_conn(&mut conn, channel).await
     }
 
@@ -284,7 +284,7 @@ impl KeyStore {
         channel: HaSyncChannel,
         peer_node_id: Option<&str>,
     ) -> Result<HaOutboxStats, ProxyError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         let table = quote_sqlite_identifier(ha_channel_event_table(channel));
         let allowed_resources = ha_channel_allowed_resources_sql(channel);
         let oldest_created_at: Option<i64> = sqlx::query_scalar(&format!(
@@ -335,7 +335,7 @@ impl KeyStore {
         channel: HaSyncChannel,
         peer_node_id: &str,
     ) -> Result<crate::HaChannelHealthView, ProxyError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         let table = quote_sqlite_identifier(ha_channel_event_table(channel));
         let high_watermark = Self::ha_channel_high_watermark_on_conn(&mut conn, channel).await?;
         let acked_seq = sqlx::query_scalar::<_, Option<i64>>(
@@ -501,9 +501,7 @@ impl KeyStore {
         &self,
         channel: HaSyncChannel,
     ) -> Result<HaBaselineReadSession, ProxyError> {
-        let conn = self
-            .sqlite_runtime
-            .begin_read_snapshot(SqliteOperation::HaBaselineRead)
+        let conn = self.sqlite_runtime()?.begin_read_snapshot(SqliteOperation::HaBaselineRead)
             .await?;
         Ok(HaBaselineReadSession {
             channel,
@@ -516,9 +514,7 @@ impl KeyStore {
         &self,
         channel: HaSyncChannel,
     ) -> Result<HaEventsReadSession, ProxyError> {
-        let conn = self
-            .sqlite_runtime
-            .begin_read_snapshot(SqliteOperation::HaEventsRead)
+        let conn = self.sqlite_runtime()?.begin_read_snapshot(SqliteOperation::HaEventsRead)
             .await?;
         Ok(HaEventsReadSession {
             channel,
@@ -534,7 +530,7 @@ impl KeyStore {
         Ok(
             sqlx::query_scalar("SELECT watermark FROM ha_sync_watermarks WHERE name = ?")
                 .bind(name)
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.sqlite_pool()?)
                 .await?,
         )
     }
@@ -584,7 +580,7 @@ impl KeyStore {
         after_seq: i64,
         limit: i64,
     ) -> Result<Vec<HaEventRecord>, ProxyError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         let table = quote_sqlite_identifier(ha_channel_event_table(channel));
         let threshold = self.backend_time.now_ts() - ha_channel_retention_secs(channel);
         let allowed_resources = ha_channel_allowed_resources_sql(channel);
@@ -647,7 +643,7 @@ impl KeyStore {
         .bind(channel.as_str())
         .bind(acked_seq.max(0))
         .bind(self.backend_time.now_ts())
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -688,7 +684,7 @@ impl KeyStore {
         .bind(payload_json)
         .bind(self.backend_time.now_ts())
         .bind(checksum)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(result.last_insert_rowid())
     }
@@ -720,7 +716,7 @@ impl KeyStore {
         .bind(record.message.as_deref())
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -749,7 +745,7 @@ impl KeyStore {
         .bind(status)
         .bind(message)
         .bind(self.backend_time.now_ts())
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -782,7 +778,7 @@ impl KeyStore {
         .bind(event.detail.as_deref())
         .bind(technical_details_json)
         .bind(self.backend_time.now_ts())
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(result.last_insert_rowid())
     }
@@ -815,7 +811,7 @@ impl KeyStore {
             .bind(category.map(HaControlPlaneEventCategory::as_str))
             .bind(category.map(HaControlPlaneEventCategory::as_str))
             .bind(limit.clamp(1, 200))
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         rows.into_iter()
             .map(|row| {
@@ -873,7 +869,7 @@ impl KeyStore {
         .bind(cursor)
         .bind(node_id)
         .bind(direct_limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         let mut events = direct_rows
             .into_iter()
@@ -909,7 +905,7 @@ impl KeyStore {
             for operation_id in &operation_ids {
                 query = query.bind(operation_id);
             }
-            let edgeone_rows = query.bind(direct_limit).fetch_all(&self.pool).await?;
+            let edgeone_rows = query.bind(direct_limit).fetch_all(self.sqlite_pool()?).await?;
             events.extend(
                 edgeone_rows
                     .into_iter()
@@ -937,7 +933,7 @@ impl KeyStore {
         let threshold = self.backend_time.now_ts() - HA_CONTROL_PLANE_EVENT_RETENTION_SECS;
         let result = sqlx::query("DELETE FROM ha_control_plane_events WHERE created_at < ?")
             .bind(threshold)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         Ok(i64::try_from(result.rows_affected()).unwrap_or(i64::MAX))
     }
@@ -991,7 +987,7 @@ impl KeyStore {
         .bind(event_count)
         .bind(now)
         .bind(checksum)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -1013,7 +1009,7 @@ impl KeyStore {
         .bind(event_count)
         .bind(self.backend_time.now_ts())
         .bind(batch_id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -1030,7 +1026,7 @@ impl KeyStore {
         };
         Ok(sqlx::query_scalar::<_, i64>(sql)
             .bind(table)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?
             != 0)
     }
@@ -1051,7 +1047,7 @@ impl KeyStore {
                 .join(", ");
         let sql = ha_baseline_select_sql(table, &json_args);
         let rows = sqlx::query_scalar::<_, String>(&sql)
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         rows.into_iter()
             .map(|raw| {
@@ -1073,7 +1069,7 @@ impl KeyStore {
     }
 
     async fn table_columns(&self, table: &str) -> Result<Vec<String>, ProxyError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         Self::table_columns_on_conn(&mut conn, table).await
     }
 
@@ -1215,7 +1211,7 @@ impl KeyStore {
         channel: HaSyncChannel,
         mode: HaBaselineApplyMode,
     ) -> Result<HaBaselineApplySession, ProxyError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *conn)
             .await?;
@@ -1266,7 +1262,7 @@ impl KeyStore {
         &self,
         channel: HaSyncChannel,
     ) -> Result<HaEventsApplySession, ProxyError> {
-        let conn = self.pool.acquire().await?;
+        let conn = self.sqlite_pool()?.acquire().await?;
         let mut conn = ImmediateSqliteTransaction::begin(conn).await?;
         if let Err(err) = insert_ha_outbox_suppression_on_conn(&mut conn).await {
             let _ = conn.rollback().await;
@@ -1334,7 +1330,7 @@ impl KeyStore {
         &self,
         channel: HaSyncChannel,
     ) -> Result<i64, ProxyError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         let mut created = 0_i64;
         for table in ha_channel_event_tables(channel) {
             let table_exists = sqlx::query_scalar::<_, i64>(
@@ -1405,7 +1401,7 @@ impl KeyStore {
     }
 
     async fn drop_ha_channel_triggers(&self, channel: HaSyncChannel) -> Result<(i64, i64), ProxyError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         let mut current_trigger_names = std::collections::HashSet::new();
         for table in ha_channel_event_tables(channel) {
             for suffix in ["insert", "update", "delete"] {
@@ -2934,7 +2930,7 @@ impl KeyStore {
         ))
         .bind(threshold)
         .bind(batch_size.max(1))
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?)
     }
 
@@ -2961,7 +2957,7 @@ impl KeyStore {
         ))
         .bind(threshold)
         .bind(batch_size.max(1))
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(deleted.rows_affected() as i64)
     }
@@ -2986,7 +2982,7 @@ impl KeyStore {
             "SELECT MAX(seq) FROM (SELECT seq FROM {table} WHERE {where_sql} ORDER BY seq ASC LIMIT ?)"
         ))
         .bind(batch_size.max(1))
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         let deleted = sqlx::query(&format!(
             r#"
@@ -3001,12 +2997,12 @@ impl KeyStore {
             "#
         ))
         .bind(batch_size.max(1))
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if deleted.rows_affected() > 0
             && let Some(max_deleted_seq) = max_deleted_seq
         {
-            let mut conn = self.pool.acquire().await?;
+            let mut conn = self.sqlite_pool()?.acquire().await?;
             Self::remember_ha_channel_expired_legacy_watermark_on_conn(
                 &mut conn,
                 channel,
@@ -3036,7 +3032,7 @@ impl KeyStore {
             )
         };
         Ok(sqlx::query_scalar::<_, bool>(&sql)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?)
     }
 
@@ -3059,7 +3055,7 @@ impl KeyStore {
             HaSyncChannel::Billing,
             HaSyncChannel::Runtime,
         ] {
-            let mut watermark_conn = self.pool.acquire().await?;
+            let mut watermark_conn = self.sqlite_pool()?.acquire().await?;
             Self::remember_ha_channel_valid_watermark_on_conn(
                 &mut watermark_conn,
                 channel,
@@ -3100,7 +3096,7 @@ impl KeyStore {
                     if deleted_retention > 0
                         && let Some(max_deleted_valid_seq) = max_deleted_valid_seq
                     {
-                        let mut marker_conn = self.pool.acquire().await?;
+                        let mut marker_conn = self.sqlite_pool()?.acquire().await?;
                         Self::remember_ha_channel_expired_valid_watermark_on_conn(
                             &mut marker_conn,
                             channel,
@@ -3137,7 +3133,7 @@ impl KeyStore {
                 quote_sqlite_identifier(ha_channel_event_table(channel))
             ))
             .bind(threshold)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
             let has_more_invalid = self.ha_invalid_legacy_events_exist(channel).await?;
             let has_more = has_more_invalid || has_more_retention;
@@ -3146,7 +3142,7 @@ impl KeyStore {
                 quote_sqlite_identifier(ha_channel_event_table(channel))
             ))
             .bind(threshold)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
             let observed_at = self.backend_time.now_ts();
             deleted_rows += channel_deleted_rows;

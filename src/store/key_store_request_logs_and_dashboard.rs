@@ -292,7 +292,7 @@ impl KeyStore {
         for code in legacy_effect_codes {
             query = query.bind(*code);
         }
-        Ok(query.fetch_optional(&self.pool).await?.is_some())
+        Ok(query.fetch_optional(self.sqlite_pool()?).await?.is_some())
     }
 
     async fn migrate_log_effect_buckets(&self) -> Result<(), ProxyError> {
@@ -384,7 +384,7 @@ impl KeyStore {
             return Ok(());
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         for table in [request_logs_table, "auth_token_logs"] {
             let binding_sql = format!(
                 "UPDATE {table}
@@ -805,7 +805,7 @@ impl KeyStore {
         Self::push_request_log_catalog_rollup_filters(&mut query, scoped_key_id, since, filters);
         query
             .build_query_scalar::<i64>()
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await
             .map_err(ProxyError::from)
     }
@@ -936,7 +936,7 @@ impl KeyStore {
             );
         }
         query.push(" LIMIT 1");
-        Ok(query.build().fetch_optional(&self.pool).await?.is_some())
+        Ok(query.build().fetch_optional(self.sqlite_pool()?).await?.is_some())
     }
 
     async fn fetch_request_log_request_kind_options(
@@ -962,7 +962,7 @@ impl KeyStore {
 
         let rows = legacy_query
             .build_query_as::<RequestKindOptionRow>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let mut options_by_key = BTreeMap::<String, (String, i64)>::new();
         for (key, label, count) in rows {
@@ -1024,7 +1024,7 @@ impl KeyStore {
         }
         query.push(" GROUP BY 1 ORDER BY count DESC, value ASC");
 
-        let rows = query.build().fetch_all(&self.pool).await?;
+        let rows = query.build().fetch_all(self.sqlite_pool()?).await?;
         rows.into_iter()
             .map(|row| -> Result<LogFacetOption, sqlx::Error> {
                 Ok(LogFacetOption {
@@ -1056,7 +1056,7 @@ impl KeyStore {
         Self::push_request_log_catalog_rollup_filters(&mut query, scoped_key_id, since, filters);
         query.push(" GROUP BY 1 ORDER BY count DESC, value ASC");
 
-        let rows = query.build().fetch_all(&self.pool).await?;
+        let rows = query.build().fetch_all(self.sqlite_pool()?).await?;
         rows.into_iter()
             .map(|row| -> Result<LogFacetOption, sqlx::Error> {
                 Ok(LogFacetOption {
@@ -1488,7 +1488,7 @@ impl KeyStore {
         }
         items_query.push_bind(query_limit);
 
-        let mut rows = items_query.build().fetch_all(&self.pool).await?;
+        let mut rows = items_query.build().fetch_all(self.sqlite_pool()?).await?;
         let has_more = rows.len() as i64 > page_size;
         if has_more {
             rows.truncate(page_size as usize);
@@ -1793,7 +1793,7 @@ impl KeyStore {
         items_query.push_bind(per_page);
         items_query.push(" OFFSET ");
         items_query.push_bind(offset);
-        let rows = items_query.build().fetch_all(&self.pool).await?;
+        let rows = items_query.build().fetch_all(self.sqlite_pool()?).await?;
         let items = rows
             .into_iter()
             .map(Self::map_request_log_row)
@@ -1918,7 +1918,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         for sql in [
@@ -1933,7 +1933,7 @@ impl KeyStore {
             r#"CREATE INDEX IF NOT EXISTS observability.idx_request_log_catalog_rollups_operational_time
                ON request_log_catalog_rollups(operational_class, bucket_start DESC)"#,
         ] {
-            sqlx::query(sql).execute(&self.pool).await?;
+            sqlx::query(sql).execute(self.sqlite_pool()?).await?;
         }
 
         let canonical_new_request_kind_sql =
@@ -1971,7 +1971,7 @@ impl KeyStore {
             "#
         );
         sqlx::query(&canonical_insert_trigger)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
 
         let canonical_update_trigger = format!(
@@ -1990,7 +1990,7 @@ impl KeyStore {
             "#
         );
         sqlx::query(&canonical_update_trigger)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
 
         for trigger in [
@@ -2000,10 +2000,10 @@ impl KeyStore {
             "trg_request_logs_catalog_rollup_update_new",
         ] {
             sqlx::query(&format!("DROP TRIGGER IF EXISTS observability.{trigger}"))
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             sqlx::query(&format!("DROP TRIGGER IF EXISTS {trigger}"))
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -2039,10 +2039,10 @@ impl KeyStore {
         );
         sqlx::query(&canonicalize_legacy_rows_sql)
             .bind(since)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         sqlx::query("DELETE FROM observability.request_log_catalog_rollups")
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         let rebuild_sql = format!(
             r#"
@@ -2066,7 +2066,7 @@ impl KeyStore {
         );
         sqlx::query(&rebuild_sql)
             .bind(since)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         self.invalidate_request_logs_catalog_cache().await;
         Ok(())
@@ -2082,7 +2082,7 @@ impl KeyStore {
         let secret =
             sqlx::query_scalar::<_, String>("SELECT api_key FROM api_keys WHERE id = ? LIMIT 1")
                 .bind(key_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.sqlite_pool()?)
                 .await?;
 
         Ok(secret.filter(|value| !value.trim().is_empty()))
@@ -2099,7 +2099,7 @@ impl KeyStore {
             "SELECT id FROM api_keys WHERE api_key = ? AND deleted_at IS NULL LIMIT 1",
         )
         .bind(secret)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::from)
     }
@@ -2115,7 +2115,7 @@ impl KeyStore {
             "SELECT status FROM api_keys WHERE id = ? AND deleted_at IS NULL LIMIT 1",
         )
         .bind(key_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         .flatten();
         let quarantined = sqlx::query_scalar::<_, i64>(
@@ -2127,7 +2127,7 @@ impl KeyStore {
             "#,
         )
         .bind(key_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?
         .is_some();
         Ok(KeyStateSnapshot {
@@ -2146,7 +2146,7 @@ impl KeyStore {
         let auth_token_id = if let Some(auth_token_id) = record.auth_token_id.as_deref() {
             sqlx::query_scalar::<_, i64>("SELECT 1 FROM auth_tokens WHERE id = ? LIMIT 1")
                 .bind(auth_token_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.sqlite_pool()?)
                 .await?
                 .map(|_| auth_token_id.to_string())
         } else {
@@ -2194,7 +2194,7 @@ impl KeyStore {
         .bind(i64::from(record.quarantine_before))
         .bind(i64::from(record.quarantine_after))
         .bind(record.created_at)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -2219,7 +2219,7 @@ impl KeyStore {
         .bind(remaining)
         .bind(synced_at)
         .bind(key_id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.request_stats_coalescer.mark_dashboard_read_dirty().await;
         Ok(())
@@ -2236,7 +2236,7 @@ impl KeyStore {
         if self.pg_pool.is_some() {
             return self.record_quota_sync_sample_pg(key_id, limit, remaining, synced_at, source).await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         sqlx::query(
             r#"
             INSERT INTO api_key_quota_sync_samples (
@@ -2290,10 +2290,12 @@ impl KeyStore {
     }
 
     fn dashboard_quota_read_budget_deferred(&self) -> ProxyError {
-        self.sqlite_runtime.record_deferred(
-            SqliteOperation::DashboardQuotaRead,
-            SqliteAdmissionDeferReason::QueryDeadline,
-        );
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.record_deferred(
+                SqliteOperation::DashboardQuotaRead,
+                SqliteAdmissionDeferReason::QueryDeadline,
+            );
+        }
         ProxyError::Deferred {
             operation: "dashboard_quota_read",
             reason: "read_budget".to_string(),
@@ -2479,7 +2481,7 @@ impl KeyStore {
         )
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(since)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::Database)
     }
@@ -2539,7 +2541,7 @@ impl KeyStore {
             .bind(OUTCOME_SUCCESS)
             .bind(OUTCOME_ERROR)
             .bind(OUTCOME_QUOTA_EXHAUSTED)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
 
         Ok(SummaryWindowMetrics {
@@ -2590,7 +2592,7 @@ impl KeyStore {
             )
             .bind(bucket_start_at_least)
             .bind(bucket_start_before)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?
         } else {
             sqlx::query(
@@ -2611,7 +2613,7 @@ impl KeyStore {
                 "#,
             )
             .bind(bucket_start_at_least)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?
         };
 
@@ -2759,7 +2761,7 @@ impl KeyStore {
         let historical_month_success = self
             .fetch_utc_month_gap_success_count(month_start, month_request_log_floor, now)
             .await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let (retained_partial_minute_success, dashboard_month_start) =
             match month_request_log_floor {
                 Some(floor) if floor > month_start => {

@@ -1371,7 +1371,7 @@ async fn linuxdo_credit_recharge_backfill_uses_historical_order_month() {
     .bind(Option::<String>::None)
     .bind(Option::<i64>::None)
     .bind(Option::<String>::None)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert legacy recharge order");
 

@@ -506,7 +506,7 @@ impl TavilyProxy {
             }
         }
         let persisted = forward_proxy::load_forward_proxy_key_affinity(
-            &self.key_store.pool,
+            self.key_store.sqlite_pool()?,
             &self.backend_time,
             api_key_id,
         )
@@ -525,7 +525,7 @@ impl TavilyProxy {
         api_key_id: &str,
         record: forward_proxy::ForwardProxyAffinityRecord,
     ) -> Result<(), ProxyError> {
-        forward_proxy::save_forward_proxy_key_affinity(&self.key_store.pool, api_key_id, &record)
+        forward_proxy::save_forward_proxy_key_affinity(self.key_store.sqlite_pool()?, api_key_id, &record)
             .await?;
         let mut cache = self.forward_proxy_affinity.lock().await;
         cache.insert(
@@ -551,7 +551,7 @@ impl TavilyProxy {
             "SELECT registration_ip, registration_region FROM api_keys WHERE id = ? LIMIT 1",
         )
         .bind(api_key_id)
-        .fetch_optional(&self.key_store.pool)
+        .fetch_optional(self.key_store.sqlite_pool()?)
         .await?;
         Ok(row.unwrap_or((None, None)))
     }
@@ -930,7 +930,7 @@ impl TavilyProxy {
             changed
         };
         forward_proxy::persist_forward_proxy_runtime_geo_metadata_atomic(
-            &self.key_store.pool,
+            self.key_store.sqlite_pool()?,
             &changed,
         )
         .await?;
@@ -1692,7 +1692,7 @@ impl TavilyProxy {
         is_probe: bool,
     ) -> Result<(), ProxyError> {
         forward_proxy::insert_forward_proxy_attempt(
-            &self.key_store.pool,
+            self.key_store.sqlite_pool()?,
             proxy_key,
             success,
             latency_ms,
@@ -1708,12 +1708,12 @@ impl TavilyProxy {
                 let bucket_start = (now.timestamp() / 3600) * 3600;
                 let sample_epoch_us = now.timestamp_micros();
                 forward_proxy::persist_forward_proxy_runtime_health_state(
-                    &self.key_store.pool,
+                    self.key_store.sqlite_pool()?,
                     &runtime,
                 )
                 .await?;
                 forward_proxy::upsert_forward_proxy_weight_hourly_bucket(
-                    &self.key_store.pool,
+                    self.key_store.sqlite_pool()?,
                     proxy_key,
                     bucket_start,
                     runtime.weight,

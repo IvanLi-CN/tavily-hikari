@@ -85,7 +85,7 @@ async fn seed_public_metrics_request_log_floor(proxy: &TavilyProxy, month_start:
         "#,
     )
     .bind(month_start)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert public metrics request log floor");
 }
@@ -233,7 +233,7 @@ async fn public_request_stats_flush_uses_injected_time_for_persisted_rollups() {
 
     let persisted_updated_at: i64 =
         sqlx::query_scalar("SELECT MAX(updated_at) FROM dashboard_request_rollup_buckets")
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read persisted rollup timestamp");
     assert_eq!(persisted_updated_at, flushed_at);
@@ -931,7 +931,8 @@ async fn request_stats_background_flush_defers_before_pool_acquire_and_preserves
     let proxy = public_metrics_proxy(&db_str, "tvly-request-stats-background-admission").await;
     proxy
         .key_store
-        .sqlite_runtime
+        .sqlite_runtime()
+        .expect("sqlite runtime")
         .disable_test_admission_bypass();
     let key_id = proxy
         .list_api_key_metrics()
@@ -961,13 +962,15 @@ async fn request_stats_background_flush_defers_before_pool_acquire_and_preserves
 
     let first_foreground_connection = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("first foreground connection");
     let second_foreground_connection = proxy
         .key_store
-        .pool
+        .sqlite_pool()
+        .expect("sqlite pool")
         .acquire()
         .await
         .expect("second foreground connection");
@@ -1060,7 +1063,8 @@ async fn request_stats_flush_commits_once_when_owned_finish_crosses_retry_budget
     for _ in 0..50 {
         let pause = proxy
             .key_store
-            .sqlite_runtime
+            .sqlite_runtime()
+            .expect("sqlite runtime")
             .install_owned_finish_pause_for_test();
         let store = proxy.key_store.clone();
         let mut flush =
@@ -1117,7 +1121,8 @@ async fn request_stats_flush_commits_once_when_owned_finish_crosses_retry_budget
         Duration::from_secs(1),
         proxy
             .key_store
-            .sqlite_runtime
+            .sqlite_runtime()
+            .expect("sqlite runtime")
             .begin_immediate(SqliteOperation::RequestStatsFlush),
     )
     .await
@@ -1143,7 +1148,8 @@ async fn request_stats_background_flush_defers_on_writer_lock_and_requeues_exact
     .expect("proxy created");
     proxy
         .key_store
-        .sqlite_runtime
+        .sqlite_runtime()
+        .expect("sqlite runtime")
         .disable_test_admission_bypass();
     let key_id = proxy
         .list_api_key_metrics()
@@ -1251,7 +1257,7 @@ async fn request_stats_chunked_flush_preserves_exact_deltas() {
         "#,
     )
     .bind(SECS_PER_MINUTE)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read chunked durable rollups");
     assert_eq!(
@@ -1302,7 +1308,7 @@ async fn request_stats_background_slice_bounds_work_and_requeues_the_tail() {
         "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = ?",
     )
     .bind(SECS_PER_MINUTE)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read committed background slice");
     assert!(
@@ -1326,7 +1332,7 @@ async fn request_stats_background_slice_bounds_work_and_requeues_the_tail() {
         "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = ?",
     )
     .bind(SECS_PER_MINUTE)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read fully drained rollups");
     assert_eq!(final_total, 501, "each logical delta persists exactly once");
@@ -1474,7 +1480,7 @@ async fn admin_user_rankings_snapshot_returns_promptly_when_flush_hits_write_loc
     .bind(&user.user_id)
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind("198.51.100.24")
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert durable request log for rankings fallback");
 

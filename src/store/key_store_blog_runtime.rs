@@ -190,7 +190,7 @@ impl KeyStore {
             }
             .await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
 
         let hour_rows = sqlx::query(
             r#"

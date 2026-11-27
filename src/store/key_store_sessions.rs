@@ -60,7 +60,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
 
         Ok(rows.into_iter().collect())
@@ -124,7 +124,7 @@ impl KeyStore {
         )
         .bind(token_id)
         .bind(now)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(exists != 0)
     }
@@ -231,7 +231,7 @@ impl KeyStore {
         )
         .bind(arm.key_id)
         .bind(arm.scope)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -278,7 +278,7 @@ impl KeyStore {
         .bind(arm.source_request_log_id)
         .bind(arm.now)
         .bind(arm.now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         let current = sqlx::query_as::<_, (i64, i64)>(
@@ -291,7 +291,7 @@ impl KeyStore {
         )
         .bind(arm.key_id)
         .bind(arm.scope)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
 
         if previous_cooldown.is_some_and(|previous| previous >= current.0) {
@@ -342,7 +342,7 @@ impl KeyStore {
         .bind(now)
         .bind(key_id)
         .bind(scope)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -403,7 +403,7 @@ impl KeyStore {
         }
         builder.push(")");
 
-        let result = builder.build().execute(&self.pool).await?;
+        let result = builder.build().execute(self.sqlite_pool()?).await?;
         Ok(i64::try_from(result.rows_affected()).unwrap_or(i64::MAX))
     }
 
@@ -425,9 +425,7 @@ impl KeyStore {
             .await?;
             return Ok(i64::try_from(result.rows_affected()).unwrap_or(i64::MAX));
         }
-        let mut connection = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut connection = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let result = sqlx::query(
             "DELETE FROM api_key_transient_backoffs
@@ -497,7 +495,7 @@ impl KeyStore {
         .bind(key_id)
         .bind(MAINTENANCE_OP_AUTO_CLEAR_TRANSIENT_BACKOFF)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -615,7 +613,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         Ok(rows.into_iter().collect())
     }
@@ -677,7 +675,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         Ok(rows.into_iter().collect())
     }
@@ -728,7 +726,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         Ok(rows.into_iter().collect())
     }
@@ -765,7 +763,7 @@ impl KeyStore {
         )
         .bind(now)
         .bind(revoked_retention_threshold)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(result.rows_affected() as i64)
     }
@@ -797,7 +795,7 @@ impl KeyStore {
             "#,
         )
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(result.rows_affected() as i64)
     }
@@ -896,7 +894,7 @@ impl KeyStore {
             tx.commit().await?;
             return Ok(());
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         let row = sqlx::query(
             r#"
             SELECT
@@ -1081,7 +1079,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
 
         Ok(rows.into_iter().collect())
@@ -1295,7 +1293,7 @@ impl KeyStore {
             "SELECT COUNT(*) FROM user_api_key_bindings WHERE api_key_id = ?",
         )
         .bind(key_id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
 
         let rows = sqlx::query_as::<
@@ -1350,7 +1348,7 @@ impl KeyStore {
         .bind(today_start)
         .bind(per_page)
         .bind(offset)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         let user_ids = rows.iter().map(|row| row.0.clone()).collect::<Vec<_>>();
@@ -1382,7 +1380,7 @@ impl KeyStore {
             builder.push(") ORDER BY user_id ASC, bucket_start ASC");
             builder
                 .build_query_as::<(String, i64, i64, i64)>()
-                .fetch_all(&self.pool)
+                .fetch_all(self.sqlite_pool()?)
                 .await?
         };
 
@@ -1527,7 +1525,7 @@ impl KeyStore {
         }
         let exists = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users WHERE id = ?")
             .bind(user_id)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
         if exists == 0 {
             return Ok(false);
@@ -1574,7 +1572,7 @@ impl KeyStore {
         .bind(inherits_defaults)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.invalidate_account_quota_resolution(user_id).await;
         self.record_effective_account_quota_snapshot_at(user_id, now)
@@ -1646,7 +1644,7 @@ impl KeyStore {
         .bind(defaults.business_calls_1h_limit)
         .bind(defaults.daily_credits_limit)
         .bind(defaults.monthly_credits_limit)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -1764,7 +1762,7 @@ impl KeyStore {
             WHERE aql.inherits_defaults = 1
             "#,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         if rows.is_empty() {
             return Ok(());
@@ -1803,7 +1801,7 @@ impl KeyStore {
             return Ok(());
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         for (user_id, business_calls_1h, daily_credits, monthly_credits) in updates {
             sqlx::query(
                 r#"
@@ -1863,7 +1861,7 @@ impl KeyStore {
         let user_created_at =
             sqlx::query_scalar::<_, i64>("SELECT created_at FROM users WHERE id = ? LIMIT 1")
                 .bind(user_id)
-                .fetch_one(&self.pool)
+                .fetch_one(self.sqlite_pool()?)
                 .await?;
         let cutover_at = self.account_quota_zero_base_cutover_at().await?;
         Ok(default_account_quota_limits_for_created_at(
@@ -1927,7 +1925,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
 
         Ok(rows
@@ -2013,7 +2011,7 @@ impl KeyStore {
         .bind(if defaults.inherits_defaults { 1 } else { 0 })
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         self.fetch_account_quota_limits(user_id)
@@ -2110,7 +2108,7 @@ impl KeyStore {
                 .push_bind(now);
         });
         builder.push(" ON CONFLICT(user_id) DO NOTHING");
-        builder.build().execute(&self.pool).await?;
+        builder.build().execute(self.sqlite_pool()?).await?;
         Ok(())
     }
 
@@ -2157,7 +2155,7 @@ impl KeyStore {
                LIMIT 1"#,
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         Ok(row.map(
             |(
@@ -2241,7 +2239,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64, i64, i64, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let mut map = HashMap::new();
         for (
@@ -2301,7 +2299,7 @@ impl KeyStore {
         )
         .bind(USER_MONTHLY_BROKEN_LIMIT_DEFAULT)
         .bind(user_id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok((base_limit + delta).max(0))
     }
@@ -2353,7 +2351,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         Ok(rows
             .into_iter()
@@ -2398,7 +2396,7 @@ impl KeyStore {
         }
         let exists = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users WHERE id = ?")
             .bind(user_id)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
         if exists == 0 {
             return Ok(false);
@@ -2416,7 +2414,7 @@ impl KeyStore {
         .bind(monthly_broken_limit - base_limit)
         .bind(now)
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(true)
     }
@@ -2518,7 +2516,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_scalar::<String>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         Ok(rows.into_iter().collect())
     }
@@ -2594,7 +2592,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, String, Option<String>, Option<String>)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let mut map: HashMap<String, Vec<MonthlyBrokenKeyRelatedUser>> = HashMap::new();
         for (key_id, user_id, display_name, username) in rows {
@@ -2772,7 +2770,7 @@ impl KeyStore {
         .bind(BLOCKED_KEY_REASON_ACCOUNT_DEACTIVATED)
         .bind(BLOCKED_KEY_REASON_KEY_REVOKED)
         .bind(BLOCKED_KEY_REASON_INVALID_API_KEY)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
 
         let rows = sqlx::query_as::<
@@ -2826,7 +2824,7 @@ impl KeyStore {
         .bind(BLOCKED_KEY_REASON_INVALID_API_KEY)
         .bind(per_page)
         .bind(offset)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         let key_ids: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
@@ -2959,7 +2957,7 @@ impl KeyStore {
             .bind(display_name)
             .bind(USER_TAG_ICON_LINUXDO)
             .bind(USER_TAG_EFFECT_QUOTA_DELTA)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
             if exists == 0 {
                 complete = false;
@@ -3008,7 +3006,7 @@ impl KeyStore {
             .bind(monthly_credits_delta)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         Ok(())
@@ -3060,7 +3058,7 @@ impl KeyStore {
                WHERE system_key LIKE 'linuxdo_l%'
                ORDER BY system_key"#,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         if rows.len() != 5 {
             return Ok(None);
@@ -3108,7 +3106,7 @@ impl KeyStore {
                JOIN user_tags t ON t.id = b.tag_id
                WHERE t.system_key LIKE 'linuxdo_l%'"#,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::Database)
     }
@@ -3241,7 +3239,7 @@ impl KeyStore {
         .bind(previous.0)
         .bind(previous.1)
         .bind(previous.2)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if updated.rows_affected() > 0 {
             self.invalidate_all_account_quota_resolutions().await;
@@ -3315,7 +3313,7 @@ impl KeyStore {
         .bind(monthly_credits_delta)
         .bind(now)
         .bind(USER_TAG_EFFECT_QUOTA_DELTA)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if updated.rows_affected() > 0 {
             self.invalidate_all_account_quota_resolutions().await;
@@ -3354,7 +3352,7 @@ impl KeyStore {
             tx.commit().await?;
             changed
         } else {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.sqlite_pool()?.begin().await?;
             let changed = self
                 .sync_linuxdo_system_tag_binding_in_tx(&mut tx, user_id, trust_level, force_refresh)
                 .await?;
@@ -3460,7 +3458,7 @@ impl KeyStore {
                  )"#,
         )
         .bind(USER_TAG_SOURCE_SYSTEM_LINUXDO)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         if mismatched_count == 0 {
             return Ok(());
@@ -3471,7 +3469,7 @@ impl KeyStore {
                FROM oauth_accounts
                WHERE provider = 'linuxdo'"#,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         for (user_id, trust_level) in rows {
             self.sync_linuxdo_system_tag_binding(&user_id, trust_level)
@@ -3541,7 +3539,7 @@ impl KeyStore {
                WHERE provider = 'linuxdo'
                  AND trust_level BETWEEN 0 AND 4"#,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         let mut refreshed = 0_i64;
         for (user_id, trust_level) in rows {
@@ -3667,7 +3665,7 @@ impl KeyStore {
                LIMIT 1"#,
         )
         .bind(tag_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         Ok(row.map(
             |(
@@ -3772,7 +3770,7 @@ impl KeyStore {
                         t.daily_credits_delta, t.monthly_credits_delta
                ORDER BY (t.system_key IS NULL) ASC, COALESCE(t.system_key, t.name) ASC, t.display_name ASC"#,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         Ok(rows
             .into_iter()
@@ -3917,7 +3915,7 @@ impl KeyStore {
             .bind(monthly_credits_delta)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await;
 
             match inserted {
@@ -4072,7 +4070,7 @@ impl KeyStore {
             .bind(monthly_credits_delta)
             .bind(now)
             .bind(tag_id)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         } else {
             let updated = sqlx::query(
@@ -4096,7 +4094,7 @@ impl KeyStore {
             .bind(monthly_credits_delta)
             .bind(now)
             .bind(tag_id)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await;
             match updated {
                 Ok(_) => {}
@@ -4158,7 +4156,7 @@ impl KeyStore {
             ));
         }
         let affected_user_ids = self.list_user_ids_for_tag(tag_id).await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         sqlx::query("DELETE FROM user_tag_bindings WHERE tag_id = ?")
             .bind(tag_id)
             .execute(&mut *tx)
@@ -4226,7 +4224,7 @@ impl KeyStore {
         }
         let user_exists = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users WHERE id = ?")
             .bind(user_id)
-            .fetch_one(&self.pool)
+            .fetch_one(self.sqlite_pool()?)
             .await?;
         if user_exists == 0 {
             return Ok(false);
@@ -4252,7 +4250,7 @@ impl KeyStore {
         .bind(USER_TAG_SOURCE_MANUAL)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.invalidate_account_quota_resolution(user_id).await;
         self.record_effective_account_quota_snapshot_at(user_id, now)
@@ -4313,7 +4311,7 @@ impl KeyStore {
         )
         .bind(user_id)
         .bind(tag_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         let Some((source, system_key)) = binding else {
             return Ok(false);
@@ -4326,7 +4324,7 @@ impl KeyStore {
         sqlx::query("DELETE FROM user_tag_bindings WHERE user_id = ? AND tag_id = ?")
             .bind(user_id)
             .bind(tag_id)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         self.invalidate_account_quota_resolution(user_id).await;
         self.record_effective_account_quota_snapshot_at(user_id, self.backend_time.now_ts())
@@ -4465,7 +4463,7 @@ impl KeyStore {
                 i64,
                 i64,
             )>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         let mut map: HashMap<String, Vec<UserTagBindingRecord>> = HashMap::new();
         for (
@@ -4676,7 +4674,7 @@ impl KeyStore {
             "DELETE FROM oauth_login_states WHERE expires_at < ? OR consumed_at IS NOT NULL",
         )
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         loop {
@@ -4697,7 +4695,7 @@ impl KeyStore {
             .bind(bind_token_id.map(str::trim).filter(|value| !value.is_empty()))
             .bind(now)
             .bind(expires_at)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await;
 
             match res {
@@ -4796,7 +4794,7 @@ impl KeyStore {
             .await;
         }
         let now = self.backend_time.now_ts();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
 
         sqlx::query(
             "DELETE FROM oauth_login_states WHERE expires_at < ? OR consumed_at IS NOT NULL",

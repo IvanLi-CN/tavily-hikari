@@ -44,7 +44,7 @@ async fn summary_windows_include_quota_charge_estimates_and_sample_diffs() {
         .bind(now_ts - 30 * 60)
         .bind(now_ts - 2 * 60 * 60)
         .bind(&key_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("mark key stale for summary");
 
@@ -78,7 +78,7 @@ async fn summary_windows_include_quota_charge_estimates_and_sample_diffs() {
     .bind(today_quota_sample_start + 120)
     .bind(&key_id)
     .bind(today_quota_sample_start + 180)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert quota sync samples");
 
@@ -189,7 +189,7 @@ async fn observability_tables_live_in_sidecar_database() {
         ORDER BY name ASC
         "#,
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("list observability tables");
     assert_eq!(
@@ -215,7 +215,7 @@ async fn observability_tables_live_in_sidecar_database() {
           )
         "#,
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("list main tables");
     assert!(
@@ -406,7 +406,7 @@ async fn legacy_single_db_request_logs_migrate_to_observability_sidecar() {
     let main_request_logs_exists = sqlx::query_scalar::<_, i64>(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'request_logs' LIMIT 1",
     )
-    .fetch_optional(&proxy.key_store.pool)
+    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("check main request_logs")
     .is_some();
@@ -423,7 +423,7 @@ async fn legacy_single_db_request_logs_migrate_to_observability_sidecar() {
         LIMIT 1
         "#,
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fetch migrated request log");
     assert_eq!(migrated_row.0, legacy_request_log_id);
@@ -432,7 +432,7 @@ async fn legacy_single_db_request_logs_migrate_to_observability_sidecar() {
     assert_eq!(migrated_row.3, "visible");
 
     let fk_targets = sqlx::query_scalar::<_, String>("PRAGMA foreign_key_list(auth_token_logs)")
-        .fetch_all(&proxy.key_store.pool)
+        .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("list auth_token_logs foreign keys");
     assert!(
@@ -479,7 +479,7 @@ async fn legacy_single_db_request_logs_migrate_to_observability_sidecar() {
         "#,
     )
     .bind(legacy_request_log_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert auth token log after migration");
 
@@ -544,7 +544,7 @@ async fn request_stats_coalescer_flush_updates_summary_and_key_metrics() {
     .bind(now_ts - 2)
     .bind(&key_id)
     .bind(now_ts - 1)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert request logs without rebuild");
 
@@ -898,7 +898,7 @@ async fn public_success_breakdown_does_not_double_count_retained_partial_minute(
     insert_summary_window_logs(&proxy, &key_id, minute_start + 63, OUTCOME_SUCCESS, 1).await;
     sqlx::query("DELETE FROM request_logs WHERE created_at = ?")
         .bind(minute_start + 5)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("prune pre-floor request log");
 
@@ -1302,7 +1302,7 @@ async fn dashboard_rollup_bounded_rebuild_is_idempotent() {
     .bind(&key_id)
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(created_at)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert request log");
 
@@ -1325,7 +1325,7 @@ async fn dashboard_rollup_bounded_rebuild_is_idempotent() {
         "#,
     )
     .bind(created_at.div_euclid(60) * 60)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("minute bucket");
     assert_eq!(
@@ -1355,7 +1355,7 @@ async fn dashboard_rollup_bounded_rebuild_is_idempotent() {
         "#,
     )
     .bind(local_day_bucket_start_utc_ts(created_at))
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("day bucket");
     assert_eq!(
@@ -1434,7 +1434,7 @@ async fn rollup_rebuilds_preserve_cleaned_batch_business_classification() {
         .bind(created_at + 10)
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(created_at + offset)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert cleaned batch request log");
     }
@@ -1458,7 +1458,7 @@ async fn rollup_rebuilds_preserve_cleaned_batch_business_classification() {
     )
     .bind(&key_id)
     .bind(local_day_bucket_start_utc_ts(created_at))
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("usage bucket");
     assert_eq!(
@@ -1488,7 +1488,7 @@ async fn rollup_rebuilds_preserve_cleaned_batch_business_classification() {
         "#,
     )
     .bind(created_at.div_euclid(60) * 60)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("dashboard bucket");
     assert_eq!(
@@ -1732,7 +1732,7 @@ async fn startup_preserves_existing_usage_buckets_when_request_value_columns_are
     )
     .bind(&key_id)
     .bind(today_start)
-    .fetch_one(&reopened.key_store.pool)
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("bucket row after startup migration");
 
@@ -1749,7 +1749,7 @@ async fn startup_preserves_existing_usage_buckets_when_request_value_columns_are
     let request_value_marker: Option<i64> =
         sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?")
             .bind(META_KEY_API_KEY_USAGE_BUCKETS_REQUEST_VALUE_V2_DONE)
-            .fetch_optional(&reopened.key_store.pool)
+            .fetch_optional(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("load request-value bucket migration marker");
     assert_eq!(request_value_marker, Some(1));
@@ -1809,7 +1809,7 @@ async fn startup_request_value_backfill_preserves_existing_breakdown_for_pruned_
     )
     .bind(&key_id)
     .bind(today_start)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("zero request-value counts for zero-row backfill case");
     insert_summary_window_logs(&proxy, &key_id, today_start + 60, OUTCOME_ERROR, 1).await;
@@ -1848,7 +1848,7 @@ async fn startup_request_value_backfill_preserves_existing_breakdown_for_pruned_
     )
     .bind(&key_id)
     .bind(older_bucket_start)
-    .fetch_one(&reopened.key_store.pool)
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("older bucket row after request-value backfill");
     assert_eq!(
@@ -1887,7 +1887,7 @@ async fn startup_request_value_backfill_preserves_existing_breakdown_for_pruned_
     )
     .bind(&key_id)
     .bind(today_start)
-    .fetch_one(&reopened.key_store.pool)
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("today bucket row after request-value backfill");
     assert_eq!(
@@ -2015,7 +2015,7 @@ async fn research_request_does_not_probe_usage_before_forwarding() {
            WHERE key_id = (SELECT id FROM api_keys WHERE api_key = ?) AND cleared_at IS NULL"#,
     )
     .bind(expected_api_key)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count quarantine rows");
     assert_eq!(quarantine_count, 0);
@@ -2037,7 +2037,7 @@ async fn sync_key_quota_quarantines_usage_auth_failures() {
     .expect("proxy created");
 
     let key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
-        .fetch_one(&proxy.key_store.pool)
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("seeded key id");
 
@@ -2077,7 +2077,7 @@ async fn sync_key_quota_quarantines_usage_auth_failures() {
         "SELECT COUNT(*) FROM api_key_quarantines WHERE key_id = ? AND cleared_at IS NULL",
     )
     .bind(&key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count quarantine rows");
     assert_eq!(quarantine_count, 1);
@@ -2425,7 +2425,7 @@ async fn delete_access_token_soft_deletes_and_hides_from_list() {
     let (enabled_before, deleted_at_before): (i64, Option<i64>) =
         sqlx::query_as("SELECT enabled, deleted_at FROM auth_tokens WHERE id = ?")
             .bind(&token.id)
-            .fetch_one(&store.pool)
+            .fetch_one(store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("token row exists before delete");
     assert_eq!(enabled_before, 1);
@@ -2444,7 +2444,7 @@ async fn delete_access_token_soft_deletes_and_hides_from_list() {
     let (enabled_after, deleted_at_after): (i64, Option<i64>) =
         sqlx::query_as("SELECT enabled, deleted_at FROM auth_tokens WHERE id = ?")
             .bind(&token.id)
-            .fetch_one(&store.pool)
+            .fetch_one(store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("token row exists after delete");
     assert_eq!(enabled_after, 0, "token should be disabled after delete");
@@ -2490,7 +2490,7 @@ async fn rollup_token_usage_stats_counts_only_billable_logs() {
     )
     .bind(&token.id)
     .bind(base_ts)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert billable log");
 
@@ -2503,7 +2503,7 @@ async fn rollup_token_usage_stats_counts_only_billable_logs() {
     )
     .bind(&token.id)
     .bind(base_ts + 10)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert nonbillable log");
 
@@ -2516,7 +2516,7 @@ async fn rollup_token_usage_stats_counts_only_billable_logs() {
         "SELECT success_count, system_failure_count, external_failure_count, quota_exhausted_count FROM token_usage_stats WHERE token_id = ?",
     )
     .bind(&token.id)
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("stats row after first rollup");
     assert_eq!(success, 1, "should count only billable logs");
@@ -2535,7 +2535,7 @@ async fn rollup_token_usage_stats_counts_only_billable_logs() {
     )
     .bind(&token.id)
     .bind(base_ts + 20)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert second billable log");
 
@@ -2547,7 +2547,7 @@ async fn rollup_token_usage_stats_counts_only_billable_logs() {
     let (success_after,): (i64,) =
         sqlx::query_as("SELECT success_count FROM token_usage_stats WHERE token_id = ?")
             .bind(&token.id)
-            .fetch_one(&store.pool)
+            .fetch_one(store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("stats row after second rollup");
     assert_eq!(
@@ -2581,7 +2581,7 @@ async fn rollup_token_usage_stats_is_idempotent_without_new_logs() {
     )
     .bind(&token.id)
     .bind(ts)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert billable log");
 
@@ -2638,7 +2638,7 @@ async fn rollup_token_usage_stats_processes_same_second_log_once() {
     )
     .bind(&token.id)
     .bind(ts)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert first log");
 
@@ -2656,7 +2656,7 @@ async fn rollup_token_usage_stats_processes_same_second_log_once() {
     )
     .bind(&token.id)
     .bind(ts)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert second log with same second");
 
@@ -2713,7 +2713,7 @@ async fn rollup_token_usage_stats_migrates_legacy_timestamp_cursor() {
         )
         .bind(&token.id)
         .bind(base_ts + offset)
-        .execute(&store.pool)
+        .execute(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert log");
     }
@@ -2721,7 +2721,7 @@ async fn rollup_token_usage_stats_migrates_legacy_timestamp_cursor() {
     // Simulate pre-v2 state with only the legacy timestamp cursor present.
     sqlx::query("DELETE FROM meta WHERE key = ?")
         .bind(META_KEY_TOKEN_USAGE_ROLLUP_LOG_ID_V2)
-        .execute(&store.pool)
+        .execute(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("delete v2 cursor");
     sqlx::query(
@@ -2733,7 +2733,7 @@ async fn rollup_token_usage_stats_migrates_legacy_timestamp_cursor() {
     )
     .bind(META_KEY_TOKEN_USAGE_ROLLUP_TS)
     .bind((base_ts + 10).to_string())
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("set legacy cursor");
 
@@ -2755,13 +2755,13 @@ async fn rollup_token_usage_stats_migrates_legacy_timestamp_cursor() {
     let expected_last_id = sqlx::query_scalar::<_, Option<i64>>(
         "SELECT MAX(id) FROM auth_token_logs WHERE counts_business_quota = 1",
     )
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("max log id")
     .expect("max log id should exist");
     let cursor_v2_raw: String = sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
         .bind(META_KEY_TOKEN_USAGE_ROLLUP_LOG_ID_V2)
-        .fetch_one(&store.pool)
+        .fetch_one(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("v2 cursor exists");
     let cursor_v2 = cursor_v2_raw
@@ -2802,7 +2802,7 @@ async fn rollup_token_usage_stats_migration_handles_out_of_order_timestamps() {
     )
     .bind(&token.id)
     .bind(legacy_ts + 100)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert newer log first");
 
@@ -2815,13 +2815,13 @@ async fn rollup_token_usage_stats_migration_handles_out_of_order_timestamps() {
     )
     .bind(&token.id)
     .bind(legacy_ts - 100)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert older log second");
 
     sqlx::query("DELETE FROM meta WHERE key = ?")
         .bind(META_KEY_TOKEN_USAGE_ROLLUP_LOG_ID_V2)
-        .execute(&store.pool)
+        .execute(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("delete v2 cursor");
     sqlx::query(
@@ -2833,7 +2833,7 @@ async fn rollup_token_usage_stats_migration_handles_out_of_order_timestamps() {
     )
     .bind(META_KEY_TOKEN_USAGE_ROLLUP_TS)
     .bind(legacy_ts.to_string())
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("set legacy cursor");
 
@@ -2855,13 +2855,13 @@ async fn rollup_token_usage_stats_migration_handles_out_of_order_timestamps() {
     let expected_last_id = sqlx::query_scalar::<_, Option<i64>>(
         "SELECT MAX(id) FROM auth_token_logs WHERE counts_business_quota = 1",
     )
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("max log id")
     .expect("max log id should exist");
     let cursor_v2_raw: String = sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
         .bind(META_KEY_TOKEN_USAGE_ROLLUP_LOG_ID_V2)
-        .fetch_one(&store.pool)
+        .fetch_one(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("v2 cursor exists");
     let cursor_v2 = cursor_v2_raw
@@ -2902,14 +2902,14 @@ async fn rollup_token_usage_stats_migration_includes_same_second_boundary_logs()
         )
         .bind(&token.id)
         .bind(legacy_ts)
-        .execute(&store.pool)
+        .execute(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert same-second log");
     }
 
     sqlx::query("DELETE FROM meta WHERE key = ?")
         .bind(META_KEY_TOKEN_USAGE_ROLLUP_LOG_ID_V2)
-        .execute(&store.pool)
+        .execute(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("delete v2 cursor");
     sqlx::query(
@@ -2921,7 +2921,7 @@ async fn rollup_token_usage_stats_migration_includes_same_second_boundary_logs()
     )
     .bind(META_KEY_TOKEN_USAGE_ROLLUP_TS)
     .bind(legacy_ts.to_string())
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("set legacy cursor");
 
@@ -2943,13 +2943,13 @@ async fn rollup_token_usage_stats_migration_includes_same_second_boundary_logs()
     let expected_last_id = sqlx::query_scalar::<_, Option<i64>>(
         "SELECT MAX(id) FROM auth_token_logs WHERE counts_business_quota = 1",
     )
-    .fetch_one(&store.pool)
+    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("max log id")
     .expect("max log id should exist");
     let cursor_v2_raw: String = sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
         .bind(META_KEY_TOKEN_USAGE_ROLLUP_LOG_ID_V2)
-        .fetch_one(&store.pool)
+        .fetch_one(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("v2 cursor exists");
     let cursor_v2 = cursor_v2_raw
@@ -2984,7 +2984,7 @@ async fn rollup_token_usage_stats_keeps_legacy_timestamp_cursor_monotonic() {
     )
     .bind(&token.id)
     .bind(newer_ts)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert newer log first");
 
@@ -2995,7 +2995,7 @@ async fn rollup_token_usage_stats_keeps_legacy_timestamp_cursor_monotonic() {
 
     let first_legacy_ts_raw: String = sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
         .bind(META_KEY_TOKEN_USAGE_ROLLUP_TS)
-        .fetch_one(&store.pool)
+        .fetch_one(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("legacy cursor exists after first rollup");
     let first_legacy_ts = first_legacy_ts_raw
@@ -3012,7 +3012,7 @@ async fn rollup_token_usage_stats_keeps_legacy_timestamp_cursor_monotonic() {
     )
     .bind(&token.id)
     .bind(older_ts)
-    .execute(&store.pool)
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert older log with newer id");
 
@@ -3028,7 +3028,7 @@ async fn rollup_token_usage_stats_keeps_legacy_timestamp_cursor_monotonic() {
 
     let second_legacy_ts_raw: String = sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
         .bind(META_KEY_TOKEN_USAGE_ROLLUP_TS)
-        .fetch_one(&store.pool)
+        .fetch_one(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("legacy cursor exists after second rollup");
     let second_legacy_ts = second_legacy_ts_raw

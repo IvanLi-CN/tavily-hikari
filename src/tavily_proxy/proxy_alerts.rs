@@ -108,9 +108,7 @@ impl TavilyProxy {
 
     #[doc(hidden)]
     pub async fn prewarm_admin_alerts_cache_capacity(&self) -> Result<(), ProxyError> {
-        self.key_store
-            .sqlite_runtime
-            .prewarm_maintenance_bulk_capacity()
+        self.key_store.sqlite_runtime()?.prewarm_maintenance_bulk_capacity()
             .await
     }
 
@@ -142,9 +140,9 @@ impl TavilyProxy {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn force_next_admin_alert_read_deadline_for_test(&self) {
-        self.key_store
-            .sqlite_runtime
-            .force_next_cooperative_query_deadline_for_test();
+        if let Some(runtime) = self.key_store.sqlite_runtime.as_ref() {
+            runtime.force_next_cooperative_query_deadline_for_test();
+        }
     }
 
     async fn advance_dashboard_alert_projection_slice_outcome(

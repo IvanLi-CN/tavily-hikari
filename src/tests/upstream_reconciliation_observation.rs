@@ -35,7 +35,7 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert queued usage");
 
@@ -57,7 +57,7 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert research usage");
     sqlx::query(
@@ -73,7 +73,7 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
     .bind("2026-07-15/S1")
     .bind(now - 950)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert pending research");
 
@@ -109,7 +109,7 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
     .bind(now + 300)
     .bind(now)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("delay queued settlement");
     let delayed_observation = proxy
@@ -139,7 +139,7 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
         .bind(now - 1_000)
         .bind(now - 900)
         .bind(now - 900)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert additional queued usage");
     }

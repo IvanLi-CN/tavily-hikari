@@ -746,7 +746,7 @@ impl KeyStore {
         }
 
         let now = self.backend_time.now_ts();
-        let mut tx = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut tx = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         let result: Result<_, ProxyError> = async {
             let preserve_retry_state = matches!(
                 reason,
@@ -1020,7 +1020,7 @@ impl KeyStore {
         }
 
         let now = self.backend_time.now_ts();
-        let mut tx = self.sqlite_runtime.begin_scheduled_job_control().await?;
+        let mut tx = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
         if let Some((job_id, claim_generation)) = observation.claimed_job {
             let claim_current: i64 = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE id = ? AND status = 'running' AND claim_generation = ?)",
@@ -1174,9 +1174,7 @@ impl KeyStore {
             .await;
         }
 
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
+        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
             .await?;
         let row: ReconciliationRunObservationRow = sqlx::query_as(
             r#"SELECT o.mode,

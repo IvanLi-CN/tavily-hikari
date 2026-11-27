@@ -129,14 +129,10 @@ impl KeyStore {
         let now = self.backend_time.now_ts();
         let day_window =
             server_local_day_window_utc(self.backend_time.now_utc().with_timezone(&Local));
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(ReconciliationReadKind::ResearchCandidates)
+        let mut session = self.sqlite_runtime()?.begin_reconciliation_read(ReconciliationReadKind::ResearchCandidates)
             .await?;
         #[cfg(test)]
-        if self
-            .sqlite_runtime
-            .take_reconciliation_research_read_failure_for_test()
+        if self.sqlite_runtime()?.take_reconciliation_research_read_failure_for_test()
         {
             let injected_result = Err::<Vec<(String, String, String, String, i64, i64)>, _>(
                 sqlx::Error::PoolTimedOut,
@@ -706,14 +702,10 @@ impl KeyStore {
         &self,
     ) -> Result<bool, ProxyError> {
         let now = self.backend_time.now_ts();
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(ReconciliationReadKind::ResearchCandidates)
+        let mut session = self.sqlite_runtime()?.begin_reconciliation_read(ReconciliationReadKind::ResearchCandidates)
             .await?;
         #[cfg(test)]
-        if self
-            .sqlite_runtime
-            .take_reconciliation_research_read_failure_for_test()
+        if self.sqlite_runtime()?.take_reconciliation_research_read_failure_for_test()
         {
             let injected_result = Err::<i64, _>(sqlx::Error::PoolTimedOut);
             return session

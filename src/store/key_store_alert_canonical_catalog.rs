@@ -151,52 +151,50 @@ impl KeyStore {
         }
         let facets = facets.into_iter().collect::<Vec<_>>();
         self.ensure_admin_alerts_cache_warm_write_admitted()?;
-        let advanced = self
-            .sqlite_runtime
-            .run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
-                Box::pin(async move {
-                    let changed = sqlx::query(
-                        r#"UPDATE observability.admin_alert_canonical_catalog_state
-                              SET cursor_occurred_at = ?, cursor_row_sort_id = ?, source_complete = ?
-                            WHERE singleton = 1 AND build_generation = ?
-                              AND cursor_occurred_at = ? AND cursor_row_sort_id = ?
-                              AND ? = (SELECT active_generation
-                                         FROM observability.admin_alert_canonical_groups_state
-                                        WHERE singleton = 1)"#,
+        let advanced = self.sqlite_runtime()?.run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
+            Box::pin(async move {
+                let changed = sqlx::query(
+                    r#"UPDATE observability.admin_alert_canonical_catalog_state
+                          SET cursor_occurred_at = ?, cursor_row_sort_id = ?, source_complete = ?
+                        WHERE singleton = 1 AND build_generation = ?
+                          AND cursor_occurred_at = ? AND cursor_row_sort_id = ?
+                          AND ? = (SELECT active_generation
+                                     FROM observability.admin_alert_canonical_groups_state
+                                    WHERE singleton = 1)"#,
+                )
+                .bind(next_cursor.0)
+                .bind(next_cursor.1)
+                .bind(complete)
+                .bind(build_generation)
+                .bind(cursor_occurred_at)
+                .bind(cursor_row_sort_id)
+                .bind(build_generation)
+                .execute(&mut **tx)
+                .await?;
+                if changed.rows_affected() != 1 {
+                    return Ok::<_, ProxyError>(false);
+                }
+                for ((facet_kind, facet_identity, facet_value, facet_label), item_count) in facets {
+                    sqlx::query(
+                        r#"INSERT INTO observability.admin_alert_canonical_catalog_facets
+                               (build_generation, facet_kind, facet_identity, facet_value, facet_label, item_count)
+                           VALUES (?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(build_generation, facet_kind, facet_identity)
+                           DO UPDATE SET item_count = item_count + excluded.item_count,
+                                         facet_label = MIN(facet_label, excluded.facet_label)"#,
                     )
-                    .bind(next_cursor.0)
-                    .bind(next_cursor.1)
-                    .bind(complete)
                     .bind(build_generation)
-                    .bind(cursor_occurred_at)
-                    .bind(cursor_row_sort_id)
-                    .bind(build_generation)
+                    .bind(facet_kind)
+                    .bind(facet_identity)
+                    .bind(facet_value)
+                    .bind(facet_label)
+                    .bind(item_count)
                     .execute(&mut **tx)
                     .await?;
-                    if changed.rows_affected() != 1 {
-                        return Ok::<_, ProxyError>(false);
-                    }
-                    for ((facet_kind, facet_identity, facet_value, facet_label), item_count) in facets {
-                        sqlx::query(
-                            r#"INSERT INTO observability.admin_alert_canonical_catalog_facets
-                                   (build_generation, facet_kind, facet_identity, facet_value, facet_label, item_count)
-                               VALUES (?, ?, ?, ?, ?, ?)
-                               ON CONFLICT(build_generation, facet_kind, facet_identity)
-                               DO UPDATE SET item_count = item_count + excluded.item_count,
-                                             facet_label = MIN(facet_label, excluded.facet_label)"#,
-                        )
-                        .bind(build_generation)
-                        .bind(facet_kind)
-                        .bind(facet_identity)
-                        .bind(facet_value)
-                        .bind(facet_label)
-                        .bind(item_count)
-                        .execute(&mut **tx)
-                        .await?;
-                    }
-                    Ok::<_, ProxyError>(true)
-                })
+                }
+                Ok::<_, ProxyError>(true)
             })
+        })
             .await?;
         if !advanced {
             return Err(ProxyError::Deferred {
@@ -272,25 +270,23 @@ impl KeyStore {
             .await?
         else {
             self.ensure_admin_alerts_cache_warm_write_admitted()?;
-            let inserted = self
-                .sqlite_runtime
-                .run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
-                    Box::pin(async move {
-                        let changed = sqlx::query(
-                            "INSERT OR IGNORE INTO observability.admin_alert_canonical_catalog_payloads \
-                             (build_generation, facet_kind) \
-                             SELECT ?, ? WHERE ? = (SELECT active_generation \
-                                                     FROM observability.admin_alert_canonical_groups_state \
-                                                    WHERE singleton = 1)",
-                        )
-                        .bind(build_generation)
-                        .bind(facet_kind)
-                        .bind(build_generation)
-                        .execute(&mut **tx)
-                        .await?;
-                        Ok::<_, ProxyError>(changed.rows_affected() == 1)
-                    })
+            let inserted = self.sqlite_runtime()?.run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
+                Box::pin(async move {
+                    let changed = sqlx::query(
+                        "INSERT OR IGNORE INTO observability.admin_alert_canonical_catalog_payloads \
+                         (build_generation, facet_kind) \
+                         SELECT ?, ? WHERE ? = (SELECT active_generation \
+                                                 FROM observability.admin_alert_canonical_groups_state \
+                                                WHERE singleton = 1)",
+                    )
+                    .bind(build_generation)
+                    .bind(facet_kind)
+                    .bind(build_generation)
+                    .execute(&mut **tx)
+                    .await?;
+                    Ok::<_, ProxyError>(changed.rows_affected() == 1)
                 })
+            })
                 .await?;
             if !inserted {
                 return Err(ProxyError::Deferred {
@@ -299,8 +295,7 @@ impl KeyStore {
                 });
             }
             self.record_admin_alerts_warm_slice();
-            self.sqlite_runtime
-                .record_admin_alerts_canonical_catalog_payload_slice();
+            self.sqlite_runtime()?.record_admin_alerts_canonical_catalog_payload_slice();
             return Err(ProxyError::Deferred {
                 operation: "admin_alerts_cache_warm",
                 reason: "catalog_payload_build_in_progress".to_string(),
@@ -348,50 +343,48 @@ impl KeyStore {
         };
         let facet_kind = facet_kind.to_string();
         self.ensure_admin_alerts_cache_warm_write_admitted()?;
-        let advanced = self
-            .sqlite_runtime
-            .run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
-                Box::pin(async move {
-                    for (facet_value, facet_label, item_count) in rows {
-                        sqlx::query(
-                            "INSERT OR REPLACE INTO observability.admin_alert_canonical_catalog_payload_items_v2 \
-                             (build_generation, facet_kind, facet_value, facet_label, item_count) \
-                             VALUES (?, ?, ?, ?, ?)",
-                        )
-                        .bind(build_generation)
-                        .bind(&facet_kind)
-                        .bind(facet_value)
-                        .bind(facet_label)
-                        .bind(item_count)
-                        .execute(&mut **tx)
-                        .await?;
-                    }
-                    let changed = sqlx::query(
-                        "UPDATE observability.admin_alert_canonical_catalog_payloads \
-                         SET cursor_item_count = ?, cursor_label = ?, cursor_value = ?, \
-                             payload_status = ? \
-                     WHERE build_generation = ? AND facet_kind = ? \
-                       AND cursor_item_count = ? AND cursor_label = ? AND cursor_value = ? \
-                       AND payload_status = 'building' \
-                       AND ? = (SELECT active_generation \
-                                  FROM observability.admin_alert_canonical_groups_state \
-                                 WHERE singleton = 1)",
+        let advanced = self.sqlite_runtime()?.run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
+            Box::pin(async move {
+                for (facet_value, facet_label, item_count) in rows {
+                    sqlx::query(
+                        "INSERT OR REPLACE INTO observability.admin_alert_canonical_catalog_payload_items_v2 \
+                         (build_generation, facet_kind, facet_value, facet_label, item_count) \
+                         VALUES (?, ?, ?, ?, ?)",
                     )
-                    .bind(next_cursor.0)
-                    .bind(next_cursor.1)
-                    .bind(next_cursor.2)
-                    .bind(next_status)
                     .bind(build_generation)
-                    .bind(facet_kind)
-                    .bind(cursor_item_count)
-                    .bind(cursor_label)
-                    .bind(cursor_value)
-                    .bind(build_generation)
+                    .bind(&facet_kind)
+                    .bind(facet_value)
+                    .bind(facet_label)
+                    .bind(item_count)
                     .execute(&mut **tx)
                     .await?;
-                    Ok::<_, ProxyError>(changed.rows_affected() == 1)
-                })
+                }
+                let changed = sqlx::query(
+                    "UPDATE observability.admin_alert_canonical_catalog_payloads \
+                     SET cursor_item_count = ?, cursor_label = ?, cursor_value = ?, \
+                         payload_status = ? \
+                 WHERE build_generation = ? AND facet_kind = ? \
+                   AND cursor_item_count = ? AND cursor_label = ? AND cursor_value = ? \
+                   AND payload_status = 'building' \
+                   AND ? = (SELECT active_generation \
+                              FROM observability.admin_alert_canonical_groups_state \
+                             WHERE singleton = 1)",
+                )
+                .bind(next_cursor.0)
+                .bind(next_cursor.1)
+                .bind(next_cursor.2)
+                .bind(next_status)
+                .bind(build_generation)
+                .bind(facet_kind)
+                .bind(cursor_item_count)
+                .bind(cursor_label)
+                .bind(cursor_value)
+                .bind(build_generation)
+                .execute(&mut **tx)
+                .await?;
+                Ok::<_, ProxyError>(changed.rows_affected() == 1)
             })
+        })
             .await?;
         if !advanced {
             return Err(ProxyError::Deferred {
@@ -400,8 +393,7 @@ impl KeyStore {
             });
         }
         self.record_admin_alerts_warm_slice();
-        self.sqlite_runtime
-            .record_admin_alerts_canonical_catalog_payload_slice();
+        self.sqlite_runtime()?.record_admin_alerts_canonical_catalog_payload_slice();
         Err(ProxyError::Deferred {
             operation: "admin_alerts_cache_warm",
             reason: "catalog_payload_build_in_progress".to_string(),

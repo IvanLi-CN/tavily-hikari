@@ -2324,7 +2324,7 @@ impl TavilyProxy {
         let record = self.resolve_proxy_affinity_record(key_id, false).await?;
         let manager = self.forward_proxy.lock().await.clone();
         let live =
-            forward_proxy::build_forward_proxy_live_stats_response(&self.key_store.pool, &manager)
+            forward_proxy::build_forward_proxy_live_stats_response(self.key_store.sqlite_pool()?, &manager)
                 .await?;
         let mut nodes = Vec::new();
         for (role, proxy_key) in [

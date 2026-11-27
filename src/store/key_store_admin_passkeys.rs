@@ -45,7 +45,7 @@ impl KeyStore {
         .bind(&scope.rp_origin)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -83,13 +83,13 @@ impl KeyStore {
         )
         .bind(&scope.id)
         .bind(LEGACY_ADMIN_PASSKEY_SCOPE_ID)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         let legacy_credential_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM admin_passkey_credentials WHERE scope_id = ? AND revoked_at IS NULL",
         )
         .bind(LEGACY_ADMIN_PASSKEY_SCOPE_ID)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(AdminPasskeyScopeStatus {
             inactive_credential_count,
@@ -131,7 +131,7 @@ impl KeyStore {
                WHERE id = 1
                LIMIT 1"#,
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
 
         Ok(row.map(
@@ -192,7 +192,7 @@ impl KeyStore {
         )
         .bind(password_hash)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         let login_totp_required = self
             .get_admin_password_settings()
@@ -268,7 +268,7 @@ impl KeyStore {
                 login_totp_required,
             });
         }
-        let mut conn = ImmediateSqliteTransaction::begin(self.pool.acquire().await?).await?;
+        let mut conn = ImmediateSqliteTransaction::begin(self.sqlite_pool()?.acquire().await?).await?;
 
         let result: Result<AdminPasswordSettingsRecord, ProxyError> = async {
             if !external_admin_login_available {
@@ -389,7 +389,7 @@ impl KeyStore {
                 login_totp_required: settings.3 != 0,
             });
         }
-        let mut conn = ImmediateSqliteTransaction::begin(self.pool.acquire().await?).await?;
+        let mut conn = ImmediateSqliteTransaction::begin(self.sqlite_pool()?.acquire().await?).await?;
 
         let result: Result<AdminPasswordSettingsRecord, ProxyError> = async {
         sqlx::query(
@@ -474,7 +474,7 @@ impl KeyStore {
             "SELECT COUNT(*) FROM admin_passkey_credentials WHERE scope_id = ? AND revoked_at IS NULL",
         )
         .bind(&scope.id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
         Ok(count > 0)
     }
@@ -541,7 +541,7 @@ impl KeyStore {
         )
         .bind(&scope.id)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         loop {
@@ -556,7 +556,7 @@ impl KeyStore {
             .bind(&scope.id)
             .bind(now)
             .bind(expires_at)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await;
 
             match res {
@@ -621,7 +621,7 @@ impl KeyStore {
         .bind(&token_hash)
         .bind(&scope.id)
         .bind(now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
 
         Ok(
@@ -676,7 +676,7 @@ impl KeyStore {
         )
         .bind(&scope.id)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         let updated = sqlx::query(
@@ -688,7 +688,7 @@ impl KeyStore {
         .bind(token_hash)
         .bind(&scope.id)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(updated.rows_affected() > 0)
     }
@@ -785,7 +785,7 @@ impl KeyStore {
             .await;
         }
         let now = self.backend_time.now_ts();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
 
         sqlx::query(
             "DELETE FROM admin_passkey_reset_tokens WHERE scope_id = ? AND (expires_at < ? OR consumed_at IS NOT NULL)",
@@ -933,7 +933,7 @@ impl KeyStore {
                ORDER BY created_at ASC"#,
         )
         .bind(&scope.id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
 
         Ok(rows
@@ -1011,7 +1011,7 @@ impl KeyStore {
         .bind(label.map(str::trim).filter(|value| !value.is_empty()))
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -1053,7 +1053,7 @@ impl KeyStore {
         .bind(now)
         .bind(credential_id)
         .bind(&scope.id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(updated.rows_affected() > 0)
     }
@@ -1093,7 +1093,7 @@ impl KeyStore {
         .bind(now)
         .bind(credential_id)
         .bind(&scope.id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(updated.rows_affected() > 0)
     }
@@ -1170,7 +1170,7 @@ impl KeyStore {
             tx.commit().await?;
             return Ok(revoked);
         }
-        let mut conn = ImmediateSqliteTransaction::begin(self.pool.acquire().await?).await?;
+        let mut conn = ImmediateSqliteTransaction::begin(self.sqlite_pool()?.acquire().await?).await?;
 
         let result: Result<bool, ProxyError> = async {
             let target_active: i64 = sqlx::query_scalar(
@@ -1316,7 +1316,7 @@ impl KeyStore {
         )
         .bind(&scope.id)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         loop {
@@ -1333,7 +1333,7 @@ impl KeyStore {
             .bind(state_json)
             .bind(now)
             .bind(expires_at)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await;
 
             match res {
@@ -1428,7 +1428,7 @@ impl KeyStore {
             .await;
         }
         let now = self.backend_time.now_ts();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
 
         sqlx::query(
             "DELETE FROM admin_passkey_challenges WHERE scope_id = ? AND (expires_at < ? OR consumed_at IS NOT NULL)",
@@ -1552,7 +1552,7 @@ impl KeyStore {
         )
         .bind(&scope.id)
         .bind(now)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         loop {
@@ -1567,7 +1567,7 @@ impl KeyStore {
             .bind(credential_id)
             .bind(now)
             .bind(expires_at)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await;
 
             match res {
@@ -1631,9 +1631,7 @@ impl KeyStore {
             .await;
         }
         let now = self.backend_time.now_ts();
-        let mut connection = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AdminRead)
+        let mut connection = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AdminRead)
             .await?;
         let row_result = sqlx::query_as::<_, (String, Option<String>, i64, i64, Option<i64>)>(
             r#"SELECT s.token, s.credential_id, s.created_at, s.expires_at, s.revoked_at
@@ -1676,7 +1674,7 @@ impl KeyStore {
         let mut connections =
             Vec::with_capacity(crate::SQLITE_POOL_MAX_CONNECTIONS_DEFAULT as usize);
         for _ in 0..crate::SQLITE_POOL_MAX_CONNECTIONS_DEFAULT {
-            connections.push(self.pool.acquire().await?);
+            connections.push(self.sqlite_pool()?.acquire().await?);
         }
         let _ = ready.send(());
         release.notified().await;
@@ -1713,7 +1711,7 @@ impl KeyStore {
         .bind(now)
         .bind(token)
         .bind(&scope.id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -1750,7 +1748,7 @@ impl KeyStore {
         .bind(now)
         .bind(credential_id)
         .bind(&scope.id)
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -1781,7 +1779,7 @@ impl KeyStore {
         )
             .bind(now)
             .bind(&scope.id)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         Ok(())
     }
@@ -2168,9 +2166,24 @@ mod admin_passkey_store_tests {
             .await
             .expect("create passkey session");
 
-        let first = store.pool.acquire().await.expect("hold first connection");
-        let second = store.pool.acquire().await.expect("hold second connection");
-        let third = store.pool.acquire().await.expect("hold third connection");
+        let first = store
+            .sqlite_pool()
+            .expect("sqlite pool")
+            .acquire()
+            .await
+            .expect("hold first connection");
+        let second = store
+            .sqlite_pool()
+            .expect("sqlite pool")
+            .acquire()
+            .await
+            .expect("hold second connection");
+        let third = store
+            .sqlite_pool()
+            .expect("sqlite pool")
+            .acquire()
+            .await
+            .expect("hold third connection");
         let started = std::time::Instant::now();
         let error = store
             .get_active_admin_passkey_session(&test_scope(), &session.token)
@@ -2429,7 +2442,7 @@ mod admin_passkey_store_tests {
                (credential_id, passkey_json, created_at, updated_at)
                VALUES ('legacy-credential', '{"credential":"legacy"}', 1, 1)"#,
         )
-        .execute(&store.pool)
+        .execute(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert legacy credential");
 
@@ -2567,7 +2580,7 @@ mod admin_passkey_store_tests {
         let scope_id: String = sqlx::query_scalar(
             "SELECT scope_id FROM admin_passkey_credentials WHERE credential_id = 'legacy-credential'",
         )
-        .fetch_one(&store.pool)
+        .fetch_one(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("read migrated scope");
         assert_eq!(scope_id, LEGACY_ADMIN_PASSKEY_SCOPE_ID);
@@ -2581,7 +2594,7 @@ mod admin_passkey_store_tests {
         let primary_key_columns: Vec<(String, i64)> = sqlx::query_as(
             "SELECT name, pk FROM pragma_table_info('admin_passkey_credentials') WHERE pk > 0 ORDER BY pk",
         )
-        .fetch_all(&store.pool)
+        .fetch_all(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("read primary key columns");
         assert_eq!(

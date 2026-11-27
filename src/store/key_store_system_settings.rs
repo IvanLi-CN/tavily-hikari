@@ -651,7 +651,7 @@ impl KeyStore {
             .await;
         }
         let now = self.backend_time.now_ts();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.sqlite_pool()?.begin().await?;
         sqlx::query(
             r#"
             INSERT INTO meta (key, value)

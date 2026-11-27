@@ -28,7 +28,7 @@ async fn reconciliation_rejects_reclaimed_claim_before_research_writes() {
         .bind(request_id)
         .bind(now)
         .bind(now)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert pending research");
     }
@@ -113,7 +113,7 @@ async fn reconciliation_rejects_reclaimed_claim_before_research_writes() {
         ORDER BY request_id
         "#,
     )
-    .fetch_all(&proxy.key_store.pool)
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read unchanged research rows");
     assert_eq!(
@@ -134,7 +134,7 @@ async fn reconciliation_rejects_reclaimed_claim_before_research_writes() {
     let transient_backoff_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM api_key_transient_backoffs WHERE key_id = 'stale-research-key' AND scope = 'period_reconciliation'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read unchanged key backoff");
     assert_eq!(transient_backoff_count, 0);
@@ -165,7 +165,7 @@ async fn reconciliation_research_drain_stale_claim_does_not_commit_cursor_or_res
     )
     .bind(now - 100)
     .bind(now - 100)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed drain row");
     let queued = proxy
@@ -209,7 +209,7 @@ async fn reconciliation_research_drain_stale_claim_does_not_commit_cursor_or_res
         "SELECT terminal_at, poll_attempt_count FROM upstream_reconciliation_research \
          WHERE request_id = 'stale-drain-request'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read unchanged stale drain row");
     assert_eq!(row, (None, 0));
@@ -217,7 +217,7 @@ async fn reconciliation_research_drain_stale_claim_does_not_commit_cursor_or_res
         "SELECT cursor_next_poll_at, cursor_key_id, cursor_request_id \
          FROM upstream_reconciliation_research_scan_state WHERE id = 'local'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read unchanged cursor");
     assert_eq!(persisted_cursor, (-1, String::new(), String::new()));
@@ -275,7 +275,7 @@ async fn reconciliation_ignores_429_text_in_non_429_responses() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert main reconciliation usage");
     sqlx::query(
@@ -294,7 +294,7 @@ async fn reconciliation_ignores_429_text_in_non_429_responses() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert research reconciliation usage");
     sqlx::query(
@@ -308,7 +308,7 @@ async fn reconciliation_ignores_429_text_in_non_429_responses() {
     .bind(&key_id)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert pending research");
 
@@ -358,7 +358,7 @@ async fn reconciliation_ignores_429_text_in_non_429_responses() {
         "SELECT COUNT(*) FROM api_key_transient_backoffs WHERE key_id = ? AND scope = 'period_reconciliation'",
     )
     .bind(&key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read key backoff state");
     assert_eq!(transient_backoff_count, 0);
@@ -366,14 +366,14 @@ async fn reconciliation_ignores_429_text_in_non_429_responses() {
         "SELECT status FROM upstream_reconciliation_settlements WHERE token_id = ? AND period_code = '2026-07-15/S1'",
     )
     .bind(&token.id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read semantic failure settlement");
     assert_eq!(main_status, "waiting");
     let research_poll: (String, Option<String>) = sqlx::query_as(
         "SELECT last_poll_outcome, last_poll_error_kind FROM upstream_reconciliation_research WHERE request_id = 'research-real-status'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read semantic failure research poll");
     assert_eq!(
@@ -501,7 +501,7 @@ async fn startup_resume_schedules_pending_research_with_default_poll_time() {
     .bind(now - 4_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed eligible Research usage");
     sqlx::query(
@@ -514,7 +514,7 @@ async fn startup_resume_schedules_pending_research_with_default_poll_time() {
     )
     .bind(now)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("persist historical pending research with default poll time");
     drop(proxy);
@@ -540,7 +540,7 @@ async fn startup_resume_schedules_pending_research_with_default_poll_time() {
           AND status IN ('queued', 'running')
         "#,
     )
-    .fetch_one(&restarted.key_store.pool)
+    .fetch_one(restarted.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read resumed representative job");
     assert_eq!(representative, (1, now));
@@ -592,7 +592,7 @@ async fn reconciliation_research_not_found_is_unavailable_without_repoll_wake() 
     .bind(now - 4_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed research usage");
     sqlx::query(
@@ -604,7 +604,7 @@ async fn reconciliation_research_not_found_is_unavailable_without_repoll_wake() 
     .bind(&key_id)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed due research");
     let hits = Arc::new(AtomicUsize::new(0));
@@ -668,7 +668,7 @@ async fn reconciliation_research_not_found_is_unavailable_without_repoll_wake() 
         "SELECT terminal_at, next_poll_at, poll_resolution, last_poll_outcome, last_poll_error_kind \
          FROM upstream_reconciliation_research WHERE request_id = 'research-not-found-request'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read unavailable Research outcome");
     assert_eq!(
@@ -733,7 +733,7 @@ async fn reconciliation_research_missing_secret_uses_key_scoped_cooldown_without
         .expect("create key with missing secret");
     sqlx::query("UPDATE api_keys SET api_key = '' WHERE id = ?")
         .bind(&key_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear local secret for test");
     sqlx::query(
@@ -751,7 +751,7 @@ async fn reconciliation_research_missing_secret_uses_key_scoped_cooldown_without
     .bind(now - 4_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed missing-secret usage");
     sqlx::query(
@@ -763,7 +763,7 @@ async fn reconciliation_research_missing_secret_uses_key_scoped_cooldown_without
     .bind(&key_id)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed missing-secret research");
     let hits = Arc::new(AtomicUsize::new(0));
@@ -831,7 +831,7 @@ async fn reconciliation_research_missing_secret_uses_key_scoped_cooldown_without
         "SELECT terminal_at, next_poll_at, poll_resolution, last_poll_outcome, last_poll_error_kind \
          FROM upstream_reconciliation_research WHERE request_id = 'research-missing-secret-request'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read missing-secret Research outcome");
     assert_eq!(
@@ -848,7 +848,7 @@ async fn reconciliation_research_missing_secret_uses_key_scoped_cooldown_without
         "SELECT scope, cooldown_until FROM api_key_transient_backoffs WHERE key_id = ?",
     )
     .bind(&key_id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read credentials cooldown");
     assert_eq!(

@@ -1,6 +1,6 @@
 impl KeyStore {
     async fn create_index(&self, sql: &str) -> Result<(), ProxyError> {
-        sqlx::query(sql).execute(&self.pool).await?;
+        sqlx::query(sql).execute(self.sqlite_pool()?).await?;
         Ok(())
     }
 
@@ -20,7 +20,7 @@ impl KeyStore {
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
         )
         .bind(table)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         Ok(exists.is_some())
     }
@@ -35,7 +35,7 @@ impl KeyStore {
         }
 
         let rows = sqlx::query(&format!("PRAGMA foreign_key_list({table})"))
-            .fetch_all(&self.pool)
+            .fetch_all(self.sqlite_pool()?)
             .await?;
         Ok(rows.into_iter().any(|row| {
             row.try_get::<String, _>("table")
@@ -57,7 +57,7 @@ impl KeyStore {
             "created_at"
         };
 
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *conn)
             .await?;
@@ -163,7 +163,7 @@ impl KeyStore {
             return Ok(());
         }
 
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *conn)
             .await?;
@@ -232,7 +232,7 @@ impl KeyStore {
         let pk_rows = sqlx::query(
             "SELECT name, pk FROM pragma_table_info('ha_peer_watermarks') WHERE pk > 0 ORDER BY pk ASC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.sqlite_pool()?)
         .await?;
         let pk_columns = pk_rows
             .into_iter()
@@ -251,7 +251,7 @@ impl KeyStore {
             return Ok(());
         }
 
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *conn)
             .await?;
@@ -367,7 +367,7 @@ impl KeyStore {
             return Ok(());
         }
 
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.sqlite_pool()?.acquire().await?;
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(&mut *conn)
             .await?;
@@ -457,31 +457,31 @@ impl KeyStore {
             r#"CREATE INDEX IF NOT EXISTS idx_billing_ledger_state_subject
                ON billing_ledger(billing_state, billing_subject, auth_token_log_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_billing_ledger_token_state
                ON billing_ledger(token_id, billing_state, auth_token_log_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_billing_ledger_charged_window
                ON billing_ledger(billing_state, created_at, auth_token_log_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_billing_ledger_updated_at
                ON billing_ledger(updated_at, auth_token_log_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_billing_ledger_request_log
                ON billing_ledger(request_log_id, auth_token_log_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -496,7 +496,7 @@ impl KeyStore {
                OR business_credits IS NOT NULL
             "#,
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.sqlite_pool()?)
         .await
         .map_err(ProxyError::Database)
     }
@@ -529,7 +529,7 @@ impl KeyStore {
                 "#,
             )
             .bind(upper_bound)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.sqlite_pool()?)
             .await?;
             if has_gap.is_none() {
                 return Ok(false);
@@ -563,7 +563,7 @@ impl KeyStore {
             "#,
         )
         .bind(upper_bound)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.sqlite_pool()?)
         .await?;
         Ok(mismatch.is_some())
     }
@@ -663,8 +663,8 @@ impl KeyStore {
             observability_database_path,
             _observability_lock: Some(observability_lock),
             pg_pool: None,
-            sqlite_runtime: SqliteRuntime::new(pool.clone()),
-            pool,
+            sqlite_runtime: Some(SqliteRuntime::new(pool.clone())),
+            pool: Some(pool),
             backend_time,
             token_binding_cache: RwLock::new(HashMap::new()),
             account_quota_resolution_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -688,14 +688,14 @@ impl KeyStore {
             admin_privacy_read_pause: Arc::new(Mutex::new(None)),
             forced_quota_subject_lock_loss_subjects: std::sync::Mutex::new(HashSet::new()),
         };
-        store.sqlite_runtime.configure_file_state_sampling(
+        store.sqlite_runtime()?.configure_file_state_sampling(
             &store.database_path,
             store.observability_database_path.as_deref(),
         );
         // Existing deployments may predate newly added observability control
         // tables. Create only the small derived-schema objects before the
         // strict migration baseline check so warm upgrades remain online.
-        Self::ensure_observability_sidecar_derived_schema_in_pool(&store.pool).await?;
+        Self::ensure_observability_sidecar_derived_schema_in_pool(store.sqlite_pool()?).await?;
         #[cfg(test)]
         instrument_db_operation(
             "sqlite startup initialize schema",
@@ -793,8 +793,8 @@ impl KeyStore {
             observability_database_path,
             _observability_lock: Some(observability_lock),
             pg_pool: None,
-            sqlite_runtime: SqliteRuntime::new(pool.clone()),
-            pool,
+            sqlite_runtime: Some(SqliteRuntime::new(pool.clone())),
+            pool: Some(pool),
             backend_time,
             token_binding_cache: RwLock::new(HashMap::new()),
             account_quota_resolution_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -818,7 +818,7 @@ impl KeyStore {
             admin_privacy_read_pause: Arc::new(Mutex::new(None)),
             forced_quota_subject_lock_loss_subjects: std::sync::Mutex::new(HashSet::new()),
         };
-        store.sqlite_runtime.configure_file_state_sampling(
+        store.sqlite_runtime()?.configure_file_state_sampling(
             &store.database_path,
             store.observability_database_path.as_deref(),
         );
@@ -884,7 +884,7 @@ impl KeyStore {
             )
             "#,
                 )
-                .execute(&store.pool)
+                .execute(store.sqlite_pool()?)
                 .await?;
                 store.ensure_meta_schema().await?;
                 store.ensure_users_debug_info_shared_column().await?;
@@ -905,12 +905,16 @@ impl KeyStore {
                     )
                     "#,
                 )
-                .execute(&store.pool)
+                .execute(store.sqlite_pool()?)
                 .await?;
-                Self::ensure_observability_sidecar_derived_schema_in_pool(&store.pool).await?;
-                Self::ensure_dashboard_rollup_integrity_blocked_ranges_for_gc_in_pool(&store.pool)
+                Self::ensure_observability_sidecar_derived_schema_in_pool(store.sqlite_pool()?)
                     .await?;
-                Self::ensure_dashboard_rollup_gc_reaudit_schema_in_pool(&store.pool).await?;
+                Self::ensure_dashboard_rollup_integrity_blocked_ranges_for_gc_in_pool(
+                    store.sqlite_pool()?,
+                )
+                .await?;
+                Self::ensure_dashboard_rollup_gc_reaudit_schema_in_pool(store.sqlite_pool()?)
+                    .await?;
                 Ok(())
             },
         )
@@ -938,7 +942,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.upgrade_api_keys_schema().await?;
         self.ensure_api_key_quarantines_schema().await?;
@@ -1001,7 +1005,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         let mut request_kind_schema_changed = false;
         request_kind_schema_changed |= self.upgrade_request_logs_schema().await?;
@@ -1010,31 +1014,31 @@ impl KeyStore {
             r#"CREATE INDEX IF NOT EXISTS observability.idx_request_logs_auth_token_time
                ON request_logs(auth_token_id, created_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS observability.idx_request_logs_time
                ON request_logs(created_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS observability.idx_request_logs_visibility_time
                ON request_logs(visibility, created_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS observability.idx_request_logs_key_time
                ON request_logs(api_key_id, created_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS observability.idx_request_logs_key_effect_time
                ON request_logs(key_effect_code, created_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         self.ensure_api_key_transient_backoffs_schema().await?;
@@ -1061,7 +1065,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         let api_key_usage_buckets_schema_changed = self
             .ensure_api_key_usage_bucket_request_value_columns()
@@ -1071,7 +1075,7 @@ impl KeyStore {
             r#"CREATE INDEX IF NOT EXISTS observability.idx_api_key_usage_buckets_time
                ON api_key_usage_buckets(bucket_start DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -1099,7 +1103,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         let dashboard_request_rollup_buckets_schema_changed = self
@@ -1110,9 +1114,9 @@ impl KeyStore {
             r#"CREATE INDEX IF NOT EXISTS observability.idx_dashboard_request_rollup_buckets_scope_time
                ON dashboard_request_rollup_buckets(bucket_secs, bucket_start DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
-        Self::ensure_observability_sidecar_derived_schema_in_pool(&self.pool).await?;
+        Self::ensure_observability_sidecar_derived_schema_in_pool(self.sqlite_pool()?).await?;
 
         // Access tokens for /mcp authentication
         sqlx::query(
@@ -1130,7 +1134,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         self.upgrade_auth_tokens_schema().await?;
@@ -1149,18 +1153,18 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_research_requests_expires_at
                ON research_requests(expires_at)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         self.ensure_announcements_schema().await?;
-        forward_proxy::ensure_forward_proxy_schema(&self.pool).await?;
+        forward_proxy::ensure_forward_proxy_schema(self.sqlite_pool()?).await?;
 
         // User identity model (separated from admin auth):
         // - users: local user records
@@ -1183,7 +1187,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         self.ensure_users_debug_info_shared_column().await?;
@@ -1213,13 +1217,13 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_oauth_accounts_user ON oauth_accounts(user_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         if !self
@@ -1227,7 +1231,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE oauth_accounts ADD COLUMN refresh_token_ciphertext TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         if !self
@@ -1235,7 +1239,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE oauth_accounts ADD COLUMN refresh_token_nonce TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         if !self
@@ -1245,7 +1249,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE oauth_accounts ADD COLUMN last_profile_sync_attempt_at INTEGER",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         if !self
@@ -1255,7 +1259,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE oauth_accounts ADD COLUMN last_profile_sync_success_at INTEGER",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         if !self
@@ -1263,7 +1267,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE oauth_accounts ADD COLUMN last_profile_sync_error TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -1280,13 +1284,13 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id, expires_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -1302,7 +1306,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         self.migrate_user_token_bindings_to_multi_binding().await?;
@@ -1311,7 +1315,7 @@ impl KeyStore {
             r#"CREATE INDEX IF NOT EXISTS idx_user_token_bindings_user_updated
                ON user_token_bindings(user_id, updated_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -1328,21 +1332,21 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_user_api_key_bindings_user_recent
                ON user_api_key_bindings(user_id, last_success_at DESC, api_key_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_user_api_key_bindings_key_recent
                ON user_api_key_bindings(api_key_id, last_success_at DESC, user_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -1359,21 +1363,21 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_api_key_bindings_token_recent
                ON token_api_key_bindings(token_id, last_success_at DESC, api_key_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_api_key_bindings_key_recent
                ON token_api_key_bindings(api_key_id, last_success_at DESC, token_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -1399,21 +1403,21 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_subject_key_breakages_subject_month
                ON subject_key_breakages(subject_kind, subject_id, month_start DESC, latest_break_at DESC, key_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_subject_key_breakages_key_month
                ON subject_key_breakages(key_id, month_start DESC, latest_break_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -1428,14 +1432,14 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_user_primary_api_key_affinity_key
                ON user_primary_api_key_affinity(api_key_id, updated_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -1451,21 +1455,21 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_primary_api_key_affinity_user
                ON token_primary_api_key_affinity(user_id, updated_at DESC, token_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_primary_api_key_affinity_key
                ON token_primary_api_key_affinity(api_key_id, updated_at DESC, token_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -1481,14 +1485,14 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_http_project_api_key_affinity_key
                ON http_project_api_key_affinity(api_key_id, updated_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -1518,28 +1522,28 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_mcp_sessions_user_active
                ON mcp_sessions(user_id, revoked_at, expires_at DESC, updated_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_mcp_sessions_token_active
                ON mcp_sessions(auth_token_id, revoked_at, expires_at DESC, updated_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_mcp_sessions_expires_at
                ON mcp_sessions(expires_at, revoked_at)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         self.ensure_mcp_sessions_schema().await?;
@@ -1558,13 +1562,13 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_oauth_login_states_expire ON oauth_login_states(expires_at)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         if !self
@@ -1572,7 +1576,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE oauth_login_states ADD COLUMN binding_hash TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         if !self
@@ -1580,7 +1584,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE oauth_login_states ADD COLUMN bind_token_id TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -1595,7 +1599,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if !self
             .table_column_exists("admin_password_settings", "login_totp_required")
@@ -1604,7 +1608,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE admin_password_settings ADD COLUMN login_totp_required INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1654,7 +1658,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -1676,7 +1680,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.ensure_billing_ledger_ha_shape().await?;
         self.ensure_billing_ledger_indexes().await?;
@@ -1700,7 +1704,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -1720,7 +1724,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -1745,7 +1749,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -1762,7 +1766,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -1779,7 +1783,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -1790,7 +1794,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if !self
             .table_column_exists("upstream_reconciliation_usage", "settlement_mode")
@@ -1799,7 +1803,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE upstream_reconciliation_usage ADD COLUMN settlement_mode TEXT NOT NULL DEFAULT 'actual'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         for (column, definition) in [
@@ -1816,40 +1820,40 @@ impl KeyStore {
                 sqlx::query(&format!(
                     "ALTER TABLE upstream_reconciliation_research ADD COLUMN {column} {definition}",
                 ))
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
             }
         }
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_upstream_reconciliation_usage_period ON upstream_reconciliation_usage(period_end, token_id, period_code)").execute(&self.pool).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_upstream_reconciliation_usage_period ON upstream_reconciliation_usage(period_end, token_id, period_code)").execute(self.sqlite_pool()?).await?;
         for statement in [
             "CREATE INDEX IF NOT EXISTS idx_upstream_reconciliation_usage_subject_mode_period ON upstream_reconciliation_usage(billing_subject, settlement_mode, period_start, token_id, period_code)",
             "CREATE INDEX IF NOT EXISTS idx_upstream_reconciliation_usage_window_mode ON upstream_reconciliation_usage(token_id, period_code, billing_subject, settlement_mode)",
         ] {
-            sqlx::query(statement).execute(&self.pool).await?;
+            sqlx::query(statement).execute(self.sqlite_pool()?).await?;
         }
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_upstream_reconciliation_research_period
                ON upstream_reconciliation_research(token_id, period_code, terminal_at)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_upstream_reconciliation_research_poll
                ON upstream_reconciliation_research(terminal_at, next_poll_at, key_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_upstream_reconciliation_settlement_status
                ON upstream_reconciliation_settlements(status, next_attempt_at, period_end)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_upstream_usage_rate_attempts_key_time
                ON upstream_usage_rate_attempts(key_id, attempted_at)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         // Upgrade: add mcp_status column if missing
@@ -1858,7 +1862,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE auth_token_logs ADD COLUMN mcp_status INTEGER")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -1867,7 +1871,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE auth_token_logs ADD COLUMN failure_kind TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -1878,7 +1882,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE auth_token_logs ADD COLUMN key_effect_code TEXT NOT NULL DEFAULT 'none'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1887,7 +1891,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE auth_token_logs ADD COLUMN key_effect_summary TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -1898,7 +1902,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE auth_token_logs ADD COLUMN binding_effect_code TEXT NOT NULL DEFAULT 'none'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1907,7 +1911,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE auth_token_logs ADD COLUMN binding_effect_summary TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -1918,7 +1922,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE auth_token_logs ADD COLUMN selection_effect_code TEXT NOT NULL DEFAULT 'none'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1927,7 +1931,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE auth_token_logs ADD COLUMN selection_effect_summary TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -1958,7 +1962,7 @@ impl KeyStore {
             ),
         ] {
             if !self.table_column_exists("auth_token_logs", column).await? {
-                sqlx::query(sql).execute(&self.pool).await?;
+                sqlx::query(sql).execute(self.sqlite_pool()?).await?;
             }
         }
 
@@ -1972,7 +1976,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE auth_token_logs ADD COLUMN counts_business_quota INTEGER NOT NULL DEFAULT 1",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -1981,7 +1985,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE auth_token_logs ADD COLUMN business_credits INTEGER")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -1990,7 +1994,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE auth_token_logs ADD COLUMN billing_subject TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -2001,7 +2005,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE auth_token_logs ADD COLUMN billing_state TEXT NOT NULL DEFAULT 'none'",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         if !self
@@ -2009,7 +2013,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE auth_token_logs ADD COLUMN request_user_id TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -2018,7 +2022,7 @@ impl KeyStore {
             .await?
         {
             sqlx::query("ALTER TABLE auth_token_logs ADD COLUMN api_key_id TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
 
@@ -2029,7 +2033,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE auth_token_logs ADD COLUMN request_log_id INTEGER",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -2066,21 +2070,21 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_api_key_user_usage_buckets_key_bucket
                ON api_key_user_usage_buckets(api_key_id, bucket_secs, bucket_start DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_api_key_user_usage_buckets_user_bucket
                ON api_key_user_usage_buckets(user_id, bucket_secs, bucket_start DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         self.migrate_legacy_observability_tables_to_sidecar().await?;
@@ -2095,14 +2099,14 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_quota_subject_locks_expires_at
                ON quota_subject_locks(expires_at)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2117,13 +2121,13 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_usage_lookup ON token_usage_buckets(token_id, granularity, bucket_start)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2136,7 +2140,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2155,7 +2159,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.migrate_quota_schema_to_semantic_columns().await?;
 
@@ -2166,7 +2170,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE account_quota_limits ADD COLUMN inherits_defaults INTEGER NOT NULL DEFAULT 1",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -2177,7 +2181,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE account_quota_limits ADD COLUMN monthly_broken_limit INTEGER NOT NULL DEFAULT 5",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -2188,13 +2192,13 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE account_quota_limits ADD COLUMN monthly_blocked_key_limit_delta INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
             sqlx::query(
                 "UPDATE account_quota_limits SET monthly_blocked_key_limit_delta = monthly_broken_limit - ?",
             )
             .bind(USER_MONTHLY_BROKEN_LIMIT_DEFAULT)
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
 
@@ -2217,7 +2221,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2234,21 +2238,21 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_user_tag_bindings_user_updated
                ON user_tag_bindings(user_id, updated_at DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_user_tag_bindings_tag_user
                ON user_tag_bindings(tag_id, user_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2263,14 +2267,14 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_account_usage_lookup
                ON account_usage_buckets(user_id, granularity, bucket_start)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2283,7 +2287,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2300,20 +2304,20 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_account_usage_rollup_lookup
                ON account_usage_rollup_buckets(user_id, metric_kind, bucket_kind, bucket_start DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_account_usage_rollup_metric_lookup
                ON account_usage_rollup_buckets(metric_kind, bucket_kind, bucket_start DESC, user_id)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2325,14 +2329,14 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_request_rate_limit_snapshots_changed
                ON request_rate_limit_snapshots(changed_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2348,14 +2352,14 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_account_quota_limit_snapshots_user_changed
                ON account_quota_limit_snapshots(user_id, changed_at DESC, id DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2373,14 +2377,14 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_token_usage_stats_token_time
                ON token_usage_stats(token_id, bucket_start DESC)"#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         // Scheduled jobs table for background tasks (e.g., quota/usage sync)
@@ -2403,7 +2407,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         self.ensure_scheduled_jobs_queue_schema().await?;
@@ -2663,7 +2667,7 @@ impl KeyStore {
             self.backfill_linuxdo_user_tag_bindings().await?;
             self.sync_account_quota_limits_with_defaults().await?;
             match maybe_rebase_current_month_business_quota_with_pool(
-                &self.pool,
+                self.sqlite_pool()?,
                 || self.backend_time.now_utc(),
                 META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
                 true,
@@ -2735,7 +2739,7 @@ impl KeyStore {
                 error_message = excluded.error_message
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -2797,11 +2801,11 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         if !self.table_column_exists("ha_node_state", "message").await? {
             sqlx::query("ALTER TABLE ha_node_state ADD COLUMN message TEXT")
-                .execute(&self.pool)
+                .execute(self.sqlite_pool()?)
                 .await?;
         }
         for (column, ddl) in [
@@ -2824,7 +2828,7 @@ impl KeyStore {
             ),
         ] {
             if !self.table_column_exists("ha_node_state", column).await? {
-                sqlx::query(ddl).execute(&self.pool).await?;
+                sqlx::query(ddl).execute(self.sqlite_pool()?).await?;
             }
         }
 
@@ -2840,7 +2844,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2858,7 +2862,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2874,7 +2878,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2890,7 +2894,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2909,17 +2913,17 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_ha_control_plane_events_created_at ON ha_control_plane_events(created_at DESC)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_ha_control_plane_events_category_node ON ha_control_plane_events(category, node_id, created_at DESC)",
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
 
         sqlx::query(
@@ -2936,7 +2940,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -2952,7 +2956,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -2968,7 +2972,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -2977,10 +2981,10 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query("DELETE FROM ha_outbox_suppression WHERE id = 'local'")
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         self.ensure_ha_outbox_gc_state_schema().await?;
         sqlx::query(
@@ -2996,7 +3000,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         sqlx::query(
             r#"
@@ -3010,7 +3014,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         for sql in [
             r#"CREATE INDEX IF NOT EXISTS idx_ha_outbox_resource
@@ -3040,7 +3044,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         self.ensure_ha_peer_watermarks_shape().await?;
 
@@ -3051,7 +3055,7 @@ impl KeyStore {
         &self,
         now_ts: i64,
     ) -> Result<RequestKindCanonicalMigrationClaim, ProxyError> {
-        match read_request_kind_canonical_migration_status(&self.pool).await? {
+        match read_request_kind_canonical_migration_status(self.sqlite_pool()?).await? {
             Some(RequestKindCanonicalMigrationState::Done(done_at)) => {
                 return Ok(RequestKindCanonicalMigrationClaim::AlreadyDone(done_at));
             }
@@ -3067,10 +3071,10 @@ impl KeyStore {
             _ => {}
         }
 
-        let mut conn = match begin_immediate_sqlite_connection(&self.pool).await {
+        let mut conn = match begin_immediate_sqlite_connection(self.sqlite_pool()?).await {
             Ok(conn) => conn,
             Err(err) if is_transient_sqlite_write_error(&err) => {
-                return match read_request_kind_canonical_migration_status(&self.pool).await? {
+                return match read_request_kind_canonical_migration_status(self.sqlite_pool()?).await? {
                     Some(RequestKindCanonicalMigrationState::Done(done_at)) => {
                         Ok(RequestKindCanonicalMigrationClaim::AlreadyDone(done_at))
                     }
@@ -3168,7 +3172,7 @@ impl KeyStore {
         &self,
         state: RequestKindCanonicalMigrationState,
     ) -> Result<(), ProxyError> {
-        let mut conn = begin_immediate_sqlite_connection(&self.pool).await?;
+        let mut conn = begin_immediate_sqlite_connection(self.sqlite_pool()?).await?;
         let done_at = read_meta_string_with_connection(
             &mut conn,
             META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_DONE,
@@ -3228,7 +3232,7 @@ impl KeyStore {
             sqlx::query(
                 "ALTER TABLE users ADD COLUMN debug_info_shared INTEGER NOT NULL DEFAULT 0",
             )
-            .execute(&self.pool)
+            .execute(self.sqlite_pool()?)
             .await?;
         }
         Ok(())
@@ -3243,7 +3247,7 @@ impl KeyStore {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(self.sqlite_pool()?)
         .await?;
         Ok(())
     }
@@ -3259,7 +3263,7 @@ impl KeyStore {
             r#"CREATE INDEX IF NOT EXISTS observability.idx_request_logs_user_ip_time
                ON request_logs(request_user_id, client_ip, created_at DESC)"#,
         ] {
-            sqlx::query(sql).execute(&self.pool).await?;
+            sqlx::query(sql).execute(self.sqlite_pool()?).await?;
         }
         Ok(())
     }
