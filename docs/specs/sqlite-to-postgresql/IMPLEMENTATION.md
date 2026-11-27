@@ -41,11 +41,12 @@
 含 SQL 的 `src/store` 模块共 78 个，其中 38 个已有 PG 路径（`self.pg()` 分支或 `*_pg.rs`
 双胞胎模块）。剩余 30 个分三类：
 
-| 类别         | 模块                                                                                                                                                                                                                                                                                    | 处置             |
-| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
-| 待移植（0）  | 无：`key_store_alert_canonical_groups` 已在本轮完成（`rowid` → `ctid`、`INDEXED BY` 去掉、`build_source_rowid_upper_bound` → `projection_revision` 栅栏）                                                                                                                               | —                |
-| 待退役（4）  | `key_store_ha`、`key_store_ha_gc_online`、`key_store_ha_schema`、`key_store_ha_watermarks`                                                                                                                                                                                              | 删除（ADR 0004） |
-| 待删除（14） | `sqlite_runtime`、`sqlite_runtime_cooperative`、`immediate_transaction`、`key_store_observability_sidecar`、`key_store_bootstrap{,_legacy}`、`key_store_migrations_{a,b}`、`key_store_schema_migrations{,_convergence}`、`reconciliation_projection_controller`、`mod` 中的 SQLite 装配 | W3-cleanup       |
+| 类别          | 模块                                                                                                                                                                                                                                                   | 处置                             |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------- |
+| 待移植（0）   | 无：`key_store_alert_canonical_groups` 已在本轮完成（`rowid` → `ctid`、`INDEXED BY` 去掉、`build_source_rowid_upper_bound` → `projection_revision` 栅栏）                                                                                              | —                                |
+| 待退役（4）   | `key_store_ha`、`key_store_ha_gc_online`、`key_store_ha_schema`、`key_store_ha_watermarks`                                                                                                                                                             | 删除（ADR 0004）                 |
+| 待删除（13）  | `sqlite_runtime`、`sqlite_runtime_cooperative`、`immediate_transaction`、`key_store_observability_sidecar`、`key_store_bootstrap_legacy`、`key_store_schema_migrations{,_convergence}`、`reconciliation_projection_controller`、`mod` 中的 SQLite 装配 | W3-cleanup                       |
+| 改名保留（2） | `key_store_migrations_{a,b}` 名为迁移，实为运行时存储代码（`table_column_exists` 43 处调用、`increment_usage_bucket_by`、`generate_unique_key_id`、`rollup_token_usage_stats`）                                                                        | 重命名为运行时代码模块，不可删除 |
 
 本轮完成的模块：`key_store_alert_projection`（投影族整体）、`key_store_admin_privacy_read`、
 `key_store_alert_canonical_catalog`、`key_store_alert_canonical_semantic_reduction`、
