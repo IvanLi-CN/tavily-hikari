@@ -52,14 +52,14 @@ async fn workload_window_emits_once_then_starts_a_new_bounded_window() {
         window.started_at = Instant::now() - Duration::from_secs(61);
     }
     runtime.record_success(
-        SqliteOperation::HaEventsRead,
+        SqliteOperation::AdminPrivacyRead,
         Duration::from_millis(2),
         Duration::from_millis(3),
         Duration::from_millis(4),
         0,
     );
     runtime.record_success(
-        SqliteOperation::HaEventsRead,
+        SqliteOperation::AdminPrivacyRead,
         Duration::from_millis(5),
         Duration::from_millis(6),
         Duration::from_millis(7),
@@ -69,7 +69,7 @@ async fn workload_window_emits_once_then_starts_a_new_bounded_window() {
     let window = runtime.inner.workload.lock().unwrap();
     assert!(window.started_at.elapsed() < Duration::from_secs(1));
     assert_eq!(window.operations.len(), 1);
-    let metrics = &window.operations[&SqliteOperation::HaEventsRead];
+    let metrics = &window.operations[&SqliteOperation::AdminPrivacyRead];
     assert_eq!(metrics.calls, 1);
     assert_eq!(metrics.retries, 0);
     assert_eq!(metrics.pool_wait_ms, 5);
@@ -85,10 +85,10 @@ async fn disabled_maintenance_evidence_does_not_change_admission_or_foreground_w
     disabled_runtime.set_maintenance_metrics_recording_enabled_for_test(false);
 
     let enabled_holder = enabled_runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("enabled runtime bulk admission");
     let disabled_holder = disabled_runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("disabled runtime bulk admission");
 
     let enabled_defer = enabled_runtime
@@ -123,7 +123,7 @@ async fn disabled_maintenance_evidence_does_not_change_admission_or_foreground_w
     }
     assert_eq!(
         disabled_snapshot
-            .permit(SqliteMaintenanceClass::HaOutboxGc)
+            .permit(SqliteMaintenanceClass::RequestLogsGc)
             .count,
         0
     );
@@ -215,7 +215,7 @@ async fn cancelled_read_snapshot_never_returns_an_open_transaction_to_pool() {
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let _snapshot = task_runtime
-            .begin_read_snapshot(SqliteOperation::HaBaselineRead)
+            .begin_read_snapshot(SqliteOperation::AdminPrivacyRead)
             .await
             .expect("read snapshot");
         ready_tx.send(()).ok();
@@ -348,7 +348,7 @@ async fn owned_finish_pause_is_scoped_to_its_runtime() {
 async fn explicit_read_close_and_write_error_leave_the_single_connection_clean() {
     let runtime = single_connection_runtime().await;
     runtime
-        .begin_read_snapshot(SqliteOperation::HaEventsRead)
+        .begin_read_snapshot(SqliteOperation::AdminPrivacyRead)
         .await
         .expect("read snapshot")
         .close()
@@ -622,7 +622,7 @@ async fn admitted_maintenance_work_keeps_the_configured_busy_timeout() {
     for operation in [
         SqliteOperation::ScheduledJobControl,
         SqliteOperation::RequestStatsFlush,
-        SqliteOperation::HaOutboxGc,
+        SqliteOperation::RequestLogsGc,
         SqliteOperation::RequestLogsGc,
     ] {
         runtime
@@ -651,10 +651,10 @@ async fn admitted_maintenance_work_keeps_the_configured_busy_timeout() {
 async fn sqlite_runtime_foreground_preempts_bulk_work() {
     let runtime = three_connection_runtime().await;
     let first = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("first bulk workload is admitted");
     let second = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect_err("second bulk workload must preserve foreground capacity");
     assert_eq!(second, SqliteAdmissionDeferReason::BulkBusy);
 
@@ -670,7 +670,7 @@ async fn sqlite_runtime_foreground_preempts_bulk_work() {
 async fn maintenance_bulk_admission_services_oldest_pending_class_first() {
     let runtime = three_connection_runtime().await;
     let holder = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("first maintenance slice");
 
     assert_eq!(
@@ -738,7 +738,7 @@ async fn maintenance_bulk_admission_services_oldest_pending_class_first() {
 async fn maintenance_bulk_new_class_cannot_jump_a_pending_class() {
     let runtime = three_connection_runtime().await;
     let holder = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("first maintenance slice");
     runtime
         .try_admit_maintenance_bulk(SqliteOperation::ReconciliationProjection)
@@ -765,7 +765,7 @@ async fn maintenance_bulk_new_class_cannot_jump_a_pending_class() {
 async fn maintenance_bulk_ages_a_pending_class_into_a_bounded_turn() {
     let runtime = three_connection_runtime().await;
     let holder = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("first maintenance slice");
     runtime
         .try_admit_maintenance_bulk(SqliteOperation::RequestStatsFlush)
@@ -817,7 +817,7 @@ async fn maintenance_bulk_ages_a_pending_class_into_a_bounded_turn() {
 async fn maintenance_bulk_does_not_bypass_an_actively_retrying_oldest_class() {
     let runtime = three_connection_runtime().await;
     let holder = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("first maintenance slice");
     runtime
         .try_admit_maintenance_bulk(SqliteOperation::RequestStatsFlush)
@@ -867,7 +867,7 @@ async fn maintenance_bulk_does_not_bypass_an_actively_retrying_oldest_class() {
 async fn maintenance_bulk_expires_an_idle_pending_class() {
     let runtime = three_connection_runtime().await;
     let holder = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("first maintenance slice");
     runtime
         .try_admit_maintenance_bulk(SqliteOperation::RequestStatsFlush)
@@ -900,7 +900,7 @@ async fn maintenance_bulk_retains_a_pending_class_when_pool_pressure_returns() {
     let runtime = three_connection_runtime().await;
     runtime.disable_test_admission_bypass();
     let holder = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("first maintenance slice");
     runtime
         .try_admit_maintenance_bulk(SqliteOperation::RequestStatsFlush)
@@ -952,7 +952,7 @@ async fn maintenance_bulk_ticket_survives_scheduled_pressure_backoff() {
     let runtime = three_connection_runtime().await;
     runtime.disable_test_admission_bypass();
     let holder = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("first maintenance slice");
     runtime
         .try_admit_maintenance_bulk(SqliteOperation::ServerPressureRebuild)
@@ -1107,7 +1107,7 @@ async fn maintenance_bulk_retains_request_logs_gc_progress_continuation() {
 async fn maintenance_bulk_ages_a_pending_class_through_pool_pressure() {
     let runtime = three_connection_runtime().await;
     let holder = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("first maintenance slice");
     runtime
         .try_admit_maintenance_bulk(SqliteOperation::RequestStatsFlush)
@@ -1157,7 +1157,7 @@ async fn maintenance_bulk_age_does_not_bypass_foreground_pressure() {
     let runtime = three_connection_runtime().await;
     runtime.disable_test_admission_bypass();
     let holder = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("first maintenance slice");
     for _ in 0..6 {
         runtime.record_foreground_activity();
@@ -1402,7 +1402,7 @@ async fn reconciliation_preflight_bulk_busy_retains_ticket_for_retry() {
     let runtime = three_connection_runtime().await;
     runtime.disable_test_admission_bypass();
     let holder = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("hold the shared bulk permit");
 
     assert!(matches!(
@@ -1530,7 +1530,7 @@ async fn research_drain_foreground_exception_still_uses_the_fair_coordinator() {
 async fn admin_privacy_read_session_is_bounded_and_independent_of_bulk_admission() {
     let runtime = three_connection_runtime().await;
     let bulk = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("hold unrelated bulk admission");
     let session = runtime
         .begin_read_snapshot(SqliteOperation::AdminPrivacyRead)
@@ -1733,7 +1733,7 @@ async fn sqlite_runtime_admits_bulk_from_a_lazy_three_connection_pool() {
     assert_eq!(runtime.inner.pool.num_idle(), 1);
 
     let bulk = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("unopened capacity must satisfy the two-slot foreground reservation");
     let first_foreground =
         tokio::time::timeout(Duration::from_millis(250), runtime.inner.pool.acquire())
@@ -1780,7 +1780,7 @@ async fn reconciliation_projection_can_probe_a_partially_open_idle_pool() {
 
     assert_eq!(
         runtime
-            .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+            .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
             .expect_err("ordinary bulk work still reserves two foreground slots"),
         SqliteAdmissionDeferReason::PoolPressure
     );
@@ -1791,7 +1791,7 @@ async fn reconciliation_projection_can_probe_a_partially_open_idle_pool() {
     assert_eq!(runtime.inner.pool.size(), 3);
     assert_eq!(runtime.inner.pool.num_idle(), 2);
     let ha_gc = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("prewarmed capacity services the older HA GC ticket");
     drop(ha_gc);
     runtime.mark_recent_contention_for_test();
@@ -2104,7 +2104,7 @@ async fn sqlite_runtime_never_admits_bulk_from_a_single_connection_pool() {
     runtime.disable_test_admission_bypass();
     assert_eq!(
         runtime
-            .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+            .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
             .expect_err("a one-connection pool cannot reserve two foreground slots"),
         SqliteAdmissionDeferReason::PoolPressure
     );
@@ -2139,7 +2139,7 @@ async fn sqlite_runtime_defers_bulk_before_foreground_pool_capacity_is_exhausted
 
     assert_eq!(
         runtime
-            .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+            .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
             .expect_err("bulk work must defer before taking the final foreground slot"),
         SqliteAdmissionDeferReason::PoolPressure
     );
@@ -2154,7 +2154,7 @@ async fn sqlite_runtime_defers_bulk_before_foreground_pool_capacity_is_exhausted
     .await
     .expect("foreground connections return to the pool");
     let bulk = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("bulk work resumes after foreground capacity returns");
     drop(bulk);
 }
@@ -2185,7 +2185,7 @@ async fn dashboard_read_admission_allows_a_lazy_idle_pool() {
 async fn maintenance_control_bypasses_bulk_without_retry_loop() {
     let runtime = three_connection_runtime().await;
     let bulk = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("bulk permit");
 
     let transaction = tokio::time::timeout(
@@ -2219,7 +2219,7 @@ async fn maintenance_shutdown_waits_for_the_active_slice_and_blocks_new_bulk() {
     assert!(!shutdown.is_finished());
     assert_eq!(
         runtime
-            .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+            .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
             .expect_err("shutdown must reject new maintenance slices"),
         SqliteAdmissionDeferReason::BulkBusy,
     );
@@ -2235,7 +2235,7 @@ async fn maintenance_shutdown_waits_for_an_active_run_without_reserving_bulk() {
         .try_start_maintenance_run()
         .expect("active reconciliation run");
     let bulk = runtime
-        .try_admit_maintenance_bulk(SqliteOperation::HaOutboxGc)
+        .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
         .expect("a run lease must not reserve the bulk permit");
     drop(bulk);
 

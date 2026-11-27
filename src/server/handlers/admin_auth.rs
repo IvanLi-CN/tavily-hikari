@@ -64,7 +64,6 @@ fn manual_trigger_supported(job_type: &str) -> bool {
         "quota_sync"
             | "token_usage_rollup"
             | "auth_token_logs_gc"
-            | "ha_outbox_gc"
             | "request_logs_gc"
             | "mcp_sessions_gc"
             | "mcp_session_init_backoffs_gc"
@@ -214,9 +213,6 @@ async fn post_trigger_job(
 ) -> Result<Response<Body>, StatusCode> {
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
-    }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
     let job_type = payload.job_type.trim().to_string();
@@ -1433,9 +1429,6 @@ async fn patch_admin_registration_settings(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
     }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
     let Json(payload) = payload.map_err(|err| {
         eprintln!("patch admin registration settings payload error: {err}");
         StatusCode::BAD_REQUEST
@@ -1619,10 +1612,8 @@ fn admin_passkey_scope(state: &AppState) -> Result<&tavily_hikari::AdminPasskeyS
     state.admin_passkey.scope.as_ref().ok_or_else(admin_passkey_unavailable)
 }
 
-async fn require_admin_credential_write(state: &AppState) -> Result<(), StatusCode> {
-    require_full_master_write(state)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+async fn require_admin_credential_write(_state: &AppState) -> Result<(), StatusCode> {
+    Ok(())
 }
 
 fn forward_auth_can_admin_login(state: &AppState) -> bool {
@@ -2452,7 +2443,7 @@ mod admin_auth_last_login_method_tests {
                 login_state_ttl_secs: 600,
             },
             linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+            node_id: "single".to_string(),
             dev_open_admin: false,
             usage_base: "http://127.0.0.1:58088".to_string(),
             api_key_ip_geo_origin: "https://api.country.is".to_string(),

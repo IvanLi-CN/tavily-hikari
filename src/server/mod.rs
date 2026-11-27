@@ -11,7 +11,6 @@ use argon2::{
     Argon2,
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
 };
-use async_compression::tokio::{bufread::ZstdDecoder, write::ZstdEncoder};
 use async_stream::stream;
 use axum::http::header::{
     CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, SET_COOKIE, TRANSFER_ENCODING,
@@ -21,7 +20,7 @@ use axum::response::{AppendHeaders, IntoResponse};
 use axum::{
     Router,
     body::{self, Body, Bytes},
-    extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, RawQuery, State},
+    extract::{ConnectInfo, Form, Path, Query, RawQuery, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode},
     response::{Json, Redirect},
     routing::{any, delete, get, patch, post, put},
@@ -33,13 +32,11 @@ use futures_util::{Stream, StreamExt};
 use nanoid::nanoid;
 use rand::Rng;
 use rand::rngs::OsRng;
-use reqwest::Client;
 use reqwest::header::{HeaderMap as ReqHeaderMap, HeaderValue as ReqHeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Component;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use url::form_urlencoded;
 use uuid::Uuid;
 use webauthn_rs::prelude::{
@@ -85,7 +82,6 @@ use tokio::signal::unix::{SignalKind, signal as unix_signal};
 #[cfg(test)]
 use tokio::sync::Notify;
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
-use tokio_util::io::{ReaderStream, StreamReader};
 include!("state.rs");
 include!("schedulers.rs");
 include!("spa.rs");
@@ -96,7 +92,7 @@ include!("handlers/admin_auth.rs");
 include!("handlers/user.rs");
 include!("handlers/admin_resources.rs");
 include!("serve.rs");
-include!("ha_peer_lookup.rs");
+include!("local_lookup.rs");
 include!("dto.rs");
 include!("proxy.rs");
 include!("tests.rs");

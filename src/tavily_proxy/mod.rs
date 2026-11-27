@@ -540,177 +540,6 @@ impl Default for AnalysisPressureCacheState {
     }
 }
 
-#[derive(Clone, Debug)]
-struct PendingHaNodeState {
-    node_id: String,
-    role: HaNodeRole,
-    edgeone_origin: Option<String>,
-    source_settings: Option<HaSourceSettingsView>,
-    message: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-struct PendingHaSyncWatermark {
-    source_node_id: Option<String>,
-    target_node_id: Option<String>,
-    watermark: i64,
-    detail: Option<String>,
-}
-
-#[derive(Debug, Default)]
-struct HaStateCoalescerState {
-    pending_node_state: Option<PendingHaNodeState>,
-    pending_sync_watermarks: HashMap<String, PendingHaSyncWatermark>,
-    last_flushed_node_state: Option<PendingHaNodeState>,
-    flush_deadline: Option<Instant>,
-    flushing: bool,
-    shutdown: bool,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct HaStateCoalescer {
-    state: Arc<Mutex<HaStateCoalescerState>>,
-    wake: Arc<Notify>,
-    flushed: Arc<Notify>,
-}
-
-impl Default for HaStateCoalescer {
-    fn default() -> Self {
-        Self {
-            state: Arc::new(Mutex::new(HaStateCoalescerState::default())),
-            wake: Arc::new(Notify::new()),
-            flushed: Arc::new(Notify::new()),
-        }
-    }
-}
-
-impl HaStateCoalescer {
-    const MAX_PENDING_KEYS: usize = 100;
-    const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
-
-    fn same_node_state(left: &PendingHaNodeState, right: &PendingHaNodeState) -> bool {
-        left.node_id == right.node_id
-            && left.role == right.role
-            && left.edgeone_origin == right.edgeone_origin
-            && left.message == right.message
-            && left.source_settings.as_ref().map(|settings| {
-                (
-                    settings.source_kind,
-                    settings.direct_origin_scheme,
-                    settings.direct_origin_host.as_deref(),
-                    settings.direct_origin_port,
-                    settings.origin_group_id.as_deref(),
-                    settings.target.as_deref(),
-                )
-            }) == right.source_settings.as_ref().map(|settings| {
-                (
-                    settings.source_kind,
-                    settings.direct_origin_scheme,
-                    settings.direct_origin_host.as_deref(),
-                    settings.direct_origin_port,
-                    settings.origin_group_id.as_deref(),
-                    settings.target.as_deref(),
-                )
-            })
-    }
-
-    fn pending_key_count(state: &HaStateCoalescerState) -> usize {
-        usize::from(state.pending_node_state.is_some()) + state.pending_sync_watermarks.len()
-    }
-
-    fn mark_flush_deadline_if_pending(state: &mut HaStateCoalescerState) {
-        if Self::pending_key_count(state) > 0 && state.flush_deadline.is_none() {
-            state.flush_deadline = Some(Instant::now() + Self::FLUSH_INTERVAL);
-        }
-    }
-
-    async fn enqueue_node_state(
-        &self,
-        node_id: &str,
-        role: HaNodeRole,
-        edgeone_origin: Option<&str>,
-        source_settings: Option<&HaSourceSettingsView>,
-        message: Option<&str>,
-    ) {
-        let next_state = PendingHaNodeState {
-            node_id: node_id.to_string(),
-            role,
-            edgeone_origin: edgeone_origin.map(str::to_string),
-            source_settings: source_settings.cloned(),
-            message: message.map(str::to_string),
-        };
-        {
-            let mut state = self.state.lock().await;
-            if state
-                .last_flushed_node_state
-                .as_ref()
-                .is_some_and(|flushed| Self::same_node_state(flushed, &next_state))
-            {
-                return;
-            }
-            if state
-                .pending_node_state
-                .as_ref()
-                .is_some_and(|pending| Self::same_node_state(pending, &next_state))
-            {
-                return;
-            }
-            state.pending_node_state = Some(next_state);
-            Self::mark_flush_deadline_if_pending(&mut state);
-        }
-        self.wake.notify_one();
-    }
-
-    async fn enqueue_sync_watermark(
-        &self,
-        name: &str,
-        source_node_id: Option<&str>,
-        target_node_id: Option<&str>,
-        watermark: i64,
-        detail: Option<&str>,
-    ) {
-        {
-            let mut state = self.state.lock().await;
-            state.pending_sync_watermarks.insert(
-                name.to_string(),
-                PendingHaSyncWatermark {
-                    source_node_id: source_node_id.map(str::to_string),
-                    target_node_id: target_node_id.map(str::to_string),
-                    watermark,
-                    detail: detail.map(str::to_string),
-                },
-            );
-            Self::mark_flush_deadline_if_pending(&mut state);
-        }
-        self.wake.notify_one();
-    }
-
-    async fn pending_sync_watermark(&self, name: &str) -> Option<PendingHaSyncWatermark> {
-        self.state
-            .lock()
-            .await
-            .pending_sync_watermarks
-            .get(name)
-            .cloned()
-    }
-
-    async fn wait_until_flushed(&self) {
-        loop {
-            let notified = {
-                let state = self.state.lock().await;
-                if !state.flushing
-                    && state.pending_node_state.is_none()
-                    && state.pending_sync_watermarks.is_empty()
-                {
-                    return;
-                }
-                self.flushed.notified()
-            };
-            notified.await;
-        }
-    }
-}
-
 struct SummaryWindowsLoadGuard {
     state: Arc<Mutex<SummaryWindowsCacheState>>,
     armed: bool,
@@ -897,7 +726,6 @@ pub struct TavilyProxy {
     dashboard_hourly_request_window_cache: Arc<Mutex<DashboardHourlyRequestWindowCacheState>>,
     user_rankings_cache: Arc<Mutex<UserRankingsCacheState>>,
     analysis_pressure_cache: Arc<Mutex<AnalysisPressureCacheState>>,
-    pub(crate) ha_state_coalescer: HaStateCoalescer,
     maintenance_runtime: MaintenanceRuntime,
     // External `TavilyProxy` clones own this token. Background loops only
     // retain a weak reference so they cannot keep a discarded runtime alive.
@@ -1208,7 +1036,7 @@ include!("reconciliation_quota_sync_api.rs");
 include!("proxy_user_dashboard_overview.rs");
 include!("proxy_quota_sync_and_jobs.rs");
 include!("proxy_forward_proxy_maintenance.rs");
-include!("proxy_ha.rs");
+include!("proxy_maintenance.rs");
 
 impl TokenQuota {
     pub(crate) fn new(store: Arc<KeyStore>, backend_time: BackendTime) -> Self {

@@ -532,7 +532,7 @@ write_compose() {
   local repo="$1"
   local data_dir="$2"
   local artifact_dir="$3"
-  local dockerfile="$repo/tests/ha/Dockerfile.performance-recovery.app"
+  local dockerfile="$WORK_DIR/Dockerfile.performance-recovery.app"
   local runner_uid runner_gid
 
   # Historical baselines predate this Dockerfile input allowlist. The test harness
@@ -543,12 +543,35 @@ write_compose() {
 
   runner_uid="$(id -u)"
   runner_gid="$(id -g)"
-  sed "s|^FROM rust:1.91-bookworm AS builder$|FROM $RUST_BASE_IMAGE AS builder|" \
-    "$repo/tests/ha/Dockerfile.app" > "$dockerfile"
-  grep -qx "FROM $RUST_BASE_IMAGE AS builder" "$dockerfile" || {
-    echo "unexpected app Dockerfile base image" >&2
-    exit 2
-  }
+  cat > "$dockerfile" <<EOF
+FROM $RUST_BASE_IMAGE AS builder
+
+WORKDIR /app
+
+RUN apt-get update \\
+    && apt-get install -y --no-install-recommends pkg-config libsqlite3-dev ca-certificates curl \\
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock build.rs rust-toolchain.toml ./
+RUN mkdir -p src \\
+    && printf 'fn main() {}\\n' > src/main.rs \\
+    && cargo fetch --locked
+
+COPY src ./src
+RUN cargo build --release --locked --bin tavily-hikari \\
+    && install -m 0755 /app/target/release/tavily-hikari /usr/local/bin/tavily-hikari
+
+FROM builder AS runtime
+
+WORKDIR /srv/app
+
+ENV PROXY_BIND=0.0.0.0 \\
+    PROXY_PORT=8787 \\
+    XRAY_BINARY=/bin/true
+
+EXPOSE 8787
+ENTRYPOINT ["tavily-hikari"]
+EOF
   cat > "$WORK_DIR/compose.yml" <<EOF
 services:
   upstream:
@@ -562,7 +585,7 @@ services:
   app:
     build:
       context: $repo
-      dockerfile: tests/ha/Dockerfile.performance-recovery.app
+      dockerfile: $dockerfile
     environment:
       TAVILY_API_KEYS: tvly-load-key,tvly-reconciliation-fixture-key
       TAVILY_UPSTREAM: http://upstream:9001

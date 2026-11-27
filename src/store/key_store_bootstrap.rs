@@ -1,8 +1,4 @@
 impl KeyStore {
-    async fn create_index(&self, sql: &str) -> Result<(), ProxyError> {
-        sqlx::query(sql).execute(self.sqlite_pool()?).await?;
-        Ok(())
-    }
 
     #[cfg(test)]
     async fn acquire_test_schema_init_guard() -> tokio::sync::OwnedSemaphorePermit {
@@ -158,91 +154,45 @@ impl KeyStore {
             .await
     }
 
-    async fn rebuild_ha_peer_watermarks_for_channels(&self) -> Result<(), ProxyError> {
-        if !self.main_table_exists("ha_peer_watermarks").await? {
-            return Ok(());
-        }
-
-        let mut conn = self.sqlite_pool()?.acquire().await?;
-        sqlx::query("PRAGMA foreign_keys = OFF")
-            .execute(&mut *conn)
-            .await?;
-        let rebuild_result = async {
-            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-            sqlx::query("DROP TABLE IF EXISTS ha_peer_watermarks_new")
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query(
-                r#"
-                CREATE TABLE ha_peer_watermarks_new (
-                    peer_node_id TEXT NOT NULL,
-                    channel TEXT NOT NULL DEFAULT 'control',
-                    acked_seq INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    PRIMARY KEY (peer_node_id, channel)
-                )
-                "#,
-            )
-            .execute(&mut *conn)
-            .await?;
-            sqlx::query(
-                r#"
-                INSERT INTO ha_peer_watermarks_new (peer_node_id, channel, acked_seq, updated_at)
-                SELECT
-                    peer_node_id,
-                    COALESCE(channel, 'control'),
-                    acked_seq,
-                    updated_at
-                FROM ha_peer_watermarks
-                "#,
-            )
-            .execute(&mut *conn)
-            .await?;
-            sqlx::query("DROP TABLE ha_peer_watermarks")
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("ALTER TABLE ha_peer_watermarks_new RENAME TO ha_peer_watermarks")
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("COMMIT").execute(&mut *conn).await?;
-            Ok::<(), ProxyError>(())
-        }
-        .await;
-
-        if rebuild_result.is_err() {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-        }
-        let reenable = sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&mut *conn)
-            .await;
-        rebuild_result?;
-        reenable?;
-        Ok(())
-    }
-
-    async fn ensure_ha_peer_watermarks_shape(&self) -> Result<(), ProxyError> {
-        if !self.main_table_exists("ha_peer_watermarks").await? {
-            return Ok(());
-        }
-        let missing_channel = !self.table_column_exists("ha_peer_watermarks", "channel").await?;
-        if missing_channel {
-            return self.rebuild_ha_peer_watermarks_for_channels().await;
-        }
-
-        let pk_rows = sqlx::query(
-            "SELECT name, pk FROM pragma_table_info('ha_peer_watermarks') WHERE pk > 0 ORDER BY pk ASC",
+    /// Warm-start semantic maintenance that used to hang off the deleted versioned
+    /// SQLite schema stack. It is not schema creation, so it stays.
+    #[cfg(not(test))]
+    async fn run_warm_schema_semantic_maintenance(&self) -> Result<(), ProxyError> {
+        let suppression_present = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM ha_outbox_suppression WHERE id = 'local')",
         )
-        .fetch_all(self.sqlite_pool()?)
+        .fetch_one(self.sqlite_pool()?)
         .await?;
-        let pk_columns = pk_rows
-            .into_iter()
-            .map(|row| row.try_get::<String, _>("name"))
-            .collect::<Result<Vec<_>, _>>()?;
-        if pk_columns != vec!["peer_node_id".to_string(), "channel".to_string()] {
-            return self.rebuild_ha_peer_watermarks_for_channels().await;
+        if suppression_present != 0 {
+            sqlx::query("DELETE FROM ha_outbox_suppression WHERE id = 'local'")
+                .execute(self.sqlite_pool()?)
+                .await?;
         }
-        Ok(())
+        self.seed_linuxdo_system_tags().await?;
+        self.sync_linuxdo_system_tag_default_deltas_with_env().await?;
+        self.backfill_linuxdo_user_tag_bindings().await?;
+        self.sync_account_quota_limits_with_defaults().await?;
+        match maybe_rebase_current_month_business_quota_with_pool(
+            self.sqlite_pool()?,
+            || self.backend_time.now_utc(),
+            META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
+            true,
+        )
+        .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_invalid_current_month_billing_subject_error(&err) => {
+                tracing::debug!(
+                    component = "schema_migration",
+                    event = "semantic_maintenance_skipped",
+                    reason = "invalid_current_month_billing_subject",
+                );
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
+
 
     async fn ensure_billing_ledger_indexes(&self) -> Result<(), ProxyError> {
         sqlx::query(
@@ -487,15 +437,14 @@ impl KeyStore {
         )
         .await?;
         #[cfg(not(test))]
-        if store.main_table_exists("meta").await? {
-            store.run_warm_schema_semantic_maintenance().await?;
-        } else {
+        {
             instrument_db_operation(
                 "sqlite startup initialize schema",
                 Some(startup_context.as_str()),
                 store.initialize_schema(),
             )
             .await?;
+            store.run_warm_schema_semantic_maintenance().await?;
         }
         store.reset_dashboard_rollup_integrity_pending_work_on_startup().await?;
         log_slow_db_operation(
@@ -505,6 +454,8 @@ impl KeyStore {
         );
         Ok(store)
     }
+ 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn open_for_request_logs_gc(
         database_path: &str,
     ) -> Result<Self, ProxyError> {
@@ -2194,7 +2145,6 @@ impl KeyStore {
 
         self.ensure_request_kind_canonical_migration_v1().await?;
         self.ensure_request_log_catalog_rollup_schema().await?;
-        self.ensure_ha_schema().await?;
 
         if self
             .get_meta_i64(META_KEY_API_KEY_CREATED_AT_BACKFILL_V1)
@@ -2475,312 +2425,7 @@ impl KeyStore {
         Ok(())
     }
 
-    /// Warm-start semantic maintenance that used to hang off the deleted versioned
-    /// SQLite schema stack. It is not schema creation, so it stays.
-    #[cfg(not(test))]
-    async fn run_warm_schema_semantic_maintenance(&self) -> Result<(), ProxyError> {
-        let suppression_present = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(SELECT 1 FROM ha_outbox_suppression WHERE id = 'local')",
-        )
-        .fetch_one(self.sqlite_pool()?)
-        .await?;
-        if suppression_present != 0 {
-            sqlx::query("DELETE FROM ha_outbox_suppression WHERE id = 'local'")
-                .execute(self.sqlite_pool()?)
-                .await?;
-        }
-        self.seed_linuxdo_system_tags().await?;
-        self.sync_linuxdo_system_tag_default_deltas_with_env().await?;
-        self.backfill_linuxdo_user_tag_bindings().await?;
-        self.sync_account_quota_limits_with_defaults().await?;
-        match maybe_rebase_current_month_business_quota_with_pool(
-            self.sqlite_pool()?,
-            || self.backend_time.now_utc(),
-            META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
-            true,
-        )
-        .await
-        {
-            Ok(_) => Ok(()),
-            Err(err) if is_invalid_current_month_billing_subject_error(&err) => {
-                tracing::debug!(
-                    component = "schema_migration",
-                    event = "semantic_maintenance_skipped",
-                    reason = "invalid_current_month_billing_subject",
-                );
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    async fn ensure_ha_schema(&self) -> Result<(), ProxyError> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS ha_node_state (
-                id TEXT PRIMARY KEY CHECK (id = 'local'),
-                node_id TEXT NOT NULL,
-                role TEXT NOT NULL,
-                edgeone_origin TEXT,
-                ha_source_kind TEXT,
-                ha_direct_origin_scheme TEXT,
-                ha_direct_origin_host TEXT,
-                ha_direct_origin_port INTEGER,
-                ha_origin_group_id TEXT,
-                message TEXT,
-                updated_at INTEGER NOT NULL
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-        if !self.table_column_exists("ha_node_state", "message").await? {
-            sqlx::query("ALTER TABLE ha_node_state ADD COLUMN message TEXT")
-                .execute(self.sqlite_pool()?)
-                .await?;
-        }
-        for (column, ddl) in [
-            ("ha_source_kind", "ALTER TABLE ha_node_state ADD COLUMN ha_source_kind TEXT"),
-            (
-                "ha_direct_origin_scheme",
-                "ALTER TABLE ha_node_state ADD COLUMN ha_direct_origin_scheme TEXT",
-            ),
-            (
-                "ha_direct_origin_host",
-                "ALTER TABLE ha_node_state ADD COLUMN ha_direct_origin_host TEXT",
-            ),
-            (
-                "ha_direct_origin_port",
-                "ALTER TABLE ha_node_state ADD COLUMN ha_direct_origin_port INTEGER",
-            ),
-            (
-                "ha_origin_group_id",
-                "ALTER TABLE ha_node_state ADD COLUMN ha_origin_group_id TEXT",
-            ),
-        ] {
-            if !self.table_column_exists("ha_node_state", column).await? {
-                sqlx::query(ddl).execute(self.sqlite_pool()?).await?;
-            }
-        }
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS ha_sync_watermarks (
-                name TEXT PRIMARY KEY,
-                source_node_id TEXT,
-                target_node_id TEXT,
-                watermark INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                detail TEXT
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS ha_failover_operations (
-                id TEXT PRIMARY KEY,
-                operation_kind TEXT NOT NULL,
-                target_node_id TEXT,
-                from_origin TEXT,
-                to_origin TEXT,
-                status TEXT NOT NULL,
-                message TEXT,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS ha_recovery_batches (
-                id TEXT PRIMARY KEY,
-                source_node_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                event_count INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                imported_at INTEGER,
-                checksum TEXT
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS ha_edgeone_audit_logs (
-                id TEXT PRIMARY KEY,
-                action TEXT NOT NULL,
-                request_json TEXT,
-                response_json TEXT,
-                status TEXT NOT NULL,
-                message TEXT,
-                created_at INTEGER NOT NULL
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS ha_control_plane_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_kind TEXT NOT NULL,
-                category TEXT NOT NULL,
-                status TEXT NOT NULL,
-                node_id TEXT,
-                operation_id TEXT,
-                summary TEXT NOT NULL,
-                detail TEXT,
-                technical_details_json TEXT,
-                created_at INTEGER NOT NULL
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_ha_control_plane_events_created_at ON ha_control_plane_events(created_at DESC)",
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_ha_control_plane_events_category_node ON ha_control_plane_events(category, node_id, created_at DESC)",
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS ha_outbox (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                kind TEXT NOT NULL,
-                resource TEXT NOT NULL,
-                resource_id TEXT NOT NULL,
-                op TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                checksum TEXT
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS ha_billing_outbox (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                kind TEXT NOT NULL,
-                resource TEXT NOT NULL,
-                resource_id TEXT NOT NULL,
-                op TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                checksum TEXT
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS ha_runtime_outbox (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                kind TEXT NOT NULL,
-                resource TEXT NOT NULL,
-                resource_id TEXT NOT NULL,
-                op TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                checksum TEXT
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS ha_outbox_suppression (
-                id TEXT PRIMARY KEY CHECK (id = 'local')
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-        sqlx::query("DELETE FROM ha_outbox_suppression WHERE id = 'local'")
-            .execute(self.sqlite_pool()?)
-            .await?;
-        self.ensure_ha_outbox_gc_state_schema().await?;
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS ha_runtime_counter_imports (
-                peer_node_id TEXT NOT NULL,
-                resource TEXT NOT NULL,
-                resource_id TEXT NOT NULL,
-                counter_scope TEXT NOT NULL,
-                counter_value INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY (peer_node_id, resource, resource_id, counter_scope)
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS ha_billing_ledger_imports (
-                peer_node_id TEXT NOT NULL,
-                peer_auth_token_log_id INTEGER NOT NULL,
-                local_auth_token_log_id INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY (peer_node_id, peer_auth_token_log_id),
-                UNIQUE (local_auth_token_log_id)
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-        for sql in [
-            r#"CREATE INDEX IF NOT EXISTS idx_ha_outbox_resource
-               ON ha_outbox(resource, resource_id, seq)"#,
-            r#"CREATE INDEX IF NOT EXISTS idx_ha_outbox_created
-               ON ha_outbox(created_at, seq)"#,
-            r#"CREATE INDEX IF NOT EXISTS idx_ha_outbox_resource_created_seq
-               ON ha_outbox(resource, created_at, seq)"#,
-            r#"CREATE INDEX IF NOT EXISTS idx_ha_billing_outbox_created
-               ON ha_billing_outbox(created_at, seq)"#,
-            r#"CREATE INDEX IF NOT EXISTS idx_ha_runtime_outbox_created
-               ON ha_runtime_outbox(created_at, seq)"#,
-            r#"CREATE INDEX IF NOT EXISTS idx_ha_billing_ledger_imports_local
-               ON ha_billing_ledger_imports(local_auth_token_log_id)"#,
-        ] {
-            self.create_index(sql).await?;
-        }
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS ha_peer_watermarks (
-                peer_node_id TEXT NOT NULL,
-                channel TEXT NOT NULL DEFAULT 'control',
-                acked_seq INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY (peer_node_id, channel)
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-        self.ensure_ha_peer_watermarks_shape().await?;
-
-        Ok(())
-    }
+    
 
     pub(crate) async fn try_claim_request_kind_canonical_migration_v1(
         &self,

@@ -1,5 +1,3 @@
-const META_KEY_HA_FULL_MASTER_NODE_ID_V1: &str = "ha_full_master_node_id_v1";
-
 #[cfg(debug_assertions)]
 tokio::task_local! {
     static META_SELECT_COUNT: std::sync::Arc<std::sync::atomic::AtomicUsize>;
@@ -251,13 +249,4 @@ impl KeyStore {
         self.set_meta_string(key, &v).await
     }
 
-    pub(crate) async fn get_ha_full_master_node_id(&self) -> Result<Option<String>, ProxyError> {
-        self.get_meta_string(META_KEY_HA_FULL_MASTER_NODE_ID_V1)
-            .await
-    }
-
-    pub(crate) async fn set_ha_full_master_node_id(&self, node_id: &str) -> Result<(), ProxyError> {
-        self.set_meta_string(META_KEY_HA_FULL_MASTER_NODE_ID_V1, node_id)
-            .await
-    }
 }

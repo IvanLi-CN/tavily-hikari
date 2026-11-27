@@ -7,10 +7,7 @@ use tavily_hikari::{
     LINUXDO_CREDIT_RECHARGE_SYSTEM_REFUND_ACTOR,
     LinuxDoCreditRefundExternalSuccessMarker as SharedLinuxDoCreditRefundExternalSuccessMarker,
     decode_linuxdo_credit_refund_external_success_marker,
-    format_ha_outbox_gc_report_message, format_linuxdo_credit_money,
-    HA_OUTBOX_GC_DEFERRED_CONTINUATION_DELAY_SECS,
-    HA_OUTBOX_GC_IDLE_DISCOVERY_SECS,
-    HA_OUTBOX_GC_RECOVERY_CONTINUATION_DELAY_SECS,
+    format_linuxdo_credit_money,
     linuxdo_credit_recharge_system_refund_retry_delay_secs,
     linuxdo_credit_refund_params as shared_linuxdo_credit_refund_params,
     linuxdo_credit_refund_url as shared_linuxdo_credit_refund_url,
@@ -64,8 +61,6 @@ const TRIGGER_SOURCE_AUTO: &str = "auto";
 const REQUEST_LOGS_GC_CONTINUATION_DELAY_SECS: i64 = 5 * 60;
 const SQLITE_MAINTENANCE_ADMISSION_RETRY_DELAY_SECS: i64 = 5;
 const RECONCILIATION_SQLITE_ADMISSION_RETRY_DELAY_SECS: i64 = 5;
-const HA_OUTBOX_GC_CONTINUATION_PERSIST_RETRY_DELAYS_MS: [u64; 5] =
-    [100, 200, 400, 800, 1_600];
 const REQUEST_LOGS_GC_PROGRESS_CONTINUATION_DELAY_SECS: i64 = 1;
 
 fn request_logs_gc_continuation_delay(report: &RequestLogsGcReport) -> i64 {
@@ -146,7 +141,6 @@ mod dashboard_integrity_admission_tests {
         );
     }
 }
-const HA_OUTBOX_GC_BASELINE_SECS: i64 = 60 * 60;
 const AUTH_TOKEN_LOGS_ALERT_INDEX_ENSURE_JOB_TYPE: &str =
     "auth_token_logs_alert_index_ensure";
 const DASHBOARD_ROLLUP_INTEGRITY_JOB_TYPE: &str = "dashboard_rollup_integrity";
@@ -908,54 +902,7 @@ fn spawn_auth_token_logs_gc_scheduler(state: Arc<AppState>) {
     });
 }
 
-fn spawn_ha_outbox_gc_scheduler(state: Arc<AppState>) {
-    tokio::spawn(async move {
-        let mut next_baseline_at = state.proxy.backend_time().now_ts();
-        loop {
-            let now = state.proxy.backend_time().now_ts();
-            let baseline_due = now >= next_baseline_at;
-            let watchdog_needed = if baseline_due {
-                false
-            } else {
-                match state.proxy.ha_outbox_gc_watchdog_needed().await {
-                    Ok(needed) => needed,
-                    Err(err) => {
-                        tracing::debug!(
-                            component = "ha_outbox_gc",
-                            event = "watchdog_state_unavailable",
-                            err = %err,
-                            "HA outbox GC watchdog could not read durable debt state"
-                        );
-                        false
-                    }
-                }
-            };
 
-            if baseline_due || watchdog_needed {
-                let enqueued = enqueue_scheduled_job_logged(
-                    state.as_ref(),
-                    "ha_outbox_gc",
-                    None,
-                    TRIGGER_SOURCE_SCHEDULER,
-                    "ha-outbox-gc",
-                )
-                .await;
-                if baseline_due && enqueued.is_some() {
-                    next_baseline_at = now.saturating_add(HA_OUTBOX_GC_BASELINE_SECS);
-                }
-            }
-
-            // The hourly baseline discovers newly expired records. Between sweeps,
-            // the controller either restores pending debt or rechecks an expired
-            // state observation before admitting another indexed channel slice.
-            state
-                .proxy
-                .backend_time()
-                .sleep(Duration::from_secs(HA_OUTBOX_GC_IDLE_DISCOVERY_SECS as u64))
-                .await;
-        }
-    });
-}
 
 fn spawn_mcp_sessions_gc_scheduler(state: Arc<AppState>) {
     tokio::spawn(async move {
@@ -1243,210 +1190,7 @@ async fn finish_request_logs_gc_with_continuation_after(
     }
 }
 
-include!("schedulers_ha_gc_continuation.rs");
 
-async fn run_ha_outbox_gc_claimed_job(
-    state: Arc<AppState>,
-    claimed_job: ClaimedScheduledJob,
-) -> bool {
-    let ClaimedScheduledJob {
-        job_id,
-        claim_generation,
-        _job_execution_gate,
-    } = claimed_job;
-    drop(_job_execution_gate);
-
-    let foreground_rps = state.proxy.foreground_activity_rps();
-    let result = {
-        let _bulk_admission = match state.proxy.admit_ha_outbox_gc() {
-            tavily_hikari::SqliteAdmissionOutcome::Admitted(permit) => permit,
-            tavily_hikari::SqliteAdmissionOutcome::Deferred { reason } => {
-                tracing::debug!(
-                    component = "ha_outbox_gc",
-                    event = "deferred",
-                    job_id,
-                    claim_generation,
-                    defer_reason = reason,
-                    continuation_delay_secs = SQLITE_MAINTENANCE_ADMISSION_RETRY_DELAY_SECS,
-                );
-                return finish_ha_gc_with_continuation(
-                    &state,
-                    job_id,
-                    claim_generation,
-                    format!("deferred={reason}"),
-                    SQLITE_MAINTENANCE_ADMISSION_RETRY_DELAY_SECS,
-                )
-                .await;
-            }
-        };
-        let proxy = state.proxy.clone();
-        state
-            .proxy
-            .gc_ha_outbox_online_with_foreground_activity(
-                foreground_rps,
-                state.proxy.foreground_activity_low_pressure_since_floor(),
-                move || proxy.foreground_activity_rps(),
-            )
-            .await
-    };
-    tracing::debug!(
-        component = "ha_outbox_gc",
-        event = "data_slice_released",
-        job_id,
-        claim_generation,
-        "HA outbox GC data slice and native cleanup completed before report finalization"
-    );
-
-    match result {
-        Ok(report) => {
-            // The durable controller has already selected the next fair channel
-            // and its wake. The scheduler only persists that typed wake; it must
-            // not turn a defer for one channel into a global delay.
-            let continuation_delay_secs = report.continuation_delay_secs;
-            if report.max_batch_elapsed_ms > tavily_hikari::HA_OUTBOX_GC_ACTIVE_BUDGET_MS {
-                tracing::warn!(
-                    component = "ha_outbox_gc",
-                    event = "slow_slice",
-                    job_id,
-                    claim_generation,
-                    max_batch_elapsed_ms = report.max_batch_elapsed_ms as u64,
-                    active_elapsed_ms = report.active_elapsed_ms as u64,
-                    elapsed_ms = report.elapsed_ms as u64,
-                    "HA outbox GC slice exceeded its SQL budget"
-                );
-            }
-            for channel in &report.channels {
-                let sampling =
-                    tavily_hikari::sample_ha_perf_event_windowed("gc_aggregate", channel.channel);
-                if sampling.emit_info {
-                    tracing::info!(
-                        component = "ha_outbox_gc",
-                        event = "aggregate",
-                        job_id,
-                        claim_generation,
-                        channel = channel.channel.as_str(),
-                        deleted_rows = channel.deleted_rows,
-                        retention_deleted_rows = channel.retention_deleted_rows,
-                        invalid_legacy_deleted_rows = channel.invalid_legacy_deleted_rows,
-                        oldest_deletable_age_secs = channel.oldest_deletable_age_secs,
-                        deleted_rows_per_minute = channel.deleted_rows_per_minute,
-                        foreground_rps = channel.foreground_rps,
-                        debt_mode = channel.debt_mode.as_str(),
-                        slo_state = channel.slo_state.as_str(),
-                        has_more = channel.has_more,
-                        controller_wake_delay_secs = continuation_delay_secs,
-                        elapsed_ms = report.elapsed_ms as u64,
-                    );
-                }
-                if let Some(transition) = channel.slo_state_transition.as_deref() {
-                    match transition {
-                        "breached" => tracing::warn!(
-                            component = "ha_outbox_gc",
-                            event = "slo_breached",
-                            job_id,
-                            channel = channel.channel.as_str(),
-                            oldest_deletable_age_secs = channel.oldest_deletable_age_secs,
-                            deleted_rows_per_minute = channel.deleted_rows_per_minute,
-                            recovery_deadline_at = channel.recovery_deadline_at,
-                            "HA outbox GC recovery SLO breached"
-                        ),
-                        "recovered" => tracing::info!(
-                            component = "ha_outbox_gc",
-                            event = "slo_recovered",
-                            job_id,
-                            channel = channel.channel.as_str(),
-                            oldest_deletable_age_secs = channel.oldest_deletable_age_secs,
-                            deleted_rows_per_minute = channel.deleted_rows_per_minute,
-                            "HA outbox GC recovery SLO recovered"
-                        ),
-                        _ => {}
-                    }
-                }
-            }
-            if let Some(continuation_delay_secs) = continuation_delay_secs {
-                tracing::debug!(
-                    component = "ha_outbox_gc",
-                    event = "deferred",
-                    job_id,
-                    claim_generation,
-                    defer_reason = "controller_wake",
-                    deleted_rows = report.deleted_rows,
-                    active_elapsed_ms = report.active_elapsed_ms as u64,
-                    max_batch_elapsed_ms = report.max_batch_elapsed_ms as u64,
-                    elapsed_ms = report.elapsed_ms as u64,
-                    continuation_delay_secs,
-                );
-                return finish_ha_gc_with_continuation(
-                    &state,
-                    job_id,
-                    claim_generation,
-                    format!(
-                        "controller_wake_delay_secs={continuation_delay_secs} {}",
-                        format_ha_outbox_gc_report_message(&report, 1)
-                    ),
-                    continuation_delay_secs,
-                )
-                .await;
-            } else {
-                let message = format_ha_outbox_gc_report_message(&report, 1);
-                if let Err(err) = state
-                    .proxy
-                    .scheduled_job_finish_claimed(
-                        job_id,
-                        claim_generation,
-                        "success",
-                        Some(&message),
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        component = "ha_outbox_gc",
-                        event = "deferred",
-                        job_id,
-                        claim_generation,
-                        defer_reason = "job_finish_failed",
-                        err = %err,
-                        "HA outbox GC completion could not be persisted; retaining a durable continuation"
-                    );
-                    return finish_ha_gc_with_continuation(
-                        &state,
-                        job_id,
-                        claim_generation,
-                        format!("deferred=job_finish_failed error={err}"),
-                        HA_OUTBOX_GC_DEFERRED_CONTINUATION_DELAY_SECS,
-                    )
-                    .await;
-                }
-            }
-        }
-        Err(err) if tavily_hikari::is_transient_sqlite_write_error(&err) => {
-            tracing::debug!(
-                component = "ha_outbox_gc",
-                event = "deferred",
-                job_id,
-                claim_generation,
-                defer_reason = "sqlite_busy",
-                err = %err,
-            );
-            return finish_ha_gc_with_continuation(
-                &state,
-                job_id,
-                claim_generation,
-                format!("deferred=sqlite_busy error={err}"),
-                HA_OUTBOX_GC_RECOVERY_CONTINUATION_DELAY_SECS,
-            )
-            .await;
-        }
-        Err(err) => {
-            let message = err.to_string();
-            let _ = state
-                .proxy
-                .scheduled_job_finish_claimed(job_id, claim_generation, "error", Some(&message))
-                .await;
-        }
-    }
-    true
-}
 
 async fn record_linuxdo_user_sync_failure(
     state: &AppState,
@@ -2449,9 +2193,6 @@ async fn run_manual_claimed_job(
     reconciliation_turn: Option<ReconciliationTurn>,
     manual_remote_attempt: bool,
 ) -> bool {
-    if job_type == "ha_outbox_gc" {
-        return run_ha_outbox_gc_claimed_job(state, claimed_job).await;
-    }
     if job_type == "request_logs_gc" {
         return run_request_logs_gc_catchup_claimed_job(state, claimed_job).await;
     }
@@ -2606,7 +2347,7 @@ async fn run_manual_claimed_job(
             let aged_main_turn = reconciliation_turn
                 .as_ref()
                 .is_some_and(|turn| turn.kind() == ReconciliationTurnKind::Main && turn.is_aged());
-            if state.proxy.foreground_activity_rps() > tavily_hikari::HA_OUTBOX_GC_LOW_PRESSURE_RPS
+            if state.proxy.foreground_activity_rps() > tavily_hikari::FOREGROUND_PRESSURE_RPS
                 && !aged_main_turn
             {
                 return defer_reconciliation_for_sqlite_admission(
@@ -2949,33 +2690,29 @@ fn spawn_forward_proxy_maintenance_scheduler(state: Arc<AppState>) {
         loop {
             {
                 let _maintenance = acquire_db_maintenance_read_gate().await;
-                if state.ha.status().await.allows_basic_business {
-                    // Subscription and probe requests are maintenance HTTP. Keep
-                    // them behind the same instance-wide lease as reconciliation
-                    // and quota requests so they cannot overlap an active remote
-                    // attempt while local plan preparation is in progress.
-                    match remote_attempt_admission_for_state(state.as_ref())
-                        .acquire_manual_attempt()
-                        .await
-                    {
-                        Ok(_remote_attempt) => {
-                            if let Err(err) =
-                                state.proxy.maybe_run_forward_proxy_maintenance().await
-                            {
-                                tracing::warn!(
-                                    component = "forward_proxy_maintenance",
-                                    event = "maintenance_failed",
-                                    err = %err,
-                                );
-                            }
-                        }
-                        Err(reason) => {
-                            tracing::debug!(
+                // Subscription and probe requests are maintenance HTTP. Keep
+                // them behind the same instance-wide lease as reconciliation
+                // and quota requests so they cannot overlap an active remote
+                // attempt while local plan preparation is in progress.
+                match remote_attempt_admission_for_state(state.as_ref())
+                    .acquire_manual_attempt()
+                    .await
+                {
+                    Ok(_remote_attempt) => {
+                        if let Err(err) = state.proxy.maybe_run_forward_proxy_maintenance().await {
+                            tracing::warn!(
                                 component = "forward_proxy_maintenance",
-                                event = "maintenance_deferred",
-                                reason,
+                                event = "maintenance_failed",
+                                err = %err,
                             );
                         }
+                    }
+                    Err(reason) => {
+                        tracing::debug!(
+                            component = "forward_proxy_maintenance",
+                            event = "maintenance_deferred",
+                            reason,
+                        );
                     }
                 }
             }

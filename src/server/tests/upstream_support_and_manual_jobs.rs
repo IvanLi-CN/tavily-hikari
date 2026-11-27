@@ -1433,22 +1433,7 @@ pub(super) async fn spawn_proxy_server_with_dev(
     usage_base: String,
     dev_open_admin: bool,
 ) -> SocketAddr {
-    spawn_proxy_server_with_dev_and_ha(
-        proxy,
-        usage_base,
-        dev_open_admin,
-        tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
-    )
-    .await
-}
-
-pub(super) async fn spawn_proxy_server_with_dev_and_ha(
-    proxy: TavilyProxy,
-    usage_base: String,
-    dev_open_admin: bool,
-    ha: tavily_hikari::HaRuntime,
-) -> SocketAddr {
-    spawn_proxy_server_with_dev_and_ha_and_metrics(proxy, usage_base, dev_open_admin, ha, None)
+    spawn_proxy_server_with_metrics_inner(proxy, usage_base, dev_open_admin, None)
         .await
 }
 
@@ -1457,21 +1442,13 @@ pub(super) async fn spawn_proxy_server_with_metrics(
     usage_base: String,
     metrics: Arc<tavily_hikari::observability::Metrics>,
 ) -> SocketAddr {
-    spawn_proxy_server_with_dev_and_ha_and_metrics(
-        proxy,
-        usage_base,
-        false,
-        tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
-        Some(metrics),
-    )
-    .await
+    spawn_proxy_server_with_metrics_inner(proxy, usage_base, false, Some(metrics)).await
 }
 
-async fn spawn_proxy_server_with_dev_and_ha_and_metrics(
+async fn spawn_proxy_server_with_metrics_inner(
     proxy: TavilyProxy,
     usage_base: String,
     dev_open_admin: bool,
-    ha: tavily_hikari::HaRuntime,
     metrics: Option<Arc<tavily_hikari::observability::Metrics>>,
 ) -> SocketAddr {
     let state = Arc::new(AppState {
@@ -1483,7 +1460,7 @@ async fn spawn_proxy_server_with_dev_and_ha_and_metrics(
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha,
+        node_id: "single".to_string(),
         dev_open_admin,
         usage_base,
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -1539,7 +1516,7 @@ pub(super) async fn spawn_keys_admin_server(
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -1595,7 +1572,7 @@ pub(super) async fn spawn_keys_admin_server_with_usage_base(
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin,
         usage_base,
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -1639,7 +1616,7 @@ pub(super) async fn spawn_keys_admin_server_with_geo_origin(
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: geo_origin,
@@ -1683,7 +1660,7 @@ pub(super) async fn spawn_keys_admin_server_with_usage_and_geo(
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin,
         usage_base,
         api_key_ip_geo_origin: geo_origin,
@@ -1712,63 +1689,7 @@ pub(super) async fn spawn_keys_admin_server_with_usage_and_geo(
     addr
 }
 
-pub(super) async fn spawn_ha_admin_server(
-    proxy: TavilyProxy,
-    ha: tavily_hikari::HaRuntime,
-    dev_open_admin: bool,
-) -> SocketAddr {
-    let state = Arc::new(AppState {
-        proxy,
-        static_dir: None,
-        forward_auth: ForwardAuthConfig::new(None, None, None, None),
-        forward_auth_enabled: false,
-        builtin_admin: BuiltinAdminAuth::new(false, None, None),
-            admin_passkey: AdminPasskeyOptions::disabled(),
-        linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
-        linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha,
-        dev_open_admin,
-        usage_base: "http://127.0.0.1:58088".to_string(),
-        api_key_ip_geo_origin: "https://api.country.is".to_string(),
-        dashboard_overview_cache: new_dashboard_overview_cache(),
-        remote_attempt_admission: new_remote_attempt_admission(),
-    });
-    refresh_ha_peer_observation_store(&state).await;
 
-    let app = Router::new()
-        .route("/api/admin/ha/status", get(get_admin_ha_status))
-        .route(
-            "/api/admin/ha/nodes/:node_id",
-            get(get_admin_ha_node_detail),
-        )
-        .route("/api/internal/ha/status", get(get_internal_ha_status))
-        .route(
-            "/api/admin/ha/snapshot",
-            get(get_admin_ha_snapshot)
-                .put(put_admin_ha_snapshot)
-                .layer(DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route("/api/admin/ha/baseline", get(get_admin_ha_baseline))
-        .route("/api/admin/ha/events", get(get_admin_ha_events))
-        .route("/api/admin/ha/events/ack", post(post_admin_ha_events_ack))
-        .route("/api/admin/ha/timeline", get(get_admin_ha_timeline))
-        .route("/api/admin/ha/source", put(put_admin_ha_source_settings))
-        .route("/api/admin/ha/promote", post(post_admin_ha_promote))
-        .route("/api/admin/ha/planned-cutover", post(post_admin_ha_planned_cutover))
-        .route("/api/admin/ha/finalize", post(post_admin_ha_finalize))
-        .route("/api/internal/ha/finalize", post(post_internal_ha_finalize))
-        .route("/api/admin/ha/recovery/import", post(post_admin_ha_recovery_import))
-        .with_state(state);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app.into_make_service())
-            .await
-            .unwrap();
-    });
-    addr
-}
 
 pub(super) async fn spawn_usage_mock_server() -> SocketAddr {
     let app = Router::new().route(
@@ -2034,8 +1955,8 @@ pub(super) async fn manual_jobs_trigger_coalesces_running_job_and_returns_repres
 }
 
 #[tokio::test]
-pub(super) async fn manual_ha_gc_trigger_rejects_without_a_synthetic_job_when_admission_fails() {
-    let db_path = temp_db_path("manual-ha-gc-trigger-no-synthetic-job");
+pub(super) async fn manual_request_logs_gc_trigger_rejects_without_a_synthetic_job_when_admission_fails() {
+    let db_path = temp_db_path("manual-request-logs-gc-trigger-no-synthetic-job");
     let db_str = db_path.to_string_lossy().to_string();
     let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
         .await
@@ -2050,10 +1971,10 @@ pub(super) async fn manual_ha_gc_trigger_rejects_without_a_synthetic_job_when_ad
 
     let response = Client::new()
         .post(format!("http://{admin_addr}/api/jobs/trigger"))
-        .json(&serde_json::json!({ "jobType": "ha_outbox_gc" }))
+        .json(&serde_json::json!({ "jobType": "request_logs_gc" }))
         .send()
         .await
-        .expect("manual HA GC trigger response");
+        .expect("manual request-logs GC trigger response");
     assert_eq!(
         response.status(),
         reqwest::StatusCode::SERVICE_UNAVAILABLE,
@@ -2072,11 +1993,11 @@ pub(super) async fn manual_ha_gc_trigger_rejects_without_a_synthetic_job_when_ad
         .await
         .expect("open inspection pool");
     let rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'ha_outbox_gc'",
+        "SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'request_logs_gc'",
     )
     .fetch_one(&inspection_pool)
     .await
-    .expect("count HA GC representatives");
+    .expect("count request-logs GC representatives");
     assert_eq!(rows, 0, "no durable job exists after rejected admission");
 
     let _ = std::fs::remove_file(db_path);
@@ -2392,7 +2313,7 @@ pub(super) async fn spawn_builtin_keys_admin_server_with_state(
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -2491,7 +2412,7 @@ pub(super) async fn spawn_user_oauth_server_with_options(
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth,
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -2557,7 +2478,7 @@ pub(super) async fn spawn_user_oauth_recharge_server(
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: linuxdo_oauth_options_for_test(),
         linuxdo_credit,
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -2616,7 +2537,7 @@ pub(super) async fn spawn_admin_users_server(proxy: TavilyProxy, dev_open_admin:
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -2670,7 +2591,7 @@ pub(super) async fn spawn_admin_tokens_server(proxy: TavilyProxy, dev_open_admin
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -2733,7 +2654,7 @@ pub(super) async fn spawn_admin_forward_proxy_server_with_geo_origin(
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin,
         usage_base,
         api_key_ip_geo_origin,

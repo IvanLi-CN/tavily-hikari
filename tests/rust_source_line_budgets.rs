@@ -70,11 +70,6 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "The wave 2b port keeps each PostgreSQL session body inline beside its SQLite body so both backends stay exercised; the cutover wave deletes the SQLite body and this file shrinks back to its previous size.",
     ),
     (
-        "src/store/key_store_ha.rs",
-        3400,
-        "HA outbox retention, peer health, cursor-gap markers, and bounded online cleanup remain together in the channel store module while the HA store extraction pass is pending.",
-    ),
-    (
         "src/server/schedulers.rs",
         3120,
         "The scheduler retains the consolidated durable-job lifecycle while request-scoped remote-attempt admission is rolled out across existing maintenance job types; task-dispatch extraction remains a separate behavior-preserving change.",

@@ -3280,7 +3280,7 @@ use super::upstream_support_and_manual_jobs::*;
         }
 
         proxy
-            .rebuild_ha_recovery_rollups()
+            .rebuild_admin_read_rollups()
             .await
             .expect("rebuild ranking rollups");
 

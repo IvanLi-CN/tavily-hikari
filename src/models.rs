@@ -1383,14 +1383,6 @@ pub struct DashboardQuotaChargeSnapshot {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HaOutboxStats {
-    pub sequence_span_estimate: i64,
-    pub high_watermark: i64,
-    pub oldest_age_secs: i64,
-    pub ack_lag: Option<i64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SummaryWindowMetrics {
     pub total_requests: i64,
     pub success_count: i64,

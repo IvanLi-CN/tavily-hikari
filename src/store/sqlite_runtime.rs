@@ -179,7 +179,6 @@ pub(crate) enum SqliteMaintenanceClass {
     AlertProjection,
     CapacityWarm,
     DashboardIntegrity,
-    HaOutboxGc,
     ObservabilityWrite,
     ReconciliationProjection,
     RequestLogsGc,
@@ -188,12 +187,11 @@ pub(crate) enum SqliteMaintenanceClass {
 }
 
 impl SqliteMaintenanceClass {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 9] = [
         Self::AdminRead,
         Self::AlertProjection,
         Self::CapacityWarm,
         Self::DashboardIntegrity,
-        Self::HaOutboxGc,
         Self::ObservabilityWrite,
         Self::ReconciliationProjection,
         Self::RequestLogsGc,
@@ -207,7 +205,6 @@ impl SqliteMaintenanceClass {
             Self::AlertProjection => "alert_projection",
             Self::CapacityWarm => "capacity_warm",
             Self::DashboardIntegrity => "dashboard_integrity",
-            Self::HaOutboxGc => "ha_outbox_gc",
             Self::ObservabilityWrite => "observability_write",
             Self::ReconciliationProjection => "reconciliation_projection",
             Self::RequestLogsGc => "request_logs_gc",
@@ -617,10 +614,6 @@ pub(crate) enum SqliteOperation {
     BillingLedgerAuditRead,
     DashboardIntegrityWrite,
     ForegroundJobTrigger,
-    HaBaselineRead,
-    HaEventsRead,
-    HaOutboxGc,
-    HaOutboxGcWatchdog,
     RequestLogsGc,
     RequestStatsFlush,
     ObservabilityDeferredWrite,
@@ -676,10 +669,6 @@ impl SqliteOperation {
             Self::BillingLedgerAuditRead => "billing_ledger_audit_read",
             Self::DashboardIntegrityWrite => "dashboard_integrity_write",
             Self::ForegroundJobTrigger => "foreground_job_trigger",
-            Self::HaBaselineRead => "ha_baseline_read",
-            Self::HaEventsRead => "ha_events_read",
-            Self::HaOutboxGc => "ha_outbox_gc",
-            Self::HaOutboxGcWatchdog => "ha_outbox_gc_watchdog",
             Self::RequestLogsGc => "request_logs_gc",
             Self::RequestStatsFlush => "request_stats_flush",
             Self::ObservabilityDeferredWrite => "observability_deferred_write",
@@ -697,19 +686,16 @@ impl SqliteOperation {
             | Self::AdminAlertsCacheWarm
             | Self::DashboardQuotaRead
             | Self::AdminPrivacyRead
-            | Self::BillingLedgerAuditRead
-            | Self::HaBaselineRead
-            | Self::HaEventsRead => "maintenance_read",
+            | Self::BillingLedgerAuditRead => "maintenance_read",
             Self::AdminRead
             | Self::AlertProjection
             | Self::DashboardIntegrityWrite
-            | Self::HaOutboxGc
             | Self::RequestLogsGc
             | Self::RequestStatsFlush
             | Self::ObservabilityDeferredWrite
             | Self::ServerPressureRebuild
             | Self::ReconciliationProjection => "maintenance_bulk",
-            Self::ScheduledJobControl | Self::HaOutboxGcWatchdog => "maintenance_control",
+            Self::ScheduledJobControl => "maintenance_control",
             Self::MaintenanceCapacityWarm => "maintenance_bulk",
         }
     }
@@ -724,11 +710,9 @@ impl SqliteOperation {
             | Self::AdminRead
             | Self::AlertProjection
             | Self::DashboardIntegrityWrite
-            | Self::ScheduledJobControl
-            | Self::HaOutboxGcWatchdog => Duration::from_millis(100),
+            | Self::ScheduledJobControl => Duration::from_millis(100),
             Self::ForegroundJobTrigger => Duration::from_millis(250),
-            Self::HaOutboxGc
-            | Self::RequestLogsGc
+            Self::RequestLogsGc
             | Self::RequestStatsFlush
             | Self::ObservabilityDeferredWrite
             | Self::ServerPressureRebuild
@@ -749,13 +733,11 @@ impl SqliteOperation {
             | Self::AlertProjection
             | Self::DashboardIntegrityWrite
             | Self::RequestStatsFlush
-            | Self::ScheduledJobControl
-            | Self::HaOutboxGcWatchdog => Duration::from_millis(100),
+            | Self::ScheduledJobControl => Duration::from_millis(100),
             Self::ForegroundJobTrigger => Duration::from_millis(100),
-            Self::HaOutboxGc
-            | Self::RequestLogsGc
-            | Self::ServerPressureRebuild
-            | Self::ReconciliationProjection => Duration::from_millis(250),
+            Self::RequestLogsGc | Self::ServerPressureRebuild | Self::ReconciliationProjection => {
+                Duration::from_millis(250)
+            }
             Self::ObservabilityDeferredWrite => Duration::from_millis(100),
             Self::MaintenanceCapacityWarm => Duration::from_millis(100),
             _ => Duration::from_secs(5),
@@ -788,7 +770,6 @@ impl SqliteOperation {
             Self::AdminRead
                 | Self::AlertProjection
                 | Self::DashboardIntegrityWrite
-                | Self::HaOutboxGc
                 | Self::RequestLogsGc
                 | Self::RequestStatsFlush
                 | Self::ObservabilityDeferredWrite
@@ -804,7 +785,6 @@ impl SqliteOperation {
             Self::AlertProjection => Some(SqliteMaintenanceClass::AlertProjection),
             Self::MaintenanceCapacityWarm => Some(SqliteMaintenanceClass::CapacityWarm),
             Self::DashboardIntegrityWrite => Some(SqliteMaintenanceClass::DashboardIntegrity),
-            Self::HaOutboxGc => Some(SqliteMaintenanceClass::HaOutboxGc),
             Self::ObservabilityDeferredWrite => Some(SqliteMaintenanceClass::ObservabilityWrite),
             Self::ReconciliationProjection => {
                 Some(SqliteMaintenanceClass::ReconciliationProjection)
@@ -1330,43 +1310,8 @@ impl SqliteRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
     }
 
-    pub(crate) fn release_bulk_heap_after_connection_close(&self) {
-        // SQLite and SQLx release their allocations when the short-lived bulk
-        // connection closes, but glibc may retain those free pages in the
-        // process heap after a large retention delete. Only ask the allocator
-        // to return them while the same foreground checks that admitted bulk
-        // work still show an idle process.
-        let can_trim = self.foreground_activity_rps() <= MAINTENANCE_BULK_MAX_FOREGROUND_RPS
-            && self.inner.acquire_waiters.load(AtomicOrdering::Acquire) == 0;
-
-        if !can_trim || !self.bulk_heap_trim_due() {
-            return;
-        }
-
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        {
-            // SAFETY: `malloc_trim` is process-global but does not require an
-            // allocator-owned pointer. The caller has already closed its bulk
-            // SQLite connection; admission excludes foreground waits and the
-            // five-minute rate limit prevents recovery micro-slices from
-            // repeatedly taking the allocator lock.
-            let started_at = Instant::now();
-            unsafe {
-                libc::malloc_trim(0);
-            }
-            debug!(
-                component = "sqlite_runtime",
-                event = "bulk_heap_trim",
-                elapsed_ms = started_at.elapsed().as_millis() as u64,
-                "released bulk SQLite heap pages after connection close"
-            );
-        }
-
-        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-        let _ = can_trim;
-    }
-
-    fn bulk_heap_trim_due(&self) -> bool {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn bulk_heap_trim_due(&self) -> bool {
         let now = Instant::now();
         let mut last_trim_at = self
             .inner
@@ -2859,10 +2804,7 @@ impl SqliteRuntime {
         }
         let maintenance_transient_defer = transient
             && (operation.is_maintenance_bulk()
-                || matches!(
-                    operation,
-                    SqliteOperation::ScheduledJobControl | SqliteOperation::HaOutboxGcWatchdog
-                ));
+                || matches!(operation, SqliteOperation::ScheduledJobControl));
         let maintenance_defer_reason = maintenance_transient_defer.then_some(
             if acquire_timeout || matches!(operation, SqliteOperation::MaintenanceCapacityWarm) {
                 SqliteAdmissionDeferReason::PoolPressure
@@ -3348,6 +3290,7 @@ impl SqliteOperationConnection {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn begin_immediate(
         &mut self,
     ) -> Result<SqliteOperationTransaction<'_>, ProxyError> {
@@ -3479,15 +3422,7 @@ pub(crate) struct SqliteOperationTransaction<'connection> {
 }
 
 impl SqliteOperationTransaction<'_> {
-    pub(crate) async fn commit(mut self) -> Result<(), ProxyError> {
-        let transaction = self
-            .transaction
-            .take()
-            .expect("SQLite operation transaction");
-        self.connection.conn = Some(transaction.commit_connection().await?);
-        Ok(())
-    }
-
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn rollback(mut self) -> Result<(), ProxyError> {
         let transaction = self
             .transaction
