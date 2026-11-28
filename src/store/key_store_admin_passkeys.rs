@@ -1076,7 +1076,12 @@ mod admin_passkey_store_tests {
     async fn cli_reset_token_helper_uses_store_without_proxy_startup() {
         let (_temp, db_path) = temp_db_path("cli-reset-token.db");
         let reset =
-            crate::create_admin_passkey_reset_token_for_database(&db_path, &test_scope(), 120)
+            crate::create_admin_passkey_reset_token_for_database(
+                &db_path,
+                crate::tavily_proxy::test_database_url_override_for_store().as_deref(),
+                &test_scope(),
+                120,
+            )
                 .await
                 .expect("create reset token");
         let token = reset.token.as_deref().expect("raw token returned once");

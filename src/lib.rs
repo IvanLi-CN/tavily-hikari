@@ -870,12 +870,19 @@ pub const QUOTA_SYNC_STALE_RUNNING_SECS: i64 = 40;
 /// Foreground request rate above which background maintenance yields.
 pub const FOREGROUND_PRESSURE_RPS: i64 = 5;
 
+/// `database_url` selects PostgreSQL; without it the call keeps the SQLite path that older
+/// single-node deployments still use.
 pub async fn create_admin_passkey_reset_token_for_database(
     database_path: &str,
+    database_url: Option<&str>,
     scope: &AdminPasskeyScope,
     ttl_secs: i64,
 ) -> Result<AdminPasskeyResetTokenRecord, ProxyError> {
-    let store = crate::store::KeyStore::new_with_time(database_path, BackendTime::system()).await?;
+    let backend_time = BackendTime::system();
+    let store = match database_url {
+        Some(url) => crate::store::KeyStore::new_postgres_with_time(url, backend_time).await?,
+        None => crate::store::KeyStore::new_with_time(database_path, backend_time).await?,
+    };
     store.ensure_admin_passkey_scope(scope).await?;
     store
         .create_admin_passkey_reset_token(scope, ttl_secs)
