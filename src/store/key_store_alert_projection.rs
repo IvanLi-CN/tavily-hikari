@@ -734,7 +734,7 @@ impl KeyStore {
                     reason: SqliteAdmissionDeferReason::QueryDeadline,
                 })
             }
-            Err(err) if crate::is_transient_sqlite_write_error(&err) => {
+            Err(err) if crate::is_transient_write_error(&err) => {
                 // No cursor update has committed, so a later scheduler wake
                 // can replay this exact fenced page. Treat all bounded slice
                 // contention uniformly; an acquire/read timeout is just as

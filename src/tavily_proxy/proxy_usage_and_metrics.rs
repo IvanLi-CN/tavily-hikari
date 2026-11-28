@@ -93,7 +93,7 @@ impl TavilyProxy {
         let receipts = match committed {
             Ok(receipts) => receipts,
             Err(error) => {
-                let transient = crate::store::is_transient_sqlite_write_error(&error);
+                let transient = crate::store::is_transient_write_error(&error);
                 let mut writer = self.observability_deferred_writer.lock().await;
                 writer.rebalance_audit_stale = true;
                 drop(writer);

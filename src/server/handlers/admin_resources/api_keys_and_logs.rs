@@ -231,7 +231,7 @@ async fn create_api_key(
         .await
     {
         Ok((id, _)) => Ok((StatusCode::CREATED, Json(CreateKeyResponse { id })).into_response()),
-        Err(err) if err.is_deferred() || tavily_hikari::is_transient_sqlite_write_error(&err) => {
+        Err(err) if err.is_deferred() || tavily_hikari::is_transient_write_error(&err) => {
             Ok((StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")]).into_response())
         }
         Err(err) => {

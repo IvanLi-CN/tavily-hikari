@@ -88,7 +88,7 @@ async fn abandon_running_scheduled_jobs_defers_to_the_next_stale_recovery_after_
         .await
         .expect_err("short control transaction must yield to the held writer lock");
     assert!(
-        is_transient_sqlite_write_error(&err),
+        is_transient_write_error(&err),
         "expected bounded SQLite writer contention error, got {err}"
     );
     assert!(
@@ -633,7 +633,7 @@ async fn scheduled_job_claim_serializes_concurrent_duplicate_triggers() {
         match result {
             Ok(Some(job_id)) => claimed.push(job_id),
             Ok(None) => {}
-            Err(error) if crate::store::is_transient_sqlite_write_error(&error) => {}
+            Err(error) if crate::store::is_transient_write_error(&error) => {}
             Err(error) => panic!("claim returned a non-transient error: {error}"),
         }
     }

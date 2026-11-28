@@ -664,7 +664,7 @@ async fn fetch_alert_groups_page_executes_sqlite_grouped_query_for_mother_and_co
             {
                 Ok(page) => break page,
                 Err(error)
-                    if crate::store::is_transient_sqlite_write_error(&error)
+                    if crate::store::is_transient_write_error(&error)
                         && attempt + 1 < MAX_ATTEMPTS =>
                 {
                     attempt += 1;

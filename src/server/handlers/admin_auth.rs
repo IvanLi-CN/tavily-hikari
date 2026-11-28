@@ -47,7 +47,7 @@ struct TriggerJobResponse {
 }
 
 fn manual_trigger_failure_status(err: &ProxyError) -> StatusCode {
-    if tavily_hikari::is_transient_sqlite_write_error(err) {
+    if tavily_hikari::is_transient_write_error(err) {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
@@ -258,7 +258,7 @@ async fn post_trigger_job(
         )
             .into_response()),
         Err(err) => {
-            if tavily_hikari::is_transient_sqlite_write_error(&err) {
+            if tavily_hikari::is_transient_write_error(&err) {
                 tracing::debug!(
                     component = "scheduler",
                     event = "manual_trigger_unavailable",

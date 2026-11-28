@@ -785,7 +785,7 @@ impl TavilyProxy {
             .await
         {
             Ok(state) => state,
-            Err(err) if is_transient_sqlite_write_error(&err) => {
+            Err(err) if is_transient_write_error(&err) => {
                 return Ok(ReconciliationEngine::deferred(self, "pool_pressure"));
             }
             Err(err) => return Err(err),
@@ -914,7 +914,7 @@ impl TavilyProxy {
                         "projection_read_budget",
                     ));
                 }
-                Err(err) if is_transient_sqlite_write_error(&err) => {
+                Err(err) if is_transient_write_error(&err) => {
                     return Ok(ReconciliationEngine::deferred(self, "local_pressure"));
                 }
                 Err(err) => return Err(err),
@@ -969,7 +969,7 @@ impl TavilyProxy {
                                 {
                                     deferred!("projection_read_budget");
                                 }
-                                Err(err) if is_transient_sqlite_write_error(&err) => {
+                                Err(err) if is_transient_write_error(&err) => {
                                     deferred!("local_pressure");
                                 }
                                 Err(err) => return Err(err),
@@ -993,7 +993,7 @@ impl TavilyProxy {
                     Ok(ReconciliationProjectionSliceOutcome::StaleClaim) => {
                         return Ok(ClaimedReconciliationRunOutcome::StaleClaim);
                     }
-                    Err(err) if crate::store::is_transient_sqlite_write_error(&err) => {
+                    Err(err) if crate::store::is_transient_write_error(&err) => {
                         preparation_budget_exhausted |=
                             ReconciliationEngine::projection_defer_exhausts_preparation(
                                 candidate_batch.candidates.len(),
@@ -1036,7 +1036,7 @@ impl TavilyProxy {
                     Err(err) if ReconciliationEngine::projection_read_budget_is_deferred(&err) => {
                         deferred!("projection_read_budget");
                     }
-                    Err(err) if is_transient_sqlite_write_error(&err) => {
+                    Err(err) if is_transient_write_error(&err) => {
                         deferred!("local_pressure");
                     }
                     Err(err) => return Err(err),
@@ -1068,7 +1068,7 @@ impl TavilyProxy {
                     .await
                 {
                     Ok(result) => result,
-                    Err(err) if is_transient_sqlite_write_error(&err) => {
+                    Err(err) if is_transient_write_error(&err) => {
                         deferred!("local_pressure");
                     }
                     Err(err) => return Err(err),
@@ -1097,7 +1097,7 @@ impl TavilyProxy {
                 Err(err) if ReconciliationEngine::projection_read_budget_is_deferred(&err) => {
                         deferred!("projection_read_budget");
                 }
-                Err(err) if is_transient_sqlite_write_error(&err) => {
+                Err(err) if is_transient_write_error(&err) => {
                     deferred!("local_pressure");
                 }
                 Err(err) => return Err(err),
@@ -1130,7 +1130,7 @@ impl TavilyProxy {
                 );
                 true
             }
-            Err(err) if is_transient_sqlite_write_error(&err) => {
+            Err(err) if is_transient_write_error(&err) => {
                 tracing::debug!(
                     component = "reconciliation",
                     event = "research_reservation_unknown",
@@ -1832,7 +1832,7 @@ impl TavilyProxy {
                     research_defer_reason = Some("research_read_budget");
                     crate::store::UpstreamReconciliationResearchCandidatePage::empty()
                 }
-                Err(err) if is_transient_sqlite_write_error(&err) => {
+                Err(err) if is_transient_write_error(&err) => {
                     research_defer_reason = Some("research_local_pressure");
                     tracing::debug!(
                         component = "reconciliation",
@@ -1884,7 +1884,7 @@ impl TavilyProxy {
                         ..ResearchSweepOutcome::default()
                     }
                 }
-                Err(err) if is_transient_sqlite_write_error(&err) => {
+                Err(err) if is_transient_write_error(&err) => {
                     research_defer_reason = Some("research_local_pressure");
                     tracing::debug!(
                         component = "reconciliation",
@@ -2363,7 +2363,7 @@ impl TavilyProxy {
                 );
                 Ok(deferred!(value "projection_read_budget"))
             }
-            Err(err) if is_transient_sqlite_write_error(&err) => {
+            Err(err) if is_transient_write_error(&err) => {
                 tracing::debug!(
                     component = "reconciliation",
                     event = "settlement_deferred",
@@ -2722,7 +2722,7 @@ impl TavilyProxy {
             match self.key_store.rollup_token_usage_stats().await {
                 Ok(result) => return Ok(result),
                 Err(err)
-                    if is_transient_sqlite_write_error(&err)
+                    if is_transient_write_error(&err)
                         && retry_idx < TOKEN_USAGE_ROLLUP_TRANSIENT_RETRY_BACKOFF_MS.len() =>
                 {
                     let backoff_ms = TOKEN_USAGE_ROLLUP_TRANSIENT_RETRY_BACKOFF_MS[retry_idx];
@@ -2757,7 +2757,7 @@ impl TavilyProxy {
             {
                 Ok(result) => return Ok(result),
                 Err(err)
-                    if is_transient_sqlite_write_error(&err)
+                    if is_transient_write_error(&err)
                         && retry_idx < TOKEN_USAGE_ROLLUP_TRANSIENT_RETRY_BACKOFF_MS.len() =>
                 {
                     let backoff_ms = TOKEN_USAGE_ROLLUP_TRANSIENT_RETRY_BACKOFF_MS[retry_idx];

@@ -1152,7 +1152,7 @@ impl KeyStore {
                 Ok(_) => {
                     match tx.commit().await.map_err(ProxyError::Database) {
                         Ok(()) => {}
-                        Err(err) if is_transient_sqlite_write_error(&err) => {
+                        Err(err) if is_transient_write_error(&err) => {
                             if sleep_before_sqlite_transient_write_retry(
                                 &self.backend_time,
                                 "create access token",
@@ -1185,7 +1185,7 @@ impl KeyStore {
                         Ok(()) => ProxyError::Database(e),
                         Err(rollback_error) => ProxyError::Database(rollback_error),
                     };
-                    if is_transient_sqlite_write_error(&err) {
+                    if is_transient_write_error(&err) {
                         if sleep_before_sqlite_transient_write_retry(
                             &self.backend_time,
                             "create access token",

@@ -23,7 +23,7 @@ async fn scheduled_job_start_respects_control_transaction_budget_under_sqlite_wr
         .await
         .expect_err("control transaction should defer instead of retrying behind a writer lock");
     assert!(
-        is_transient_sqlite_write_error(&err),
+        is_transient_write_error(&err),
         "expected bounded SQLite writer contention error, got {err}"
     );
     assert!(
@@ -217,7 +217,7 @@ async fn scheduler_queue_reads_defer_before_waiting_behind_a_saturated_pool() {
         .fetch_queued_scheduled_jobs(16)
         .await
         .expect_err("scheduler dequeue must defer before becoming a long-lived pool waiter");
-    assert!(is_transient_sqlite_write_error(&err));
+    assert!(is_transient_write_error(&err));
     assert!(
         started.elapsed() < Duration::from_millis(250),
         "control queue read exceeded its admission budget: {:?}",
@@ -228,7 +228,7 @@ async fn scheduler_queue_reads_defer_before_waiting_behind_a_saturated_pool() {
         .next_queued_scheduled_job_available_at()
         .await
         .expect_err("scheduler next-wake read must use the same bounded control admission");
-    assert!(is_transient_sqlite_write_error(&next_wake_err));
+    assert!(is_transient_write_error(&next_wake_err));
     assert!(
         next_wake_started.elapsed() < Duration::from_millis(250),
         "next-wake control read exceeded its admission budget: {:?}",
@@ -370,7 +370,7 @@ async fn reconciliation_claim_fence_and_run_marker_use_control_budget() {
         .scheduled_job_claim_is_current(claimed.id, claimed.claim_generation)
         .await
         .expect_err("claim fence must not wait behind foreground pool saturation");
-    assert!(is_transient_sqlite_write_error(&claim_err));
+    assert!(is_transient_write_error(&claim_err));
     assert!(
         claim_started.elapsed() < Duration::from_millis(250),
         "claim fence exceeded its control budget: {:?}",
@@ -383,7 +383,7 @@ async fn reconciliation_claim_fence_and_run_marker_use_control_budget() {
         .mark_upstream_reconciliation_run_completed_at(Utc::now().timestamp())
         .await
         .expect_err("run marker must not wait behind foreground pool saturation");
-    assert!(is_transient_sqlite_write_error(&marker_err));
+    assert!(is_transient_write_error(&marker_err));
     assert!(
         marker_started.elapsed() < Duration::from_millis(250),
         "run marker exceeded its control budget: {:?}",
@@ -396,7 +396,7 @@ async fn reconciliation_claim_fence_and_run_marker_use_control_budget() {
         .record_upstream_reconciliation_run_stats(1, 1, 0, 0, 0, false)
         .await
         .expect_err("run stats must not wait behind foreground pool saturation");
-    assert!(is_transient_sqlite_write_error(&stats_err));
+    assert!(is_transient_write_error(&stats_err));
     assert!(
         stats_started.elapsed() < Duration::from_millis(250),
         "run stats exceeded its control budget: {:?}",
@@ -409,7 +409,7 @@ async fn reconciliation_claim_fence_and_run_marker_use_control_budget() {
         .upstream_reconciliation_continuation_at()
         .await
         .expect_err("continuation discovery must not wait behind foreground pool saturation");
-    assert!(is_transient_sqlite_write_error(&continuation_err));
+    assert!(is_transient_write_error(&continuation_err));
     assert!(
         continuation_started.elapsed() < Duration::from_millis(250),
         "continuation discovery exceeded its control budget: {:?}",

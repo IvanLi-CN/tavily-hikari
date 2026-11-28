@@ -1,5 +1,5 @@
 use super::{
-    KeyStore, ProxyError, SqliteTransaction, is_transient_sqlite_write_error, sqlite_paths_match,
+    KeyStore, ProxyError, SqliteTransaction, is_transient_write_error, sqlite_paths_match,
 };
 use sqlx::{Connection, Sqlite, SqliteConnection, SqlitePool};
 use std::collections::BTreeMap;
@@ -2740,7 +2740,7 @@ impl SqliteRuntime {
         begin_wait: Duration,
         err: &ProxyError,
     ) {
-        let transient = is_transient_sqlite_write_error(err);
+        let transient = is_transient_write_error(err);
         let pool_timeout = matches!(err, ProxyError::Database(sqlx::Error::PoolTimedOut));
         let acquire_timeout = pool_timeout && begin_wait.is_zero();
         let contention_entered = if transient {

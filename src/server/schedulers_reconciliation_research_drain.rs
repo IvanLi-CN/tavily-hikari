@@ -285,7 +285,7 @@ async fn persist_claimed_research_drain(
             accepted
         }
         Ok(ClaimedResearchDrainOutcome::StaleClaim) => false,
-        Err(error) if tavily_hikari::is_transient_sqlite_write_error(&error) => {
+        Err(error) if tavily_hikari::is_transient_write_error(&error) => {
             let accepted = state
                 .proxy
                 .scheduled_job_finish_and_enqueue_auto_at(

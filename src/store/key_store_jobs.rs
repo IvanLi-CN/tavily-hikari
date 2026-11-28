@@ -881,7 +881,7 @@ impl KeyStore {
         let queued_at = self.backend_time.now_ts();
         let mut conn = match self.sqlite_runtime()?.begin_immediate(operation).await {
             Ok(conn) => conn,
-            Err(err) if crate::is_transient_sqlite_write_error(&err) => {
+            Err(err) if crate::is_transient_write_error(&err) => {
                 if let Some((job_id, status, trigger_source)) = active_representative {
                     return Ok(ScheduledJobEnqueueResult {
                         job_id,
@@ -972,7 +972,7 @@ impl KeyStore {
                 conn.finish(Ok(())).await?;
                 Ok(outcome)
             }
-            Err(err) if crate::is_transient_sqlite_write_error(&err) => {
+            Err(err) if crate::is_transient_write_error(&err) => {
                 let original_error = match conn.finish(Err(err)).await {
                     Err(err) => err,
                     Ok(()) => unreachable!("failed control transaction committed"),

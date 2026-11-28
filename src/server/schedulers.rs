@@ -268,7 +268,7 @@ async fn enqueue_scheduled_job_logged(
             Some(result.job_id)
         }
         Err(err) => {
-            let transient = tavily_hikari::is_transient_sqlite_write_error(&err);
+            let transient = tavily_hikari::is_transient_write_error(&err);
             if transient {
                 tracing::debug!(
                     component = "scheduler",
@@ -690,7 +690,7 @@ fn spawn_maintenance_worker(state: Arc<AppState>) {
                     }
                 }
                 Err(err) => {
-                    if tavily_hikari::is_transient_sqlite_write_error(&err) {
+                    if tavily_hikari::is_transient_write_error(&err) {
                         tracing::debug!(
                             component = "scheduler",
                             event = "maintenance_dequeue_deferred",
@@ -736,7 +736,7 @@ fn spawn_scheduled_job_stale_reaper(state: Arc<AppState>) {
                     );
                     maintenance_worker_wake_for_state(state.as_ref()).notify_one();
                 }
-                Err(err) if tavily_hikari::is_transient_sqlite_write_error(&err) => {
+                Err(err) if tavily_hikari::is_transient_write_error(&err) => {
                     tracing::debug!(
                         component = "scheduler",
                         event = "stale_job_reaper_deferred",
@@ -2371,7 +2371,7 @@ async fn run_manual_claimed_job(
             {
                 Ok(()) => {}
                 Err(ProxyError::StaleClaim { .. }) => return false,
-                Err(error) if tavily_hikari::is_transient_sqlite_write_error(&error) => {
+                Err(error) if tavily_hikari::is_transient_write_error(&error) => {
                     tracing::debug!(
                         component = "reconciliation",
                         event = "low_pressure_recovery_deferred",
@@ -2536,7 +2536,7 @@ async fn persist_claimed_reconciliation_run(
                     ),
                 )
                 .await,
-                Err(err) if tavily_hikari::is_transient_sqlite_write_error(&err) => {
+                Err(err) if tavily_hikari::is_transient_write_error(&err) => {
                     tracing::warn!(
                         component = "reconciliation",
                         event = "completed_claim_deferred",
@@ -2578,7 +2578,7 @@ async fn persist_claimed_reconciliation_run(
             .await
         }
         Ok(ClaimedReconciliationRunOutcome::StaleClaim) => false,
-        Err(err) if tavily_hikari::is_transient_sqlite_write_error(&err) => {
+        Err(err) if tavily_hikari::is_transient_write_error(&err) => {
             tracing::warn!(
                 component = "reconciliation",
                 event = "claimed_run_deferred",

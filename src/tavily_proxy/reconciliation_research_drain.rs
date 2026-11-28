@@ -248,7 +248,7 @@ impl TavilyProxy {
                 Ok(page) => page,
                 Err(error)
                     if ReconciliationEngine::projection_read_budget_is_deferred(&error)
-                        || is_transient_sqlite_write_error(&error) =>
+                        || is_transient_write_error(&error) =>
                 {
                     return Ok(ClaimedResearchDrainOutcome::Deferred {
                             reason: crate::ResearchDrainDeferReason::ReadBudget,

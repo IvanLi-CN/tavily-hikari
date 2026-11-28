@@ -207,7 +207,7 @@ impl KeyStore {
         drop(permit);
         match result {
             Ok(()) => Ok(RequestStatsBackgroundFlushOutcome::Flushed),
-            Err(err) if is_transient_sqlite_write_error(&err) => {
+            Err(err) if is_transient_write_error(&err) => {
                 Ok(RequestStatsBackgroundFlushOutcome::Deferred(
                     SqliteAdmissionDeferReason::RecentContention,
                 ))
@@ -601,7 +601,7 @@ impl KeyStore {
             .await
             {
                 Ok(()) => return Ok(()),
-                Err(err) if is_transient_sqlite_write_error(&err) => {
+                Err(err) if is_transient_write_error(&err) => {
                     let now = backend_time.instant_now();
                     if now >= retry_deadline {
                         if log_transient_exhaustion {

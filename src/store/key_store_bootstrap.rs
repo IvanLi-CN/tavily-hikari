@@ -2449,7 +2449,7 @@ impl KeyStore {
 
         let mut conn = match begin_immediate_sqlite_connection(self.sqlite_pool()?).await {
             Ok(conn) => conn,
-            Err(err) if is_transient_sqlite_write_error(&err) => {
+            Err(err) if is_transient_write_error(&err) => {
                 return match read_request_kind_canonical_migration_status(self.sqlite_pool()?).await? {
                     Some(RequestKindCanonicalMigrationState::Done(done_at)) => {
                         Ok(RequestKindCanonicalMigrationClaim::AlreadyDone(done_at))

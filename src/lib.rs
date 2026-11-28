@@ -57,7 +57,7 @@ pub use runtime_logging::{
 pub use store::pg::{PgConfigError, PgStartupPlan, PgStore};
 pub use store::{
     DbLogStatus, PerfLogScope, emit_low_memory_protection_decision, emit_perf_log,
-    emit_sampled_perf_log, is_transient_sqlite_write_error,
+    emit_sampled_perf_log, is_transient_write_error,
 };
 pub use tavily_proxy::*;
 pub use upstream_privacy::*;
@@ -627,7 +627,7 @@ pub(crate) async fn run_request_statistics_recovery_once_with_time(
                     true
                 }
                 Err(err) => {
-                    let transient = is_transient_sqlite_write_error(&err);
+                    let transient = is_transient_write_error(&err);
                     if transient {
                         last_defer_reason =
                             Some("transient_sqlite_resource_exhaustion".to_string());
@@ -701,7 +701,7 @@ pub(crate) async fn run_request_statistics_recovery_once_with_time(
             let gc_report = match gc_report {
                 Ok(report) => report,
                 Err(err) => {
-                    let transient = is_transient_sqlite_write_error(&err);
+                    let transient = is_transient_write_error(&err);
                     if transient {
                         last_defer_reason =
                             Some("transient_sqlite_resource_exhaustion".to_string());

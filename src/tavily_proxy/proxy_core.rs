@@ -1128,7 +1128,7 @@ impl TavilyProxy {
                 Ok(())
             }
             Err(error) => {
-                let transient = crate::store::is_transient_sqlite_write_error(&error);
+                let transient = crate::store::is_transient_write_error(&error);
                 let delay = self.requeue_server_pressure_deltas(batch, true).await;
                 if transient {
                     tracing::debug!(
@@ -1742,7 +1742,7 @@ impl TavilyProxy {
                         );
                         return;
                     }
-                    Err(err) if crate::store::is_transient_sqlite_write_error(&err) => {
+                    Err(err) if crate::store::is_transient_write_error(&err) => {
                         if !proxy.server_pressure_source_rebuild_is_active(generation) {
                             return;
                         }

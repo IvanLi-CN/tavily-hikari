@@ -1523,7 +1523,7 @@ async fn create_token(
                 .into_response()
         })
         .map_err(|err| {
-            if err.is_deferred() || tavily_hikari::is_transient_sqlite_write_error(&err) {
+            if err.is_deferred() || tavily_hikari::is_transient_write_error(&err) {
                 return StatusCode::SERVICE_UNAVAILABLE;
             }
             eprintln!("create token error: {err}");

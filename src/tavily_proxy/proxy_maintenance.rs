@@ -87,7 +87,7 @@ impl TavilyProxy {
                         tokio::time::sleep(RequestStatsCoalescer::FLUSH_INTERVAL).await;
                     }
                     Err(err) => {
-                        if !crate::store::is_transient_sqlite_write_error(&err) {
+                        if !crate::store::is_transient_write_error(&err) {
                             log_db_operation_error(
                                 "request stats persist",
                                 flush_started.elapsed(),

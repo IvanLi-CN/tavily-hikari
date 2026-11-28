@@ -158,7 +158,7 @@ async fn sqlite_runtime_contention_classification_respects_acquire_boundary() {
             .await
             .expect_err("runtime query must observe the held SQLite writer");
         assert!(
-            is_transient_sqlite_write_error(&error),
+            is_transient_write_error(&error),
             "SQLite busy/locked must remain transient, got {error}"
         );
         assert_typed_defer(

@@ -502,7 +502,7 @@ async fn scheduled_job_control_begin_respects_a_short_deadline() {
         .begin_scheduled_job_control()
         .await
         .expect_err("scheduled-job control must yield under pool pressure");
-    assert!(is_transient_sqlite_write_error(&error));
+    assert!(is_transient_write_error(&error));
     assert!(started.elapsed() < Duration::from_millis(250));
     drop(held);
 }
@@ -2269,7 +2269,7 @@ async fn maintenance_control_pool_timeout_is_a_typed_defer() {
         .await
         .expect_err("control connection must time out within its budget");
     assert!(
-        is_transient_sqlite_write_error(&err),
+        is_transient_write_error(&err),
         "pool acquisition must remain a typed transient error, got {err}",
     );
     let window = runtime.inner.workload.lock().unwrap();
@@ -2305,7 +2305,7 @@ async fn request_stats_begin_respects_the_slice_deadline() {
         )
         .await
         .expect_err("flush must yield when its caller deadline expires");
-    assert!(is_transient_sqlite_write_error(&err));
+    assert!(is_transient_write_error(&err));
     assert!(
         started.elapsed() < Duration::from_millis(100),
         "caller deadline must bound pool acquisition and BEGIN"

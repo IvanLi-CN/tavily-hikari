@@ -1044,7 +1044,7 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                     return;
                 }
                 Err(error)
-                    if tavily_hikari::is_transient_sqlite_write_error(&error)
+                    if tavily_hikari::is_transient_write_error(&error)
                         || error.is_deferred() =>
                 {
                     state.proxy.record_admin_alerts_warm_defer();
@@ -1218,7 +1218,7 @@ async fn spawn_admin_alerts_canonical_groups_reclaimer(state: Arc<AppState>) {
                 }
                 Err(error)
                     if error.is_deferred()
-                        || tavily_hikari::is_transient_sqlite_write_error(&error) =>
+                        || tavily_hikari::is_transient_write_error(&error) =>
                 {
                     defers = defers.saturating_add(1);
                     let delay = if defers < 3 { 5 } else { 30 };
@@ -1510,7 +1510,7 @@ async fn finish_admin_privacy_status_refresh(
         }
         Err(error) => {
             cache.admin_privacy_status.last_refresh_reason = Some(
-                if tavily_hikari::is_transient_sqlite_write_error(&error) || error.is_deferred() {
+                if tavily_hikari::is_transient_write_error(&error) || error.is_deferred() {
                     "sqlite_pressure"
                 } else {
                     "refresh_failed"

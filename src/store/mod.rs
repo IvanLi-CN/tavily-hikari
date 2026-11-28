@@ -20,6 +20,7 @@ mod immediate_transaction;
 mod key_store_alert_event_projection;
 pub mod pg;
 mod pg_read_session;
+use pg::errors::is_transient_pg_write_error;
 mod sqlite_runtime;
 pub(crate) use immediate_transaction::{
     ImmediateSqliteTransaction, SavepointSqliteTransaction, SqliteTransaction,
@@ -112,8 +113,12 @@ pub(crate) fn acquire_schema_startup_lock(database_path: &str) -> Result<File, P
     Ok(file)
 }
 
-pub fn is_transient_sqlite_write_error(err: &ProxyError) -> bool {
-    if matches!(err, ProxyError::Database(sqlx::Error::PoolTimedOut)) {
+/// Whether `err` is a contention failure that retrying the write can clear.
+///
+/// Backend-neutral: the SQLSTATE vocabulary comes from [`pg::errors`], the
+/// `SQLITE_BUSY` / "database is locked" vocabulary from the block below.
+pub fn is_transient_write_error(err: &ProxyError) -> bool {
+    if is_transient_pg_write_error(err) {
         return true;
     }
     let ProxyError::Database(db_err) = err else {
@@ -134,6 +139,7 @@ pub fn is_transient_sqlite_write_error(err: &ProxyError) -> bool {
     }
 
     let message = db_err.message().to_ascii_lowercase();
+    // SQLite reports lock contention as text rather than a code.
     message.contains("database is locked")
         || message.contains("database table is locked")
         || message.contains("database schema is locked")
@@ -597,7 +603,7 @@ async fn sleep_before_sqlite_transient_retry(
     event: &str,
     kind: &str,
 ) -> bool {
-    if !is_transient_sqlite_write_error(err) {
+    if !is_transient_write_error(err) {
         return false;
     }
 
@@ -1766,7 +1772,7 @@ async fn backfill_request_log_request_kinds_with_pool(
                     Ok(tx) => tx,
                     Err(err) => {
                         let err = ProxyError::Database(err);
-                        if is_transient_sqlite_write_error(&err) {
+                        if is_transient_write_error(&err) {
                             backend_time
                                 .sleep(Duration::from_millis(
                                     REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
@@ -1823,7 +1829,7 @@ async fn backfill_request_log_request_kinds_with_pool(
                         Ok(()) => break,
                         Err(err) => {
                             let err = ProxyError::Database(err);
-                            if is_transient_sqlite_write_error(&err) {
+                            if is_transient_write_error(&err) {
                                 backend_time
                                     .sleep(Duration::from_millis(
                                         REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
@@ -1835,7 +1841,7 @@ async fn backfill_request_log_request_kinds_with_pool(
                         }
                     },
                     Err(err) => {
-                        let retry = is_transient_sqlite_write_error(&err);
+                        let retry = is_transient_write_error(&err);
                         let _ = tx.rollback().await;
                         if retry {
                             backend_time
@@ -1943,7 +1949,7 @@ async fn backfill_auth_token_log_request_kinds_with_pool(
                     Ok(tx) => tx,
                     Err(err) => {
                         let err = ProxyError::Database(err);
-                        if is_transient_sqlite_write_error(&err) {
+                        if is_transient_write_error(&err) {
                             backend_time
                                 .sleep(Duration::from_millis(
                                     REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
@@ -2000,7 +2006,7 @@ async fn backfill_auth_token_log_request_kinds_with_pool(
                         Ok(()) => break,
                         Err(err) => {
                             let err = ProxyError::Database(err);
-                            if is_transient_sqlite_write_error(&err) {
+                            if is_transient_write_error(&err) {
                                 backend_time
                                     .sleep(Duration::from_millis(
                                         REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
@@ -2012,7 +2018,7 @@ async fn backfill_auth_token_log_request_kinds_with_pool(
                         }
                     },
                     Err(err) => {
-                        let retry = is_transient_sqlite_write_error(&err);
+                        let retry = is_transient_write_error(&err);
                         let _ = tx.rollback().await;
                         if retry {
                             backend_time
@@ -2168,7 +2174,7 @@ pub(crate) async fn run_request_user_id_backfill_with_pool(
             Ok(tx) => tx,
             Err(err) => {
                 let err = ProxyError::Database(err);
-                if is_transient_sqlite_write_error(&err) {
+                if is_transient_write_error(&err) {
                     backend_time
                         .sleep(Duration::from_millis(
                             REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
@@ -2219,7 +2225,7 @@ pub(crate) async fn run_request_user_id_backfill_with_pool(
                 }
                 Err(err) => {
                     let err = ProxyError::Database(err);
-                    if is_transient_sqlite_write_error(&err) {
+                    if is_transient_write_error(&err) {
                         backend_time
                             .sleep(Duration::from_millis(
                                 REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
@@ -2231,7 +2237,7 @@ pub(crate) async fn run_request_user_id_backfill_with_pool(
                 }
             },
             Err(err) => {
-                let retry = is_transient_sqlite_write_error(&err);
+                let retry = is_transient_write_error(&err);
                 let _ = tx.rollback().await;
                 if retry {
                     backend_time

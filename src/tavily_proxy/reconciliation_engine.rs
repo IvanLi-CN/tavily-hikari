@@ -112,7 +112,7 @@ impl TavilyProxy {
             .await
         {
             Ok(()) => Ok(true),
-            Err(err) if is_transient_sqlite_write_error(&err) => {
+            Err(err) if is_transient_write_error(&err) => {
                 tracing::debug!(
                     component = "reconciliation",
                     event = "run_marker_deferred",
@@ -138,7 +138,7 @@ impl TavilyProxy {
         {
             Ok(()) => Ok(ResearchCursorAcceptance::Accepted),
             Err(ProxyError::StaleClaim { .. }) => Ok(ResearchCursorAcceptance::StaleClaim),
-            Err(err) if is_transient_sqlite_write_error(&err) => {
+            Err(err) if is_transient_write_error(&err) => {
                 Ok(ResearchCursorAcceptance::LocalPressure)
             }
             Err(err) => Err(err),
