@@ -455,17 +455,23 @@ impl TavilyProxy {
             .filter(|k| !k.is_empty())
             .collect();
 
+        // A configured `database_url` means the process is PostgreSQL-backed, so it
+        // must not open a SQLite file or run the SQLite schema bootstrap at all.
         let key_store_started = Instant::now();
-        let mut key_store = KeyStore::new_with_time(database_path, backend_time.clone()).await?;
-        if let Some(database_url) = options.database_url.as_deref() {
-            key_store.attach_postgres(database_url).await?;
-        }
+        let key_store = match options.database_url.as_deref() {
+            Some(database_url) => {
+                KeyStore::new_postgres_with_time(database_url, backend_time.clone()).await?
+            }
+            None => KeyStore::new_with_time(database_path, backend_time.clone()).await?,
+        };
         tracing::debug!(
             component = "forward_proxy",
-            event = "startup_sqlite_initialized",
+            event = "startup_store_initialized",
             elapsed_ms = key_store_started.elapsed().as_millis() as u64,
-            "forward-proxy startup initialized sqlite"
+            postgres = options.database_url.is_some(),
+            "forward-proxy startup initialized the store"
         );
+        let key_store_started = Instant::now();
         if !sanitized.is_empty() {
             let sync_keys_started = Instant::now();
             key_store.sync_keys(&sanitized).await?;

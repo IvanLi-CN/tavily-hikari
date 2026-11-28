@@ -168,6 +168,11 @@ impl KeyStore {
                 .execute(self.sqlite_pool()?)
                 .await?;
         }
+        self.run_postgres_semantic_maintenance().await
+    }
+
+    /// The PostgreSQL half of the warm-start maintenance, shared by both constructors.
+    async fn run_postgres_semantic_maintenance(&self) -> Result<(), ProxyError> {
         self.seed_linuxdo_system_tags().await?;
         self.sync_linuxdo_system_tag_default_deltas_with_env().await?;
         self.backfill_linuxdo_user_tag_bindings().await?;
@@ -364,6 +369,55 @@ impl KeyStore {
     #[allow(dead_code)]
     pub(crate) async fn new(database_path: &str) -> Result<Self, ProxyError> {
         Self::new_with_time(database_path, BackendTime::system()).await
+    }
+
+    /// Opens a store backed only by PostgreSQL.
+    ///
+    /// A deployment that configures `database_url` must not touch SQLite at all:
+    /// no file layout, no schema bootstrap, no admission runtime. The field set is
+    /// otherwise identical to [`Self::new_with_time`], so every caller sees the
+    /// same caches and semaphores.
+    pub(crate) async fn new_postgres_with_time(
+        database_url: &str,
+        backend_time: BackendTime,
+    ) -> Result<Self, ProxyError> {
+        let pg_store = crate::store::pg::PgStore::connect(database_url)
+            .await
+            .map_err(|err| ProxyError::Other(format!("failed to connect to postgresql: {err}")))?;
+        let mut store = Self {
+            database_path: String::new(),
+            observability_database_path: None,
+            _observability_lock: None,
+            pool: None,
+            pg_pool: None,
+            sqlite_runtime: None,
+            backend_time,
+            token_binding_cache: RwLock::new(HashMap::new()),
+            account_quota_resolution_cache: Arc::new(RwLock::new(HashMap::new())),
+            account_quota_resolution_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            account_quota_resolution_transitions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            account_quota_resolution_user_generations: RwLock::new(HashMap::new()),
+            request_logs_catalog_cache: RwLock::new(HashMap::new()),
+            request_log_retention_cache: RwLock::new(None),
+            request_log_diagnostic_handoff: Mutex::new(RequestLogDiagnosticHandoff::default()),
+            user_debug_info_shared_cache: RwLock::new(HashMap::new()),
+            request_stats_coalescer: RequestStatsCoalescer::default(),
+            reconciliation_maintenance_hint: Arc::new(
+                UpstreamReconciliationMaintenanceHint::default(),
+            ),
+            admin_heavy_read_semaphore: Semaphore::new(ADMIN_HEAVY_READ_CONCURRENCY),
+            #[cfg(test)]
+            forced_pending_claim_miss_log_ids: Mutex::new(HashSet::new()),
+            #[cfg(debug_assertions)]
+            dashboard_overview_read_pause: Arc::new(Mutex::new(None)),
+            #[cfg(debug_assertions)]
+            admin_privacy_read_pause: Arc::new(Mutex::new(None)),
+            forced_quota_subject_lock_loss_subjects: std::sync::Mutex::new(HashSet::new()),
+        };
+        store.pg_pool = Some(pg_store.pool().clone());
+        crate::forward_proxy::ensure_forward_proxy_schema(store.pg()?).await?;
+        store.run_postgres_semantic_maintenance().await?;
+        Ok(store)
     }
 
     pub(crate) async fn new_with_time(
