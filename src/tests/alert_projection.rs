@@ -318,7 +318,7 @@ async fn alert_projection_reclaims_rows_outside_its_32_day_retention_window() {
 
     let warm_events = proxy
         .key_store
-        .fetch_admin_alert_events_page_for_operation(
+        .fetch_admin_alert_events_page(
             None,
             None,
             None,
@@ -328,7 +328,6 @@ async fn alert_projection_reclaims_rows_outside_its_32_day_retention_window() {
             &[],
             1,
             20,
-            SqliteOperation::AdminAlertsCacheWarm,
         )
         .await
         .expect("read the retention-bounded canonical events page");

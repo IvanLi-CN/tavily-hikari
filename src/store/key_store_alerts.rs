@@ -967,7 +967,7 @@ impl KeyStore {
         page: i64,
         per_page: i64,
     ) -> Result<PaginatedAlertEvents, ProxyError> {
-        self.fetch_admin_alert_events_page_for_operation(
+        self.fetch_admin_alert_events_page_pg(
             alert_type,
             since,
             until,
@@ -977,120 +977,8 @@ impl KeyStore {
             request_kinds,
             page,
             per_page,
-            SqliteOperation::AdminAlertsRead,
         )
         .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn fetch_admin_alert_events_page_for_operation(
-        &self,
-        alert_type: Option<&str>,
-        since: Option<i64>,
-        until: Option<i64>,
-        user_id: Option<&str>,
-        token_id: Option<&str>,
-        key_id: Option<&str>,
-        request_kinds: &[String],
-        page: i64,
-        per_page: i64,
-        operation: SqliteOperation,
-    ) -> Result<PaginatedAlertEvents, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self
-                .fetch_admin_alert_events_page_pg(
-                    alert_type,
-                    since,
-                    until,
-                    user_id,
-                    token_id,
-                    key_id,
-                    request_kinds,
-                    page,
-                    per_page,
-                )
-                .await;
-        }
-        let requested_filters = AlertEventFilters {
-            alert_type,
-            since,
-            until,
-            user_id,
-            token_id,
-            key_id,
-            request_kinds,
-        };
-        let is_canonical_default = requested_filters.is_unfiltered();
-        let filters = self.retain_alert_filters(requested_filters);
-        let page = page.max(1);
-        let per_page = per_page.clamp(1, 100);
-        if operation == SqliteOperation::AdminAlertsCacheWarm
-            && is_canonical_default
-            && page == 1
-            && per_page == 20
-        {
-            return self.fetch_default_projected_alert_events_page().await;
-        }
-        if operation == SqliteOperation::AdminAlertsCacheWarm {
-            return self
-                .fetch_projected_alert_events_page_for_operation(
-                    filters,
-                    page,
-                    per_page,
-                    operation,
-                )
-                .await;
-        }
-        let offset = (page - 1) * per_page;
-        let mut session = self
-            .begin_admin_alerts_read_session_for_operation(operation)
-            .await?;
-        let result = async {
-            self.ensure_admin_alert_projection_coverage(&mut session).await?;
-
-            let mut count_query = QueryBuilder::new("");
-            Self::push_projected_alert_events_cte(&mut count_query, filters, SqlDialect::Sqlite);
-            count_query.push(" SELECT COUNT(*) FROM alerts WHERE 1 = 1");
-            Self::push_alert_request_kind_filter(
-                &mut count_query,
-                "COALESCE(NULLIF(TRIM(request_kind_key), ''), 'unknown')",
-                filters.request_kinds,
-            );
-            let count_result = count_query.build_query_scalar().fetch_one(&mut *session).await;
-            let total = session.query(count_result).await?;
-
-            let mut query = QueryBuilder::new("");
-            Self::push_projected_alert_events_cte(&mut query, filters, SqlDialect::Sqlite);
-            query.push(" SELECT * FROM alerts WHERE 1 = 1");
-            Self::push_alert_request_kind_filter(
-                &mut query,
-                "COALESCE(NULLIF(TRIM(request_kind_key), ''), 'unknown')",
-                filters.request_kinds,
-            );
-            query.push(" ORDER BY occurred_at DESC, row_sort_id DESC LIMIT ");
-            query.push_bind(per_page);
-            query.push(" OFFSET ");
-            query.push_bind(offset);
-            let query_result = query.build().fetch_all(&mut *session).await;
-            let rows = session.query(query_result).await?;
-            let items = rows
-                .into_iter()
-                .map(Self::decode_alert_event_projection_row)
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .filter_map(Self::build_alert_event_from_projection)
-                .collect();
-            Ok::<_, ProxyError>(PaginatedAlertEvents {
-                items,
-                total,
-                page,
-                per_page,
-            })
-        }
-        .await;
-        let finish_result = session.finish().await;
-        finish_result?;
-        result
     }
 
     pub(crate) async fn fetch_admin_alert_events_page_for_canonical_snapshot(

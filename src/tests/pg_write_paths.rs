@@ -1383,7 +1383,7 @@ async fn filtered_alert_page_reads_the_postgres_projection() {
     let page = pair
         .postgres
         .key_store
-        .fetch_admin_alert_events_page_for_operation(
+        .fetch_admin_alert_events_page(
             None,
             Some(now - 600),
             None,
@@ -1393,7 +1393,6 @@ async fn filtered_alert_page_reads_the_postgres_projection() {
             &request_kinds,
             1,
             20,
-            SqliteOperation::AdminAlertsRead,
         )
         .await
         .expect("postgres filtered page");

@@ -268,7 +268,7 @@ impl TavilyProxy {
         per_page: i64,
     ) -> Result<PaginatedAlertEvents, ProxyError> {
         self.key_store
-            .fetch_admin_alert_events_page_for_operation(
+            .fetch_admin_alert_events_page(
                 None,
                 None,
                 None,
@@ -278,7 +278,6 @@ impl TavilyProxy {
                 &[],
                 page,
                 per_page,
-                crate::store::SqliteOperation::AdminAlertsCacheWarm,
             )
             .await
     }
