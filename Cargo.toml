@@ -4,6 +4,10 @@ version = "0.2.0"
 edition = "2024"
 build = "build.rs"
 
+[workspace]
+members = ["crates/s2pg"]
+resolver = "2"
+
 [profile.ci-test]
 inherits = "test"
 debug = 0
@@ -22,8 +26,7 @@ dotenvy = "0.15"
 iana-time-zone = "0.1"
 base64 = "0.22"
 sha2 = "0.10"
-sqlx = { version = "0.7", features = ["runtime-tokio", "sqlite", "postgres", "macros"] }
-libsqlite3-sys = "0.27"
+sqlx = { version = "0.7", features = ["runtime-tokio", "postgres", "macros"] }
 thiserror = "1.0"
 tokio = { version = "1.37", features = ["macros", "rt-multi-thread", "signal", "sync", "process", "time", "net", "test-util"] }
 url = "2.5"

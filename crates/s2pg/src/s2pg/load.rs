@@ -144,7 +144,7 @@ pub fn require_empty_target(table_count: i64, reset: bool) -> Result<()> {
 }
 
 async fn apply_migrations(pg: &mut PgConnection) -> Result<()> {
-    sqlx::migrate!("src/store/pg/migrations")
+    sqlx::migrate!("../../src/store/pg/migrations")
         .run(&mut *pg)
         .await
         .map_err(|err| Error::msg(format!("apply PostgreSQL migrations: {err}")))
