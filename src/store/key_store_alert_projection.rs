@@ -463,7 +463,7 @@ impl KeyStore {
 
     async fn alert_projection_recent_generation(&self) -> Result<i64, ProxyError> {
         sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(SUM(generation), 0) FROM observability.dashboard_alert_projection_state",
+            "SELECT COALESCE(SUM(generation), 0)::bigint FROM observability.dashboard_alert_projection_state",
         )
         .fetch_one(self.pg()?)
         .await
@@ -495,7 +495,7 @@ impl KeyStore {
                           summary.source_generation,
                           summary.summary_json
                      FROM (
-                         SELECT COALESCE(SUM(generation), 0) AS source_generation
+                         SELECT COALESCE(SUM(generation), 0)::bigint AS source_generation
                            FROM observability.dashboard_alert_projection_state
                      ) AS state
                      LEFT JOIN observability.dashboard_alert_projection_recent_summaries AS summary
