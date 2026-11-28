@@ -820,16 +820,31 @@ impl KeyStore {
         session: &mut AdminAlertsReadSession,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
-        let result = sqlx::query_as::<_, (i64, i64, i64, Option<String>)>(
-            r#"SELECT COUNT(*),
-                      SUM(CASE WHEN phase = 'idle' THEN 1 ELSE 0 END),
-                      SUM(CASE WHEN observed_at IS NOT NULL AND observed_at >= ? THEN 1 ELSE 0 END),
-                      MAX(stale_reason)
-                 FROM observability.dashboard_alert_projection_state"#,
-        )
-        .bind(now.saturating_sub(ALERT_PROJECTION_STALE_SECS))
-        .fetch_one(&mut **session)
-        .await;
+        let cutoff = now.saturating_sub(ALERT_PROJECTION_STALE_SECS);
+        // `SUM` yields `numeric` in PostgreSQL, so the aggregate is typed explicitly per
+        // backend instead of sharing one statement.
+        let result = match session.postgres_connection() {
+            Some(connection) => sqlx::query_as::<_, (i64, i64, i64, Option<String>)>(
+                r#"SELECT COUNT(*)::bigint,
+                          COALESCE(SUM(CASE WHEN phase = 'idle' THEN 1 ELSE 0 END), 0)::bigint,
+                          COALESCE(SUM(CASE WHEN observed_at IS NOT NULL AND observed_at >= $1 THEN 1 ELSE 0 END), 0)::bigint,
+                          MAX(stale_reason)
+                     FROM observability.dashboard_alert_projection_state"#,
+            )
+            .bind(cutoff)
+            .fetch_one(connection)
+            .await,
+            None => sqlx::query_as::<_, (i64, i64, i64, Option<String>)>(
+                r#"SELECT COUNT(*),
+                          SUM(CASE WHEN phase = 'idle' THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN observed_at IS NOT NULL AND observed_at >= ? THEN 1 ELSE 0 END),
+                          MAX(stale_reason)
+                     FROM observability.dashboard_alert_projection_state"#,
+            )
+            .bind(cutoff)
+            .fetch_one(&mut *session.sqlite_connection().expect("sqlite alert session"))
+            .await,
+        };
         let (sources, idle_sources, fresh_sources, stale_reason) = session.query(result).await?;
         if sources == ALERT_PROJECTION_SOURCES.len() as i64
             && idle_sources == sources
@@ -842,13 +857,22 @@ impl KeyStore {
             // would permanently cache a partial payload until the next warm
             // interval. Check both lanes in this same snapshot before the
             // caller builds any canonical value.
-            let history_result = sqlx::query_as::<_, (i64, i64)>(
-                r#"SELECT COUNT(*),
-                          SUM(CASE WHEN phase = 'idle' THEN 1 ELSE 0 END)
-                     FROM observability.dashboard_alert_projection_history_state"#,
-            )
-            .fetch_one(&mut **session)
-            .await;
+            let history_result = match session.postgres_connection() {
+                Some(connection) => sqlx::query_as::<_, (i64, i64)>(
+                    r#"SELECT COUNT(*)::bigint,
+                              COALESCE(SUM(CASE WHEN phase = 'idle' THEN 1 ELSE 0 END), 0)::bigint
+                         FROM observability.dashboard_alert_projection_history_state"#,
+                )
+                .fetch_one(connection)
+                .await,
+                None => sqlx::query_as::<_, (i64, i64)>(
+                    r#"SELECT COUNT(*),
+                              SUM(CASE WHEN phase = 'idle' THEN 1 ELSE 0 END)
+                         FROM observability.dashboard_alert_projection_history_state"#,
+                )
+                .fetch_one(&mut *session.sqlite_connection().expect("sqlite alert session"))
+                .await,
+            };
             let (history_sources, idle_history_sources) = session.query(history_result).await?;
             if history_sources == ALERT_PROJECTION_SOURCES.len() as i64
                 && idle_history_sources == history_sources
@@ -888,15 +912,26 @@ impl KeyStore {
             .begin_admin_alerts_read_session_for_operation(SqliteOperation::AdminAlertsCacheWarm)
             .await?;
         let result = async {
-            let query_result = sqlx::query_as::<_, (i64, i64)>(
-                r#"SELECT
-                       (SELECT COALESCE(SUM(generation), 0)
-                          FROM observability.dashboard_alert_projection_state),
-                       (SELECT COALESCE(SUM(generation), 0)
-                          FROM observability.dashboard_alert_projection_history_state)"#,
-            )
-            .fetch_one(&mut *session)
-            .await;
+            let query_result = match session.postgres_connection() {
+                Some(connection) => sqlx::query_as::<_, (i64, i64)>(
+                    r#"SELECT
+                           (SELECT COALESCE(SUM(generation), 0)::bigint
+                              FROM observability.dashboard_alert_projection_state),
+                           (SELECT COALESCE(SUM(generation), 0)::bigint
+                              FROM observability.dashboard_alert_projection_history_state)"#,
+                )
+                .fetch_one(connection)
+                .await,
+                None => sqlx::query_as::<_, (i64, i64)>(
+                    r#"SELECT
+                           (SELECT COALESCE(SUM(generation), 0)
+                              FROM observability.dashboard_alert_projection_state),
+                           (SELECT COALESCE(SUM(generation), 0)
+                              FROM observability.dashboard_alert_projection_history_state)"#,
+                )
+                .fetch_one(&mut *session.sqlite_connection().expect("sqlite alert session"))
+                .await,
+            };
             session.query(query_result).await
         }
         .await;
@@ -980,34 +1015,66 @@ impl KeyStore {
             // COUNT(*) is deliberately independent from payload decoding. It
             // can use the projection table without evaluating JSON for every
             // historical row.
-            let total_result = sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM observability.dashboard_alert_projection_events \
-                  WHERE occurred_at >= ?",
-            )
-            .bind(self.alert_projection_retention_since())
-            .fetch_one(&mut *session)
-            .await;
-            let total = session.query(total_result).await?;
+            let since = self.alert_projection_retention_since();
+            let total = if let Some(connection) = session.postgres_connection() {
+                let result = sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*)::bigint FROM observability.dashboard_alert_projection_events \
+                      WHERE occurred_at >= $1",
+                )
+                .bind(since)
+                .fetch_one(&mut *connection)
+                .await;
+                session.query(result).await?
+            } else {
+                let result = sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM observability.dashboard_alert_projection_events \
+                      WHERE occurred_at >= ?",
+                )
+                .bind(since)
+                .fetch_one(&mut *session.sqlite_connection().expect("sqlite alert session"))
+                .await;
+                session.query(result).await?
+            };
 
             // occurred_at/row_sort_id is the projection's covering order for
             // the canonical page. Only the compact identity columns and the
             // already-materialized payload are read from SQLite.
-            let rows_result = sqlx::query(
-                r#"SELECT source_kind, source_id, occurred_at, row_sort_id, payload_json
-                     FROM observability.dashboard_alert_projection_events
-                    WHERE occurred_at >= ?
-                    ORDER BY occurred_at DESC, row_sort_id DESC
-                    LIMIT 20 OFFSET 0"#,
-            )
-            .bind(self.alert_projection_retention_since())
-            .fetch_all(&mut *session)
-            .await;
-            let rows = session.query(rows_result).await?;
-            let items = Self::build_alert_event_items(
-                rows.into_iter()
-                    .map(Self::decode_default_alert_event_projection_row)
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
+            // The two backends return different row types, so each arm decodes in place.
+            let items = if let Some(connection) = session.postgres_connection() {
+                let rows = sqlx::query(
+                    r#"SELECT source_kind, source_id, occurred_at, row_sort_id, payload_json
+                         FROM observability.dashboard_alert_projection_events
+                        WHERE occurred_at >= $1
+                        ORDER BY occurred_at DESC, row_sort_id DESC
+                        LIMIT 20 OFFSET 0"#,
+                )
+                .bind(since)
+                .fetch_all(&mut *connection)
+                .await;
+                let rows = session.query(rows).await?;
+                Self::build_alert_event_items(
+                    rows.into_iter()
+                        .map(Self::decode_default_alert_event_projection_row_pg)
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            } else {
+                let rows = sqlx::query(
+                    r#"SELECT source_kind, source_id, occurred_at, row_sort_id, payload_json
+                         FROM observability.dashboard_alert_projection_events
+                        WHERE occurred_at >= ?
+                        ORDER BY occurred_at DESC, row_sort_id DESC
+                        LIMIT 20 OFFSET 0"#,
+                )
+                .bind(since)
+                .fetch_all(&mut *session.sqlite_connection().expect("sqlite alert session"))
+                .await;
+                let rows = session.query(rows).await?;
+                Self::build_alert_event_items(
+                    rows.into_iter()
+                        .map(Self::decode_default_alert_event_projection_row)
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            };
             Ok::<_, ProxyError>(PaginatedAlertEvents {
                 items,
                 total,

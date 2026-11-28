@@ -44,7 +44,9 @@ fn postgres_alert_sql(sql: &str) -> String {
     .replace("CAST(atl.id AS TEXT)", "CAST(atl.id AS text)")
     .replace("CAST(m.id AS TEXT)", "CAST(m.id AS text)")
     .replace("CAST(j.id AS TEXT)", "CAST(j.id AS text)")
-    .replace("j.id AS job_id,", "CAST(j.id AS text) AS job_id,")
+    // `job_id` is decoded as `i64`, so it keeps the bigint type it already has; casting it to
+    // text made every job-backed alert slice fail to decode.
+    .replace("NULL AS job_id", "CAST(NULL AS bigint) AS job_id")
         .replace("FROM api_key_maintenance_records", "FROM core.api_key_maintenance_records")
         .replace("FROM api_key_transient_backoffs", "FROM core.api_key_transient_backoffs")
         .replace("FROM auth_token_logs", "FROM core.auth_token_logs")

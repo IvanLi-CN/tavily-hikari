@@ -3131,12 +3131,26 @@ impl KeyStore {
                 reason: reason.to_string(),
             });
         }
+        // A PostgreSQL deployment has no SQLite runtime; the equivalent single view comes from
+        // one repeatable-read transaction instead.
+        if let Some(pool) = self.pg_pool.as_ref() {
+            let session = crate::store::PgReadSession::begin(pool).await?;
+            if operation == SqliteOperation::AdminAlertsCacheWarm
+                && let Some(runtime) = self.sqlite_runtime.as_ref()
+            {
+                runtime.begin_admin_alerts_cache_warm_liveness_stage();
+            }
+            return Ok(AdminAlertsReadSession {
+                inner: AdminAlertsReadSessionInner::Postgres(Some(session)),
+                operation,
+            });
+        }
         let snapshot = self
             .sqlite_runtime()?
             .begin_read_snapshot(operation)
             .await?;
         Ok(AdminAlertsReadSession {
-            snapshot: Some(snapshot),
+            inner: AdminAlertsReadSessionInner::Sqlite(Some(snapshot)),
             operation,
         })
     }
@@ -3193,10 +3207,17 @@ pub(crate) struct ReconciliationReadSession {
     kind: ReconciliationReadKind,
 }
 
-#[derive(Debug)]
 pub(crate) struct AdminAlertsReadSession {
-    snapshot: Option<SqliteReadSnapshot>,
+    inner: AdminAlertsReadSessionInner,
     operation: SqliteOperation,
+}
+
+enum AdminAlertsReadSessionInner {
+    /// One SQLite connection with the cooperative progress handler installed for the whole
+    /// session: every statement shares a read view and one end-to-end budget.
+    Sqlite(Option<SqliteReadSnapshot>),
+    /// One repeatable-read PostgreSQL transaction, which gives the same single-view guarantee.
+    Postgres(Option<crate::store::PgReadSession>),
 }
 
 #[derive(Debug)]
@@ -3782,40 +3803,48 @@ impl ReconciliationReadSession {
 }
 
 impl AdminAlertsReadSession {
-    /// Runs one statement inside the session's single read snapshot. The
-    /// progress handler remains installed until `finish`, so every statement
-    /// shares the same 250ms end-to-end budget and SQLite view.
+    /// Runs one statement inside the session's single read view.
     pub(crate) async fn query<T>(
         &mut self,
         query_result: Result<T, sqlx::Error>,
     ) -> Result<T, ProxyError> {
-        let deadline_exceeded = self
-            .snapshot
-            .as_ref()
-            .expect("SQLite admin Alerts read snapshot")
-            .cooperative_run_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline);
-        match query_result {
-            Ok(value) => {
-                if deadline_exceeded {
-                    self.defer_read_budget().await
-                } else {
-                    Ok(value)
+        if let AdminAlertsReadSessionInner::Sqlite(snapshot) = &self.inner {
+            let deadline_exceeded = snapshot
+                .as_ref()
+                .expect("SQLite admin Alerts read snapshot")
+                .cooperative_run_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline);
+            return match query_result {
+                Ok(value) => {
+                    if deadline_exceeded {
+                        self.defer_read_budget().await
+                    } else {
+                        Ok(value)
+                    }
                 }
-            }
-            Err(_) if deadline_exceeded => self.defer_read_budget().await,
+                Err(_) if deadline_exceeded => self.defer_read_budget().await,
+                Err(error) => {
+                    let error = ProxyError::Database(error);
+                    match self
+                        .take_sqlite_snapshot()
+                        .await
+                        .close_after_query(Some(&error))
+                        .await
+                    {
+                        Ok(()) => Err(error),
+                        Err(close_error) => Err(close_error),
+                    }
+                }
+            };
+        }
+        match query_result {
+            Ok(value) => Ok(value),
             Err(error) => {
                 let error = ProxyError::Database(error);
-                match self
-                    .snapshot
-                    .take()
-                    .expect("SQLite admin Alerts read snapshot")
-                    .close_after_query(Some(&error))
-                    .await
-                {
-                    Ok(()) => Err(error),
-                    Err(close_error) => Err(close_error),
+                if let Err(close_error) = self.finish().await {
+                    return Err(close_error);
                 }
+                Err(error)
             }
         }
     }
@@ -3824,54 +3853,67 @@ impl AdminAlertsReadSession {
         self.defer("read_budget").await
     }
 
-    /// End an intentionally incomplete Admin Alerts read without returning a
-    /// snapshot whose SQLite state has not been restored. Coverage failures
-    /// use the same close path as the native read deadline.
+    /// End an intentionally incomplete Admin Alerts read without returning a snapshot whose
+    /// state has not been restored. Coverage failures use the same close path as a deadline.
     pub(crate) async fn defer<T>(&mut self, reason: impl Into<String>) -> Result<T, ProxyError> {
         let error = ProxyError::Deferred {
             operation: self.operation.as_str(),
             reason: reason.into(),
         };
-        match self
-            .snapshot
-            .take()
-            .expect("SQLite admin Alerts read snapshot")
-            .close_after_query(Some(&error))
-            .await
-        {
+        match self.finish().await {
             Ok(()) => Err(error),
             Err(close_error) => Err(close_error),
         }
     }
 
-    pub(crate) async fn finish(mut self) -> Result<(), ProxyError> {
-        let Some(snapshot) = self.snapshot.take() else {
-            // `query` has already closed the snapshot on a deadline or
-            // SQLite error. Callers can unconditionally finish their scoped
-            // session while preserving the original query result.
-            return Ok(());
-        };
-        snapshot.close().await
+    pub(crate) async fn finish(&mut self) -> Result<(), ProxyError> {
+        match &mut self.inner {
+            AdminAlertsReadSessionInner::Sqlite(snapshot) => {
+                let Some(snapshot) = snapshot.take() else {
+                    // `query` already closed it on a deadline or SQLite error, so callers can
+                    // finish unconditionally while keeping the original result.
+                    return Ok(());
+                };
+                snapshot.close().await
+            }
+            AdminAlertsReadSessionInner::Postgres(session) => {
+                let Some(session) = session.take() else {
+                    return Ok(());
+                };
+                session.finish().await
+            }
+        }
     }
-}
 
-impl Deref for AdminAlertsReadSession {
-    type Target = SqliteConnection;
-
-    fn deref(&self) -> &Self::Target {
-        self.snapshot
-            .as_ref()
-            .expect("SQLite admin Alerts read snapshot")
-            .deref()
+    async fn take_sqlite_snapshot(&mut self) -> SqliteReadSnapshot {
+        match &mut self.inner {
+            AdminAlertsReadSessionInner::Sqlite(snapshot) => snapshot
+                .take()
+                .expect("SQLite admin Alerts read snapshot"),
+            AdminAlertsReadSessionInner::Postgres(_) => {
+                unreachable!("SQLite snapshot requested from a PostgreSQL session")
+            }
+        }
     }
-}
 
-impl DerefMut for AdminAlertsReadSession {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.snapshot
-            .as_mut()
-            .expect("SQLite admin Alerts read snapshot")
-            .deref_mut()
+    /// Connection handle for the surrounding storage code, which must pick its own SQL dialect.
+    pub(crate) fn postgres_connection(&mut self) -> Option<&mut sqlx::PgConnection> {
+        match &mut self.inner {
+            AdminAlertsReadSessionInner::Postgres(session) => {
+                Some(session.as_mut().expect("postgres admin Alerts read session").connection())
+            }
+            AdminAlertsReadSessionInner::Sqlite(_) => None,
+        }
+    }
+
+    /// SQLite connection handle, mirroring [`Self::postgres_connection`].
+    pub(crate) fn sqlite_connection(&mut self) -> Option<&mut SqliteConnection> {
+        match &mut self.inner {
+            AdminAlertsReadSessionInner::Sqlite(snapshot) => {
+                Some(snapshot.as_mut().expect("SQLite admin Alerts read snapshot"))
+            }
+            AdminAlertsReadSessionInner::Postgres(_) => None,
+        }
     }
 }
 
