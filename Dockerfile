@@ -11,11 +11,16 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock build.rs ./
 # Prepare a temporary stub target so `cargo fetch` doesn't fail on CI builders
 # that require at least one target in the manifest resolution phase.
+# The workspace member manifest must exist too, or fetch cannot resolve it.
+COPY crates/s2pg/Cargo.toml ./crates/s2pg/Cargo.toml
 RUN mkdir -p src \
     && printf 'fn main() {}\n' > src/main.rs \
+    && mkdir -p crates/s2pg/src \
+    && printf 'fn main() {}\n' > crates/s2pg/src/main.rs \
     && cargo fetch
 
 COPY src ./src
+COPY crates ./crates
 
 FROM builder AS maintenance-builder
 RUN cargo build --release --locked \
@@ -121,7 +126,7 @@ FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639
 ARG SOURCE_DATE_EPOCH=0
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl libsqlite3-0 \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /srv/app

@@ -5,6 +5,8 @@
 !rust-toolchain.toml
 !src/
 !src/**
+!crates/
+!crates/**
 !scripts/
 scripts/*
 !scripts/docker-entrypoint.sh
