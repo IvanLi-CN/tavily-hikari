@@ -527,8 +527,6 @@ impl KeyStore {
         let deadline = self.backend_time.deadline_after(Duration::from_secs(10));
         let mut retry_attempt = 0usize;
         loop {
-            let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::RequestLogsGc)
-                .await?;
             let result = match target_day {
                 Some((day_start, day_end)) => {
                     sqlx::query(
@@ -568,7 +566,7 @@ impl KeyStore {
                     .bind(day_end)
                     .bind(threshold)
                     .bind(batch_size)
-                    .execute(&mut *conn)
+                    .execute(self.pg()?)
                     .await
                 }
                 None => {
@@ -607,18 +605,16 @@ impl KeyStore {
                     )
                     .bind(threshold)
                     .bind(batch_size)
-                    .execute(&mut *conn)
+                    .execute(self.pg()?)
                     .await
                 }
             };
             match result
             {
                 Ok(result) => {
-                    conn.close().await?;
                     return Ok(result.rows_affected() as i64);
                 }
                 Err(err) => {
-                    drop(conn);
                     let err = ProxyError::Database(err);
                     if sleep_before_sqlite_transient_write_retry(
                         &self.backend_time,
@@ -643,29 +639,26 @@ impl KeyStore {
         threshold: i64,
         target_day: Option<(i64, i64)>,
     ) -> Result<bool, ProxyError> {
-        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::RequestLogsGc)
-            .await?;
         let exists = match target_day {
             Some((day_start, day_end)) => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM observability.request_logs WHERE created_at >= ? AND created_at < ? AND created_at < ? LIMIT 1",
+                    "SELECT 1 FROM observability.request_logs WHERE created_at >= $1 AND created_at < $2 AND created_at < $3 LIMIT 1",
                 )
                 .bind(day_start)
                 .bind(day_end)
                 .bind(threshold)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(self.pg()?)
                 .await?
             }
             None => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM observability.request_logs WHERE created_at < ? LIMIT 1",
+                    "SELECT 1 FROM observability.request_logs WHERE created_at < $1 LIMIT 1",
                 )
                 .bind(threshold)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(self.pg()?)
                 .await?
             }
         };
-        conn.close().await?;
         Ok(exists.is_some())
     }
 
@@ -674,39 +667,34 @@ impl KeyStore {
         threshold: i64,
         target_day: Option<(i64, i64)>,
     ) -> Result<bool, ProxyError> {
-        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::RequestLogsGc)
-            .await?;
-        let rollup_table_exists: i64 = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM observability.sqlite_master WHERE type = 'table' AND name = ?)",
+        let rollup_table_exists: bool = sqlx::query_scalar(
+            "SELECT to_regclass('observability.request_log_catalog_rollups') IS NOT NULL",
         )
-        .bind("request_log_catalog_rollups")
-        .fetch_one(&mut *conn)
+        .fetch_one(self.pg()?)
         .await?;
-        if rollup_table_exists == 0 {
-            conn.close().await?;
+        if !rollup_table_exists {
             return Ok(false);
         }
         let exists = match target_day {
             Some((day_start, day_end)) => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM observability.request_log_catalog_rollups WHERE bucket_start >= ? AND bucket_start < ? AND bucket_start < ? LIMIT 1",
+                    "SELECT 1 FROM observability.request_log_catalog_rollups WHERE bucket_start >= $1 AND bucket_start < $2 AND bucket_start < $3 LIMIT 1",
                 )
                 .bind(day_start)
                 .bind(day_end)
                 .bind(threshold)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(self.pg()?)
                 .await?
             }
             None => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM observability.request_log_catalog_rollups WHERE bucket_start < ? LIMIT 1",
+                    "SELECT 1 FROM observability.request_log_catalog_rollups WHERE bucket_start < $1 LIMIT 1",
                 )
                 .bind(threshold)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(self.pg()?)
                 .await?
             }
         };
-        conn.close().await?;
         Ok(exists.is_some())
     }
 
