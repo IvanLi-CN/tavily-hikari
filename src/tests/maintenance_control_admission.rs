@@ -242,6 +242,7 @@ async fn scheduler_queue_reads_defer_before_waiting_behind_a_saturated_pool() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn reconciliation_candidate_preparation_defers_before_a_saturated_pool() {
     let db_path = temp_db_path("reconciliation-preparation-admission");
     let db_str = db_path.to_string_lossy().to_string();

@@ -157,6 +157,7 @@ async fn reconciliation_projection_micro_slices_resume() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn reconciliation_research_sweep_stays_bounded_without_main_work() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
@@ -695,6 +696,7 @@ async fn reconciliation_due_research_uses_reserved_budget_after_a_slow_main_atte
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn reconciliation_unknown_research_eligibility_preserves_two_main_remote_attempts() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
@@ -1105,6 +1107,7 @@ async fn reconciliation_projection_continues_after_a_settled_backfill_page() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn projection_no_progress_gate_uses_durable_ladder_and_maximum() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
@@ -1468,6 +1471,7 @@ async fn projection_cursor_conflict_uses_durable_gate_reason() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn projection_defer_skips_research_candidates_in_the_same_turn() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();

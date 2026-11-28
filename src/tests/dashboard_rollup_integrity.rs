@@ -313,6 +313,7 @@ async fn completed_seal_is_reaudited_after_an_external_source_update() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing() {
     let db_path = temp_db_path("dashboard-rollup-integrity-legacy-gc-baseline-missing");
     let db_str = db_path.to_string_lossy().to_string();

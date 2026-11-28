@@ -980,6 +980,7 @@ async fn analysis_pressure_rebuild_never_deletes_the_live_generation() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn analysis_pressure_background_rebuild_cancels_and_can_be_rescheduled() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_400_000);
     let db_path = temp_db_path("analysis-pressure-background-cancel");
@@ -1752,6 +1753,7 @@ async fn analysis_pressure_rebuild_drains_events_arriving_during_tail_replay() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn analysis_pressure_rebuild_releases_phase_after_tail_replay_error() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_475_000);
     let db_path = temp_db_path("analysis-pressure-tail-replay-error");

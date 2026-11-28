@@ -925,6 +925,7 @@ async fn expired_flush_budget_keeps_pending_deltas_for_the_admitted_worker() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn request_stats_background_flush_defers_before_pool_acquire_and_preserves_pending_delta() {
     let db_path = temp_db_path("request-stats-background-admission");
     let db_str = db_path.to_string_lossy().to_string();
@@ -1026,6 +1027,7 @@ async fn request_stats_background_flush_defers_before_pool_acquire_and_preserves
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn request_stats_flush_commits_once_when_owned_finish_crosses_retry_budget() {
     let db_path = temp_db_path("request-stats-owned-finish-boundary");
     let db_str = db_path.to_string_lossy().to_string();
@@ -1136,6 +1138,7 @@ async fn request_stats_flush_commits_once_when_owned_finish_crosses_retry_budget
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn request_stats_background_flush_defers_on_writer_lock_and_requeues_exact_delta() {
     let db_path = temp_db_path("request-stats-background-writer-lock");
     let db_str = db_path.to_string_lossy().to_string();

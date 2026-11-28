@@ -2279,6 +2279,7 @@ async fn alert_projection_marks_expired_observation_as_stale() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn alert_projection_writer_contention_is_a_typed_defer() {
     let db_path = temp_db_path("alert-projection-writer-contention");
     let db_string = db_path.to_string_lossy().to_string();
