@@ -699,7 +699,7 @@ impl KeyStore {
     }
 
     fn map_request_log_body_gc_candidate(
-        row: sqlx::sqlite::SqliteRow,
+        row: sqlx::postgres::PgRow,
     ) -> Result<RequestLogBodyGcCandidate, sqlx::Error> {
         Ok(RequestLogBodyGcCandidate {
             id: row.try_get("id")?,
@@ -721,13 +721,11 @@ impl KeyStore {
         after: Option<(i64, i64)>,
         row_retention_threshold: i64,
     ) -> Result<RequestLogBodyGcCandidatePage, ProxyError> {
-        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::RequestLogsGc)
-            .await?;
         let scan_window: Vec<(i64, i64)> = if let Some((created_at, id)) = after {
             sqlx::query_as(
                 r#"
                 SELECT id, created_at
-                FROM observability.request_logs INDEXED BY idx_request_logs_time
+                FROM observability.request_logs
                 WHERE created_at >= ?
                   AND (created_at > ? OR (created_at = ? AND id > ?))
                 ORDER BY created_at ASC, id ASC
@@ -739,13 +737,13 @@ impl KeyStore {
             .bind(created_at)
             .bind(id)
             .bind(scan_limit)
-            .fetch_all(&mut *conn)
+            .fetch_all(self.pg()?)
             .await?
         } else {
             sqlx::query_as(
                 r#"
                 SELECT id, created_at
-                FROM observability.request_logs INDEXED BY idx_request_logs_time
+                FROM observability.request_logs
                 WHERE created_at >= ?
                 ORDER BY created_at ASC, id ASC
                 LIMIT ?
@@ -753,11 +751,10 @@ impl KeyStore {
             )
             .bind(row_retention_threshold)
             .bind(scan_limit)
-            .fetch_all(&mut *conn)
+            .fetch_all(self.pg()?)
             .await?
         };
         let Some(&(last_id, last_created_at)) = scan_window.last() else {
-            conn.close().await?;
             return Ok(RequestLogBodyGcCandidatePage {
                 candidates: Vec::new(),
                 scanned: 0,
@@ -770,7 +767,7 @@ impl KeyStore {
                 r#"
                 SELECT id, created_at, request_user_id, result_status, request_kind_key,
                        request_kind_label, request_kind_detail, path, request_body, response_body
-                FROM observability.request_logs INDEXED BY idx_request_logs_time
+                FROM observability.request_logs
                 WHERE created_at >= ?
                   AND (created_at > ? OR (created_at = ? AND id > ?))
                   AND (created_at < ? OR (created_at = ? AND id <= ?))
@@ -785,14 +782,14 @@ impl KeyStore {
             .bind(last_created_at)
             .bind(last_created_at)
             .bind(last_id)
-            .fetch_all(&mut *conn)
+            .fetch_all(self.pg()?)
             .await?
         } else {
             sqlx::query(
                 r#"
                 SELECT id, created_at, request_user_id, result_status, request_kind_key,
                        request_kind_label, request_kind_detail, path, request_body, response_body
-                FROM observability.request_logs INDEXED BY idx_request_logs_time
+                FROM observability.request_logs
                 WHERE created_at >= ?
                   AND (created_at < ? OR (created_at = ? AND id <= ?))
                   AND (request_body IS NOT NULL OR response_body IS NOT NULL)
@@ -803,10 +800,9 @@ impl KeyStore {
             .bind(last_created_at)
             .bind(last_created_at)
             .bind(last_id)
-            .fetch_all(&mut *conn)
+            .fetch_all(self.pg()?)
             .await?
         };
-        conn.close().await?;
         let candidates = rows
             .into_iter()
             .map(Self::map_request_log_body_gc_candidate)
@@ -845,15 +841,12 @@ impl KeyStore {
     async fn get_request_log_body_gc_cursor(
         &self,
     ) -> Result<Option<RequestLogBodyGcCursor>, ProxyError> {
-        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::RequestLogsGc)
-            .await?;
         let value = sqlx::query_scalar::<_, String>(
-            "SELECT value FROM meta WHERE key = ? LIMIT 1",
+            "SELECT value FROM core.meta WHERE key = $1 LIMIT 1",
         )
         .bind(META_KEY_REQUEST_LOG_BODY_GC_CURSOR_V1)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(self.pg()?)
         .await?;
-        conn.close().await?;
         let Some(value) = value else {
             return Ok(None);
         };
@@ -1050,26 +1043,24 @@ impl KeyStore {
                 let mut retry_attempt = 0usize;
                 let write_started = self.backend_time.instant_now();
                 let result = loop {
-                    let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::RequestLogsGc)
-                        .await?;
                     let result = sqlx::query(
                         r#"
                         UPDATE observability.request_logs
                         SET request_body = NULL,
                             response_body = NULL,
-                            request_kind_key = ?,
-                            request_kind_label = ?,
-                            request_kind_detail = ?,
-                            counts_business_quota = COALESCE(counts_business_quota, ?),
-                            request_body_bytes = COALESCE(request_body_bytes, ?),
-                            response_body_bytes = COALESCE(response_body_bytes, ?),
-                            request_body_sha256 = COALESCE(request_body_sha256, ?),
-                            response_body_sha256 = COALESCE(response_body_sha256, ?),
-                            body_retention_days = ?,
-                            body_retention_profile = ?,
-                            body_cleaned_reason = ?,
-                            body_cleaned_at = ?
-                        WHERE id = ? AND (request_body IS NOT NULL OR response_body IS NOT NULL)
+                            request_kind_key = $1,
+                            request_kind_label = $2,
+                            request_kind_detail = $3,
+                            counts_business_quota = COALESCE(counts_business_quota, $4),
+                            request_body_bytes = COALESCE(request_body_bytes, $5),
+                            response_body_bytes = COALESCE(response_body_bytes, $6),
+                            request_body_sha256 = COALESCE(request_body_sha256, $7),
+                            response_body_sha256 = COALESCE(response_body_sha256, $8),
+                            body_retention_days = $9,
+                            body_retention_profile = $10,
+                            body_cleaned_reason = $11,
+                            body_cleaned_at = $12
+                        WHERE id = $13 AND (request_body IS NOT NULL OR response_body IS NOT NULL)
                         "#,
                     )
                     .bind(&request_kind_key)
@@ -1085,15 +1076,13 @@ impl KeyStore {
                     .bind(reason)
                     .bind(now)
                     .bind(candidate.id)
-                    .execute(&mut *conn)
+                    .execute(self.pg()?)
                     .await;
                     match result {
                         Ok(result) => {
-                            conn.close().await?;
                             break result;
                         }
                         Err(err) => {
-                            drop(conn);
                             let err = ProxyError::Database(err);
                             if sleep_before_sqlite_transient_write_retry(
                                 &self.backend_time,
@@ -1422,9 +1411,13 @@ impl KeyStore {
             .saturating_add(deleted_request_logs)
             .saturating_add(deleted_rollups)
             .max(0) as u64;
-        self.sqlite_runtime()?.record_committed_maintenance_progress(body_scan_cursor_advanced,
-        committed_range_rows,
-        !has_more,);
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.record_committed_maintenance_progress(
+                body_scan_cursor_advanced,
+                committed_range_rows,
+                !has_more,
+            );
+        }
         tracing::debug!(
             component = "request_logs_gc",
             event = "bounded_pass_completed",
