@@ -185,12 +185,15 @@ impl KeyStore {
     pub(crate) async fn flush_request_stats_writes_in_background(
         &self,
     ) -> Result<RequestStatsBackgroundFlushOutcome, ProxyError> {
-        let permit = match self
-            .sqlite_runtime()?
-            .try_admit_maintenance_bulk(SqliteOperation::RequestStatsFlush)
-        {
-            Ok(permit) => permit,
-            Err(reason) => return Ok(RequestStatsBackgroundFlushOutcome::Deferred(reason)),
+        // SQLite admits a background slice against its shared write lock. PostgreSQL has no
+        // such lock, so the slice runs unadmitted rather than deferring forever.
+        let permit = match self.sqlite_runtime.as_ref() {
+            Some(runtime) => match runtime.try_admit_maintenance_bulk(SqliteOperation::RequestStatsFlush)
+            {
+                Ok(permit) => Some(permit),
+                Err(reason) => return Ok(RequestStatsBackgroundFlushOutcome::Deferred(reason)),
+            },
+            None => None,
         };
         let result = self
             .flush_request_stats_writes_with_wait_policy(
@@ -213,10 +216,12 @@ impl KeyStore {
                 ))
             }
             Err(err) if is_request_stats_flush_wait_budget_exhausted(&err) => {
-                self.sqlite_runtime()?.record_deferred(
-                    SqliteOperation::RequestStatsFlush,
-                    SqliteAdmissionDeferReason::RecentContention,
-                );
+                if let Some(runtime) = self.sqlite_runtime.as_ref() {
+                    runtime.record_deferred(
+                        SqliteOperation::RequestStatsFlush,
+                        SqliteAdmissionDeferReason::RecentContention,
+                    );
+                }
                 Ok(RequestStatsBackgroundFlushOutcome::Deferred(
                     SqliteAdmissionDeferReason::RecentContention,
                 ))

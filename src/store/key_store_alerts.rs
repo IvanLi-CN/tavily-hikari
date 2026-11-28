@@ -767,6 +767,12 @@ impl KeyStore {
     }
 
     pub(crate) async fn ensure_auth_token_logs_alert_time_index(&self) -> Result<(), ProxyError> {
+        // PostgreSQL ships this partial index with its migrations, and the SQLite statement
+        // below is not valid there (schema-qualified relation, no `CREATE INDEX IF NOT EXISTS`
+        // inside a partial predicate match). A deployment on PostgreSQL has nothing to do here.
+        if self.pg_pool.is_some() {
+            return Ok(());
+        }
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_auth_token_logs_alert_time
                ON auth_token_logs(created_at DESC, id DESC)
