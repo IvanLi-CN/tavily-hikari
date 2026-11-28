@@ -289,43 +289,12 @@ impl KeyStore {
         bucket_start_at_least: i64,
         bucket_start_before: Option<i64>,
     ) -> Result<i64, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self
-                .fetch_api_key_usage_bucket_success_count_pg(
-                    bucket_start_at_least,
-                    bucket_start_before,
-                )
-                .await;
-        }
-        if let Some(bucket_start_before) = bucket_start_before {
-            sqlx::query_scalar::<_, i64>(
-                r#"
-                SELECT COALESCE(SUM(success_count), 0)
-                FROM api_key_usage_buckets
-                WHERE bucket_secs = 86400
-                  AND bucket_start >= ?
-                  AND bucket_start < ?
-                "#,
+        self
+            .fetch_api_key_usage_bucket_success_count_pg(
+                bucket_start_at_least,
+                bucket_start_before,
             )
-            .bind(bucket_start_at_least)
-            .bind(bucket_start_before)
-            .fetch_one(self.sqlite_pool()?)
             .await
-            .map_err(ProxyError::Database)
-        } else {
-            sqlx::query_scalar::<_, i64>(
-                r#"
-                SELECT COALESCE(SUM(success_count), 0)
-                FROM api_key_usage_buckets
-                WHERE bucket_secs = 86400
-                  AND bucket_start >= ?
-                "#,
-            )
-            .bind(bucket_start_at_least)
-            .fetch_one(self.sqlite_pool()?)
-            .await
-            .map_err(ProxyError::Database)
-        }
     }
 
     async fn fetch_api_key_usage_bucket_success_count_pg(
@@ -428,62 +397,13 @@ impl KeyStore {
         month_request_log_floor: Option<i64>,
         gap_fallback_end: i64,
     ) -> Result<i64, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self
-                .fetch_utc_month_gap_success_count_pg(
-                    month_start,
-                    month_request_log_floor,
-                    gap_fallback_end,
-                )
-                .await;
-        }
-        let gap_end = match month_request_log_floor {
-            Some(floor) if floor > month_start => floor,
-            Some(_) => return Ok(0),
-            None => gap_fallback_end,
-        };
-        if gap_end <= month_start {
-            return Ok(0);
-        }
-
-        let first_bucket_start = local_day_bucket_start_utc_ts(month_start);
-        let first_exact_bucket_start = if first_bucket_start == month_start {
-            month_start
-        } else {
-            next_local_day_start_utc_ts(first_bucket_start)
-        };
-        let last_gap_bucket_start = local_day_bucket_start_utc_ts(gap_end);
-        let mut success_count = 0;
-
-        if first_exact_bucket_start < last_gap_bucket_start {
-            success_count += self
-                .fetch_api_key_usage_bucket_success_count(
-                    first_exact_bucket_start,
-                    Some(last_gap_bucket_start),
-                )
-                .await?;
-        }
-
-        if gap_end > last_gap_bucket_start && last_gap_bucket_start >= month_start {
-            let last_gap_bucket_end = next_local_day_start_utc_ts(last_gap_bucket_start);
-            let full_day_success = self
-                .fetch_api_key_usage_bucket_success_count(
-                    last_gap_bucket_start,
-                    Some(last_gap_bucket_end),
-                )
-                .await?;
-            let mut tx = self.sqlite_pool()?.begin().await?;
-            let retained_tail_success = Self::fetch_visible_request_log_success_count_tx(
-                &mut tx,
-                gap_end,
-                last_gap_bucket_end,
+        self
+            .fetch_utc_month_gap_success_count_pg(
+                month_start,
+                month_request_log_floor,
+                gap_fallback_end,
             )
-            .await?;
-            tx.commit().await?;
-            success_count += subtract_nonnegative(full_day_success, retained_tail_success);
-        }
-
-        Ok(success_count)
+            .await
     }
 
     async fn fetch_utc_month_gap_success_count_pg(

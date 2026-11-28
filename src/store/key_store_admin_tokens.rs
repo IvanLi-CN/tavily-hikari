@@ -85,56 +85,9 @@ impl KeyStore {
         per_page: i64,
         filters: &AdminTokenListFilters,
     ) -> Result<(Vec<AuthToken>, i64), ProxyError> {
-        if self.pg_pool.is_some() {
-            return self
-                .list_access_tokens_filtered_paged_pg(page, per_page, filters)
-                .await;
-        }
-        let _permit = self
-            .admin_heavy_read_semaphore
-            .acquire()
+        self
+            .list_access_tokens_filtered_paged_pg(page, per_page, filters)
             .await
-            .expect("admin heavy read semaphore is never closed");
-        let page = page.max(1);
-        let per_page = per_page.clamp(1, 200);
-        let offset = (page - 1) * per_page;
-        let search_like = filters.search.as_ref().map(|value| format!("%{value}%"));
-
-        let mut count_builder =
-            QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM auth_tokens WHERE ");
-        Self::push_admin_token_filters(&mut count_builder, filters, search_like.as_deref());
-        let total: i64 = count_builder
-            .build_query_scalar()
-            .fetch_one(self.sqlite_pool()?)
-            .await?;
-
-        let mut rows_builder = QueryBuilder::<Sqlite>::new(
-            r#"SELECT id, enabled, note, group_name, total_requests, created_at, last_used_at
-               FROM auth_tokens
-               WHERE "#,
-        );
-        Self::push_admin_token_filters(&mut rows_builder, filters, search_like.as_deref());
-        rows_builder.push(" ORDER BY created_at DESC, id DESC LIMIT ");
-        rows_builder.push_bind(per_page);
-        rows_builder.push(" OFFSET ");
-        rows_builder.push_bind(offset);
-
-        let rows = rows_builder
-            .build_query_as::<(
-                String,
-                i64,
-                Option<String>,
-                Option<String>,
-                i64,
-                i64,
-                Option<i64>,
-            )>()
-            .fetch_all(self.sqlite_pool()?)
-            .await?;
-        Ok((
-            rows.into_iter().map(Self::auth_token_from_row).collect(),
-            total,
-        ))
     }
 
     /// Paginated list of access tokens ordered by created_at desc. Returns (items, total)
@@ -195,35 +148,7 @@ impl KeyStore {
         &self,
         filters: &AdminTokenListFilters,
     ) -> Result<Vec<AuthToken>, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.list_access_tokens_for_filters_pg(filters).await;
-        }
-        let _permit = self
-            .admin_heavy_read_semaphore
-            .acquire()
-            .await
-            .expect("admin heavy read semaphore is never closed");
-        let search_like = filters.search.as_ref().map(|value| format!("%{value}%"));
-        let mut builder = QueryBuilder::<Sqlite>::new(
-            r#"SELECT id, enabled, note, group_name, total_requests, created_at, last_used_at
-               FROM auth_tokens
-               WHERE "#,
-        );
-        Self::push_admin_token_filters(&mut builder, filters, search_like.as_deref());
-        builder.push(" ORDER BY created_at DESC, id DESC");
-        let rows = builder
-            .build_query_as::<(
-                String,
-                i64,
-                Option<String>,
-                Option<String>,
-                i64,
-                i64,
-                Option<i64>,
-            )>()
-            .fetch_all(self.sqlite_pool()?)
-            .await?;
-        Ok(rows.into_iter().map(Self::auth_token_from_row).collect())
+        self.list_access_tokens_for_filters_pg(filters).await
     }
 
     pub(crate) async fn list_access_tokens_for_filters_pg(
@@ -263,42 +188,7 @@ impl KeyStore {
         ids: &[String],
         enabled: bool,
     ) -> Result<AdminTokenBatchMutationResult, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.set_access_tokens_enabled_pg(ids, enabled).await;
-        }
-        if ids.is_empty() {
-            return Ok(AdminTokenBatchMutationResult {
-                updated: 0,
-                missing: Vec::new(),
-            });
-        }
-
-        let existing = self.existing_access_token_ids(ids).await?;
-        let missing = ids
-            .iter()
-            .filter(|id| !existing.contains(*id))
-            .cloned()
-            .collect::<Vec<_>>();
-        if existing.is_empty() {
-            return Ok(AdminTokenBatchMutationResult {
-                updated: 0,
-                missing,
-            });
-        }
-
-        let mut builder = QueryBuilder::<Sqlite>::new("UPDATE auth_tokens SET enabled = ");
-        builder.push_bind(if enabled { 1 } else { 0 });
-        builder.push(" WHERE deleted_at IS NULL AND id IN (");
-        let mut separated = builder.separated(", ");
-        for id in &existing {
-            separated.push_bind(id);
-        }
-        separated.push_unseparated(")");
-        let result = builder.build().execute(self.sqlite_pool()?).await?;
-        Ok(AdminTokenBatchMutationResult {
-            updated: result.rows_affected() as i64,
-            missing,
-        })
+        self.set_access_tokens_enabled_pg(ids, enabled).await
     }
 
     pub(crate) async fn set_access_tokens_enabled_pg(
@@ -346,44 +236,7 @@ impl KeyStore {
         &self,
         ids: &[String],
     ) -> Result<AdminTokenBatchMutationResult, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.delete_access_tokens_pg(ids).await;
-        }
-        if ids.is_empty() {
-            return Ok(AdminTokenBatchMutationResult {
-                updated: 0,
-                missing: Vec::new(),
-            });
-        }
-
-        let existing = self.existing_access_token_ids(ids).await?;
-        let missing = ids
-            .iter()
-            .filter(|id| !existing.contains(*id))
-            .cloned()
-            .collect::<Vec<_>>();
-        if existing.is_empty() {
-            return Ok(AdminTokenBatchMutationResult {
-                updated: 0,
-                missing,
-            });
-        }
-
-        let now = self.backend_time.now_ts();
-        let mut builder =
-            QueryBuilder::<Sqlite>::new("UPDATE auth_tokens SET enabled = 0, deleted_at = ");
-        builder.push_bind(now);
-        builder.push(" WHERE deleted_at IS NULL AND id IN (");
-        let mut separated = builder.separated(", ");
-        for id in &existing {
-            separated.push_bind(id);
-        }
-        separated.push_unseparated(")");
-        let result = builder.build().execute(self.sqlite_pool()?).await?;
-        Ok(AdminTokenBatchMutationResult {
-            updated: result.rows_affected() as i64,
-            missing,
-        })
+        self.delete_access_tokens_pg(ids).await
     }
 
     pub(crate) async fn delete_access_tokens_pg(
@@ -429,29 +282,7 @@ impl KeyStore {
     }
 
     async fn existing_access_token_ids(&self, ids: &[String]) -> Result<Vec<String>, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.existing_access_token_ids_pg(ids).await;
-        }
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut builder = QueryBuilder::<Sqlite>::new(
-            "SELECT id FROM auth_tokens WHERE deleted_at IS NULL AND id IN (",
-        );
-        let mut separated = builder.separated(", ");
-        for id in ids {
-            separated.push_bind(id);
-        }
-        separated.push_unseparated(")");
-        let existing = builder
-            .build_query_scalar::<String>()
-            .fetch_all(self.sqlite_pool()?)
-            .await?;
-        Ok(ids
-            .iter()
-            .filter(|id| existing.iter().any(|existing_id| existing_id == *id))
-            .cloned()
-            .collect())
+        self.existing_access_token_ids_pg(ids).await
     }
 
     async fn existing_access_token_ids_pg(

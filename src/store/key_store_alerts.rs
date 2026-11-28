@@ -987,63 +987,13 @@ impl KeyStore {
         page: i64,
         per_page: i64,
     ) -> Result<PaginatedAlertEvents, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self
-                .fetch_admin_alert_events_page_for_canonical_snapshot_pg(
-                    build_generation,
-                    page,
-                    per_page,
-                )
-                .await;
-        }
-        let page = page.max(1);
-        let per_page = per_page.clamp(1, 100);
-        let offset = (page - 1) * per_page;
-        let mut session = self
-            .begin_admin_alerts_read_session_for_operation(SqliteOperation::AdminAlertsCacheWarm)
-            .await?;
-        let result = async {
-            let total_result = sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM observability.admin_alert_canonical_group_events \
-                 WHERE build_generation = ? AND occurred_at >= ?",
-            )
-            .bind(build_generation)
-            .bind(self.alert_projection_retention_since())
-            .fetch_one(&mut *session)
-            .await;
-            let total = session.query(total_result).await?;
-            let rows_result = sqlx::query(
-                "SELECT source_kind, source_id, occurred_at, row_sort_id, payload_json \
-                 FROM observability.admin_alert_canonical_group_events \
-                 WHERE build_generation = ? AND occurred_at >= ? \
-                 ORDER BY occurred_at DESC, row_sort_id DESC LIMIT ? OFFSET ?",
-            )
-            .bind(build_generation)
-            .bind(self.alert_projection_retention_since())
-            .bind(per_page)
-            .bind(offset)
-            .fetch_all(&mut *session)
-            .await;
-            let items = session
-                .query(rows_result)
-                .await?
-                .into_iter()
-                .map(Self::decode_default_alert_event_projection_row)
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .filter_map(Self::build_alert_event_from_projection)
-                .collect();
-            Ok::<_, ProxyError>(PaginatedAlertEvents {
-                items,
-                total,
+        self
+            .fetch_admin_alert_events_page_for_canonical_snapshot_pg(
+                build_generation,
                 page,
                 per_page,
-            })
-        }
-        .await;
-        let finish = session.finish().await;
-        finish?;
-        result
+            )
+            .await
     }
 
 
@@ -2619,59 +2569,9 @@ impl KeyStore {
                 per_page,
             });
         }
-        if self.pg_pool.is_some() {
-            return self
-                .fetch_admin_alert_groups_page_pg(filters, page, per_page)
-                .await;
-        }
-        let mut session = self
-            .begin_admin_alerts_read_session_for_operation(operation)
-            .await?;
-        let offset = (page - 1) * per_page;
-        let result = async {
-            self.ensure_admin_alert_projection_coverage(&mut session).await?;
-            let mut count_query = QueryBuilder::new("");
-            Self::push_projected_alert_groups_cte(&mut count_query, filters);
-            count_query.push(" SELECT COUNT(*) FROM grouped_alerts");
-            let count_result = count_query.build_query_scalar().fetch_one(&mut *session).await;
-            let total = session.query(count_result).await?;
-            let mut query = QueryBuilder::new("");
-            Self::push_projected_alert_groups_cte(&mut query, filters);
-            query.push(" SELECT * FROM grouped_alerts");
-            query.push(
-                " ORDER BY last_seen DESC, total_count DESC, alert_type DESC, row_sort_id DESC LIMIT ",
-            );
-            query.push_bind(per_page);
-            query.push(" OFFSET ");
-            query.push_bind(offset);
-            let query_result = query.build().fetch_all(&mut *session).await;
-            let rows = session.query(query_result).await?;
-            let groups = rows
-                .iter()
-                .map(Self::decode_alert_group_projection_row)
-                .collect::<Result<Vec<_>, _>>()?;
-            let latest_events = self
-                .fetch_projected_group_latest_events_in_admin_session(filters, &groups, &mut session)
-                .await?;
-            let page_items = Self::build_alert_group_records(groups, latest_events);
-            let items = self
-                .populate_selected_projected_mother_groups_in_admin_session(
-                    filters,
-                    page_items,
-                    &mut session,
-                )
-                .await?;
-            Ok::<_, ProxyError>(PaginatedAlertGroups {
-                items,
-                total,
-                page,
-                per_page,
-            })
-        }
-        .await;
-        let finish_result = session.finish().await;
-        finish_result?;
-        result
+        self
+            .fetch_admin_alert_groups_page_pg(filters, page, per_page)
+            .await
     }
 
     pub(crate) async fn fetch_alert_catalog(&self) -> Result<AlertCatalog, ProxyError> {

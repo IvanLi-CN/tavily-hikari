@@ -59,15 +59,7 @@ impl KeyStore {
         &self,
         range_start: i64,
     ) -> Result<[i64; 19], ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.fetch_dashboard_rollup_freshness_signature_without_flush_pg(range_start).await;
-        }
-        let mut tx = self.sqlite_pool()?.begin().await?;
-        let signature =
-            Self::fetch_dashboard_rollup_freshness_signature_without_flush_tx(&mut tx, range_start)
-                .await?;
-        tx.commit().await?;
-        Ok(signature)
+        self.fetch_dashboard_rollup_freshness_signature_without_flush_pg(range_start).await
     }
 
     pub(crate) async fn fetch_dashboard_rollup_freshness_signature_without_flush_pg(
@@ -85,15 +77,7 @@ impl KeyStore {
     pub(crate) async fn fetch_latest_dashboard_quota_sync_sample_at(
         &self,
     ) -> Result<Option<i64>, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.fetch_latest_dashboard_quota_sync_sample_at_pg().await;
-        }
-        sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT MAX(captured_at) FROM api_key_quota_sync_samples",
-        )
-        .fetch_one(self.sqlite_pool()?)
-        .await
-        .map_err(ProxyError::Database)
+        self.fetch_latest_dashboard_quota_sync_sample_at_pg().await
     }
 
     pub(crate) async fn fetch_latest_dashboard_quota_sync_sample_at_pg(
@@ -119,27 +103,7 @@ impl KeyStore {
         &self,
         range_start: i64,
     ) -> Result<[i64; 3], ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.fetch_dashboard_api_key_lifecycle_signature_pg(range_start).await;
-        }
-        let row = sqlx::query(
-            r#"
-            SELECT
-                COALESCE(COUNT(*), 0) AS key_count,
-                COALESCE(MAX(created_at), 0) AS max_created_at,
-                COALESCE(SUM(created_at), 0) AS created_at_sum
-            FROM api_keys
-            WHERE created_at >= ?
-            "#,
-        )
-        .bind(range_start)
-        .fetch_one(self.sqlite_pool()?)
-        .await?;
-        Ok([
-            row.try_get("key_count")?,
-            row.try_get("max_created_at")?,
-            row.try_get("created_at_sum")?,
-        ])
+        self.fetch_dashboard_api_key_lifecycle_signature_pg(range_start).await
     }
 
     pub(crate) async fn fetch_dashboard_api_key_lifecycle_signature_pg(
@@ -170,27 +134,7 @@ impl KeyStore {
         &self,
         range_start: i64,
     ) -> Result<[i64; 3], ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.fetch_dashboard_quarantine_lifecycle_signature_pg(range_start).await;
-        }
-        let row = sqlx::query(
-            r#"
-            SELECT
-                COALESCE(COUNT(*), 0) AS quarantine_count,
-                COALESCE(MAX(created_at), 0) AS max_created_at,
-                COALESCE(SUM(created_at), 0) AS created_at_sum
-            FROM api_key_quarantines
-            WHERE created_at >= ?
-            "#,
-        )
-        .bind(range_start)
-        .fetch_one(self.sqlite_pool()?)
-        .await?;
-        Ok([
-            row.try_get("quarantine_count")?,
-            row.try_get("max_created_at")?,
-            row.try_get("created_at_sum")?,
-        ])
+        self.fetch_dashboard_quarantine_lifecycle_signature_pg(range_start).await
     }
 
     pub(crate) async fn fetch_dashboard_quarantine_lifecycle_signature_pg(
@@ -222,35 +166,7 @@ impl KeyStore {
         range_start: i64,
         range_end: i64,
     ) -> Result<[i64; 3], ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.fetch_dashboard_exhausted_lifecycle_signature_pg(range_start, range_end).await;
-        }
-        let row = sqlx::query(
-            r#"
-            SELECT
-                COALESCE(COUNT(*), 0) AS exhausted_count,
-                COALESCE(MAX(created_at), 0) AS max_created_at,
-                COALESCE(SUM(created_at), 0) AS created_at_sum
-            FROM api_key_maintenance_records
-            WHERE source = ?
-              AND operation_code = ?
-              AND reason_code = ?
-              AND created_at >= ?
-              AND created_at < ?
-            "#,
-        )
-        .bind(MAINTENANCE_SOURCE_SYSTEM)
-        .bind(MAINTENANCE_OP_AUTO_MARK_EXHAUSTED)
-        .bind(OUTCOME_QUOTA_EXHAUSTED)
-        .bind(range_start)
-        .bind(range_end)
-        .fetch_one(self.sqlite_pool()?)
-        .await?;
-        Ok([
-            row.try_get("exhausted_count")?,
-            row.try_get("max_created_at")?,
-            row.try_get("created_at_sum")?,
-        ])
+        self.fetch_dashboard_exhausted_lifecycle_signature_pg(range_start, range_end).await
     }
 
     pub(crate) async fn fetch_dashboard_exhausted_lifecycle_signature_pg(
@@ -291,62 +207,7 @@ impl KeyStore {
         window_start: i64,
         window_end: i64,
     ) -> Result<[i64; 4], ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.fetch_dashboard_quota_sample_signature_pg(window_start, window_end).await;
-        }
-        if window_end <= window_start {
-            return Ok([0, 0, 0, 0]);
-        }
-        let row = sqlx::query(
-            r#"
-            WITH window_rows AS (
-                SELECT id, key_id, quota_remaining, captured_at
-                FROM api_key_quota_sync_samples
-                WHERE captured_at >= ?
-                  AND captured_at < ?
-            ),
-            sampled_keys AS (
-                SELECT DISTINCT key_id FROM window_rows
-            ),
-            baseline_rows AS (
-                SELECT s.id, s.key_id, s.quota_remaining, s.captured_at
-                FROM api_key_quota_sync_samples s
-                INNER JOIN (
-                    SELECT key_id, MAX(captured_at) AS captured_at
-                    FROM api_key_quota_sync_samples
-                    WHERE captured_at < ?
-                      AND key_id IN (SELECT key_id FROM sampled_keys)
-                    GROUP BY key_id
-                ) latest
-                    ON latest.key_id = s.key_id
-                   AND latest.captured_at = s.captured_at
-            ),
-            signature_rows AS (
-                SELECT id, key_id, quota_remaining, captured_at
-                FROM window_rows
-                UNION ALL
-                SELECT id, key_id, quota_remaining, captured_at
-                FROM baseline_rows
-            )
-            SELECT
-                COALESCE(COUNT(*), 0) AS sample_count,
-                COALESCE(MAX(captured_at), 0) AS max_captured_at,
-                COALESCE(SUM(captured_at), 0) AS captured_at_sum,
-                COALESCE(SUM(quota_remaining), 0) AS remaining_sum
-            FROM signature_rows
-            "#,
-        )
-        .bind(window_start)
-        .bind(window_end)
-        .bind(window_start)
-        .fetch_one(self.sqlite_pool()?)
-        .await?;
-        Ok([
-            row.try_get("sample_count")?,
-            row.try_get("max_captured_at")?,
-            row.try_get("captured_at_sum")?,
-            row.try_get("remaining_sum")?,
-        ])
+        self.fetch_dashboard_quota_sample_signature_pg(window_start, window_end).await
     }
 
     pub(crate) async fn fetch_dashboard_quota_sample_signature_pg(
@@ -415,37 +276,7 @@ impl KeyStore {
         hot_stale_before: i64,
         cold_stale_before: i64,
     ) -> Result<i64, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.fetch_dashboard_stale_key_count_pg(hot_active_since, hot_stale_before, cold_stale_before).await;
-        }
-        sqlx::query_scalar(
-            r#"
-            SELECT COALESCE(COUNT(*), 0)
-            FROM api_keys
-            WHERE deleted_at IS NULL
-              AND status <> ?
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM api_key_quarantines aq
-                  WHERE aq.key_id = api_keys.id AND aq.cleared_at IS NULL
-              )
-              AND CASE
-                  WHEN last_used_at >= ? THEN (
-                      quota_synced_at IS NULL OR quota_synced_at = 0 OR quota_synced_at < ?
-                  )
-                  ELSE (
-                      quota_synced_at IS NULL OR quota_synced_at = 0 OR quota_synced_at < ?
-                  )
-              END
-            "#,
-        )
-        .bind(STATUS_EXHAUSTED)
-        .bind(hot_active_since)
-        .bind(hot_stale_before)
-        .bind(cold_stale_before)
-        .fetch_one(self.sqlite_pool()?)
-        .await
-        .map_err(ProxyError::from)
+        self.fetch_dashboard_stale_key_count_pg(hot_active_since, hot_stale_before, cold_stale_before).await
     }
 
     pub(crate) async fn fetch_dashboard_stale_key_count_pg(
@@ -618,13 +449,7 @@ impl KeyStore {
         &self,
         bounds: SummaryWindowBounds,
     ) -> Result<SummaryWindows, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.fetch_summary_windows_pg(bounds).await;
-        }
-        let mut tx = self.sqlite_pool()?.begin().await?;
-        let windows = Self::fetch_summary_windows_tx(&mut tx, bounds).await?;
-        tx.commit().await?;
-        Ok(windows)
+        self.fetch_summary_windows_pg(bounds).await
     }
 
     pub(crate) async fn fetch_summary_windows_pg(
@@ -885,20 +710,7 @@ impl KeyStore {
         visible_buckets: i64,
         retained_buckets: i64,
     ) -> Result<DashboardHourlyRequestWindow, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.fetch_dashboard_hourly_request_window_pg(current_bucket_start, bucket_seconds, visible_buckets, retained_buckets).await;
-        }
-        let mut tx = self.sqlite_pool()?.begin().await?;
-        let window = Self::fetch_dashboard_hourly_request_window_tx(
-            &mut tx,
-            current_bucket_start,
-            bucket_seconds,
-            visible_buckets,
-            retained_buckets,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(window)
+        self.fetch_dashboard_hourly_request_window_pg(current_bucket_start, bucket_seconds, visible_buckets, retained_buckets).await
     }
 
     pub(crate) async fn fetch_dashboard_hourly_request_window_pg(
@@ -939,38 +751,7 @@ impl KeyStore {
         ),
         ProxyError,
     > {
-        if self.pg_pool.is_some() {
-            return self.fetch_dashboard_overview_consistent_read_pg(bounds, current_bucket_start, bucket_seconds, visible_buckets, retained_buckets).await;
-        }
-        let pending_dashboard_rollup_signature =
-            self.request_stats_coalescer.pending_dashboard_freshness_signature().await;
-        let mut tx = self.sqlite_pool()?.begin().await?;
-        let summary_windows = Self::fetch_summary_windows_tx(&mut tx, bounds).await?;
-        #[cfg(debug_assertions)]
-        self.wait_for_dashboard_overview_read_pause_if_installed().await;
-        let summary = Self::fetch_summary_without_flush_tx(&mut tx).await?;
-        let dashboard_rollup_signature =
-            Self::fetch_dashboard_rollup_freshness_signature_without_flush_tx(
-                &mut tx,
-                summary_windows.previous_month_start,
-            )
-            .await?;
-        let hourly_request_window = Self::fetch_dashboard_hourly_request_window_tx(
-            &mut tx,
-            current_bucket_start,
-            bucket_seconds,
-            visible_buckets,
-            retained_buckets,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok((
-            summary_windows,
-            summary,
-            hourly_request_window,
-            dashboard_rollup_signature,
-            pending_dashboard_rollup_signature,
-        ))
+        self.fetch_dashboard_overview_consistent_read_pg(bounds, current_bucket_start, bucket_seconds, visible_buckets, retained_buckets).await
     }
 
     pub(crate) async fn fetch_dashboard_overview_consistent_read_pg(
@@ -1028,45 +809,7 @@ impl KeyStore {
         day_start: i64,
         day_end: i64,
     ) -> Result<SuccessBreakdown, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.fetch_success_breakdown_pg(month_since, day_start, day_end).await;
-        }
-        let month_request_log_floor = self
-            .fetch_visible_request_log_floor_since(month_since)
-            .await?;
-        let bucket_month_success = self
-            .fetch_utc_month_gap_bucket_metrics(
-                month_since,
-                month_request_log_floor,
-                self.backend_time.now_ts(),
-            )
-            .await?
-            .success_count;
-        let scan_floor = month_since.min(day_start);
-        let row = sqlx::query(
-            r#"
-            SELECT
-              COALESCE(SUM(CASE WHEN created_at >= ? AND result_status = ? THEN 1 ELSE 0 END), 0) AS monthly_success,
-              COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? AND result_status = ? THEN 1 ELSE 0 END), 0) AS daily_success
-            FROM observability.request_logs
-            WHERE visibility = ?
-              AND created_at >= ?
-            "#,
-        )
-        .bind(month_since)
-        .bind(OUTCOME_SUCCESS)
-        .bind(day_start)
-        .bind(day_end)
-        .bind(OUTCOME_SUCCESS)
-        .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-        .bind(scan_floor)
-        .fetch_one(self.sqlite_pool()?)
-        .await?;
-
-        Ok(SuccessBreakdown {
-            monthly_success: bucket_month_success + row.try_get::<i64, _>("monthly_success")?,
-            daily_success: row.try_get("daily_success")?,
-        })
+        self.fetch_success_breakdown_pg(month_since, day_start, day_end).await
     }
 
     #[cfg(test)]

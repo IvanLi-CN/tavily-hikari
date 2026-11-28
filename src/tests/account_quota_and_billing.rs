@@ -2348,9 +2348,7 @@ async fn begin_immediate_sqlite_connection_takes_write_lock_up_front() {
         .execute(&mut competing_writer)
         .await
         .expect_err("write should wait on the immediate transaction lock");
-    assert!(is_transient_write_error(&ProxyError::Database(
-        write_err
-    )));
+    assert!(is_transient_write_error(&ProxyError::Database(write_err)));
 
     immediate_conn
         .rollback()

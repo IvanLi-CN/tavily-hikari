@@ -318,17 +318,7 @@ async fn alert_projection_reclaims_rows_outside_its_32_day_retention_window() {
 
     let warm_events = proxy
         .key_store
-        .fetch_admin_alert_events_page(
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &[],
-            1,
-            20,
-        )
+        .fetch_admin_alert_events_page(None, None, None, None, None, None, &[], 1, 20)
         .await
         .expect("read the retention-bounded canonical events page");
     assert!(warm_events.items.is_empty());
