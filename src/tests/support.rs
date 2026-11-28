@@ -21,6 +21,149 @@ pub(super) fn env_lock() -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+/// Environment gate for tests that need a real PostgreSQL server. Same variable and skip
+/// idiom as the `pg_write_paths` cross-backend harness: unset (or blank) prints one skip line
+/// and passes, so PostgreSQL-less local runs stay green.
+pub(crate) const PG_TEST_URL_ENV: &str = "TAVILY_TEST_PG_URL";
+
+pub(crate) fn pg_test_database_url() -> Option<String> {
+    match std::env::var(PG_TEST_URL_ENV) {
+        Ok(url) if !url.trim().is_empty() => Some(url),
+        _ => {
+            println!("postgresql test: skipped ({PG_TEST_URL_ENV} unset)");
+            None
+        }
+    }
+}
+
+/// Production applies the embedded migrations during the PostgreSQL startup gate. A test that
+/// opens a pool directly runs them once per database before any statement executes.
+pub(crate) async fn apply_pg_test_migrations(url: &str) {
+    let pool = sqlx::PgPool::connect(url)
+        .await
+        .unwrap_or_else(|err| panic!("connect postgres for migrations: {err}"));
+    crate::store::pg::PgStore::run_migrations(&pool)
+        .await
+        .unwrap_or_else(|err| panic!("apply postgres migrations: {err}"));
+    pool.close().await;
+}
+
+/// `None` when no test database is configured, so the caller can return early.
+pub(crate) async fn open_pg_test_pool() -> Option<sqlx::PgPool> {
+    let url = pg_test_database_url()?;
+    apply_pg_test_migrations(&url).await;
+    Some(
+        sqlx::PgPool::connect(&url)
+            .await
+            .unwrap_or_else(|err| panic!("connect postgres: {err}")),
+    )
+}
+
+/// Opens a throwaway SQLite-file store with PostgreSQL attached through the same
+/// `attach_postgres` path production uses. The SQLite file only carries the tables that are
+/// still SQLite-only; every converted module reads and writes PostgreSQL.
+///
+/// Call it twice with the same `database_url` to model a restart: a fresh SQLite file plus
+/// the same database reloads the persisted PostgreSQL state.
+pub(crate) async fn open_pg_test_proxy_at(prefix: &str, database_url: &str) -> TavilyProxy {
+    let database_path = temp_db_path(prefix).to_string_lossy().to_string();
+    let options = TavilyProxyOptions {
+        database_url: Some(database_url.to_string()),
+        ..TavilyProxyOptions::from_database_path(&database_path)
+    };
+    TavilyProxy::with_options(
+        // An empty key set keeps `sync_keys` from soft-deleting rows other tests own in a
+        // shared PostgreSQL database; every test seeds only the keys it needs.
+        Vec::<String>::new(),
+        DEFAULT_UPSTREAM,
+        &database_path,
+        options,
+    )
+    .await
+    .unwrap_or_else(|err| panic!("open {prefix} store: {err}"))
+}
+
+/// Migrates once, then opens the store: the single-call form for tests that restart nothing.
+pub(crate) async fn open_migrated_pg_test_proxy(prefix: &str) -> Option<TavilyProxy> {
+    let url = pg_test_database_url()?;
+    apply_pg_test_migrations(&url).await;
+    Some(open_pg_test_proxy_at(prefix, &url).await)
+}
+
+/// Serialises tests that rewrite the process-wide `core.forward_proxy_runtime` table. The
+/// runtime snapshot persist prunes every row it does not name, so two such tests sharing one
+/// database would delete each other's fixtures.
+///
+/// The lock is a PostgreSQL session advisory lock on a dedicated connection rather than a
+/// process mutex: the same table is written from `crate::forward_proxy::tests`, which cannot
+/// reach this module. `forward_proxy/tests.rs` opens the same key through
+/// `hold_forward_proxy_runtime_lock`; change both together. Closing the connection (or
+/// dropping the test) releases the lock server-side.
+pub(crate) const FORWARD_PROXY_RUNTIME_ADVISORY_LOCK_KEY: i64 = 918_273_646;
+
+pub(crate) async fn hold_forward_proxy_runtime_lock(url: &str) -> sqlx::PgConnection {
+    use sqlx::Connection as _;
+    let mut connection = sqlx::PgConnection::connect(url)
+        .await
+        .unwrap_or_else(|err| panic!("connect postgres for runtime lock: {err}"));
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(FORWARD_PROXY_RUNTIME_ADVISORY_LOCK_KEY)
+        .execute(&mut connection)
+        .await
+        .unwrap_or_else(|err| panic!("acquire forward-proxy runtime advisory lock: {err}"));
+    connection
+}
+
+/// Same advisory lock, taken on a connection borrowed from an existing pool. Hold the
+/// returned connection for the whole test; releasing it back to the pool drops the lock.
+pub(crate) async fn hold_forward_proxy_runtime_lock_on_pool(
+    pool: &sqlx::PgPool,
+) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    let mut connection = pool
+        .acquire()
+        .await
+        .expect("acquire connection for the runtime advisory lock");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(FORWARD_PROXY_RUNTIME_ADVISORY_LOCK_KEY)
+        .execute(&mut *connection)
+        .await
+        .expect("acquire forward-proxy runtime advisory lock");
+    connection
+}
+
+/// One call that gates on the test database, migrates it, takes the shared runtime lock and
+/// opens the store. Returns `None` when no test database is configured (the test skips).
+///
+/// Drop the returned connection at the end of the test; closing it releases the lock.
+pub(crate) async fn open_pg_runtime_test(
+    prefix: &str,
+) -> Option<(TavilyProxy, String, sqlx::PgConnection)> {
+    let url = pg_test_database_url()?;
+    apply_pg_test_migrations(&url).await;
+    let lock = hold_forward_proxy_runtime_lock(&url).await;
+    let proxy = open_pg_test_proxy_at(prefix, &url).await;
+    Some((proxy, url, lock))
+}
+
+/// A port that was free a moment ago and is closed again: connecting fails promptly.
+pub(crate) fn closed_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback probe port");
+    let port = listener.local_addr().expect("loopback probe addr").port();
+    drop(listener);
+    port
+}
+
+/// Loopback proxy URL on a closed port. The probe fails, and the random port keeps the
+/// `core.forward_proxy_runtime` row private to one test on a shared database.
+pub(crate) fn closed_loopback_proxy_url() -> String {
+    format!("http://127.0.0.1:{}", closed_loopback_port())
+}
+
+/// Proxy URL whose host never resolves, with a random port for the same row privacy.
+pub(crate) fn unresolvable_proxy_url() -> String {
+    format!("http://proxy.invalid:{}", closed_loopback_port())
+}
+
 pub(super) fn dead_request_kind_migration_owner_pid() -> u32 {
     for candidate in [999_999_u32, 888_888, 777_777, 666_666] {
         if !request_kind_canonical_migration_owner_pid_is_live(candidate) {

@@ -45,7 +45,7 @@ mod request_rollup;
 mod request_rollup_public_metrics;
 mod schema_migration_compatibility;
 mod schema_migrations;
-mod support;
+pub(crate) mod support;
 mod upstream_reconciliation;
 mod upstream_reconciliation_continuation;
 mod upstream_reconciliation_engine;

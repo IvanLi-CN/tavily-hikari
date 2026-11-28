@@ -1245,13 +1245,6 @@ async fn reconciliation_rejects_reclaimed_scheduled_job_claim() {
         1
     );
 
-    // This regression owns the stale-claim fence, not lazy maintenance-pool
-    // growth. Prewarm so a concurrent test run cannot turn it into an
-    // admission timing assertion before the fenced claim is inspected.
-    proxy
-        .prewarm_upstream_reconciliation_projection_capacity()
-        .await
-        .expect("prewarm reconciliation projection capacity");
     assert!(matches!(
         proxy
             .run_upstream_reconciliation_once_claimed_outcome(
@@ -1369,13 +1362,6 @@ async fn reconciliation_rejects_reclaimed_claim_after_remote_fetch() {
             .expect("serve reclaim-during-fetch upstream");
     });
 
-    // This test exercises claim fencing after a request has started. Prewarm
-    // the bounded local projection capacity so unrelated lazy-pool admission
-    // does not turn it into a foreground-admission timing test.
-    proxy
-        .prewarm_upstream_reconciliation_projection_capacity()
-        .await
-        .expect("prewarm reconciliation projection capacity");
     let running_proxy = proxy.clone();
     let running = tokio::spawn(async move {
         running_proxy
@@ -2335,13 +2321,6 @@ async fn reconciliation_fresh_429_mixed_key_allows_healthy_sibling() {
         .await
         .expect("claim mixed-key representative")
         .expect("mixed-key representative is claimable");
-    // Keep this regression focused on key-scoped cooldown handling. The lazy
-    // maintenance pool can otherwise defer the run before either key is tried
-    // when this test shares a busy CI lane.
-    proxy
-        .prewarm_upstream_reconciliation_projection_capacity()
-        .await
-        .expect("prewarm reconciliation projection capacity");
     let outcome = {
         let mut resolved = None;
         for _ in 0..200 {

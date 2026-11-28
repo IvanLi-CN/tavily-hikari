@@ -664,50 +664,6 @@ fn projection_defer_does_not_block_existing_main_candidates() {
 }
 
 #[tokio::test]
-async fn reconciliation_one_shot_waits_for_a_transient_bulk_admission() {
-    let db_path = reconciliation_test_db_path();
-    let db_string = db_path.to_string_lossy().to_string();
-    let (backend_time, _) = BackendTime::manual_from_ts(1_752_500_000);
-    let proxy = TavilyProxy::with_options_and_time(
-        vec!["tvly-reconciliation-one-shot-admission"],
-        "http://127.0.0.1:9",
-        &db_string,
-        TavilyProxyOptions::from_database_path(&db_string),
-        backend_time,
-    )
-    .await
-    .expect("create proxy");
-
-    let admission = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        loop {
-            match proxy.admit_upstream_reconciliation_projection() {
-                SqliteAdmissionOutcome::Admitted(admission) => return admission,
-                SqliteAdmissionOutcome::Deferred { .. } => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            }
-        }
-    })
-    .await
-    .expect("obtain temporary reconciliation admission");
-
-    let release_admission = async {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        drop(admission);
-    };
-    let (settled, ()) = tokio::join!(
-        proxy.run_upstream_reconciliation_once("http://127.0.0.1:9"),
-        release_admission,
-    );
-    assert_eq!(
-        settled.expect("one-shot reconciliation completes after admission clears"),
-        0
-    );
-
-    let _ = std::fs::remove_file(db_path);
-}
-
-#[tokio::test]
 async fn reconciliation_failure_states_are_independent() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
@@ -1165,14 +1121,6 @@ async fn reconciliation_research_read_deadline_defers_only_the_drain() {
         .expect("claim representative")
         .expect("representative is claimed");
 
-    // This regression owns the Research-drain deadline. Prewarm the lazy
-    // maintenance pool so its first admission sample cannot defer the main
-    // reconciliation before the drain is exercised.
-    proxy
-        .prewarm_upstream_reconciliation_projection_capacity()
-        .await
-        .expect("prewarm reconciliation projection capacity");
-
     let outcome = proxy
         .run_upstream_reconciliation_once_claimed_outcome(
             "http://127.0.0.1:9",
@@ -1293,13 +1241,6 @@ async fn research_drain_remote_lease_is_request_scoped() {
         .await
         .expect("claim Research drain")
         .expect("Research drain becomes running");
-    // Keep this regression focused on request-scoped remote admission. The
-    // lazy maintenance pool can otherwise defer the source read under the
-    // parallel CI lane before the held lease is observed.
-    proxy
-        .prewarm_upstream_reconciliation_projection_capacity()
-        .await
-        .expect("prewarm reconciliation projection capacity");
     let controller = Arc::new(RemoteAttemptAdmissionController::default());
     let held_lease = controller
         .acquire_manual_attempt()
@@ -1511,13 +1452,6 @@ async fn reconciliation_research_drain_progresses_past_a_cooled_key() {
         .await
         .expect("claim Research drain")
         .expect("Research drain becomes running");
-    // The assertion below is about skipping a cooled key, not lazy-pool
-    // admission. Prewarm the maintenance capacity so parallel CI workers do
-    // not turn the run into an unrelated typed defer.
-    proxy
-        .prewarm_upstream_reconciliation_projection_capacity()
-        .await
-        .expect("prewarm reconciliation projection capacity");
     let outcome = proxy
         .run_upstream_reconciliation_research_drain_claimed(
             &format!("http://{address}"),
@@ -1785,10 +1719,6 @@ async fn reconciliation_projection_deadline_stops_a_run_before_remote_attempts()
 
     // Candidate selection performs the recent and backlog source reads first; interrupt the
     // following historical projection read while an eligible candidate is already present.
-    proxy
-        .prewarm_upstream_reconciliation_projection_capacity()
-        .await
-        .expect("prewarm reconciliation projection capacity");
     proxy
         .key_store
         .sqlite_runtime()
@@ -2343,14 +2273,6 @@ async fn settlement_sqlite_pressure_returns_a_typed_defer_without_completing_wor
         .await
         .expect("claim representative")
         .expect("representative is claimed");
-
-    // Keep this regression focused on the injected settlement-write failure. The
-    // lazy pool's first bulk-admission sample is covered by dedicated admission
-    // tests and can otherwise defer before this run reaches the trigger.
-    proxy
-        .prewarm_upstream_reconciliation_projection_capacity()
-        .await
-        .expect("prewarm reconciliation projection capacity");
 
     let outcome = proxy
         .run_upstream_reconciliation_once_claimed_outcome(

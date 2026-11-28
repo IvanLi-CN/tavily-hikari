@@ -1,10 +1,9 @@
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tavily_proxy::{TavilyProxy, TavilyProxyOptions};
     use crate::LOW_QUOTA_DEPLETION_THRESHOLD_DEFAULT;
+    use crate::tavily_proxy::{TavilyProxy, TavilyProxyOptions};
     use nanoid::nanoid;
-    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::{
@@ -91,14 +90,6 @@ rule-providers:
         assert_eq!(parsed.display_name, "example.com:8443");
     }
 
-    fn temp_db_path(prefix: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "tavily-hikari-{prefix}-{}-{}.db",
-            std::process::id(),
-            nanoid!(10)
-        ))
-    }
-
     #[test]
     fn parse_vless_forward_proxy_keeps_lossy_fragment_for_invalid_percent_encoding() {
         let parsed = parse_vless_forward_proxy(
@@ -148,113 +139,6 @@ rule-providers:
         };
 
         assert_eq!(endpoint_host(&endpoint).as_deref(), Some("127.0.0.1"));
-    }
-
-    #[tokio::test]
-    async fn persist_forward_proxy_runtime_snapshot_retries_transient_write_lock() {
-        let db_path = temp_db_path("forward-proxy-runtime-snapshot-retry");
-        let options = SqliteConnectOptions::new()
-            .filename(&db_path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_millis(1));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(2)
-            .connect_with(options)
-            .await
-            .expect("connect sqlite");
-        ensure_forward_proxy_schema(&pool)
-            .await
-            .expect("ensure schema");
-
-        let key_store = crate::store::KeyStore {
-            database_path: db_path.to_string_lossy().into_owned(),
-            observability_database_path: None,
-            _observability_lock: None,
-            sqlite_runtime: Some(crate::store::SqliteRuntime::new(pool.clone())),
-            pool: Some(pool.clone()),
-            pg_pool: None,
-            backend_time: crate::BackendTime::system(),
-            token_binding_cache: tokio::sync::RwLock::new(std::collections::HashMap::new()),
-            account_quota_resolution_cache: std::sync::Arc::new(tokio::sync::RwLock::new(
-                std::collections::HashMap::new(),
-            )),
-            account_quota_resolution_generation: std::sync::Arc::new(
-                std::sync::atomic::AtomicU64::new(0),
-            ),
-            account_quota_resolution_transitions: std::sync::Arc::new(
-                std::sync::atomic::AtomicU64::new(0),
-            ),
-            account_quota_resolution_user_generations: tokio::sync::RwLock::new(
-                std::collections::HashMap::new(),
-            ),
-            request_logs_catalog_cache: tokio::sync::RwLock::new(std::collections::HashMap::new()),
-            request_log_retention_cache: tokio::sync::RwLock::new(None),
-            request_log_diagnostic_handoff: tokio::sync::Mutex::new(Default::default()),
-            user_debug_info_shared_cache: tokio::sync::RwLock::new(
-                std::collections::HashMap::new(),
-            ),
-            request_stats_coalescer: crate::store::RequestStatsCoalescer::default(),
-            reconciliation_maintenance_hint: std::sync::Arc::new(
-                crate::store::UpstreamReconciliationMaintenanceHint::default(),
-            ),
-            admin_heavy_read_semaphore: tokio::sync::Semaphore::new(1),
-            #[cfg(test)]
-            forced_pending_claim_miss_log_ids: tokio::sync::Mutex::new(std::collections::HashSet::new()),
-            #[cfg(test)]
-            dashboard_overview_read_pause: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-            #[cfg(debug_assertions)]
-            admin_privacy_read_pause: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-            forced_quota_subject_lock_loss_subjects: std::sync::Mutex::new(
-                std::collections::HashSet::new(),
-            ),
-        };
-        let manager = ForwardProxyManager::new(
-            ForwardProxySettings {
-                proxy_urls: vec!["http://198.51.100.8:8080".to_string()],
-                subscription_urls: Vec::new(),
-                subscription_update_interval_secs: 3600,
-                insert_direct: false,
-                egress_socks5_enabled: false,
-                egress_socks5_url: String::new(),
-            },
-            Vec::new(),
-        );
-
-        let mut blocker = pool.acquire().await.expect("acquire sqlite writer");
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut *blocker)
-            .await
-            .expect("begin immediate lock");
-
-        let key_store_for_write = key_store;
-        let manager_for_write = manager.clone();
-        let write_task = tokio::spawn(async move {
-            sync_manager_runtime_to_store(&key_store_for_write, &manager_for_write).await
-        });
-
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        sqlx::query("ROLLBACK")
-            .execute(&mut *blocker)
-            .await
-            .expect("release sqlite writer lock");
-        drop(blocker);
-
-        write_task
-            .await
-            .expect("runtime snapshot write task")
-            .expect("runtime snapshot write should retry and succeed");
-
-        let row_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM forward_proxy_runtime")
-            .fetch_one(&pool)
-            .await
-            .expect("count runtime rows");
-        assert_eq!(row_count, 1);
-
-        let _ = std::fs::remove_file(&db_path);
-        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
-        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
     }
 
     #[test]
@@ -363,11 +247,8 @@ rule-providers:
     }
 
     fn temp_runtime_dir(prefix: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}",
-            std::process::id(),
-            nanoid!(10)
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("{prefix}-{}-{}", std::process::id(), nanoid!(10)));
         fs::create_dir_all(&dir).expect("create temp runtime dir");
         dir
     }
@@ -647,7 +528,9 @@ if __name__ == "__main__":
         )
     }
 
-    async fn spawn_single_response_subscription_server(body: String) -> (String, tokio::task::JoinHandle<()>) {
+    async fn spawn_single_response_subscription_server(
+        body: String,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("bind fake subscription server");
@@ -951,12 +834,9 @@ if __name__ == "__main__":
     fn restore_persisted_subscription_endpoints_requires_runtime_after_settings_update() {
         let subscription_url = "https://subscription.example.com/feed".to_string();
         let proxy_key = sample_vless_share_link("198.51.100.10", "old-subscription");
-        let mut runtime =
-            ForwardProxyRuntimeState::default_for_endpoint(&subscription_vless_endpoint(
-                &proxy_key,
-                "198.51.100.10",
-                "old-subscription",
-            ));
+        let mut runtime = ForwardProxyRuntimeState::default_for_endpoint(
+            &subscription_vless_endpoint(&proxy_key, "198.51.100.10", "old-subscription"),
+        );
         runtime.updated_at = 100;
         runtime.subscription_sources = vec![subscription_url.clone()];
         let manager = ForwardProxyManager::new_with_settings_updated_at(
@@ -983,12 +863,9 @@ if __name__ == "__main__":
     fn restore_persisted_subscription_endpoints_allows_legacy_single_source_runtime() {
         let subscription_url = "https://subscription.example.com/feed".to_string();
         let proxy_key = sample_vless_share_link("198.51.100.12", "legacy-feed");
-        let mut runtime =
-            ForwardProxyRuntimeState::default_for_endpoint(&subscription_vless_endpoint(
-                &proxy_key,
-                "198.51.100.12",
-                "legacy-feed",
-            ));
+        let mut runtime = ForwardProxyRuntimeState::default_for_endpoint(
+            &subscription_vless_endpoint(&proxy_key, "198.51.100.12", "legacy-feed"),
+        );
         runtime.updated_at = 300;
         runtime.subscription_sources.clear();
         let manager = ForwardProxyManager::new_with_settings_updated_at(
@@ -1015,12 +892,9 @@ if __name__ == "__main__":
     fn restore_persisted_subscription_endpoints_allows_legacy_unknown_settings_timestamp() {
         let subscription_url = "https://subscription.example.com/feed".to_string();
         let proxy_key = sample_vless_share_link("198.51.100.13", "legacy-settings");
-        let mut runtime =
-            ForwardProxyRuntimeState::default_for_endpoint(&subscription_vless_endpoint(
-                &proxy_key,
-                "198.51.100.13",
-                "legacy-settings",
-            ));
+        let mut runtime = ForwardProxyRuntimeState::default_for_endpoint(
+            &subscription_vless_endpoint(&proxy_key, "198.51.100.13", "legacy-settings"),
+        );
         runtime.updated_at = 300;
         runtime.subscription_sources.clear();
         let manager = ForwardProxyManager::new_with_settings_updated_at(
@@ -1048,12 +922,9 @@ if __name__ == "__main__":
         let current_subscription_url = "https://subscription.example.com/feed-new".to_string();
         let old_subscription_url = "https://subscription.example.com/feed-old".to_string();
         let proxy_key = sample_vless_share_link("198.51.100.11", "old-feed");
-        let mut runtime =
-            ForwardProxyRuntimeState::default_for_endpoint(&subscription_vless_endpoint(
-                &proxy_key,
-                "198.51.100.11",
-                "old-feed",
-            ));
+        let mut runtime = ForwardProxyRuntimeState::default_for_endpoint(
+            &subscription_vless_endpoint(&proxy_key, "198.51.100.11", "old-feed"),
+        );
         runtime.updated_at = 300;
         runtime.subscription_sources = vec![old_subscription_url];
         let manager = ForwardProxyManager::new_with_settings_updated_at(
@@ -1088,46 +959,54 @@ if __name__ == "__main__":
         reservation.release();
 
         let rebound = (0..20)
-            .find_map(
-                |_| match std::net::TcpListener::bind(("127.0.0.1", port)) {
-                    Ok(listener) => Some(listener),
-                    Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                        None
-                    }
-                    Err(err) => panic!("released port should be reusable: {err}"),
-                },
-            )
+            .find_map(|_| match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => Some(listener),
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    None
+                }
+                Err(err) => panic!("released port should be reusable: {err}"),
+            })
             .expect("released port should become reusable");
         drop(rebound);
     }
 
     #[tokio::test]
     async fn error_stats_count_real_requests_and_normalize_known_failures() {
-        let pool = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("connect sqlite memory");
+        let Some(pool) = crate::tests::support::open_pg_test_pool().await else {
+            return;
+        };
         ensure_forward_proxy_schema(&pool).await.expect("schema");
-        let proxy_key = "http://127.0.0.1:8080";
-        let other_key = "http://127.0.0.1:8081";
+        // Random ports keep these attempt rows private to this test on a shared database.
+        let (proxy_port, other_port) = (
+            crate::tests::support::closed_loopback_port(),
+            crate::tests::support::closed_loopback_port(),
+        );
+        let proxy_key = format!("http://127.0.0.1:{proxy_port}");
+        let other_key = format!("http://127.0.0.1:{other_port}");
         let now = Utc::now().timestamp();
         for (key, success, failure_kind, is_probe) in [
-            (proxy_key, true, None, false),
-            (proxy_key, false, Some(FORWARD_PROXY_FAILURE_SEND_ERROR), false),
+            (proxy_key.as_str(), true, None, false),
             (
-                proxy_key,
+                proxy_key.as_str(),
+                false,
+                Some(FORWARD_PROXY_FAILURE_SEND_ERROR),
+                false,
+            ),
+            (
+                proxy_key.as_str(),
                 false,
                 Some(FORWARD_PROXY_FAILURE_UPSTREAM_HTTP_429),
                 false,
             ),
-            (proxy_key, false, Some("proxy_unreachable"), true),
-            (other_key, true, None, false),
+            (proxy_key.as_str(), false, Some("proxy_unreachable"), true),
+            (other_key.as_str(), true, None, false),
         ] {
             sqlx::query(
                 r#"
-                INSERT INTO forward_proxy_attempts
+                INSERT INTO core.forward_proxy_attempts
                     (proxy_key, is_success, latency_ms, failure_kind, is_probe, occurred_at)
-                VALUES (?1, ?2, 12.0, ?3, ?4, ?5)
+                VALUES ($1, $2, 12.0, $3, $4, $5)
                 "#,
             )
             .bind(key)
@@ -1141,7 +1020,7 @@ if __name__ == "__main__":
         }
         let manager = ForwardProxyManager::new(
             ForwardProxySettings {
-                proxy_urls: vec![proxy_key.to_string(), other_key.to_string()],
+                proxy_urls: vec![proxy_key.clone(), other_key.clone()],
                 subscription_urls: Vec::new(),
                 subscription_update_interval_secs: 3600,
                 insert_direct: false,
@@ -1182,11 +1061,18 @@ if __name__ == "__main__":
 
     #[tokio::test]
     async fn disabled_node_overrides_survive_runtime_pruning() {
-        let pool = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("connect sqlite memory");
+        // The runtime snapshot persist prunes every row it does not name, so this test owns the
+        // table while it runs; `crate::tests` takes the same advisory key.
+        let Some(pool) = crate::tests::support::open_pg_test_pool().await else {
+            return;
+        };
+        let _lock = crate::tests::support::hold_forward_proxy_runtime_lock_on_pool(&pool).await;
         ensure_forward_proxy_schema(&pool).await.expect("schema");
-        let proxy_key = "http://127.0.0.1:8080".to_string();
+        // A random port keeps the override row private to this test.
+        let proxy_key = format!(
+            "http://127.0.0.1:{}",
+            crate::tests::support::closed_loopback_port()
+        );
 
         set_forward_proxy_nodes_disabled(
             &pool,
@@ -1194,8 +1080,8 @@ if __name__ == "__main__":
             std::slice::from_ref(&proxy_key),
             true,
         )
-            .await
-            .expect("disable node");
+        .await
+        .expect("disable node");
         persist_forward_proxy_runtime_snapshot(&pool, Vec::new())
             .await
             .expect("prune runtime");
@@ -1259,8 +1145,8 @@ if __name__ == "__main__":
             port,
             Duration::from_millis(250),
         )
-            .await
-            .expect_err("plain listener should not satisfy socks readiness");
+        .await
+        .expect_err("plain listener should not satisfy socks readiness");
         assert!(
             err.to_string()
                 .contains("xray local socks endpoint was not ready in time"),
@@ -1295,11 +1181,7 @@ if __name__ == "__main__":
             }
         });
 
-        wait_for_local_socks_ready(
-            &crate::BackendTime::system(),
-            port,
-            Duration::from_secs(1),
-        )
+        wait_for_local_socks_ready(&crate::BackendTime::system(), port, Duration::from_secs(1))
             .await
             .expect("socks handshake should mark relay ready");
 
@@ -1773,6 +1655,10 @@ if __name__ == "__main__":
     #[tokio::test]
     async fn tavily_proxy_recorded_validation_attempts_are_probe_only() {
         let _guard = acquire_heavy_forward_proxy_test_guard().await;
+        let Some(database_url) = crate::tests::support::pg_test_database_url() else {
+            return;
+        };
+        crate::tests::support::apply_pg_test_migrations(&database_url).await;
         let root_dir = temp_runtime_dir("proxy-validation-attempts-are-probe");
         let db_path = root_dir.join("proxy.db");
         let db_path_str = db_path
@@ -1790,16 +1676,18 @@ if __name__ == "__main__":
                     .expect("valid trace url"),
                 low_quota_depletion_threshold: LOW_QUOTA_DEPLETION_THRESHOLD_DEFAULT,
                 health_readiness_grace_period: Duration::from_secs(90),
-                database_url: None,
+                database_url: Some(database_url),
             },
         )
         .await
         .expect("create proxy");
+        // A random closed port keeps the recorded attempt private to this test.
+        let proxy_port = crate::tests::support::closed_loopback_port();
         let endpoint = ForwardProxyEndpoint::new_manual(
-            "http://127.0.0.1:9".to_string(),
+            format!("http://127.0.0.1:{proxy_port}"),
             "closed validation proxy".to_string(),
             ForwardProxyProtocol::Http,
-            Some(Url::parse("http://127.0.0.1:9").expect("valid proxy url")),
+            Some(Url::parse(&format!("http://127.0.0.1:{proxy_port}")).expect("valid proxy url")),
             None,
         );
 
@@ -1814,14 +1702,11 @@ if __name__ == "__main__":
             .await
             .expect_err("closed proxy probe should fail");
 
-        let pool = SqlitePool::connect(&db_path_str)
-            .await
-            .expect("connect sqlite");
         let is_probe: i64 = sqlx::query_scalar(
-            "SELECT is_probe FROM forward_proxy_attempts WHERE proxy_key = ?1",
+            "SELECT is_probe FROM core.forward_proxy_attempts WHERE proxy_key = $1",
         )
-        .bind(endpoint.key)
-        .fetch_one(&pool)
+        .bind(&endpoint.key)
+        .fetch_one(proxy.key_store.pg().expect("postgres pool"))
         .await
         .expect("recorded validation attempt");
         assert_eq!(is_probe, 1);
@@ -1950,7 +1835,7 @@ if __name__ == "__main__":
 
     #[tokio::test]
     async fn startup_restores_persisted_subscription_nodes_and_prewarms_xray_when_subscription_down()
-    {
+     {
         let _guard = acquire_heavy_forward_proxy_test_guard().await;
         let root_dir = temp_runtime_dir("proxy-startup-restore-xray");
         let db_path = root_dir.join("proxy.db");
@@ -2195,17 +2080,17 @@ if __name__ == "__main__":
         proxy
             .update_forward_proxy_settings(
                 ForwardProxySettings {
-            proxy_urls: vec![proxy_key.clone()],
-            subscription_urls: Vec::new(),
-            subscription_update_interval_secs: 3600,
-            insert_direct: false,
-            egress_socks5_enabled: false,
-            egress_socks5_url: String::new(),
-        },
-        true,
-    )
-        .await
-        .expect("save proxy-only settings");
+                    proxy_urls: vec![proxy_key.clone()],
+                    subscription_urls: Vec::new(),
+                    subscription_update_interval_secs: 3600,
+                    insert_direct: false,
+                    egress_socks5_enabled: false,
+                    egress_socks5_url: String::new(),
+                },
+                true,
+            )
+            .await
+            .expect("save proxy-only settings");
         let candidate = wait_for_selectable_proxy_candidate(&proxy, &proxy_key).await;
 
         {
@@ -2258,8 +2143,8 @@ if __name__ == "__main__":
                     forward_proxy_trace_url: Url::parse("http://127.0.0.1/cdn-cgi/trace")
                         .expect("valid trace url"),
                     low_quota_depletion_threshold: LOW_QUOTA_DEPLETION_THRESHOLD_DEFAULT,
-                health_readiness_grace_period: Duration::from_secs(90),
-                database_url: None,
+                    health_readiness_grace_period: Duration::from_secs(90),
+                    database_url: None,
                 },
             )
             .await

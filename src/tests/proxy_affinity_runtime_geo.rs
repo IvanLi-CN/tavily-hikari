@@ -718,15 +718,15 @@ async fn select_proxy_affinity_refreshes_legacy_host_based_runtime_geo_metadata(
 
 #[tokio::test]
 async fn select_proxy_affinity_does_not_match_legacy_host_based_runtime_geo_when_trace_fails() {
-    let db_path = temp_db_path("proxy-runtime-geo-ignore-legacy-host");
-    let db_str = db_path.to_string_lossy().to_string();
+    let Some((proxy, database_url, _lock)) =
+        open_pg_runtime_test("proxy-runtime-geo-ignore-legacy-host").await
+    else {
+        return;
+    };
     let geo_addr = spawn_api_key_geo_mock_server().await;
     let geo_origin = format!("http://{geo_addr}/geo");
-    let proxy_url = "http://127.0.0.1:1".to_string();
-
-    let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-        .await
-        .expect("proxy created");
+    // A closed loopback port keeps the runtime row private to this test.
+    let proxy_url = closed_loopback_proxy_url();
     let settings = ForwardProxySettings {
         proxy_urls: vec![proxy_url.clone()],
         subscription_urls: Vec::new(),
@@ -759,23 +759,26 @@ async fn select_proxy_affinity_does_not_match_legacy_host_based_runtime_geo_when
             .expect("persisted runtime state")
     };
     forward_proxy::persist_forward_proxy_runtime_state(
-        proxy.key_store.sqlite_pool().expect("sqlite pool"),
+        proxy.key_store.pg().expect("postgres pool"),
         &persisted_runtime,
     )
     .await
     .expect("persist initial runtime state");
 
     sqlx::query(
-        "UPDATE forward_proxy_runtime SET resolved_ips_json = '[\"1.1.1.1\"]', resolved_regions_json = '[\"HK\"]', resolved_ip_source = '' WHERE proxy_key = ?",
+        "UPDATE core.forward_proxy_runtime SET resolved_ips_json = '[\"1.1.1.1\"]', resolved_regions_json = '[\"HK\"]', resolved_ip_source = '' WHERE proxy_key = $1",
     )
     .bind(&endpoint_key)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("postgres pool"))
     .await
     .expect("seed legacy host-based runtime geo metadata");
 
-    let reloaded = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-        .await
-        .expect("proxy reloaded");
+    // A fresh store over the same database reloads the persisted PostgreSQL rows.
+    let reloaded = open_pg_test_proxy_at(
+        "proxy-runtime-geo-ignore-legacy-host-reloaded",
+        &database_url,
+    )
+    .await;
     {
         let mut manager = reloaded.forward_proxy.lock().await;
         manager.apply_settings(settings);
@@ -801,10 +804,10 @@ async fn select_proxy_affinity_does_not_match_legacy_host_based_runtime_geo_when
     );
 
     let row: (String, String, String, i64) = sqlx::query_as(
-        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json, geo_refreshed_at FROM core.forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&endpoint_key)
-    .fetch_one(reloaded.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(reloaded.key_store.pg().expect("postgres pool"))
     .await
     .expect("load stale runtime source");
     assert_eq!(row.0, "negative");
@@ -818,8 +821,6 @@ async fn select_proxy_affinity_does_not_match_legacy_host_based_runtime_geo_when
         row.3 > 0,
         "trace failures should persist a negative geo placeholder timestamp"
     );
-
-    let _ = std::fs::remove_file(db_path);
 }
 
 #[tokio::test]
@@ -908,15 +909,14 @@ async fn select_proxy_affinity_reuses_negative_forward_proxy_runtime_geo_metadat
 
 #[tokio::test]
 async fn select_proxy_affinity_retries_stale_negative_forward_proxy_runtime_geo_metadata() {
-    let db_path = temp_db_path("proxy-runtime-geo-retry-stale-negative");
-    let db_str = db_path.to_string_lossy().to_string();
+    let Some((proxy, _database_url, _lock)) =
+        open_pg_runtime_test("proxy-runtime-geo-retry-stale-negative").await
+    else {
+        return;
+    };
     let geo_addr = spawn_api_key_geo_mock_server().await;
     let geo_origin = format!("http://{geo_addr}/geo");
-    let proxy_url = "http://proxy.invalid:8080".to_string();
-
-    let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-        .await
-        .expect("proxy created");
+    let proxy_url = unresolvable_proxy_url();
     {
         let mut manager = proxy.forward_proxy.lock().await;
         manager.apply_settings(
@@ -951,7 +951,7 @@ async fn select_proxy_affinity_retries_stale_negative_forward_proxy_runtime_geo_
             .expect("persisted runtime state")
     };
     forward_proxy::persist_forward_proxy_runtime_state(
-        proxy.key_store.sqlite_pool().expect("sqlite pool"),
+        proxy.key_store.pg().expect("postgres pool"),
         &persisted_runtime,
     )
     .await
@@ -976,17 +976,15 @@ async fn select_proxy_affinity_retries_stale_negative_forward_proxy_runtime_geo_
     );
 
     let row: (String, String, String) = sqlx::query_as(
-        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json FROM core.forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&proxy_url)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("postgres pool"))
     .await
     .expect("load refreshed runtime row");
     assert_eq!(row.0, "trace");
     assert_eq!(row.1, "[\"1.1.1.1\"]");
     assert_eq!(row.2, "[\"HK\"]");
-
-    let _ = std::fs::remove_file(db_path);
 }
 
 #[tokio::test]
@@ -1382,15 +1380,14 @@ async fn force_refresh_replaces_stale_trace_with_negative_placeholder() {
 
 #[tokio::test]
 async fn select_proxy_affinity_retraces_non_global_trace_cache_without_regions() {
-    let db_path = temp_db_path("proxy-runtime-geo-retrace-loopback-trace");
-    let db_str = db_path.to_string_lossy().to_string();
-    let proxy_url = "http://proxy.invalid:8080".to_string();
+    let Some((proxy, _database_url, _lock)) =
+        open_pg_runtime_test("proxy-runtime-geo-retrace-loopback-trace").await
+    else {
+        return;
+    };
+    let proxy_url = unresolvable_proxy_url();
     let bad_geo_origin = "http://127.0.0.1:9/geo";
     let refreshed_at = Utc::now().timestamp();
-
-    let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-        .await
-        .expect("proxy created");
     {
         let mut manager = proxy.forward_proxy.lock().await;
         manager.apply_settings(
@@ -1424,7 +1421,7 @@ async fn select_proxy_affinity_retraces_non_global_trace_cache_without_regions()
             .expect("persisted runtime state")
     };
     forward_proxy::persist_forward_proxy_runtime_state(
-        proxy.key_store.sqlite_pool().expect("sqlite pool"),
+        proxy.key_store.pg().expect("postgres pool"),
         &persisted_runtime,
     )
     .await
@@ -1449,17 +1446,15 @@ async fn select_proxy_affinity_retraces_non_global_trace_cache_without_regions()
     );
 
     let row: (String, String, String) = sqlx::query_as(
-        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json FROM core.forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&proxy_url)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("postgres pool"))
     .await
     .expect("load refreshed runtime row");
     assert_eq!(row.0, "trace");
     assert_eq!(row.1, "[\"8.8.8.8\"]");
     assert_eq!(row.2, "[]");
-
-    let _ = std::fs::remove_file(db_path);
 }
 
 #[tokio::test]
@@ -1657,16 +1652,19 @@ async fn forward_proxy_geo_refresh_wait_secs_does_not_back_off_non_global_trace_
 
 #[tokio::test]
 async fn select_proxy_affinity_refreshes_stale_loopback_runtime_geo_metadata_for_xray_route() {
-    let db_path = temp_db_path("proxy-runtime-geo-refresh-loopback-xray");
-    let db_str = db_path.to_string_lossy().to_string();
+    let Some((proxy, database_url, _lock)) =
+        open_pg_runtime_test("proxy-runtime-geo-refresh-loopback-xray").await
+    else {
+        return;
+    };
     let geo_addr = spawn_api_key_geo_mock_server().await;
     let geo_origin = format!("http://{geo_addr}/geo");
-
-    let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-        .await
-        .expect("proxy created");
-    let raw_proxy_url =
-        "vless://0688fa59-e971-4278-8c03-4b35821a71dc@1.1.1.1:443?encryption=none#hk";
+    // A random share-link host keeps this runtime row private to the test.
+    let raw_proxy_url = format!(
+        "vless://0688fa59-e971-4278-8c03-4b35821a71dc@xray-{}.invalid:443?encryption=none#hk",
+        nanoid!(10)
+    );
+    let raw_proxy_url = raw_proxy_url.as_str();
     let endpoint_key = {
         let mut manager = proxy.forward_proxy.lock().await;
         manager.apply_settings(
@@ -1707,17 +1705,17 @@ async fn select_proxy_affinity_refreshes_stale_loopback_runtime_geo_metadata_for
             .expect("persisted xray runtime state")
     };
     forward_proxy::persist_forward_proxy_runtime_state(
-        proxy.key_store.sqlite_pool().expect("sqlite pool"),
+        proxy.key_store.pg().expect("postgres pool"),
         &persisted_runtime,
     )
     .await
     .expect("persist initial xray runtime state");
 
     let updated = sqlx::query(
-        "UPDATE forward_proxy_runtime SET resolved_ips_json = '[\"127.0.0.1\"]', resolved_regions_json = '[]' WHERE proxy_key = ?",
+        "UPDATE core.forward_proxy_runtime SET resolved_ips_json = '[\"127.0.0.1\"]', resolved_regions_json = '[]' WHERE proxy_key = $1",
     )
     .bind(&endpoint_key)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("postgres pool"))
     .await
     .expect("seed stale loopback runtime geo metadata");
     assert_eq!(
@@ -1726,9 +1724,11 @@ async fn select_proxy_affinity_refreshes_stale_loopback_runtime_geo_metadata_for
         "should seed an existing runtime row"
     );
 
-    let reloaded = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-        .await
-        .expect("proxy reloaded");
+    let reloaded = open_pg_test_proxy_at(
+        "proxy-runtime-geo-refresh-loopback-xray-reloaded",
+        &database_url,
+    )
+    .await;
     {
         let mut manager = reloaded.forward_proxy.lock().await;
         manager.apply_settings(
@@ -1775,10 +1775,10 @@ async fn select_proxy_affinity_refreshes_stale_loopback_runtime_geo_metadata_for
     );
 
     let row: (String, String) = sqlx::query_as(
-        "SELECT resolved_ips_json, resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ips_json, resolved_regions_json FROM core.forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&endpoint_key)
-    .fetch_one(reloaded.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(reloaded.key_store.pg().expect("postgres pool"))
     .await
     .expect("load refreshed xray runtime geo metadata");
     let resolved_ips: Vec<String> =
@@ -1787,8 +1787,6 @@ async fn select_proxy_affinity_refreshes_stale_loopback_runtime_geo_metadata_for
         serde_json::from_str(&row.1).expect("decode refreshed xray resolved regions");
     assert_eq!(resolved_ips, vec!["1.1.1.1".to_string()]);
     assert_eq!(resolved_regions, vec!["HK".to_string()]);
-
-    let _ = std::fs::remove_file(db_path);
 }
 
 #[tokio::test]
