@@ -321,548 +321,284 @@ impl KeyStore {
         retry_at: i64,
         projection_accepted_progress: bool,
     ) -> Result<ScheduledJobEnqueueResult, ProxyError> {
-        if self.pg_pool.is_some() {
-            let pool = self.pg()?;
-            return async {
+    let pool = self.pg()?;
+    return async {
 
-            let now = self.backend_time.now_ts();
-            let mut tx = pool.begin().await?;
-            let result: Result<_, ProxyError> = async {
-                let preserve_retry_state = matches!(
-                    reason,
-                    "projection_backoff"
-                        | "research_read_budget"
-                        | RECONCILIATION_RETRY_REASON_REMOTE_ATTEMPT_BUDGET
-                        | RECONCILIATION_RETRY_REASON_KEY_COOLDOWN
-                        | RECONCILIATION_RETRY_REASON_GENERATION_CHANGED
-                        | RECONCILIATION_RETRY_REASON_CONTROLLED_RETRY
-                );
-                let (pressure_streak, local_backoff_until) = if preserve_retry_state {
-                    let rows: Vec<(String, String)> = sqlx::query_as(
-                        "SELECT key, value FROM core.meta WHERE key IN ($1, $2)",
-                    )
-                    .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_PRESSURE_STREAK_V1)
-                    .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_UNTIL_V1)
-                    .fetch_all(&mut *tx)
-                    .await?;
-                    let value = |key: &str| {
-                        rows.iter()
-                            .find(|(stored_key, _)| stored_key == key)
-                            .and_then(|(_, stored_value)| stored_value.parse::<i64>().ok())
-                            .unwrap_or(0)
-                    };
-                    (value(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_PRESSURE_STREAK_V1), value(
-                        META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_UNTIL_V1,
-                    ))
-                } else {
-                    let (streak, _, until) = Self::apply_upstream_reconciliation_local_backoff_locked_pg(
-                        &mut tx,
-                        true,
-                        now,
-                        Some((job_id, claim_generation)),
-                    )
-                    .await?;
-                    (streak, until)
-                };
-                let projection_next_retry_at = if projection_accepted_progress {
-                    0
-                } else {
-                    Self::update_upstream_reconciliation_projection_defer_locked_pg(
-                        &mut tx,
-                        reason,
-                        now,
-                        pressure_streak,
-                        Some((job_id, claim_generation)),
-                    )
-                    .await?
-                };
-                let projection_gate = !projection_accepted_progress
-                    && is_projection_no_progress_defer_reason(reason);
-                let available_at = retry_at
-                    .max(local_backoff_until)
-                    .max(projection_next_retry_at)
-                    .max(now);
-                let attempt: i64 = sqlx::query_scalar(
-                    r#"
-                    SELECT attempt
-                    FROM core.scheduled_jobs
-                    WHERE id = $1 AND status = 'running' AND claim_generation = $2
-                    "#,
-                )
-                .bind(job_id)
-                .bind(claim_generation)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or(ProxyError::StaleClaim {
-                    job_id,
-                    claim_generation,
-                })?;
-                let status = if reason == RECONCILIATION_RETRY_REASON_CONTROLLED_RETRY {
-                    "error"
-                } else {
-                    "success"
-                };
-                let message = format!(
-                    "outcome=sqlite_admission_deferred defer_reason={reason} attempt={attempt} retry_at={available_at}"
-                );
-                let updated = sqlx::query(
-                    r#"UPDATE core.scheduled_jobs
-                       SET status = $1, message = $2, finished_at = $3
-                       WHERE id = $4 AND status = 'running' AND claim_generation = $5 AND attempt = $6"#,
-                )
-                .bind(status)
-                .bind(message)
-                .bind(now)
-                .bind(job_id)
-                .bind(claim_generation)
-                .bind(attempt)
-                .execute(&mut *tx)
-                .await?;
-                if updated.rows_affected() == 0 {
-                    return Err(ProxyError::StaleClaim {
-                        job_id,
-                        claim_generation,
-                    });
-                }
-                if preserve_retry_state {
-                    sqlx::query(
-                        r#"UPDATE core.upstream_reconciliation_run_observation
-                           SET last_retryable_outcome = CASE
-                                   WHEN $1 IN ('remote_attempt_budget', 'key_cooldown') THEN $2
-                                   ELSE last_retryable_outcome
-                               END,
-                               continuation_reason = $3, next_retry_at = $4, observed_at = $5
-                           WHERE id = 'local'"#,
-                    )
-                    .bind(reason)
-                    .bind(reason)
-                    .bind(reason)
-                    .bind(available_at)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?;
-                } else {
-                    sqlx::query(
-                        r#"UPDATE core.upstream_reconciliation_run_observation
-                           SET local_pressure_count = local_pressure_count + 1,
-                               last_retryable_outcome = 'local_pressure',
-                               continuation_reason = $1, next_retry_at = $2, observed_at = $3
-                           WHERE id = 'local'"#,
-                    )
-                    .bind(reason)
-                    .bind(available_at)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                self.record_reconciliation_research_progress_window_locked_pg(&mut tx, now)
-                    .await?;
-
-                if let Some((continuation_id, status, trigger_source)) =
-                    Self::scheduled_job_lookup_active_locked_pg(&mut tx, "upstream_reconciliation", None)
-                        .await?
-                {
-                    if status == "queued" {
-                        let query = if projection_gate {
-                            "UPDATE core.scheduled_jobs SET available_at = GREATEST(available_at, $1) WHERE id = $2"
-                        } else {
-                            "UPDATE core.scheduled_jobs SET available_at = LEAST(available_at, $1) WHERE id = $2"
-                        };
-                        sqlx::query(query)
-                        .bind(available_at)
-                        .bind(continuation_id)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    return Ok(ScheduledJobEnqueueResult {
-                        job_id: continuation_id,
-                        created: false,
-                        promoted: false,
-                        status,
-                        trigger_source,
-                    });
-                }
-                let inserted = sqlx::query(
-                    r#"INSERT INTO core.scheduled_jobs (
-                           job_type, trigger_source, status, attempt, queued_at, available_at,
-                           started_at, finished_at
-                       ) VALUES ('upstream_reconciliation', 'auto', 'queued', $1, $2, $3, NULL, NULL)
-                       RETURNING id"#,
-                )
-                .bind(attempt.saturating_add(1))
-                .bind(now)
-                .bind(available_at)
-                .fetch_one(&mut *tx)
-                .await?;
-                Ok(ScheduledJobEnqueueResult {
-                    job_id: inserted.get::<i64, _>("id"),
-                    created: true,
-                    promoted: false,
-                    status: "queued".to_string(),
-                    trigger_source: "auto".to_string(),
-                })
-            }
-            .await;
-            match result {
-                Ok(result) => {
-                    tx.commit().await?;
-                    Ok(result)
-                }
-                Err(error) => {
-                    Err(error)
-                }
-            }
-            }
-            .await;
-        }
-
-        let now = self.backend_time.now_ts();
-        let mut tx = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
-        let result: Result<_, ProxyError> = async {
-            let preserve_retry_state = matches!(
-                reason,
-                "projection_backoff"
-                    | "research_read_budget"
-                    | RECONCILIATION_RETRY_REASON_REMOTE_ATTEMPT_BUDGET
-                    | RECONCILIATION_RETRY_REASON_KEY_COOLDOWN
-                    | RECONCILIATION_RETRY_REASON_GENERATION_CHANGED
-                    | RECONCILIATION_RETRY_REASON_CONTROLLED_RETRY
-            );
-            let (pressure_streak, local_backoff_until) = if preserve_retry_state {
-                let rows: Vec<(String, String)> = sqlx::query_as(
-                    "SELECT key, value FROM meta WHERE key IN (?, ?)",
-                )
-                .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_PRESSURE_STREAK_V1)
-                .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_UNTIL_V1)
-                .fetch_all(&mut *tx)
-                .await?;
-                let value = |key: &str| {
-                    rows.iter()
-                        .find(|(stored_key, _)| stored_key == key)
-                        .and_then(|(_, stored_value)| stored_value.parse::<i64>().ok())
-                        .unwrap_or(0)
-                };
-                (value(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_PRESSURE_STREAK_V1), value(
-                    META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_UNTIL_V1,
-                ))
-            } else {
-                let (streak, _, until) = Self::apply_upstream_reconciliation_local_backoff_locked(
-                    &mut tx,
-                    true,
-                    now,
-                    Some((job_id, claim_generation)),
-                )
-                .await?;
-                (streak, until)
-            };
-            let projection_next_retry_at = if projection_accepted_progress {
-                0
-            } else {
-                Self::update_upstream_reconciliation_projection_defer_locked(
-                    &mut tx,
-                    reason,
-                    now,
-                    pressure_streak,
-                    Some((job_id, claim_generation)),
-                )
-                .await?
-            };
-            let projection_gate = !projection_accepted_progress
-                && is_projection_no_progress_defer_reason(reason);
-            let available_at = retry_at
-                .max(local_backoff_until)
-                .max(projection_next_retry_at)
-                .max(now);
-            let attempt: i64 = sqlx::query_scalar(
-                r#"
-                SELECT attempt
-                FROM scheduled_jobs
-                WHERE id = ? AND status = 'running' AND claim_generation = ?
-                "#,
+    let now = self.backend_time.now_ts();
+    let mut tx = pool.begin().await?;
+    let result: Result<_, ProxyError> = async {
+        let preserve_retry_state = matches!(
+            reason,
+            "projection_backoff"
+                | "research_read_budget"
+                | RECONCILIATION_RETRY_REASON_REMOTE_ATTEMPT_BUDGET
+                | RECONCILIATION_RETRY_REASON_KEY_COOLDOWN
+                | RECONCILIATION_RETRY_REASON_GENERATION_CHANGED
+                | RECONCILIATION_RETRY_REASON_CONTROLLED_RETRY
+        );
+        let (pressure_streak, local_backoff_until) = if preserve_retry_state {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT key, value FROM core.meta WHERE key IN ($1, $2)",
             )
-            .bind(job_id)
-            .bind(claim_generation)
-            .fetch_optional(&mut *tx)
+            .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_PRESSURE_STREAK_V1)
+            .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_UNTIL_V1)
+            .fetch_all(&mut *tx)
+            .await?;
+            let value = |key: &str| {
+                rows.iter()
+                    .find(|(stored_key, _)| stored_key == key)
+                    .and_then(|(_, stored_value)| stored_value.parse::<i64>().ok())
+                    .unwrap_or(0)
+            };
+            (value(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_PRESSURE_STREAK_V1), value(
+                META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_UNTIL_V1,
+            ))
+        } else {
+            let (streak, _, until) = Self::apply_upstream_reconciliation_local_backoff_locked_pg(
+                &mut tx,
+                true,
+                now,
+                Some((job_id, claim_generation)),
+            )
+            .await?;
+            (streak, until)
+        };
+        let projection_next_retry_at = if projection_accepted_progress {
+            0
+        } else {
+            Self::update_upstream_reconciliation_projection_defer_locked_pg(
+                &mut tx,
+                reason,
+                now,
+                pressure_streak,
+                Some((job_id, claim_generation)),
+            )
             .await?
-            .ok_or(ProxyError::StaleClaim {
+        };
+        let projection_gate = !projection_accepted_progress
+            && is_projection_no_progress_defer_reason(reason);
+        let available_at = retry_at
+            .max(local_backoff_until)
+            .max(projection_next_retry_at)
+            .max(now);
+        let attempt: i64 = sqlx::query_scalar(
+            r#"
+            SELECT attempt
+            FROM core.scheduled_jobs
+            WHERE id = $1 AND status = 'running' AND claim_generation = $2
+            "#,
+        )
+        .bind(job_id)
+        .bind(claim_generation)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(ProxyError::StaleClaim {
+            job_id,
+            claim_generation,
+        })?;
+        let status = if reason == RECONCILIATION_RETRY_REASON_CONTROLLED_RETRY {
+            "error"
+        } else {
+            "success"
+        };
+        let message = format!(
+            "outcome=sqlite_admission_deferred defer_reason={reason} attempt={attempt} retry_at={available_at}"
+        );
+        let updated = sqlx::query(
+            r#"UPDATE core.scheduled_jobs
+               SET status = $1, message = $2, finished_at = $3
+               WHERE id = $4 AND status = 'running' AND claim_generation = $5 AND attempt = $6"#,
+        )
+        .bind(status)
+        .bind(message)
+        .bind(now)
+        .bind(job_id)
+        .bind(claim_generation)
+        .bind(attempt)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Err(ProxyError::StaleClaim {
                 job_id,
                 claim_generation,
-            })?;
-            let status = if reason == RECONCILIATION_RETRY_REASON_CONTROLLED_RETRY {
-                "error"
-            } else {
-                "success"
-            };
-            let message = format!(
-                "outcome=sqlite_admission_deferred defer_reason={reason} attempt={attempt} retry_at={available_at}"
-            );
-            let updated = sqlx::query(
-                r#"UPDATE scheduled_jobs
-                   SET status = ?, message = ?, finished_at = ?
-                   WHERE id = ? AND status = 'running' AND claim_generation = ? AND attempt = ?"#,
+            });
+        }
+        if preserve_retry_state {
+            sqlx::query(
+                r#"UPDATE core.upstream_reconciliation_run_observation
+                   SET last_retryable_outcome = CASE
+                           WHEN $1 IN ('remote_attempt_budget', 'key_cooldown') THEN $2
+                           ELSE last_retryable_outcome
+                       END,
+                       continuation_reason = $3, next_retry_at = $4, observed_at = $5
+                   WHERE id = 'local'"#,
             )
-            .bind(status)
-            .bind(message)
-            .bind(now)
-            .bind(job_id)
-            .bind(claim_generation)
-            .bind(attempt)
-            .execute(&mut *tx)
-            .await?;
-            if updated.rows_affected() == 0 {
-                return Err(ProxyError::StaleClaim {
-                    job_id,
-                    claim_generation,
-                });
-            }
-            if preserve_retry_state {
-                sqlx::query(
-                    r#"UPDATE upstream_reconciliation_run_observation
-                       SET last_retryable_outcome = CASE
-                               WHEN ? IN ('remote_attempt_budget', 'key_cooldown') THEN ?
-                               ELSE last_retryable_outcome
-                           END,
-                           continuation_reason = ?, next_retry_at = ?, observed_at = ?
-                       WHERE id = 'local'"#,
-                )
-                .bind(reason)
-                .bind(reason)
-                .bind(reason)
-                .bind(available_at)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            } else {
-                sqlx::query(
-                    r#"UPDATE upstream_reconciliation_run_observation
-                       SET local_pressure_count = local_pressure_count + 1,
-                           last_retryable_outcome = 'local_pressure',
-                           continuation_reason = ?, next_retry_at = ?, observed_at = ?
-                       WHERE id = 'local'"#,
-                )
-                .bind(reason)
-                .bind(available_at)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            }
-            self.record_reconciliation_research_progress_window_locked(&mut tx, now)
-                .await?;
-
-            if let Some((continuation_id, status, trigger_source)) =
-                Self::scheduled_job_lookup_active_locked(&mut tx, "upstream_reconciliation", None)
-                    .await?
-            {
-                if status == "queued" {
-                    let query = if projection_gate {
-                        "UPDATE scheduled_jobs SET available_at = MAX(available_at, ?) WHERE id = ?"
-                    } else {
-                        "UPDATE scheduled_jobs SET available_at = MIN(available_at, ?) WHERE id = ?"
-                    };
-                    sqlx::query(query)
-                    .bind(available_at)
-                    .bind(continuation_id)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                return Ok(ScheduledJobEnqueueResult {
-                    job_id: continuation_id,
-                    created: false,
-                    promoted: false,
-                    status,
-                    trigger_source,
-                });
-            }
-            let inserted = sqlx::query(
-                r#"INSERT INTO scheduled_jobs (
-                       job_type, trigger_source, status, attempt, queued_at, available_at,
-                       started_at, finished_at
-                   ) VALUES ('upstream_reconciliation', 'auto', 'queued', ?, ?, ?, NULL, NULL)"#,
-            )
-            .bind(attempt.saturating_add(1))
-            .bind(now)
+            .bind(reason)
+            .bind(reason)
+            .bind(reason)
             .bind(available_at)
+            .bind(now)
             .execute(&mut *tx)
             .await?;
-            Ok(ScheduledJobEnqueueResult {
-                job_id: inserted.last_insert_rowid(),
-                created: true,
+        } else {
+            sqlx::query(
+                r#"UPDATE core.upstream_reconciliation_run_observation
+                   SET local_pressure_count = local_pressure_count + 1,
+                       last_retryable_outcome = 'local_pressure',
+                       continuation_reason = $1, next_retry_at = $2, observed_at = $3
+                   WHERE id = 'local'"#,
+            )
+            .bind(reason)
+            .bind(available_at)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        self.record_reconciliation_research_progress_window_locked_pg(&mut tx, now)
+            .await?;
+
+        if let Some((continuation_id, status, trigger_source)) =
+            Self::scheduled_job_lookup_active_locked_pg(&mut tx, "upstream_reconciliation", None)
+                .await?
+        {
+            if status == "queued" {
+                let query = if projection_gate {
+                    "UPDATE core.scheduled_jobs SET available_at = GREATEST(available_at, $1) WHERE id = $2"
+                } else {
+                    "UPDATE core.scheduled_jobs SET available_at = LEAST(available_at, $1) WHERE id = $2"
+                };
+                sqlx::query(query)
+                .bind(available_at)
+                .bind(continuation_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            return Ok(ScheduledJobEnqueueResult {
+                job_id: continuation_id,
+                created: false,
                 promoted: false,
-                status: "queued".to_string(),
-                trigger_source: "auto".to_string(),
-            })
+                status,
+                trigger_source,
+            });
         }
-        .await;
-        match result {
-            Ok(result) => {
-                tx.finish(Ok(())).await?;
-                Ok(result)
-            }
-            Err(error) => {
-                tx.finish(Err(error)).await?;
-                unreachable!("failed reconciliation finalization transaction committed")
-            }
+        let inserted = sqlx::query(
+            r#"INSERT INTO core.scheduled_jobs (
+                   job_type, trigger_source, status, attempt, queued_at, available_at,
+                   started_at, finished_at
+               ) VALUES ('upstream_reconciliation', 'auto', 'queued', $1, $2, $3, NULL, NULL)
+               RETURNING id"#,
+        )
+        .bind(attempt.saturating_add(1))
+        .bind(now)
+        .bind(available_at)
+        .fetch_one(&mut *tx)
+        .await?;
+        Ok(ScheduledJobEnqueueResult {
+            job_id: inserted.get::<i64, _>("id"),
+            created: true,
+            promoted: false,
+            status: "queued".to_string(),
+            trigger_source: "auto".to_string(),
+        })
+    }
+    .await;
+    match result {
+        Ok(result) => {
+            tx.commit().await?;
+            Ok(result)
         }
+        Err(error) => {
+            Err(error)
+        }
+    }
+    }
+    .await;
+
     }
 
     pub(crate) async fn record_upstream_reconciliation_engine_observation(
         &self,
         observation: ReconciliationRunObservationWrite,
     ) -> Result<(), ProxyError> {
-        if self.pg_pool.is_some() {
-            let pool = self.pg()?;
-            return async {
+    let pool = self.pg()?;
+    return async {
 
-            let now = self.backend_time.now_ts();
-            let mut tx = pool.begin().await?;
-            if let Some((job_id, claim_generation)) = observation.claimed_job {
-                let claim_current: i64 = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM core.scheduled_jobs WHERE id = $1 AND status = 'running' AND claim_generation = $2)::int::bigint",
-                )
-                .bind(job_id)
-                .bind(claim_generation)
-                .fetch_one(&mut *tx)
-                .await?;
-                if claim_current == 0 {
-                    tx.rollback().await?;
-                    return Err(ProxyError::StaleClaim {
-                        job_id,
-                        claim_generation,
-                    });
-                }
-            }
-            sqlx::query(
-                r#"UPDATE core.upstream_reconciliation_run_observation
-                   SET mode = $1, hydrate_ms = $2, first_remote_ms = $3, remote_ms = $4,
-                       finalization_ms = $5, research_ms = $6, settled_count = $7,
-                       no_adjustment_count = $8, observed_count = $9, upstream_429_count = $10,
-                       transport_failure_count = $11, semantic_failure_count = $12,
-                       local_pressure_count = $13,
-                       partial_key_observation_count = $14, multi_key_pending_count = $15,
-                       remote_attempt_budget_defer_count = $16, resumed_run_count = $17,
-                       terminal_run_count = $18,
-                       last_transport_kind = COALESCE($19, last_transport_kind),
-                       last_transport_kind_at = COALESCE($20, last_transport_kind_at),
-                       last_retryable_outcome = CASE
-                           WHEN $21 IN ('upstream_429', 'transport_failure', 'semantic_failure',
-                                      'local_pressure', 'remote_attempt_budget')
-                               THEN $22
-                           WHEN $23 IN ('settled', 'no_adjustment', 'observed')
-                               THEN NULL
-                           ELSE last_retryable_outcome
-                       END,
-                       continuation_reason = $24, next_retry_at = $25,
-                       observed_at = $26
-                   WHERE id = 'local'"#,
-            )
-            .bind(observation.mode)
-            .bind(observation.hydrate_ms)
-            .bind(observation.first_remote_ms)
-            .bind(observation.remote_ms)
-            .bind(observation.finalization_ms)
-            .bind(observation.research_ms)
-            .bind(observation.settled)
-            .bind(observation.no_adjustment)
-            .bind(observation.observed)
-            .bind(observation.upstream_429)
-            .bind(observation.transport_failure)
-            .bind(observation.semantic_failure)
-            .bind(observation.local_pressure)
-            .bind(observation.partial_key_observations)
-            .bind(observation.multi_key_pending)
-            .bind(observation.remote_attempt_budget_defers)
-            .bind(observation.resumed_runs)
-            .bind(observation.terminal_runs)
-            .bind(observation.last_transport_kind)
-            .bind(observation.last_transport_kind.map(|_| now))
-            .bind(observation.last_retryable_outcome)
-            .bind(observation.last_retryable_outcome)
-            .bind(observation.continuation_reason)
-            .bind(observation.continuation_reason)
-            .bind(observation.next_retry_at)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-            self.record_reconciliation_research_progress_window_locked_pg(&mut tx, now)
-                .await?;
-            tx.commit().await.map_err(ProxyError::from)
-            }
-            .await;
-        }
-
-        let now = self.backend_time.now_ts();
-        let mut tx = self.sqlite_runtime()?.begin_scheduled_job_control().await?;
-        if let Some((job_id, claim_generation)) = observation.claimed_job {
-            let claim_current: i64 = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE id = ? AND status = 'running' AND claim_generation = ?)",
-            )
-            .bind(job_id)
-            .bind(claim_generation)
-            .fetch_one(&mut *tx)
-            .await?;
-            if claim_current == 0 {
-                tx.rollback().await?;
-                return Err(ProxyError::StaleClaim {
-                    job_id,
-                    claim_generation,
-                });
-            }
-        }
-        sqlx::query(
-            r#"UPDATE upstream_reconciliation_run_observation
-               SET mode = ?, hydrate_ms = ?, first_remote_ms = ?, remote_ms = ?,
-                   finalization_ms = ?, research_ms = ?, settled_count = ?,
-                   no_adjustment_count = ?, observed_count = ?, upstream_429_count = ?,
-                   transport_failure_count = ?, semantic_failure_count = ?,
-                   local_pressure_count = ?,
-                   partial_key_observation_count = ?, multi_key_pending_count = ?,
-                   remote_attempt_budget_defer_count = ?, resumed_run_count = ?,
-                   terminal_run_count = ?,
-                   last_transport_kind = COALESCE(?, last_transport_kind),
-                   last_transport_kind_at = COALESCE(?, last_transport_kind_at),
-                   last_retryable_outcome = CASE
-                       WHEN ? IN ('upstream_429', 'transport_failure', 'semantic_failure',
-                                  'local_pressure', 'remote_attempt_budget')
-                           THEN ?
-                       WHEN ? IN ('settled', 'no_adjustment', 'observed')
-                           THEN NULL
-                       ELSE last_retryable_outcome
-                   END,
-                   continuation_reason = ?, next_retry_at = ?,
-                   observed_at = ?
-               WHERE id = 'local'"#,
+    let now = self.backend_time.now_ts();
+    let mut tx = pool.begin().await?;
+    if let Some((job_id, claim_generation)) = observation.claimed_job {
+        let claim_current: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM core.scheduled_jobs WHERE id = $1 AND status = 'running' AND claim_generation = $2)::int::bigint",
         )
-        .bind(observation.mode)
-        .bind(observation.hydrate_ms)
-        .bind(observation.first_remote_ms)
-        .bind(observation.remote_ms)
-        .bind(observation.finalization_ms)
-        .bind(observation.research_ms)
-        .bind(observation.settled)
-        .bind(observation.no_adjustment)
-        .bind(observation.observed)
-        .bind(observation.upstream_429)
-        .bind(observation.transport_failure)
-        .bind(observation.semantic_failure)
-        .bind(observation.local_pressure)
-        .bind(observation.partial_key_observations)
-        .bind(observation.multi_key_pending)
-        .bind(observation.remote_attempt_budget_defers)
-        .bind(observation.resumed_runs)
-        .bind(observation.terminal_runs)
-        .bind(observation.last_transport_kind)
-        .bind(observation.last_transport_kind.map(|_| now))
-        .bind(observation.last_retryable_outcome)
-        .bind(observation.last_retryable_outcome)
-        .bind(observation.continuation_reason)
-        .bind(observation.continuation_reason)
-        .bind(observation.next_retry_at)
-        .bind(now)
-        .execute(&mut *tx)
+        .bind(job_id)
+        .bind(claim_generation)
+        .fetch_one(&mut *tx)
         .await?;
-        self.record_reconciliation_research_progress_window_locked(&mut tx, now)
-            .await?;
-        tx.finish(Ok(())).await
+        if claim_current == 0 {
+            tx.rollback().await?;
+            return Err(ProxyError::StaleClaim {
+                job_id,
+                claim_generation,
+            });
+        }
+    }
+    sqlx::query(
+        r#"UPDATE core.upstream_reconciliation_run_observation
+           SET mode = $1, hydrate_ms = $2, first_remote_ms = $3, remote_ms = $4,
+               finalization_ms = $5, research_ms = $6, settled_count = $7,
+               no_adjustment_count = $8, observed_count = $9, upstream_429_count = $10,
+               transport_failure_count = $11, semantic_failure_count = $12,
+               local_pressure_count = $13,
+               partial_key_observation_count = $14, multi_key_pending_count = $15,
+               remote_attempt_budget_defer_count = $16, resumed_run_count = $17,
+               terminal_run_count = $18,
+               last_transport_kind = COALESCE($19, last_transport_kind),
+               last_transport_kind_at = COALESCE($20, last_transport_kind_at),
+               last_retryable_outcome = CASE
+                   WHEN $21 IN ('upstream_429', 'transport_failure', 'semantic_failure',
+                              'local_pressure', 'remote_attempt_budget')
+                       THEN $22
+                   WHEN $23 IN ('settled', 'no_adjustment', 'observed')
+                       THEN NULL
+                   ELSE last_retryable_outcome
+               END,
+               continuation_reason = $24, next_retry_at = $25,
+               observed_at = $26
+           WHERE id = 'local'"#,
+    )
+    .bind(observation.mode)
+    .bind(observation.hydrate_ms)
+    .bind(observation.first_remote_ms)
+    .bind(observation.remote_ms)
+    .bind(observation.finalization_ms)
+    .bind(observation.research_ms)
+    .bind(observation.settled)
+    .bind(observation.no_adjustment)
+    .bind(observation.observed)
+    .bind(observation.upstream_429)
+    .bind(observation.transport_failure)
+    .bind(observation.semantic_failure)
+    .bind(observation.local_pressure)
+    .bind(observation.partial_key_observations)
+    .bind(observation.multi_key_pending)
+    .bind(observation.remote_attempt_budget_defers)
+    .bind(observation.resumed_runs)
+    .bind(observation.terminal_runs)
+    .bind(observation.last_transport_kind)
+    .bind(observation.last_transport_kind.map(|_| now))
+    .bind(observation.last_retryable_outcome)
+    .bind(observation.last_retryable_outcome)
+    .bind(observation.continuation_reason)
+    .bind(observation.continuation_reason)
+    .bind(observation.next_retry_at)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    self.record_reconciliation_research_progress_window_locked_pg(&mut tx, now)
+        .await?;
+    tx.commit().await.map_err(ProxyError::from)
+    }
+    .await;
+
     }
     #[allow(dead_code)]
     pub(crate) async fn upstream_reconciliation_run_observation(
