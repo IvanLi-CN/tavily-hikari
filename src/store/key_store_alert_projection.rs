@@ -601,14 +601,8 @@ impl KeyStore {
             key_id: None,
             request_kinds: &[],
         };
-        let (top_groups, grouped_count) = self
-            .fetch_projected_alert_group_page_for_operation(
-                filters,
-                1,
-                10,
-                SqliteOperation::AlertProjection,
-            )
-            .await?;
+        let top_groups_page = self.fetch_admin_alert_groups_page_pg(filters, 1, 10).await?;
+        let (top_groups, grouped_count) = (top_groups_page.items, top_groups_page.total);
         let mut grouped_count_windows = Vec::with_capacity(3);
         for window_hours in [1_i64, 24, 24 * 7] {
             let grouped_since = now.saturating_sub(window_hours.saturating_mul(3600));

@@ -814,55 +814,6 @@ impl KeyStore {
         Ok(status.coverage == "ok" && status.stale_reason.is_none())
     }
 
-    async fn fetch_alert_query_rows_for_operation(
-        &self,
-        mut query: QueryBuilder<'_, Sqlite>,
-        _source: &AlertReadSource,
-        operation: SqliteOperation,
-    ) -> Result<Vec<sqlx::sqlite::SqliteRow>, ProxyError> {
-        if operation == SqliteOperation::AdminAlertsCacheWarm {
-            let mut session = self
-                .begin_admin_alerts_read_session_for_operation(operation)
-                .await?;
-            let query_result = query.build().fetch_all(&mut *session).await;
-            let result = session.query(query_result).await;
-            let finish_result = session.finish().await;
-            finish_result?;
-            return result;
-        }
-        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(operation).await?;
-        let result = query.build().fetch_all(&mut *conn).await;
-        conn.complete_query(result).await
-    }
-
-    async fn fetch_alert_count_for_operation(
-        &self,
-        mut query: QueryBuilder<'_, Sqlite>,
-        operation: SqliteOperation,
-    ) -> Result<i64, ProxyError> {
-        if operation == SqliteOperation::AdminAlertsCacheWarm {
-            let mut session = self
-                .begin_admin_alerts_read_session_for_operation(operation)
-                .await?;
-            let query_result = query.build_query_scalar().fetch_one(&mut *session).await;
-            let result = session.query(query_result).await;
-            let finish_result = session.finish().await;
-            finish_result?;
-            return result;
-        }
-        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(operation).await?;
-        let query_result = query.build_query_scalar().fetch_one(&mut *conn).await;
-        conn.complete_query(query_result).await
-    }
-
-    async fn fetch_projected_alert_query_rows_in_admin_session(
-        &self,
-        session: &mut AdminAlertsReadSession,
-        mut query: QueryBuilder<'_, Sqlite>,
-    ) -> Result<Vec<sqlx::sqlite::SqliteRow>, ProxyError> {
-        let result = query.build().fetch_all(&mut **session).await;
-        session.query(result).await
-    }
 
     async fn ensure_admin_alert_projection_coverage(
         &self,
@@ -1003,90 +954,18 @@ impl KeyStore {
         page: i64,
         per_page: i64,
     ) -> Result<PaginatedAlertEvents, ProxyError> {
-        self.fetch_projected_alert_events_page_for_operation(
-            filters,
+        self.fetch_admin_alert_events_page_pg(
+            filters.alert_type,
+            filters.since,
+            filters.until,
+            filters.user_id,
+            filters.token_id,
+            filters.key_id,
+            filters.request_kinds,
             page,
             per_page,
-            SqliteOperation::AdminAlertsRead,
         )
         .await
-    }
-
-    async fn fetch_projected_alert_events_page_for_operation(
-        &self,
-        filters: AlertEventFilters<'_>,
-        page: i64,
-        per_page: i64,
-        operation: SqliteOperation,
-    ) -> Result<PaginatedAlertEvents, ProxyError> {
-        // The canonical warm key has no filters and always requests the first
-        // twenty rows. Keep that hot path on the projection table's time
-        // index. Filtered administrator reads still use the CTE because their
-        // join semantics are part of the public API contract.
-        if operation == SqliteOperation::AdminAlertsCacheWarm
-            && page == 1
-            && per_page == 20
-            && filters.is_unfiltered()
-        {
-            return self.fetch_default_projected_alert_events_page().await;
-        }
-        let started = Instant::now();
-        let page = page.max(1);
-        let per_page = per_page.clamp(1, 100);
-        let offset = (page - 1) * per_page;
-
-        let mut count_query = QueryBuilder::new("");
-        Self::push_projected_alert_events_cte(&mut count_query, filters, SqlDialect::Sqlite);
-        count_query.push(" SELECT COUNT(*) FROM alerts WHERE 1 = 1");
-        Self::push_alert_request_kind_filter(
-            &mut count_query,
-            "COALESCE(NULLIF(TRIM(request_kind_key), ''), 'unknown')",
-            filters.request_kinds,
-        );
-        let total = self
-            .fetch_alert_count_for_operation(count_query, operation)
-            .await?;
-
-        let mut query = QueryBuilder::new("");
-        Self::push_projected_alert_events_cte(&mut query, filters, SqlDialect::Sqlite);
-        query.push(" SELECT * FROM alerts WHERE 1 = 1");
-        Self::push_alert_request_kind_filter(
-            &mut query,
-            "COALESCE(NULLIF(TRIM(request_kind_key), ''), 'unknown')",
-            filters.request_kinds,
-        );
-        query.push(" ORDER BY occurred_at DESC, row_sort_id DESC LIMIT ");
-        query.push_bind(per_page);
-        query.push(" OFFSET ");
-        query.push_bind(offset);
-        let rows = self
-            .fetch_alert_query_rows_for_operation(query, &AlertReadSource::Projected, operation)
-            .await?;
-        let items = Self::build_alert_event_items(
-            rows.into_iter()
-                .map(Self::decode_alert_event_projection_row)
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-        emit_perf_log(
-            DbLogStatus::Info,
-            "admin_read",
-            "alerts_projection_sidecar",
-            started.elapsed(),
-            PerfLogScope {
-                route: Some("/api/alerts/events"),
-                scope: Some("alerts"),
-                phase: Some("projection_sidecar"),
-                page_size: Some(per_page),
-                row_count: Some(items.len()),
-                ..Default::default()
-            },
-        );
-        Ok(PaginatedAlertEvents {
-            items,
-            total,
-            page,
-            per_page,
-        })
     }
 
     pub(crate) async fn fetch_default_projected_alert_events_page(
@@ -1140,7 +1019,9 @@ impl KeyStore {
         let finish_result = session.finish().await;
         finish_result?;
         let value = result?;
-        self.sqlite_runtime()?.record_admin_alerts_canonical_events_indexed_read();
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.record_admin_alerts_canonical_events_indexed_read();
+        }
         emit_perf_log(
             DbLogStatus::Info,
             "admin_read",
@@ -1168,39 +1049,41 @@ impl KeyStore {
         let page = page.max(1);
         let per_page = per_page.clamp(1, 100);
         let offset = (page - 1) * per_page;
-        let mut count_query = QueryBuilder::new("");
-        Self::push_alert_events_cte(&mut count_query, filters);
+        let request_kind_expr = "COALESCE(NULLIF(TRIM(request_kind_key), ''), 'unknown')";
+        let mut session = self.begin_pg_read_session().await?;
+        let mut count_query = AlertSql::new(SqlDialect::Postgres);
+        Self::push_alert_events_cte_any(&mut count_query, filters);
         count_query.push(" SELECT COUNT(*) FROM alerts WHERE 1 = 1");
-        Self::push_alert_request_kind_filter(
+        Self::push_alert_request_kind_filter_any(
             &mut count_query,
-            "COALESCE(NULLIF(TRIM(request_kind_key), ''), 'unknown')",
+            request_kind_expr,
             filters.request_kinds,
         );
-        let mut count_conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AdminAlertsRead)
+        let total = count_query
+            .into_postgres()
+            .expect("postgres alert builder")
+            .build_query_scalar::<i64>()
+            .fetch_one(&mut *session.connection())
             .await?;
-        let count_result = count_query.build_query_scalar().fetch_one(&mut *count_conn).await;
-        let total = count_conn.complete_query(count_result).await?;
 
-        let mut query = QueryBuilder::new("");
-        Self::push_alert_events_cte(&mut query, filters);
+        let mut query = AlertSql::new(SqlDialect::Postgres);
+        Self::push_alert_events_cte_any(&mut query, filters);
         query.push(" SELECT * FROM alerts WHERE 1 = 1");
-        Self::push_alert_request_kind_filter(
-            &mut query,
-            "COALESCE(NULLIF(TRIM(request_kind_key), ''), 'unknown')",
-            filters.request_kinds,
-        );
+        Self::push_alert_request_kind_filter_any(&mut query, request_kind_expr, filters.request_kinds);
         query.push(" ORDER BY occurred_at DESC, row_sort_id DESC LIMIT ");
         query.push_bind(per_page);
         query.push(" OFFSET ");
         query.push_bind(offset);
-
-        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AdminAlertsRead)
+        let rows = query
+            .into_postgres()
+            .expect("postgres alert builder")
+            .build()
+            .fetch_all(&mut *session.connection())
             .await?;
-        let query_result = query.build().fetch_all(&mut *conn).await;
-        let rows = conn.complete_query(query_result).await?;
+        session.finish().await?;
         let items = rows
             .into_iter()
-            .map(Self::decode_alert_event_projection_row)
+            .map(Self::decode_alert_event_projection_row_pg)
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .filter_map(Self::build_alert_event_from_projection)
@@ -1818,16 +1701,23 @@ impl KeyStore {
         let page = page.max(1);
         let per_page = per_page.clamp(1, 100);
         let offset = (page - 1) * per_page;
-        let mut count_query = QueryBuilder::new("");
-        Self::push_alert_groups_cte(&mut count_query, filters);
+        let mut session = self.begin_pg_read_session().await?;
+        let mut count_query = AlertSql::new(SqlDialect::Postgres);
+        Self::push_projected_alert_groups_cte_any(
+            &mut count_query,
+            filters,
+            SqlDialect::Postgres,
+        );
         count_query.push(" SELECT COUNT(*) FROM grouped_alerts");
-        let mut count_conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AdminAlertsRead)
+        let total = count_query
+            .into_postgres()
+            .expect("postgres alert builder")
+            .build_query_scalar::<i64>()
+            .fetch_one(&mut *session.connection())
             .await?;
-        let count_result = count_query.build_query_scalar().fetch_one(&mut *count_conn).await;
-        let total = count_conn.complete_query(count_result).await?;
 
-        let mut query = QueryBuilder::new("");
-        Self::push_alert_groups_cte(&mut query, filters);
+        let mut query = AlertSql::new(SqlDialect::Postgres);
+        Self::push_projected_alert_groups_cte_any(&mut query, filters, SqlDialect::Postgres);
         query.push(" SELECT * FROM grouped_alerts");
         query.push(
             " ORDER BY last_seen DESC, total_count DESC, alert_type DESC, row_sort_id DESC LIMIT ",
@@ -1835,18 +1725,20 @@ impl KeyStore {
         query.push_bind(per_page);
         query.push(" OFFSET ");
         query.push_bind(offset);
-
-        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::AdminAlertsRead)
+        let rows = query
+            .into_postgres()
+            .expect("postgres alert builder")
+            .build()
+            .fetch_all(&mut *session.connection())
             .await?;
-        let query_result = query.build().fetch_all(&mut *conn).await;
-        let rows = conn.complete_query(query_result).await?;
         let groups = rows
             .iter()
-            .map(Self::decode_alert_group_projection_row)
+            .map(Self::decode_alert_group_projection_row_pg)
             .collect::<Result<Vec<_>, _>>()?;
         let latest_events_by_row_sort_id = self
-            .fetch_group_latest_events(filters, &groups, AlertReadSource::Raw)
+            .fetch_group_latest_events_in_pg_session(filters, &groups, &mut session)
             .await?;
+        session.finish().await?;
         let items = Self::build_alert_group_records(groups, latest_events_by_row_sort_id);
         emit_perf_log(
             DbLogStatus::Info,
@@ -1866,389 +1758,21 @@ impl KeyStore {
         Ok((items, total))
     }
 
-    async fn fetch_projected_alert_group_page(
-        &self,
-        filters: AlertEventFilters<'_>,
-        page: i64,
-        per_page: i64,
-    ) -> Result<(Vec<AlertGroupRecord>, i64), ProxyError> {
-        self.fetch_projected_alert_group_page_for_operation(
-            filters,
-            page,
-            per_page,
-            SqliteOperation::AdminAlertsRead,
-        )
-        .await
-    }
-
-    async fn fetch_projected_alert_group_page_for_operation(
-        &self,
-        filters: AlertEventFilters<'_>,
-        page: i64,
-        per_page: i64,
-        operation: SqliteOperation,
-    ) -> Result<(Vec<AlertGroupRecord>, i64), ProxyError> {
-        let started = Instant::now();
-        let page = page.max(1);
-        let per_page = per_page.clamp(1, 100);
-        let offset = (page - 1) * per_page;
-
-        let mut count_query = QueryBuilder::new("");
-        Self::push_projected_alert_groups_cte(&mut count_query, filters);
-        count_query.push(" SELECT COUNT(*) FROM grouped_alerts");
-        let total = self
-            .fetch_alert_count_for_operation(count_query, operation)
-            .await?;
-
-        let mut query = QueryBuilder::new("");
-        Self::push_projected_alert_groups_cte(&mut query, filters);
-        query.push(" SELECT * FROM grouped_alerts");
-        query.push(
-            " ORDER BY last_seen DESC, total_count DESC, alert_type DESC, row_sort_id DESC LIMIT ",
-        );
-        query.push_bind(per_page);
-        query.push(" OFFSET ");
-        query.push_bind(offset);
-        let rows = self
-            .fetch_alert_query_rows_for_operation(query, &AlertReadSource::Projected, operation)
-            .await?;
-        let groups = rows
-            .iter()
-            .map(Self::decode_alert_group_projection_row)
-            .collect::<Result<Vec<_>, _>>()?;
-        let latest_events_by_row_sort_id = self
-            .fetch_group_latest_events_for_operation(
-                filters,
-                &groups,
-                AlertReadSource::Projected,
-                operation,
-            )
-            .await?;
-        let items = Self::build_alert_group_records(groups, latest_events_by_row_sort_id);
-        emit_perf_log(
-            DbLogStatus::Info,
-            "admin_read",
-            "alerts_grouping_sidecar",
-            started.elapsed(),
-            PerfLogScope {
-                route: Some("/api/alerts/groups"),
-                scope: Some("alerts"),
-                phase: Some("projection_sidecar"),
-                page_size: Some(per_page),
-                row_count: Some(items.len()),
-                ..Default::default()
-            },
-        );
-        Ok((items, total))
-    }
-
     async fn fetch_projected_alert_group_count_for_operation(
         &self,
         filters: AlertEventFilters<'_>,
-        operation: SqliteOperation,
+        _operation: SqliteOperation,
     ) -> Result<i64, ProxyError> {
-        let mut query = QueryBuilder::new("");
-        Self::push_projected_alert_groups_cte(&mut query, filters);
+        let mut query = AlertSql::new(SqlDialect::Postgres);
+        Self::push_projected_alert_groups_cte_any(&mut query, filters, SqlDialect::Postgres);
         query.push(" SELECT COUNT(*) FROM grouped_alerts");
-        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(operation)
-            .await?;
-        let result = query.build_query_scalar().fetch_one(&mut *conn).await;
-        conn.complete_query(result).await
-    }
-
-    async fn populate_selected_mother_groups(
-        &self,
-        filters: AlertEventFilters<'_>,
-        groups: Vec<AlertGroupRecord>,
-        source: &AlertReadSource,
-    ) -> Result<Vec<AlertGroupRecord>, ProxyError> {
-        self.populate_selected_mother_groups_for_operation(
-            filters,
-            groups,
-            source.clone(),
-            SqliteOperation::AdminAlertsRead,
-        )
-        .await
-    }
-
-    async fn populate_selected_mother_groups_for_operation(
-        &self,
-        filters: AlertEventFilters<'_>,
-        groups: Vec<AlertGroupRecord>,
-        source: AlertReadSource,
-        operation: SqliteOperation,
-    ) -> Result<Vec<AlertGroupRecord>, ProxyError> {
-        if groups.is_empty() {
-            return Ok(groups);
-        }
-        let selected_mother_keys = groups
-            .iter()
-            .filter(|group| group.grouping_kind == "mother")
-            .map(|group| {
-                (
-                    group.alert_type.clone(),
-                    group.subject_kind.clone(),
-                    group.subject_id.clone(),
-                    group.first_seen,
-                    group.last_seen,
-                )
-            })
-            .collect::<HashSet<_>>();
-        let selected_subjects = groups
-            .iter()
-            .filter(|group| group.grouping_kind == "mother")
-            .map(|group| {
-                (
-                    group.alert_type.clone(),
-                    group.subject_kind.clone(),
-                    group.subject_id.clone(),
-                    group.first_seen,
-                    group.last_seen,
-                )
-            })
-            .collect::<Vec<_>>();
-        if selected_subjects.is_empty() {
-            return Ok(groups);
-        }
-        let mut query = QueryBuilder::new("");
-        let subject_kind_sql = Self::alert_subject_kind_sql("alerts");
-        let subject_id_sql = Self::alert_subject_id_sql("alerts");
-        Self::push_alert_events_for_source_cte(&mut query, filters, &source);
-        query.push(" SELECT * FROM alerts WHERE 1 = 1");
-        Self::push_alert_request_kind_filter(
-            &mut query,
-            "COALESCE(NULLIF(TRIM(request_kind_key), ''), 'unknown')",
-            filters.request_kinds,
-        );
-        query.push(" AND (");
-        {
-            let mut separated = query.separated(" OR ");
-            for (alert_type, subject_kind, subject_id, first_seen, last_seen) in &selected_subjects {
-                separated.push("(");
-                separated
-                    .push_unseparated("alerts.alert_type = ")
-                    .push_bind_unseparated(alert_type);
-                separated.push_unseparated(" AND ");
-                separated.push_unseparated(subject_kind_sql.as_str());
-                separated
-                    .push_unseparated(" = ")
-                    .push_bind_unseparated(subject_kind);
-                separated.push_unseparated(" AND ");
-                separated.push_unseparated(subject_id_sql.as_str());
-                separated
-                    .push_unseparated(" = ")
-                    .push_bind_unseparated(subject_id);
-                separated
-                    .push_unseparated(" AND alerts.occurred_at >= ")
-                    .push_bind_unseparated(*first_seen);
-                separated
-                    .push_unseparated(" AND alerts.occurred_at <= ")
-                    .push_bind_unseparated(*last_seen);
-                separated.push_unseparated(")");
-            }
-        }
-        query.push(")");
-        query.push(" ORDER BY occurred_at DESC, row_sort_id DESC");
-
-        let rows = self
-            .fetch_alert_query_rows_for_operation(query, &source, operation)
-            .await?;
-        let all_events = rows
-            .into_iter()
-            .map(Self::decode_alert_event_projection_row)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter_map(Self::build_alert_event_from_projection)
-            .collect::<Vec<_>>();
-        let grouped = build_group_records_from_events(all_events);
-        let mut groups_by_mother_key = grouped
-            .top_level_items
-            .into_iter()
-            .filter_map(|group| {
-                if group.grouping_kind != "mother" {
-                    return None;
-                }
-                let key = (
-                    group.alert_type.clone(),
-                    group.subject_kind.clone(),
-                    group.subject_id.clone(),
-                    group.first_seen,
-                    group.last_seen,
-                );
-                selected_mother_keys.contains(&key).then_some((key, group))
-            })
-            .collect::<HashMap<_, _>>();
-
-        Ok(groups
-            .into_iter()
-            .map(|group| {
-                if group.grouping_kind != "mother" {
-                    return group;
-                }
-                let key = (
-                    group.alert_type.clone(),
-                    group.subject_kind.clone(),
-                    group.subject_id.clone(),
-                    group.first_seen,
-                    group.last_seen,
-                );
-                groups_by_mother_key.remove(&key).unwrap_or(group)
-            })
-            .collect())
-    }
-
-    async fn populate_selected_projected_mother_groups_in_admin_session(
-        &self,
-        filters: AlertEventFilters<'_>,
-        groups: Vec<AlertGroupRecord>,
-        session: &mut AdminAlertsReadSession,
-    ) -> Result<Vec<AlertGroupRecord>, ProxyError> {
-        if groups.is_empty() {
-            return Ok(groups);
-        }
-        let selected_mother_keys = groups
-            .iter()
-            .filter(|group| group.grouping_kind == "mother")
-            .map(|group| {
-                (
-                    group.alert_type.clone(),
-                    group.subject_kind.clone(),
-                    group.subject_id.clone(),
-                    group.first_seen,
-                    group.last_seen,
-                )
-            })
-            .collect::<HashSet<_>>();
-        let selected_subjects = selected_mother_keys.iter().cloned().collect::<Vec<_>>();
-        if selected_subjects.is_empty() {
-            return Ok(groups);
-        }
-
-        let mut query = QueryBuilder::new("");
-        let subject_kind_sql = Self::alert_subject_kind_sql("alerts");
-        let subject_id_sql = Self::alert_subject_id_sql("alerts");
-        Self::push_projected_alert_events_cte(&mut query, filters, SqlDialect::Sqlite);
-        query.push(" SELECT * FROM alerts WHERE 1 = 1");
-        Self::push_alert_request_kind_filter(
-            &mut query,
-            "COALESCE(NULLIF(TRIM(request_kind_key), ''), 'unknown')",
-            filters.request_kinds,
-        );
-        query.push(" AND (");
-        {
-            let mut separated = query.separated(" OR ");
-            for (alert_type, subject_kind, subject_id, first_seen, last_seen) in &selected_subjects {
-                separated.push("(");
-                separated
-                    .push_unseparated("alerts.alert_type = ")
-                    .push_bind_unseparated(alert_type);
-                separated.push_unseparated(" AND ");
-                separated
-                    .push_unseparated(subject_kind_sql.as_str())
-                    .push_unseparated(" = ")
-                    .push_bind_unseparated(subject_kind);
-                separated.push_unseparated(" AND ");
-                separated
-                    .push_unseparated(subject_id_sql.as_str())
-                    .push_unseparated(" = ")
-                    .push_bind_unseparated(subject_id);
-                separated
-                    .push_unseparated(" AND alerts.occurred_at >= ")
-                    .push_bind_unseparated(*first_seen);
-                separated
-                    .push_unseparated(" AND alerts.occurred_at <= ")
-                    .push_bind_unseparated(*last_seen);
-                separated.push_unseparated(")");
-            }
-        }
-        query.push(") ORDER BY occurred_at DESC, row_sort_id DESC");
-
-        let rows = self
-            .fetch_projected_alert_query_rows_in_admin_session(session, query)
-            .await?;
-        let all_events = rows
-            .into_iter()
-            .map(Self::decode_alert_event_projection_row)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter_map(Self::build_alert_event_from_projection)
-            .collect::<Vec<_>>();
-        let mut groups_by_mother_key = build_group_records_from_events(all_events)
-            .top_level_items
-            .into_iter()
-            .filter_map(|group| {
-                if group.grouping_kind != "mother" {
-                    return None;
-                }
-                let key = (
-                    group.alert_type.clone(),
-                    group.subject_kind.clone(),
-                    group.subject_id.clone(),
-                    group.first_seen,
-                    group.last_seen,
-                );
-                selected_mother_keys.contains(&key).then_some((key, group))
-            })
-            .collect::<HashMap<_, _>>();
-
-        Ok(groups
-            .into_iter()
-            .map(|group| {
-                if group.grouping_kind != "mother" {
-                    return group;
-                }
-                let key = (
-                    group.alert_type.clone(),
-                    group.subject_kind.clone(),
-                    group.subject_id.clone(),
-                    group.first_seen,
-                    group.last_seen,
-                );
-                groups_by_mother_key.remove(&key).unwrap_or(group)
-            })
-            .collect())
-    }
-
-    fn decode_alert_event_projection_row(
-        row: sqlx::sqlite::SqliteRow,
-    ) -> Result<AlertEventProjectionRow, sqlx::Error> {
-        Ok(AlertEventProjectionRow {
-            source_kind: row.try_get("source_kind")?,
-            source_id: row.try_get("source_id")?,
-            row_sort_id: row.try_get("row_sort_id")?,
-            alert_type: row.try_get("alert_type")?,
-            occurred_at: row.try_get("occurred_at")?,
-            token_id: row.try_get("token_id")?,
-            key_id: row.try_get("key_id")?,
-            request_log_id: row.try_get("request_log_id")?,
-            method: row.try_get("method")?,
-            path: row.try_get("path")?,
-            query: row.try_get("query")?,
-            request_kind_key: row.try_get("request_kind_key")?,
-            request_kind_label: row.try_get("request_kind_label")?,
-            request_kind_detail: row.try_get("request_kind_detail")?,
-            result_status: row.try_get("result_status")?,
-            failure_kind: row.try_get("failure_kind")?,
-            error_message: row.try_get("error_message")?,
-            counts_business_quota: row
-                .try_get::<Option<i64>, _>("counts_business_quota")?
-                .map(|value| value != 0),
-            user_id: row.try_get("user_id")?,
-            user_display_name: row.try_get("user_display_name")?,
-            user_username: row.try_get("user_username")?,
-            reason_code: row.try_get("reason_code")?,
-            reason_summary: row.try_get("reason_summary")?,
-            reason_detail: row.try_get("reason_detail")?,
-            job_id: row.try_get("job_id")?,
-            job_type: row.try_get("job_type")?,
-            job_trigger_source: row.try_get("job_trigger_source")?,
-            job_status: row.try_get("job_status")?,
-            job_attempt: row.try_get("job_attempt")?,
-            job_message: row.try_get("job_message")?,
-            job_queued_at: row.try_get("job_queued_at")?,
-            job_started_at: row.try_get("job_started_at")?,
-            job_finished_at: row.try_get("job_finished_at")?,
-        })
+        query
+            .into_postgres()
+            .expect("postgres alert builder")
+            .build_query_scalar::<i64>()
+            .fetch_one(self.pg()?)
+            .await
+            .map_err(ProxyError::from)
     }
 
     fn decode_default_alert_event_projection_row(
@@ -2452,8 +1976,6 @@ impl KeyStore {
         page: i64,
         per_page: i64,
     ) -> Result<PaginatedAlertGroups, ProxyError> {
-        let page = page.max(1);
-        let per_page = per_page.clamp(1, 100);
         let filters = self.retain_alert_filters(AlertEventFilters {
             alert_type,
             since,
@@ -2463,29 +1985,8 @@ impl KeyStore {
             key_id,
             request_kinds,
         });
-        let source = if self.alert_projection_is_complete().await? {
-            AlertReadSource::Projected
-        } else {
-            AlertReadSource::Raw
-        };
-        let (page_items, total) = match source {
-            AlertReadSource::Raw => {
-                self.fetch_alert_group_projection_page(filters, page, per_page).await?
-            }
-            AlertReadSource::Projected => {
-                self.fetch_projected_alert_group_page(filters, page, per_page)
-                    .await?
-            }
-        };
-        let items = self
-            .populate_selected_mother_groups(filters, page_items, &source)
-            .await?;
-        Ok(PaginatedAlertGroups {
-            items,
-            total,
-            page,
-            per_page,
-        })
+        self.fetch_admin_alert_groups_page_pg(filters, page, per_page)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2549,25 +2050,6 @@ impl KeyStore {
             && per_page == 20
         {
             return self.fetch_admin_alert_canonical_groups_page().await;
-        }
-        if operation == SqliteOperation::AdminAlertsCacheWarm {
-            let (page_items, total) = self
-                .fetch_projected_alert_group_page_for_operation(filters, page, per_page, operation)
-                .await?;
-            let items = self
-                .populate_selected_mother_groups_for_operation(
-                    filters,
-                    page_items,
-                    AlertReadSource::Projected,
-                    operation,
-                )
-                .await?;
-            return Ok(PaginatedAlertGroups {
-                items,
-                total,
-                page,
-                per_page,
-            });
         }
         self
             .fetch_admin_alert_groups_page_pg(filters, page, per_page)

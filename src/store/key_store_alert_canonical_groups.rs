@@ -227,7 +227,9 @@ impl KeyStore {
         self.advance_admin_alert_canonical_groups_build(snapshot).await?;
         let state = self.load_admin_alert_canonical_groups_state().await?;
         if state.build_generation > 0 {
-            self.sqlite_runtime()?.record_admin_alerts_canonical_group_defer();
+            if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.record_admin_alerts_canonical_group_defer();
+        }
             return Err(ProxyError::Deferred {
                 operation: "admin_alerts_cache_warm",
                 reason: "groups_build_in_progress".to_string(),
@@ -414,7 +416,9 @@ impl KeyStore {
             });
         }
         self.record_admin_alerts_warm_slice();
-        self.sqlite_runtime()?.record_admin_alerts_canonical_group_reduction_slice();
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.record_admin_alerts_canonical_group_reduction_slice();
+        }
         Ok(())
     }
 
@@ -567,7 +571,9 @@ impl KeyStore {
             .await?;
         debug_assert!(changed);
         self.record_admin_alerts_warm_slice();
-        self.sqlite_runtime()?.record_admin_alerts_canonical_group_build_slice();
+        if let Some(runtime) = self.sqlite_runtime.as_ref() {
+            runtime.record_admin_alerts_canonical_group_build_slice();
+        }
         Ok(())
     }
 

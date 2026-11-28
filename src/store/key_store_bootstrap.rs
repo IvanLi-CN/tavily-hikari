@@ -2346,9 +2346,16 @@ impl KeyStore {
         self.sync_linuxdo_system_tag_default_deltas_with_env()
             .await?;
         self.backfill_linuxdo_user_tag_bindings().await?;
+        // `initialize_schema` runs from `new_with_time`, which is also the
+        // SQLite-only constructor and therefore runs before `attach_postgres`.
+        // The quota-limit sync and the monthly rebase both need a PostgreSQL
+        // pool, so they belong to whichever process actually has one.
+        let Some(pool) = self.pg_pool.clone() else {
+            return Ok(());
+        };
         self.sync_account_quota_limits_with_defaults().await?;
         match maybe_rebase_current_month_business_quota_with_pool(
-            self.pg()?,
+            &pool,
             || self.backend_time.now_utc(),
             META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
             true,
