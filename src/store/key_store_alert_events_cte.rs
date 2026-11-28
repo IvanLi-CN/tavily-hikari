@@ -75,10 +75,11 @@ fn postgres_alert_sql(sql: &str) -> String {
 /// members the projection decoder reads as integers. A regex pass avoids depending on how the
 /// surrounding statement is split across `push` calls.
 fn rewrite_json_members(sql: &str) -> String {
-    const INT_MEMBERS: [&str; 7] = [
+    const INT_MEMBERS: [&str; 8] = [
         "occurred_at",
         "request_log_id",
         "counts_business_quota",
+        "job_id",
         "job_attempt",
         "job_queued_at",
         "job_started_at",
@@ -1338,9 +1339,10 @@ impl KeyStore {
             let field = &after[..end];
             // The projection decoder reads these members as `i64`; `->>` always yields text, so
             // cast the integer members back to bigint.
-            const INT_MEMBERS: [&str; 6] = [
+            const INT_MEMBERS: [&str; 7] = [
                 "occurred_at",
                 "request_log_id",
+                "job_id",
                 "job_attempt",
                 "job_queued_at",
                 "job_started_at",
