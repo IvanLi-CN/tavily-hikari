@@ -168,6 +168,11 @@ impl KeyStore {
                 .execute(self.sqlite_pool()?)
                 .await?;
         }
+        // The semantic maintenance below is PostgreSQL work; a SQLite-only store
+        // has no pool to run it against.
+        if self.pg_pool.is_none() {
+            return Ok(());
+        }
         self.run_postgres_semantic_maintenance().await
     }
 
