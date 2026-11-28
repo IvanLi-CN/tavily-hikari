@@ -186,10 +186,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Cargo clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy -p tavily-hikari --all-targets --all-features -- -D warnings
 
       - name: Cargo check
-        run: cargo check --locked --all-targets --all-features
+        run: cargo check -p tavily-hikari --locked --all-targets --all-features
 
   backend-shard-plan:
     name: Backend Shard Plan
@@ -346,7 +346,7 @@ jobs:
           TAVILY_TEST_PG_URL: postgres://th_test:th_test@127.0.0.1:5432/th_test
         run: |
           set -o pipefail
-          cargo test --locked --all-features --lib -- pg_write_paths --test-threads=1 \
+          cargo test -p tavily-hikari --locked --all-features --lib -- pg_write_paths --test-threads=1 \
             2>&1 | tee /tmp/pg-write-paths.log
           if grep -q 'skipped (TAVILY_TEST_PG_URL unset)' /tmp/pg-write-paths.log; then
             echo "postgres write-path tests skipped despite a configured database"
@@ -562,4 +562,4 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Cargo build (release)
-        run: cargo build --release --locked
+        run: cargo build -p tavily-hikari --release --locked
