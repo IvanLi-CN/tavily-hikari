@@ -252,6 +252,102 @@ impl KeyStore {
         .await
     }
 
+    async fn flush_request_stats_writes_with_wait_policy_pg(
+        &self,
+        retry_budget: Duration,
+        inflight_wait_deadline: Option<Instant>,
+        log_transient_exhaustion: bool,
+        max_committed_chunks: Option<usize>,
+    ) -> Result<(), ProxyError> {
+        loop {
+            if inflight_wait_deadline
+                .is_some_and(|deadline| self.backend_time.instant_now() >= deadline)
+            {
+                return Err(request_stats_flush_wait_budget_exhausted_error());
+            }
+            let pending = {
+                let mut state = self.request_stats_coalescer.state.lock().await;
+                if state.flushing {
+                    None
+                } else if state.pending_dashboard_rollups.is_empty()
+                    && state.pending_api_key_usage.is_empty()
+                    && state.pending_auth_token_activity.is_empty()
+                    && state.pending_account_request_rollups.is_empty()
+                    && state.pending_request_log_catalog.is_empty()
+                {
+                    return Ok(());
+                } else {
+                    state.flushing = true;
+                    state.flushing_oldest_created_at = state.oldest_pending_created_at.take();
+                    state.flushing_newest_created_at = state.newest_pending_created_at.take();
+                    state.flushing_dashboard_rollup_ranges = state
+                        .pending_dashboard_rollups
+                        .keys()
+                        .map(|&(bucket_start, bucket_secs)| {
+                            (bucket_start, bucket_start.saturating_add(bucket_secs))
+                        })
+                        .collect();
+                    Some(DrainedRequestStatsFlushBatch {
+                        pending_dashboard_rollups: std::mem::take(
+                            &mut state.pending_dashboard_rollups,
+                        ),
+                        pending_api_key_usage: std::mem::take(&mut state.pending_api_key_usage),
+                        pending_auth_token_activity: std::mem::take(
+                            &mut state.pending_auth_token_activity,
+                        ),
+                        pending_account_request_rollups: std::mem::take(
+                            &mut state.pending_account_request_rollups,
+                        ),
+                        pending_request_log_catalog: std::mem::take(
+                            &mut state.pending_request_log_catalog,
+                        ),
+                        drained_oldest_pending_created_at: state.flushing_oldest_created_at,
+                        drained_newest_pending_created_at: state.flushing_newest_created_at,
+                    })
+                }
+            };
+            let Some(drained) = pending else {
+                if let Some(deadline) = inflight_wait_deadline {
+                    let remaining =
+                        deadline.saturating_duration_since(self.backend_time.instant_now());
+                    if remaining.is_zero() {
+                        return Err(request_stats_flush_wait_budget_exhausted_error());
+                    }
+                    if tokio::time::timeout(
+                        remaining,
+                        self.request_stats_coalescer.wait_until_not_flushing(),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return Err(request_stats_flush_wait_budget_exhausted_error());
+                    }
+                } else {
+                    self.request_stats_coalescer.wait_until_not_flushing().await;
+                }
+                continue;
+            };
+
+            // Once this worker owns a drained batch, keep its admission permit
+            // until the bounded flush returns the batch to the coalescer or
+            // commits it. A detached flush would outlive the bulk permit and
+            // could reacquire the SQLite writer under foreground pressure.
+            Self::flush_request_stats_writes_drained_batch_pg(
+                self.request_stats_coalescer.clone(),
+                self.backend_time.clone(),
+                self.pg()?.clone(),
+                retry_budget,
+                drained,
+                log_transient_exhaustion,
+                max_committed_chunks,
+            )
+            .await?;
+            if max_committed_chunks.is_some() {
+                return Ok(());
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn flush_request_stats_writes_with_wait_policy_for_test(
         &self,
