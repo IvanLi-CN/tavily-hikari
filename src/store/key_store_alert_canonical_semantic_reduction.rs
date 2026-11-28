@@ -444,28 +444,6 @@ impl KeyStore {
             .await
     }
 
-    async fn read_admin_alert_canonical_semantic_child(
-        &self,
-        snapshot: AdminAlertsCanonicalSnapshot,
-        partition_key: &str,
-        ordinal: i64,
-    ) -> Result<Option<SemanticChildReduction>, ProxyError> {
-        self
-            .read_admin_alert_canonical_semantic_child_pg(snapshot, partition_key, ordinal)
-            .await
-    }
-
-    async fn read_admin_alert_canonical_semantic_mother(
-        &self,
-        snapshot: AdminAlertsCanonicalSnapshot,
-        partition_key: &str,
-        ordinal: i64,
-    ) -> Result<Option<SemanticMotherReduction>, ProxyError> {
-        self
-            .read_admin_alert_canonical_semantic_mother_pg(snapshot, partition_key, ordinal)
-            .await
-    }
-
     fn normalized_semantic_latest_event(
         mut event: AlertEventRecord,
         semantic_kind: &str,
@@ -584,25 +562,20 @@ impl KeyStore {
         child_ordinal: i64,
         next_event_position: i64,
     ) -> Result<Vec<(i64, AlertEventRecord, String)>, ProxyError> {
-        let mut session = self
-            .begin_admin_alerts_read_session_for_operation(SqliteOperation::AdminAlertsCacheWarm)
-            .await?;
-        let result = sqlx::query_as::<_, (i64, String)>(
+        let rows = sqlx::query_as::<_, (i64, String)>(
             r#"SELECT event_position, event_json
                   FROM observability.admin_alert_canonical_group_reduction_events
-                 WHERE build_generation = ? AND partition_key = ? AND child_ordinal = ?
-                   AND event_position <= ?
-                 ORDER BY event_position DESC LIMIT ?"#,
+                 WHERE build_generation = $1 AND partition_key = $2 AND child_ordinal = $3
+                   AND event_position <= $4
+                 ORDER BY event_position DESC LIMIT $5"#,
         )
         .bind(snapshot.build_generation)
         .bind(partition_key)
         .bind(child_ordinal)
         .bind(next_event_position)
         .bind(ADMIN_ALERT_CANONICAL_SEMANTIC_OUTPUT_EVENT_ROWS)
-        .fetch_all(&mut *session)
-        .await;
-        let rows = session.query(result).await?;
-        session.finish().await?;
+        .fetch_all(self.pg()?)
+        .await?;
         rows.into_iter()
             .map(|(position, event_json)| {
             serde_json::from_str(&event_json)
@@ -621,7 +594,7 @@ impl KeyStore {
         let partition = &state.build_partition_key;
         let write_position = progress.output_position;
         let Some(mother) = self
-            .read_admin_alert_canonical_semantic_mother(snapshot, partition, progress.mother_ordinal)
+            .read_admin_alert_canonical_semantic_mother_pg(snapshot, partition, progress.mother_ordinal)
             .await?
         else {
             return self
@@ -669,7 +642,7 @@ impl KeyStore {
             }
             "child_header" => {
                 let child = self
-                    .read_admin_alert_canonical_semantic_child(
+                    .read_admin_alert_canonical_semantic_child_pg(
                         snapshot,
                         partition,
                         progress.child_ordinal,
@@ -713,7 +686,7 @@ impl KeyStore {
             }
             "child_events" => {
                 let child = self
-                    .read_admin_alert_canonical_semantic_child(
+                    .read_admin_alert_canonical_semantic_child_pg(
                         snapshot,
                         partition,
                         progress.child_ordinal,

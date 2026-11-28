@@ -28,8 +28,8 @@ pub(crate) use immediate_transaction::{
 pub(crate) use pg_read_session::PgReadSession;
 pub(crate) use sqlite_runtime::{
     AdminAlertsReadSession, SqliteAdmissionDeferReason, SqliteImmediateTransaction,
-    SqliteMaintenanceBulkPermit, SqliteMaintenancePreflightLease, SqliteOperation,
-    SqliteReadSnapshot, SqliteRuntime, wait_for_owned_finishes,
+    SqliteMaintenanceBulkPermit, SqliteOperation, SqliteReadSnapshot, SqliteRuntime,
+    wait_for_owned_finishes,
 };
 
 pub(crate) const SQLITE_BUSY_TIMEOUT_DEFAULT: Duration = Duration::from_secs(5);

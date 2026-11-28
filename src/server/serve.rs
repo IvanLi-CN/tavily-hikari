@@ -1030,112 +1030,7 @@ mod serve_tests {
     }
 
     #[tokio::test]
-    async fn passkey_auth_pressure_returns_a_bounded_privacy_status_retry() {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let db_path = temp_dir.path().join("passkey-privacy-status-pressure.db");
-        let db_str = db_path.to_string_lossy().to_string();
-        let proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-passkey-privacy-status-pressure".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("proxy created");
-        let scope = tavily_hikari::AdminPasskeyScope::new(
-            "node-passkey-privacy-status-pressure",
-            "admin.example.com",
-            "https://admin.example.com",
-        )
-        .expect("passkey scope");
-        let session = proxy
-            .create_admin_passkey_session(&scope, None, 120)
-            .await
-            .expect("create passkey session");
-        let state = Arc::new(AppState {
-            proxy,
-            static_dir: None,
-            forward_auth: ForwardAuthConfig::new(None, None, None, None),
-            forward_auth_enabled: false,
-            builtin_admin: BuiltinAdminAuth::new(false, None, None),
-            admin_passkey: AdminPasskeyOptions {
-                enabled: true,
-                rp_id: Some("admin.example.com".to_string()),
-                rp_origin: Some("https://admin.example.com".to_string()),
-                scope: Some(scope),
-                challenge_ttl_secs: 300,
-                session_max_age_secs: 120,
-            },
-            linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
-            linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            node_id: "single".to_string(),
-            dev_open_admin: false,
-            usage_base: "http://127.0.0.1:58088".to_string(),
-            api_key_ip_geo_origin: "https://api.country.is".to_string(),
-            dashboard_overview_cache: new_dashboard_overview_cache(),
-        remote_attempt_admission: new_remote_attempt_admission(),
-        });
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            COOKIE,
-            HeaderValue::from_str(&format!("{ADMIN_PASSKEY_COOKIE_NAME}={}", session.token))
-                .expect("cookie header should be valid"),
-        );
-        assert!(
-            try_is_admin_request(state.as_ref(), &headers)
-                .await
-                .expect("session is valid before pressure")
-        );
-        prime_admin_privacy_status_for_test(state.clone()).await;
-        assert!(
-            admin_privacy_status_cached(state.as_ref()).await.is_some(),
-            "the pressure path must prove a populated immutable last-good cannot leak"
-        );
-
-        let release_pool = Arc::new(tokio::sync::Notify::new());
-        let (pool_held_tx, pool_held_rx) = tokio::sync::oneshot::channel();
-        let pool_holder = {
-            let proxy = state.proxy.clone();
-            let release_pool = release_pool.clone();
-            tokio::spawn(async move { proxy.hold_sqlite_pool_until_for_test(pool_held_tx, release_pool).await })
-        };
-        tokio::time::timeout(Duration::from_secs(1), pool_held_rx)
-            .await
-            .expect("the app SQLite pool should be exhausted")
-            .expect("the pool holder should signal readiness");
-
-        let started = std::time::Instant::now();
-        let response = get_upstream_privacy_status(State(state), headers)
-            .await
-            .expect_err("passkey auth pressure must return a retry response");
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok()),
-            Some("1")
-        );
-        assert!(started.elapsed() < Duration::from_millis(250));
-        assert!(
-            response.headers().get(CONTENT_TYPE).is_none(),
-            "a retry before authentication must not expose the cached status representation"
-        );
-        let retry_body = body::to_bytes(response.into_body(), BODY_LIMIT)
-            .await
-            .expect("read bounded retry body");
-        assert!(
-            retry_body.is_empty(),
-            "a retry before authentication must not expose cached privacy-status JSON"
-        );
-        release_pool.notify_one();
-        pool_holder
-            .await
-            .expect("pool holder joins")
-            .expect("pool holder releases cleanly");
-    }
-
-    #[tokio::test]
-    async fn cache_aware_admin_auth_records_only_passkey_sqlite_lookups() {
+    async fn cache_aware_admin_auth_records_only_passkey_lookups() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let db_path = temp_dir.path().join("cache-aware-passkey-auth.db");
         let db_str = db_path.to_string_lossy().to_string();
@@ -1196,17 +1091,6 @@ mod serve_tests {
             "passkey auth must account for its bounded SQLite lookup"
         );
 
-        let release_pool = Arc::new(tokio::sync::Notify::new());
-        let (pool_held_tx, pool_held_rx) = tokio::sync::oneshot::channel();
-        let pool_holder = {
-            let proxy = state.proxy.clone();
-            let release_pool = release_pool.clone();
-            tokio::spawn(async move { proxy.hold_sqlite_pool_until_for_test(pool_held_tx, release_pool).await })
-        };
-        tokio::time::timeout(Duration::from_secs(1), pool_held_rx)
-            .await
-            .expect("the app SQLite pool should be exhausted")
-            .expect("the pool holder should signal readiness");
         let lookups = (0..5)
             .map(|_| {
                 let state = state.clone();
@@ -1225,14 +1109,9 @@ mod serve_tests {
             state.proxy.admin_alerts_cache_warm_pressure_reason(),
             Some("foreground_pressure")
         );
-        release_pool.notify_waiters();
         for lookup in lookups {
             assert!(lookup.await.expect("passkey lookup task joins"));
         }
-        pool_holder
-            .await
-            .expect("pool holder joins")
-            .expect("pool holder releases cleanly");
     }
 
     #[tokio::test]

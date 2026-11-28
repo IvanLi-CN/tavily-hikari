@@ -5,10 +5,9 @@
 impl KeyStore {
     /// SQLite pool for the storage modules that still serve the SQLite dialect.
     ///
-    /// Absent when the process runs without a SQLite database. Callers that also handle a
-    /// PostgreSQL target branch on [`KeyStore::has_postgres`] first, so reaching this
-    /// accessor on the PostgreSQL path is a programming error rather than a user-facing
-    /// condition.
+    /// Absent when the process runs without a SQLite database. Callers that serve only the
+    /// SQLite dialect rely on that, so reaching this accessor on a PostgreSQL-only process is
+    /// a programming error rather than a user-facing condition.
     pub(crate) fn sqlite_pool(&self) -> Result<&SqlitePool, ProxyError> {
         self.pool.as_ref().ok_or_else(|| {
             ProxyError::Other("sqlite store is not configured for this process".to_string())
@@ -50,13 +49,10 @@ impl KeyStore {
             .await
             .map_err(|err| ProxyError::Other(format!("failed to connect to postgresql: {err}")))?;
         self.pg_pool = Some(pg_store.pool().clone());
+        // The singleton every forward-proxy reader expects, seeded here because the store's
+        // schema bootstrap runs before a PostgreSQL pool exists.
+        crate::forward_proxy::ensure_forward_proxy_schema(self.pg()?).await?;
         Ok(())
-    }
-
-    /// Whether a PostgreSQL pool is attached. Converted callers branch on this to keep the SQLite
-    /// path intact until the cutover removes it.
-    pub(crate) fn has_postgres(&self) -> bool {
-        self.pg_pool.is_some()
     }
 
     /// Opens the repeatable-read snapshot used by converted readers that must build one response

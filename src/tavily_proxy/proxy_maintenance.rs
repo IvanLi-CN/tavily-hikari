@@ -167,13 +167,6 @@ impl TavilyProxy {
             .unwrap_or(false)
     }
 
-    pub fn preflight_reconciliation_projection_admission(&self) -> Result<(), &'static str> {
-        self.key_store
-            .preflight_upstream_reconciliation_projection()
-            .map(|_| ())
-            .map_err(|reason| reason.as_str())
-    }
-
     pub async fn run_dashboard_rollup_integrity_slice(
         &self,
     ) -> Result<DashboardRollupIntegrityRun, ProxyError> {
@@ -293,25 +286,6 @@ impl TavilyProxy {
                 reason: reason.as_str(),
             },
         }
-    }
-
-    pub fn admit_upstream_reconciliation_projection(&self) -> SqliteAdmissionOutcome {
-        match self.key_store.try_admit_upstream_reconciliation_projection() {
-            Ok(permit) => SqliteAdmissionOutcome::Admitted(SqliteMaintenanceAdmission {
-                _kind: SqliteMaintenanceAdmissionKind::Bulk { _permit: permit },
-            }),
-            Err(reason) => SqliteAdmissionOutcome::Deferred {
-                reason: reason.as_str(),
-            },
-        }
-    }
-
-    pub async fn prewarm_upstream_reconciliation_projection_capacity(
-        &self,
-    ) -> Result<(), ProxyError> {
-        self.key_store
-            .prewarm_upstream_reconciliation_projection_capacity()
-            .await
     }
 
     pub fn record_foreground_activity(&self) {

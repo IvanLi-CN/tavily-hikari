@@ -484,11 +484,11 @@ impl TavilyProxy {
         })?;
         let upstream_origin = origin_from_url(&upstream);
         let forward_proxy_settings_snapshot =
-            forward_proxy::load_forward_proxy_settings_snapshot(key_store.sqlite_pool()?).await?;
+            forward_proxy::load_forward_proxy_settings_snapshot(key_store.pg()?).await?;
         let forward_proxy_runtime =
-            forward_proxy::load_forward_proxy_runtime_states(key_store.sqlite_pool()?).await?;
+            forward_proxy::load_forward_proxy_runtime_states(key_store.pg()?).await?;
         let forward_proxy_disabled_keys =
-            forward_proxy::load_forward_proxy_disabled_node_keys(key_store.sqlite_pool()?).await?;
+            forward_proxy::load_forward_proxy_disabled_node_keys(key_store.pg()?).await?;
         let mut forward_proxy_manager =
             forward_proxy::ForwardProxyManager::new_with_settings_updated_at_and_time(
                 forward_proxy_settings_snapshot.settings,
@@ -1852,21 +1852,21 @@ impl TavilyProxy {
         &self,
     ) -> Result<ForwardProxySettingsResponse, ProxyError> {
         let manager = self.forward_proxy.lock().await;
-        forward_proxy::build_forward_proxy_settings_response(self.key_store.sqlite_pool()?, &manager).await
+        forward_proxy::build_forward_proxy_settings_response(self.key_store.pg()?, &manager).await
     }
 
     pub async fn get_forward_proxy_live_stats(
         &self,
     ) -> Result<ForwardProxyLiveStatsResponse, ProxyError> {
         let manager = self.forward_proxy.lock().await;
-        forward_proxy::build_forward_proxy_live_stats_response(self.key_store.sqlite_pool()?, &manager).await
+        forward_proxy::build_forward_proxy_live_stats_response(self.key_store.pg()?, &manager).await
     }
 
     pub async fn get_forward_proxy_error_stats(
         &self,
     ) -> Result<ForwardProxyErrorStatsResponse, ProxyError> {
         let manager = self.forward_proxy.lock().await;
-        forward_proxy::build_forward_proxy_error_stats_response(self.key_store.sqlite_pool()?, &manager)
+        forward_proxy::build_forward_proxy_error_stats_response(self.key_store.pg()?, &manager)
             .await
     }
 
@@ -1881,7 +1881,7 @@ impl TavilyProxy {
             .filter(|key| !key.is_empty())
             .collect::<Vec<_>>();
         let updated = forward_proxy::set_forward_proxy_nodes_disabled(
-            self.key_store.sqlite_pool()?,
+            self.key_store.pg()?,
             &self.backend_time,
             &normalized,
             disabled,
@@ -2067,7 +2067,7 @@ impl TavilyProxy {
                 FORWARD_PROXY_LABEL_SAVE_SETTINGS,
             ),
         );
-        forward_proxy::save_forward_proxy_settings(self.key_store.sqlite_pool()?, normalized.clone())
+        forward_proxy::save_forward_proxy_settings(self.key_store.pg()?, normalized.clone())
             .await?;
         emit_forward_proxy_progress(
             progress,

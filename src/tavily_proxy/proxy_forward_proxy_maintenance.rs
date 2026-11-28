@@ -506,7 +506,7 @@ impl TavilyProxy {
             }
         }
         let persisted = forward_proxy::load_forward_proxy_key_affinity(
-            self.key_store.sqlite_pool()?,
+            self.key_store.pg()?,
             &self.backend_time,
             api_key_id,
         )
@@ -525,7 +525,7 @@ impl TavilyProxy {
         api_key_id: &str,
         record: forward_proxy::ForwardProxyAffinityRecord,
     ) -> Result<(), ProxyError> {
-        forward_proxy::save_forward_proxy_key_affinity(self.key_store.sqlite_pool()?, api_key_id, &record)
+        forward_proxy::save_forward_proxy_key_affinity(self.key_store.pg()?, api_key_id, &record)
             .await?;
         let mut cache = self.forward_proxy_affinity.lock().await;
         cache.insert(
@@ -551,7 +551,7 @@ impl TavilyProxy {
             "SELECT registration_ip, registration_region FROM api_keys WHERE id = ? LIMIT 1",
         )
         .bind(api_key_id)
-        .fetch_optional(self.key_store.sqlite_pool()?)
+        .fetch_optional(self.key_store.pg()?)
         .await?;
         Ok(row.unwrap_or((None, None)))
     }
@@ -930,7 +930,7 @@ impl TavilyProxy {
             changed
         };
         forward_proxy::persist_forward_proxy_runtime_geo_metadata_atomic(
-            self.key_store.sqlite_pool()?,
+            self.key_store.pg()?,
             &changed,
         )
         .await?;
@@ -1692,7 +1692,7 @@ impl TavilyProxy {
         is_probe: bool,
     ) -> Result<(), ProxyError> {
         forward_proxy::insert_forward_proxy_attempt(
-            self.key_store.sqlite_pool()?,
+            self.key_store.pg()?,
             proxy_key,
             success,
             latency_ms,
@@ -1708,12 +1708,12 @@ impl TavilyProxy {
                 let bucket_start = (now.timestamp() / 3600) * 3600;
                 let sample_epoch_us = now.timestamp_micros();
                 forward_proxy::persist_forward_proxy_runtime_health_state(
-                    self.key_store.sqlite_pool()?,
+                    self.key_store.pg()?,
                     &runtime,
                 )
                 .await?;
                 forward_proxy::upsert_forward_proxy_weight_hourly_bucket(
-                    self.key_store.sqlite_pool()?,
+                    self.key_store.pg()?,
                     proxy_key,
                     bucket_start,
                     runtime.weight,
@@ -2276,7 +2276,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_timing_attributes_real_billing_lock_and_pending_replay() {
+    async fn request_timing_attributes_a_real_billing_lock() {
         let temp_dir = tempfile::tempdir().expect("create temporary test directory");
         let db_path = temp_dir.path().join("request-timing-billing-attribution.db");
         let db_str = db_path.to_string_lossy().to_string();
@@ -2328,86 +2328,6 @@ mod tests {
         assert!(
             billing_lock_wait > 0.1,
             "controlled same-subject wait must be recorded as billing_lock_wait: {lock_output}"
-        );
-
-        let log_id = proxy_a
-            .record_pending_billing_attempt(
-                &token.id,
-                &Method::POST,
-                "/api/tavily/search",
-                None,
-                Some(StatusCode::OK.as_u16() as i64),
-                Some(200),
-                true,
-                OUTCOME_SUCCESS,
-                Some("request timing attribution"),
-                1,
-                None,
-            )
-            .await
-            .expect("record pending billing attempt");
-        assert!(log_id > 0);
-
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let release = Arc::new(tokio::sync::Notify::new());
-        let holder_proxy = proxy_a.clone();
-        let holder_release = Arc::clone(&release);
-        let holder = tokio::spawn(async move {
-            holder_proxy
-                .key_store
-                .hold_sqlite_pool_until_for_test(ready_tx, holder_release)
-                .await
-                .expect("hold SQLite pool");
-        });
-        ready_rx.await.expect("SQLite pool holder ready");
-
-        let replay_proxy = proxy_a.clone();
-        let replay_subject = format!("token:{}", token.id);
-        let replay = tokio::spawn(async move {
-            crate::observability::with_test_request_timing_scope(
-                "/api/tavily/search",
-                "POST",
-                "search",
-                StatusCode::OK,
-                async move {
-                    let guard = {
-                        let _preflight = crate::observability::begin_request_phase("preflight");
-                        replay_proxy.lock_billing_subject(&replay_subject).await?
-                    };
-                    replay_proxy
-                        .reconcile_pending_billing_for_subject(guard.billing_subject())
-                        .await?;
-                    drop(guard);
-                    Ok::<(), ProxyError>(())
-                },
-            )
-            .await
-        });
-        let mut replay = replay;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), &mut replay)
-                .await
-                .is_err(),
-            "pending replay must wait for the held SQLite pool"
-        );
-        release.notify_one();
-        let (replay_result, replay_output) = tokio::time::timeout(Duration::from_secs(2), replay)
-            .await
-            .expect("pending replay completes after pool release")
-            .expect("pending replay joins");
-        replay_result.expect("pending replay succeeds");
-        holder.await.expect("SQLite pool holder joins");
-
-        let settlement = request_phase_sum(&replay_output, "settlement");
-        let replay_billing_lock_wait = request_phase_sum(&replay_output, "billing_lock_wait");
-        let replay_preflight = request_phase_sum(&replay_output, "preflight");
-        assert!(
-            settlement > replay_billing_lock_wait + 0.1,
-            "pending replay DB wait must be settlement, not billing_lock_wait: {replay_output}"
-        );
-        assert!(
-            settlement > replay_preflight + 0.1,
-            "pending replay DB wait must not remain in preflight: {replay_output}"
         );
 
         drop(proxy_b);

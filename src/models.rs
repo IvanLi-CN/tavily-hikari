@@ -2221,12 +2221,14 @@ pub async fn audit_business_quota_ledger(
 }
 
 pub async fn rebase_current_month_business_quota(
-    database_path: &str,
+    database_url: &str,
     now: chrono::DateTime<Utc>,
 ) -> Result<MonthlyQuotaRebaseReport, ProxyError> {
-    let pool = open_sqlite_pool(database_path, false, false).await?;
+    let store = crate::store::pg::PgStore::connect(database_url)
+        .await
+        .map_err(|err| ProxyError::Other(format!("failed to connect to postgresql: {err}")))?;
     rebase_current_month_business_quota_with_pool(
-        &pool,
+        store.pool(),
         move || now,
         META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
         true,

@@ -3119,14 +3119,6 @@ impl KeyStore {
         }
     }
 
-    pub(crate) async fn begin_admin_privacy_read_session(
-        &self,
-    ) -> Result<SqliteReadSnapshot, ProxyError> {
-        self.sqlite_runtime()?
-            .begin_read_snapshot(SqliteOperation::AdminPrivacyRead)
-            .await
-    }
-
     pub(crate) async fn begin_admin_alerts_read_session_for_operation(
         &self,
         operation: SqliteOperation,
@@ -3581,14 +3573,6 @@ impl SqliteReadSnapshot {
             return Err(ProxyError::Database(sqlx::Error::PoolTimedOut));
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn expire_cooperative_run_budget_after_check_for_test(
-        &mut self,
-        checks_remaining: usize,
-    ) {
-        self.cooperative_run_budget_checks_remaining_for_test = Some(checks_remaining);
     }
 
     async fn clear_cooperative_run_budget(&mut self) -> Result<(), ProxyError> {

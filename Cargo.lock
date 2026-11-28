@@ -3359,6 +3359,7 @@ dependencies = [
  "httpdate",
  "iana-time-zone",
  "libc",
+ "libsqlite3-sys",
  "log",
  "md5",
  "mime_guess",

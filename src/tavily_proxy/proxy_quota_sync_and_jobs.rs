@@ -48,40 +48,8 @@ impl TavilyProxy {
     }
 
     pub async fn upstream_privacy_status(&self) -> Result<UpstreamPrivacyStatus, ProxyError> {
-        if self.key_store.has_postgres() {
-            let status = self.key_store.upstream_privacy_status_pg().await?;
-            return Ok(Self::with_research_drain_runtime_diagnostics(status));
-        }
-        let mut session = self.key_store.begin_admin_privacy_read_session().await?;
-        let result = self
-            .key_store
-            .upstream_privacy_status_from_snapshot(&mut session)
-            .await
-            .map(Self::with_research_drain_runtime_diagnostics);
-        let close = session.close_after_query(result.as_ref().err()).await;
-        match (result, close) {
-            (Ok(status), Ok(())) => Ok(status),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-        }
-    }
-
-    #[cfg(test)]
-    #[doc(hidden)]
-    pub async fn upstream_privacy_status_after_one_safe_boundary_for_test(
-        &self,
-    ) -> Result<UpstreamPrivacyStatus, ProxyError> {
-        let mut session = self.key_store.begin_admin_privacy_read_session().await?;
-        session.expire_cooperative_run_budget_after_check_for_test(1);
-        let result = self
-            .key_store
-            .upstream_privacy_status_from_snapshot(&mut session)
-            .await
-            .map(Self::with_research_drain_runtime_diagnostics);
-        let close = session.close_after_query(result.as_ref().err()).await;
-        match (result, close) {
-            (Ok(status), Ok(())) => Ok(status),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-        }
+        let status = self.key_store.upstream_privacy_status_pg().await?;
+        Ok(Self::with_research_drain_runtime_diagnostics(status))
     }
 
     fn with_research_drain_runtime_diagnostics(mut status: UpstreamPrivacyStatus) -> UpstreamPrivacyStatus {
@@ -94,16 +62,6 @@ impl TavilyProxy {
         poll.remote_lease_waits = diagnostics.remote_lease_defers;
         poll.remote_lease_wait_ms = 0;
         status
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub async fn hold_sqlite_pool_until_for_test(
-        &self,
-        ready: tokio::sync::oneshot::Sender<()>,
-        release: std::sync::Arc<tokio::sync::Notify>,
-    ) -> Result<(), ProxyError> {
-        self.key_store.hold_sqlite_pool_until_for_test(ready, release).await
     }
 
     #[cfg(debug_assertions)]
@@ -649,23 +607,15 @@ impl TavilyProxy {
         &self,
         job_id: i64,
         claim_generation: i64,
-        admission: SqliteMaintenanceAdmission,
-    ) -> Result<
-        (
-            ReconciliationProjectionSliceOutcome,
-            SqliteMaintenanceAdmission,
-        ),
-        ProxyError,
-    > {
+    ) -> Result<ReconciliationProjectionSliceOutcome, ProxyError> {
         let store = Arc::clone(&self.key_store);
         tokio::spawn(async move {
-            let outcome = store
+            store
                 .advance_upstream_reconciliation_work_projection_claimed(
                     job_id,
                     claim_generation,
                 )
-                .await;
-            outcome.map(|outcome| (outcome, admission))
+                .await
         })
         .await
         .map_err(|err| ProxyError::Other(format!("reconciliation projection task failed: {err}")))?
@@ -749,36 +699,8 @@ impl TavilyProxy {
             allow_main_followup: false,
             attempt_deadline: None,
         };
-        let admit_local_projection = || self.admit_upstream_reconciliation_projection();
-        let mut local_admission_outcome = admit_local_projection();
-        if matches!(
-            local_admission_outcome,
-            SqliteAdmissionOutcome::Deferred {
-                reason: "pool_pressure"
-            }
-        )
-        {
-            if let Err(error) = self
-                .prewarm_upstream_reconciliation_projection_capacity()
-                .await
-                && !error.is_deferred()
-            {
-                return Err(error);
-            }
-            local_admission_outcome = admit_local_projection();
-        }
-        let mut local_admission = match local_admission_outcome {
-            SqliteAdmissionOutcome::Admitted(admission) => admission,
-            SqliteAdmissionOutcome::Deferred { reason } => {
-                tracing::debug!(
-                    component = "reconciliation",
-                    event = "local_preparation_deferred",
-                    defer_reason = reason,
-                    "reconciliation skipped local candidate preparation before SQLite connection acquisition"
-                );
-                return Ok(ReconciliationEngine::deferred(self, reason));
-            }
-        };
+        // A PostgreSQL deployment has no single-writer pool to admit against, so the SQLite
+        // bulk permit that used to gate candidate preparation here has no analogue.
         let run_admission_state = match self
             .key_store
             .upstream_reconciliation_run_admission_state(claimed_job)
@@ -926,23 +848,15 @@ impl TavilyProxy {
         if !preparation_budget_exhausted {
             // The projection is a compatibility bootstrap for usage written
             // before the durable work triggers existed. Advance one bounded
-            // slice while this run still owns its preparation permit so an
-            // existing candidate backlog cannot starve historical projection.
+            // slice before candidate work starts so an existing candidate
+            // backlog cannot starve historical projection.
             if preparation_deadline <= std::time::Instant::now() {
                 preparation_budget_exhausted = true;
             } else {
                 let projection = match claimed_job {
-                    Some((job_id, claim_generation)) => {
-                        let (outcome, admission) = self
-                            .advance_claimed_reconciliation_projection_safe(
-                                job_id,
-                                claim_generation,
-                                local_admission,
-                            )
-                            .await?;
-                        local_admission = admission;
-                        Ok(outcome)
-                    }
+                    Some((job_id, claim_generation)) => self
+                        .advance_claimed_reconciliation_projection_safe(job_id, claim_generation)
+                        .await,
                     None => {
                         self.key_store
                             .advance_upstream_reconciliation_work_projection()
@@ -1176,10 +1090,6 @@ impl TavilyProxy {
             research_reservation_required,
         );
         let hydrate_ms = started_at.elapsed().as_millis().min(i64::MAX as u128) as i64;
-        // Remote I/O and durable settlement must never retain the local bulk
-        // permit. The permit protects only candidate selection, hydration and
-        // the optional legacy projection above.
-        drop(local_admission);
         let result = async {
             let mut settled = 0_i64;
             let mut completed = 0_i64;
@@ -2793,11 +2703,6 @@ impl TavilyProxy {
             -((retention_days - 1) as i32),
         );
         let deleted = self.key_store.delete_old_auth_token_logs(threshold).await?;
-        if deleted > 0 {
-            // Keep the scheduler path lightweight: reclaim WAL frames opportunistically without
-            // escalating into a blocking shrink/compaction pass.
-            let _checkpoint = self.key_store.checkpoint_sqlite_wal_passive().await?;
-        }
         Ok(deleted)
     }
 
@@ -3183,14 +3088,6 @@ impl TavilyProxy {
 
     pub async fn recover_stale_scheduled_jobs(&self) -> Result<u64, ProxyError> {
         self.key_store.recover_stale_scheduled_jobs().await
-    }
-
-    pub async fn sqlite_db_stats(&self) -> Result<SqliteDbStats, ProxyError> {
-        self.key_store.sqlite_db_stats().await
-    }
-
-    pub async fn compact_sqlite_database(&self) -> Result<SqliteDbStats, ProxyError> {
-        self.key_store.compact_sqlite_database().await
     }
 
     pub fn sqlite_database_path(&self) -> &str {

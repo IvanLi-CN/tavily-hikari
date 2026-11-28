@@ -425,4 +425,157 @@ impl KeyStore {
             })
             .collect())
     }
+
+    /// PostgreSQL twin of the SQLite source CTE selector.
+    fn push_alert_events_for_source_cte_any<'a>(
+        query: &mut AlertSql<'a>,
+        filters: AlertEventFilters<'a>,
+        source: &AlertReadSource,
+    ) {
+        match source {
+            AlertReadSource::Raw => Self::push_alert_events_cte_any(query, filters),
+            AlertReadSource::Projected => {
+                Self::push_projected_alert_events_cte_any(query, filters, SqlDialect::Postgres)
+            }
+        }
+    }
+
+    /// Facet aggregation for the admin alert catalog, read straight from PostgreSQL.
+    async fn fetch_alert_catalog_from_source_pg(
+        &self,
+        source: AlertReadSource,
+    ) -> Result<AlertCatalog, ProxyError> {
+        let filters = self.retain_alert_filters(AlertEventFilters {
+            alert_type: None,
+            since: None,
+            until: None,
+            user_id: None,
+            token_id: None,
+            key_id: None,
+            request_kinds: &[],
+        });
+        let mut session = self.begin_pg_read_session().await?;
+
+        let mut request_kinds = AlertSql::new(SqlDialect::Postgres);
+        Self::push_alert_events_for_source_cte_any(&mut request_kinds, filters, &source);
+        request_kinds.push(
+            " SELECT request_kind_key AS key, \
+                MIN(request_kind_label) AS label, \
+                COUNT(*) AS count \
+              FROM alerts \
+              WHERE COALESCE(NULLIF(TRIM(request_kind_key), ''), '') <> '' \
+                AND COALESCE(NULLIF(TRIM(request_kind_key), ''), 'unknown') <> 'unknown' \
+              GROUP BY request_kind_key \
+              ORDER BY count DESC, label ASC, key ASC",
+        );
+        let request_kind_rows = request_kinds
+            .into_postgres()
+            .expect("postgres alert builder")
+            .build_query_as::<(String, Option<String>, i64)>()
+            .fetch_all(&mut *session.connection())
+            .await?;
+        let request_kind_options = request_kind_rows
+            .into_iter()
+            .map(|(key, label, count)| TokenRequestKindOption {
+                label: label.unwrap_or_else(|| key.clone()),
+                protocol_group: token_request_kind_protocol_group(&key).to_string(),
+                billing_group: token_request_kind_billing_group(&key).to_string(),
+                key,
+                count,
+            })
+            .collect();
+
+        let users = self
+            .alert_catalog_facet_options_pg(&mut session, filters, &source, r#" SELECT user_id AS value, \
+                COALESCE(NULLIF(TRIM(user_display_name), ''), NULLIF(TRIM(user_username), ''), user_id) AS label, \
+                COUNT(*) AS count \
+              FROM alerts \
+              WHERE user_id IS NOT NULL \
+              GROUP BY user_id, label \
+              ORDER BY count DESC, label ASC, value ASC"#)
+            .await?;
+        let tokens = self
+            .alert_catalog_facet_options_pg(&mut session, filters, &source, r#" SELECT token_id AS value, token_id AS label, COUNT(*) AS count \
+              FROM alerts \
+              WHERE token_id IS NOT NULL \
+              GROUP BY token_id \
+              ORDER BY count DESC, label ASC, value ASC"#)
+            .await?;
+        let keys = self
+            .alert_catalog_facet_options_pg(&mut session, filters, &source, r#" SELECT key_id AS value, key_id AS label, COUNT(*) AS count \
+              FROM alerts \
+              WHERE key_id IS NOT NULL \
+              GROUP BY key_id \
+              ORDER BY count DESC, label ASC, value ASC"#)
+            .await?;
+
+        let mut types_query = AlertSql::new(SqlDialect::Postgres);
+        Self::push_alert_events_for_source_cte_any(&mut types_query, filters, &source);
+        types_query.push(
+            " SELECT alert_type AS value, COUNT(*) AS count \
+              FROM alerts \
+              WHERE COALESCE(NULLIF(TRIM(alert_type), ''), '') <> '' \
+              GROUP BY alert_type",
+        );
+        let type_rows = types_query
+            .into_postgres()
+            .expect("postgres alert builder")
+            .build_query_as::<(String, i64)>()
+            .fetch_all(&mut *session.connection())
+            .await?;
+        session.finish().await?;
+
+        let mut counts_by_type = default_alert_type_counts();
+        let index_by_type: HashMap<String, usize> = counts_by_type
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.alert_type.clone(), index))
+            .collect();
+        for (alert_type, count) in type_rows {
+            if let Some(index) = index_by_type.get(&alert_type).copied() {
+                counts_by_type[index].count = count;
+            }
+        }
+
+        Ok(AlertCatalog {
+            retention_days: ALERT_PROJECTION_RETENTION_DAYS,
+            types: counts_by_type
+                .into_iter()
+                .map(|value| LogFacetOption {
+                    value: value.alert_type,
+                    count: value.count,
+                })
+                .collect(),
+            request_kind_options,
+            users,
+            tokens,
+            keys,
+        })
+    }
+
+    async fn alert_catalog_facet_options_pg(
+        &self,
+        session: &mut crate::store::PgReadSession,
+        filters: AlertEventFilters<'_>,
+        source: &AlertReadSource,
+        sql: &'static str,
+    ) -> Result<Vec<AlertFacetOption>, ProxyError> {
+        let mut query = AlertSql::new(SqlDialect::Postgres);
+        Self::push_alert_events_for_source_cte_any(&mut query, filters, source);
+        query.push(sql);
+        let rows = query
+            .into_postgres()
+            .expect("postgres alert builder")
+            .build_query_as::<(String, String, i64)>()
+            .fetch_all(&mut *session.connection())
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(value, label, count)| AlertFacetOption {
+                value,
+                label,
+                count,
+            })
+            .collect())
+    }
 }

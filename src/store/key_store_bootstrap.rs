@@ -173,7 +173,7 @@ impl KeyStore {
         self.backfill_linuxdo_user_tag_bindings().await?;
         self.sync_account_quota_limits_with_defaults().await?;
         match maybe_rebase_current_month_business_quota_with_pool(
-            self.sqlite_pool()?,
+            self.pg()?,
             || self.backend_time.now_utc(),
             META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
             true,
@@ -888,7 +888,6 @@ impl KeyStore {
         .await?;
 
         self.ensure_announcements_schema().await?;
-        forward_proxy::ensure_forward_proxy_schema(self.sqlite_pool()?).await?;
 
         // User identity model (separated from admin auth):
         // - users: local user records
@@ -2349,7 +2348,7 @@ impl KeyStore {
         self.backfill_linuxdo_user_tag_bindings().await?;
         self.sync_account_quota_limits_with_defaults().await?;
         match maybe_rebase_current_month_business_quota_with_pool(
-            self.sqlite_pool()?,
+            self.pg()?,
             || self.backend_time.now_utc(),
             META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
             true,
