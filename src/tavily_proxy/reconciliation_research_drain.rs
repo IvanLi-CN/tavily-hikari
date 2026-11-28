@@ -226,20 +226,10 @@ impl TavilyProxy {
         reconciliation_turn: Option<&crate::ReconciliationTurn>,
     ) -> Result<ClaimedResearchDrainOutcome, ProxyError> {
         let now = self.backend_time.now_ts();
-        let Some(_run_lease) = self.key_store.sqlite_runtime()?.try_start_maintenance_run() else {
-            return Ok(ClaimedResearchDrainOutcome::Deferred {
-                reason: crate::ResearchDrainDeferReason::ControlDefer,
-                retry_at: now.saturating_add(Self::RESEARCH_DRAIN_DEFER_SECS),
-            });
-        };
+        // The SQLite maintenance-run lease and bulk admission are writer-fairness
+        // gates for a single-writer file database. PostgreSQL serialises through
+        // its own locking, so the drain proceeds without them.
         let page = {
-            let Ok(_bulk_permit) = self.key_store.sqlite_runtime()?.try_admit_research_drain_bulk()
-            else {
-                return Ok(ClaimedResearchDrainOutcome::Deferred {
-                    reason: crate::ResearchDrainDeferReason::ControlDefer,
-                    retry_at: now.saturating_add(Self::RESEARCH_DRAIN_DEFER_SECS),
-                });
-            };
             match self
                 .key_store
                 .next_upstream_reconciliation_research_candidates(80)

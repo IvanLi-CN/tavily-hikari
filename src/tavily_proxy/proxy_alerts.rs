@@ -108,8 +108,12 @@ impl TavilyProxy {
 
     #[doc(hidden)]
     pub async fn prewarm_admin_alerts_cache_capacity(&self) -> Result<(), ProxyError> {
-        self.key_store.sqlite_runtime()?.prewarm_maintenance_bulk_capacity()
-            .await
+        // Capacity prewarm only exists for the SQLite connection pool; a
+        // PostgreSQL deployment has nothing to warm.
+        if let Some(runtime) = self.key_store.sqlite_runtime.as_ref() {
+            runtime.prewarm_maintenance_bulk_capacity().await?;
+        }
+        Ok(())
     }
 
     #[doc(hidden)]

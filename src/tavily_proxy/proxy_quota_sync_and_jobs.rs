@@ -686,8 +686,13 @@ impl TavilyProxy {
         manual_remote_attempt: bool,
     ) -> Result<ClaimedReconciliationRunOutcome, ProxyError> {
         let started_at = std::time::Instant::now();
+        // SQLite operation telemetry has no PostgreSQL counterpart; the metric
+        // stays absent and the reported delta collapses to zero.
         let reconciliation_read_metrics_started = self
-            .key_store.sqlite_runtime()?.operation_telemetry(SqliteOperation::ReconciliationProjection);
+            .key_store
+            .sqlite_runtime
+            .as_ref()
+            .map(|runtime| runtime.operation_telemetry(SqliteOperation::ReconciliationProjection));
         let remote_attempt_metrics_started = remote_attempt_admission
             .as_ref()
             .map(|controller| controller.metrics());
@@ -1938,9 +1943,15 @@ impl TavilyProxy {
                         current.total_hold_ms.saturating_sub(started.total_hold_ms)
                     })
                     .unwrap_or_default();
-                let reconciliation_read_metrics = self
-                    .key_store.sqlite_runtime()?.operation_telemetry(SqliteOperation::ReconciliationProjection)
-                    .delta_since(reconciliation_read_metrics_started);
+                let reconciliation_read_metrics = match (
+                    self.key_store.sqlite_runtime.as_ref(),
+                    reconciliation_read_metrics_started,
+                ) {
+                    (Some(runtime), Some(started)) => runtime
+                        .operation_telemetry(SqliteOperation::ReconciliationProjection)
+                        .delta_since(started),
+                    _ => Default::default(),
+                };
                 // The cap stops partial settlement, but it is not a time or local
                 // preparation budget exhaustion in the persisted observation.
                 // The research sweep has its own small post-settlement budget;
