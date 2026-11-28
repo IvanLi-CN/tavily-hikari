@@ -429,6 +429,12 @@ impl KeyStore {
         database_path: &str,
         backend_time: BackendTime,
     ) -> Result<Self, ProxyError> {
+        // Tests select PostgreSQL through `TAVILY_TEST_PG_URL`; every caller keeps passing a
+        // throwaway SQLite path, so the override is resolved here instead of per call site.
+        #[cfg(test)]
+        if let Some(database_url) = test_postgres_url() {
+            return Self::new_postgres_with_time(&database_url, backend_time).await;
+        }
         #[cfg(test)]
         let _schema_init_guard = Self::acquire_test_schema_init_guard().await;
         let startup_started = Instant::now();
@@ -2707,5 +2713,16 @@ impl KeyStore {
             sqlx::query(sql).execute(self.sqlite_pool()?).await?;
         }
         Ok(())
+    }
+}
+
+/// The PostgreSQL server a test run should use, if any. Mirrors
+/// [`crate::tavily_proxy::TavilyProxyOptions::from_database_path`] so stores opened directly
+/// follow the same selection.
+#[cfg(test)]
+fn test_postgres_url() -> Option<String> {
+    match std::env::var("TAVILY_TEST_PG_URL") {
+        Ok(url) if !url.trim().is_empty() => Some(url),
+        _ => None,
     }
 }
