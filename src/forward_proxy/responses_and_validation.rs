@@ -1,5 +1,5 @@
 pub async fn build_forward_proxy_settings_response(
-    pool: &SqlitePool,
+    pool: &sqlx::PgPool,
     manager: &ForwardProxyManager,
 ) -> Result<ForwardProxySettingsResponse, ProxyError> {
     let settings = manager.settings.clone();
@@ -70,7 +70,7 @@ pub async fn build_forward_proxy_settings_response(
 }
 
 pub async fn build_forward_proxy_live_stats_response(
-    pool: &SqlitePool,
+    pool: &sqlx::PgPool,
     manager: &ForwardProxyManager,
 ) -> Result<ForwardProxyLiveStatsResponse, ProxyError> {
     const BUCKET_SECONDS: i64 = 3600;
@@ -208,7 +208,7 @@ pub async fn build_forward_proxy_live_stats_response(
 }
 
 pub async fn build_forward_proxy_error_stats_response(
-    pool: &SqlitePool,
+    pool: &sqlx::PgPool,
     manager: &ForwardProxyManager,
 ) -> Result<ForwardProxyErrorStatsResponse, ProxyError> {
     const BUCKET_SECONDS: i64 = 3600;
@@ -309,16 +309,14 @@ pub async fn build_forward_proxy_error_stats_response(
             error_rate24h,
         });
     }
-    nodes.sort_by(|lhs, rhs| {
-        match (lhs.error_rate24h, rhs.error_rate24h) {
-            (Some(lhs_rate), Some(rhs_rate)) => rhs_rate
-                .total_cmp(&lhs_rate)
-                .then_with(|| rhs.error24h.cmp(&lhs.error24h))
-                .then_with(|| lhs.display_name.cmp(&rhs.display_name)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => lhs.display_name.cmp(&rhs.display_name),
-        }
+    nodes.sort_by(|lhs, rhs| match (lhs.error_rate24h, rhs.error_rate24h) {
+        (Some(lhs_rate), Some(rhs_rate)) => rhs_rate
+            .total_cmp(&lhs_rate)
+            .then_with(|| rhs.error24h.cmp(&lhs.error24h))
+            .then_with(|| lhs.display_name.cmp(&rhs.display_name)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => lhs.display_name.cmp(&rhs.display_name),
     });
     Ok(ForwardProxyErrorStatsResponse {
         range_start: format_utc_iso(range_start_epoch)?,
