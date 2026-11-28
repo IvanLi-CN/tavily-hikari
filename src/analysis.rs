@@ -1267,47 +1267,35 @@ pub(crate) fn canonical_request_kind_label_sql(kind_expr: &str) -> String {
     )
 }
 
+/// SQL text in this module is generated for PostgreSQL only.
+///
+/// The enum keeps both variants because callers outside this module still thread a dialect while
+/// their own slices of the cutover land. No SQLite SQL remains here: every helper emits the
+/// PostgreSQL fragment regardless of the value passed in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SqlDialect {
     Sqlite,
     Postgres,
 }
 
-fn json_document_sql(payload_expr: &str, dialect: SqlDialect) -> String {
-    match dialect {
-        SqlDialect::Sqlite => format!("CAST({payload_expr} AS TEXT)"),
-        SqlDialect::Postgres => format!("observability.request_body_text({payload_expr})"),
-    }
+fn json_document_sql(payload_expr: &str, _dialect: SqlDialect) -> String {
+    format!("observability.request_body_text({payload_expr})")
 }
 
-fn json_array_element_document_sql(element_expr: &str, dialect: SqlDialect) -> String {
-    match dialect {
-        SqlDialect::Sqlite => format!("CAST({element_expr} AS TEXT)"),
-        SqlDialect::Postgres => element_expr.to_string(),
-    }
+fn json_array_element_document_sql(element_expr: &str, _dialect: SqlDialect) -> String {
+    element_expr.to_string()
 }
 
-fn json_valid_sql(document_sql: &str, dialect: SqlDialect) -> String {
-    match dialect {
-        SqlDialect::Sqlite => format!("json_valid({document_sql})"),
-        SqlDialect::Postgres => format!("pg_input_is_valid({document_sql}, 'jsonb')"),
-    }
+fn json_valid_sql(document_sql: &str, _dialect: SqlDialect) -> String {
+    format!("pg_input_is_valid({document_sql}, 'jsonb')")
 }
 
-fn json_type_sql(document_sql: &str, dialect: SqlDialect) -> String {
-    match dialect {
-        SqlDialect::Sqlite => format!("json_type({document_sql})"),
-        SqlDialect::Postgres => format!("jsonb_typeof(({document_sql})::jsonb)"),
-    }
+fn json_type_sql(document_sql: &str, _dialect: SqlDialect) -> String {
+    format!("jsonb_typeof(({document_sql})::jsonb)")
 }
 
-fn json_array_elements_sql(document_sql: &str, dialect: SqlDialect) -> String {
-    match dialect {
-        SqlDialect::Sqlite => format!("json_each({document_sql}) AS items"),
-        SqlDialect::Postgres => {
-            format!("jsonb_array_elements(({document_sql})::jsonb) AS items(value)")
-        }
-    }
+fn json_array_elements_sql(document_sql: &str, _dialect: SqlDialect) -> String {
+    format!("jsonb_array_elements(({document_sql})::jsonb) AS items(value)")
 }
 
 fn token_log_stored_kind_sql(path_expr: &str, key_expr: &str) -> String {
@@ -1775,14 +1763,9 @@ pub(crate) fn token_request_kind_non_billable_mcp_sql(expr: &str) -> String {
     )
 }
 
-fn request_body_json_text_sql(document_sql: &str, path: &str, dialect: SqlDialect) -> String {
-    let extracted = match dialect {
-        SqlDialect::Sqlite => format!("json_extract({document_sql}, '{path}')"),
-        SqlDialect::Postgres => {
-            let json_path = path.trim_start_matches("$.").replace('.', ",");
-            format!("(({document_sql})::jsonb #>> '{{{json_path}}}')")
-        }
-    };
+fn request_body_json_text_sql(document_sql: &str, path: &str, _dialect: SqlDialect) -> String {
+    let json_path = path.trim_start_matches("$.").replace('.', ",");
+    let extracted = format!("(({document_sql})::jsonb #>> '{{{json_path}}}')");
     format!("LOWER(COALESCE(NULLIF({extracted}, ''), ''))")
 }
 

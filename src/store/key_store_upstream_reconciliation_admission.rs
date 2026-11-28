@@ -16,41 +16,18 @@ impl KeyStore {
     pub(crate) async fn upstream_reconciliation_last_run_stats(
         &self,
     ) -> Result<UpstreamReconciliationLastRunStats, ProxyError> {
-        if self.pg_pool.is_some() {
-            let rows: Vec<(String, String)> = sqlx::query_as(
-                "SELECT key, value FROM core.meta WHERE key IN ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_DURATION_MS_V1)
-            .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_ATTEMPTED_V1)
-            .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_SETTLED_V1)
-            .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_NO_ADJUSTMENT_V1)
-            .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_429_V1)
-            .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_BUDGET_EXHAUSTED_V1)
-            .fetch_all(self.pg()?)
-            .await?;
-            return Ok(Self::upstream_reconciliation_last_run_stats_from_rows(rows));
-        }
-        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
-            .await?;
-        let result: Result<UpstreamReconciliationLastRunStats, ProxyError> = async {
-            let rows: Vec<(String, String)> =
-                sqlx::query_as("SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?, ?, ?)")
-                    .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_DURATION_MS_V1)
-                    .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_ATTEMPTED_V1)
-                    .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_SETTLED_V1)
-                    .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_NO_ADJUSTMENT_V1)
-                    .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_429_V1)
-                    .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_BUDGET_EXHAUSTED_V1)
-                    .fetch_all(&mut *conn)
-                    .await?;
-            Ok(Self::upstream_reconciliation_last_run_stats_from_rows(rows))
-        }
-        .await;
-        let close = conn.close().await;
-        match (result, close) {
-            (Ok(stats), Ok(())) => Ok(stats),
-            (Err(err), _) | (_, Err(err)) => Err(err),
-        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT key, value FROM core.meta WHERE key IN ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_DURATION_MS_V1)
+        .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_ATTEMPTED_V1)
+        .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_SETTLED_V1)
+        .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_NO_ADJUSTMENT_V1)
+        .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_429_V1)
+        .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_BUDGET_EXHAUSTED_V1)
+        .fetch_all(self.pg()?)
+        .await?;
+        Ok(Self::upstream_reconciliation_last_run_stats_from_rows(rows))
     }
 
     fn upstream_reconciliation_last_run_stats_from_rows(
@@ -77,8 +54,10 @@ impl KeyStore {
         )
     }
 
-    async fn begin_reconciliation_control(&self) -> Result<SqliteImmediateTransaction, ProxyError> {
-        self.sqlite_runtime()?.begin_scheduled_job_control().await
+    async fn begin_reconciliation_control(
+        &self,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, ProxyError> {
+        self.begin_pg_write().await
     }
 
     async fn sync_upstream_reconciliation_representative_locked<T>(
@@ -87,19 +66,19 @@ impl KeyStore {
         claimed_job: Option<(i64, i64)>,
     ) -> Result<(), ProxyError>
     where
-        T: std::ops::DerefMut<Target = sqlx::SqliteConnection>,
+        T: std::ops::DerefMut<Target = sqlx::PgConnection>,
     {
         // The legacy global 429 metadata remains readable for compatibility but
         // is not a live reconciliation gate or representative wake source.
         let available_at = sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?), 0)",
+            "SELECT COALESCE((SELECT CAST(value AS bigint) FROM core.meta WHERE key = $1), 0)",
         )
         .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_UNTIL_V1)
         .fetch_one(&mut **transaction)
         .await?;
         if let Some((job_id, claim_generation)) = claimed_job {
             if available_at <= now {
-                if !Self::reconciliation_claim_is_current_locked(
+                if !Self::reconciliation_claim_is_current_locked_pg(
                     transaction,
                     Some((job_id, claim_generation)),
                 )
@@ -113,10 +92,10 @@ impl KeyStore {
                 return Ok(());
             }
             let updated = sqlx::query(
-                r#"UPDATE scheduled_jobs
-                   SET status = 'queued', available_at = ?, started_at = NULL,
+                r#"UPDATE core.scheduled_jobs
+                   SET status = 'queued', available_at = $1, started_at = NULL,
                        finished_at = NULL, message = 'reconciliation backoff active'
-                   WHERE id = ? AND status = 'running' AND claim_generation = ?"#,
+                   WHERE id = $2 AND status = 'running' AND claim_generation = $3"#,
             )
             .bind(available_at)
             .bind(job_id)
@@ -133,8 +112,8 @@ impl KeyStore {
         }
         if available_at > now {
             sqlx::query(
-                r#"UPDATE scheduled_jobs
-                   SET available_at = MAX(available_at, ?)
+                r#"UPDATE core.scheduled_jobs
+                   SET available_at = GREATEST(available_at, $1)
                    WHERE job_type = 'upstream_reconciliation'
                      AND status = 'queued' AND trigger_source = 'auto'"#,
             )
@@ -142,12 +121,12 @@ impl KeyStore {
             .execute(&mut **transaction)
             .await?;
             sqlx::query(
-                r#"INSERT INTO scheduled_jobs (
+                r#"INSERT INTO core.scheduled_jobs (
                      job_type, trigger_source, status, attempt, queued_at, available_at
                    )
-                   SELECT 'upstream_reconciliation', 'auto', 'queued', 1, ?, ?
+                   SELECT 'upstream_reconciliation', 'auto', 'queued', 1, $1, $2
                    WHERE NOT EXISTS (
-                     SELECT 1 FROM scheduled_jobs
+                     SELECT 1 FROM core.scheduled_jobs
                      WHERE job_type = 'upstream_reconciliation'
                        AND status IN ('queued', 'running')
                    )"#,
@@ -158,8 +137,8 @@ impl KeyStore {
             .await?;
         } else {
             sqlx::query(
-                r#"UPDATE scheduled_jobs
-                   SET status = 'abandoned', finished_at = ?,
+                r#"UPDATE core.scheduled_jobs
+                   SET status = 'abandoned', finished_at = $1,
                        message = 'reconciliation backoff recovered'
                    WHERE job_type = 'upstream_reconciliation'
                      AND status = 'queued' AND trigger_source = 'auto'"#,

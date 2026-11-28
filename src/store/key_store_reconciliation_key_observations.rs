@@ -53,79 +53,6 @@ impl KeyStore {
         if key_ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-        if self.pg_pool.is_some() {
-            return self
-                .reconciliation_key_observations_pg(candidate, work_generation, key_ids)
-                .await;
-        }
-        let mut session = self.sqlite_runtime()?.begin_reconciliation_read(ReconciliationReadKind::CandidateHydrate)
-            .await?;
-        let source_rows_result = self
-            .reconciliation_key_observation_source_rows(&mut session, candidate)
-            .await;
-        let source_rows = session.query(source_rows_result).await?;
-        let source_identity =
-            Self::reconciliation_key_observation_source_identity_from_rows(candidate, source_rows);
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "SELECT key_id, upstream_usage, key_source_identity \
-             FROM upstream_reconciliation_key_observations WHERE token_id = ",
-        );
-        query
-            .push_bind(&candidate.token_id)
-            .push(" AND period_code = ")
-            .push_bind(&candidate.period_code)
-            .push(" AND candidate_identity = ")
-            .push_bind(&source_identity.candidate_identity)
-            .push(" AND key_set_identity = ")
-            .push_bind(&source_identity.key_set_identity)
-            .push(" AND key_id IN (");
-        {
-            let mut separated = query.separated(", ");
-            for key_id in key_ids {
-                separated.push_bind(key_id);
-            }
-        }
-        query.push(") AND (");
-        for (index, key_id) in key_ids.iter().enumerate() {
-            if index > 0 {
-                query.push(" OR ");
-            }
-            query
-                .push("(key_id = ")
-                .push_bind(key_id)
-                .push(" AND key_source_identity = ")
-                .push_bind(source_identity.key_identity(key_id))
-                .push(")");
-        }
-        query
-            .push(") AND work_generation <= ")
-            .push_bind(work_generation)
-            .push(" ORDER BY work_generation DESC, observed_at DESC");
-        let rows_result = query
-            .build_query_as::<(String, i64, String)>()
-            .fetch_all(&mut *session)
-            .await;
-        let rows = session.complete_query_or_defer(rows_result).await?;
-        let matching = rows.into_iter().fold(
-            std::collections::HashMap::new(),
-            |mut matching, (key_id, upstream_usage, _key_source_identity)| {
-                matching.entry(key_id).or_insert(upstream_usage);
-                matching
-            },
-        );
-        self.sqlite_runtime()?.record_reconciliation_key_observation_identity(matching.len() as u64,
-        key_ids.len().saturating_sub(matching.len()) as u64,);
-        Ok(matching)
-    }
-
-    /// PostgreSQL twin of [`Self::reconciliation_key_observations`]. SQLite's read budget and
-    /// identity counters belong to the native SQLite runtime and are not part of this branch.
-    async fn reconciliation_key_observations_pg(
-        &self,
-        candidate: &UpstreamReconciliationCandidate,
-        work_generation: i64,
-        key_ids: &[String],
-    ) -> Result<std::collections::HashMap<String, i64>, ProxyError> {
         let mut session = self.begin_pg_read_session().await?;
         let source_rows = sqlx::query_as::<_, (String, i64, i64, i64)>(
             "SELECT key_id, request_count, first_used_at, last_used_at \
@@ -194,88 +121,6 @@ impl KeyStore {
         observations: &[ReconciliationKeyObservation],
         fence: Option<ReconciliationWorkFence>,
     ) -> Result<ReconciliationKeyObservationPersistOutcome, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self
-                .persist_reconciliation_key_observations_pg(
-                    candidate,
-                    work_generation,
-                    observations,
-                    fence,
-                )
-                .await;
-        }
-        if observations.is_empty() {
-            return Ok(ReconciliationKeyObservationPersistOutcome::Persisted);
-        }
-        // Derive the identity before BEGIN IMMEDIATE. A source read is subject
-        // to the reconciliation read budget and must never hold the writer.
-        // The claim/generation fence below rejects an identity made stale in
-        // the short interval before the durable observation commit.
-        let source_identity = self
-            .reconciliation_key_observation_source_identity(candidate)
-            .await?;
-        let mut tx = self.sqlite_runtime()?.begin_immediate(SqliteOperation::ReconciliationProjection)
-            .await?;
-
-        match self
-            .reconciliation_key_observation_fence_status(&mut tx, candidate, work_generation, fence)
-            .await?
-        {
-            ReconciliationKeyObservationPersistOutcome::Persisted => {}
-            stale => {
-                tx.rollback().await?;
-                return Ok(stale);
-            }
-        }
-        if !self
-            .lock_reconciliation_work_generation(&mut tx, candidate, fence)
-            .await?
-        {
-            tx.rollback().await?;
-            return Ok(ReconciliationKeyObservationPersistOutcome::StaleClaim);
-        }
-        // Retain obsolete observations until terminal completion. The source
-        // identities below, rather than work_generation alone, control reuse.
-        for observation in observations {
-            sqlx::query(
-                r#"INSERT INTO upstream_reconciliation_key_observations (
-                       token_id, period_code, work_generation, key_id,
-                       upstream_usage, candidate_identity, key_set_identity,
-                       key_source_identity, observed_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(token_id, period_code, work_generation, key_id)
-                   DO UPDATE SET upstream_usage = excluded.upstream_usage,
-                                 candidate_identity = excluded.candidate_identity,
-                                 key_set_identity = excluded.key_set_identity,
-                                 key_source_identity = excluded.key_source_identity,
-                                 observed_at = excluded.observed_at"#,
-            )
-            .bind(&candidate.token_id)
-            .bind(&candidate.period_code)
-            .bind(work_generation)
-            .bind(&observation.key_id)
-            .bind(observation.upstream_usage)
-            .bind(&source_identity.candidate_identity)
-            .bind(&source_identity.key_set_identity)
-            .bind(source_identity.key_identity(&observation.key_id))
-            .bind(self.backend_time.now_ts())
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.finish(Ok(())).await?;
-        Ok(ReconciliationKeyObservationPersistOutcome::Persisted)
-    }
-
-    /// PostgreSQL twin of [`Self::persist_reconciliation_key_observations`]. The claim fence
-    /// reads the running job row and locks the work row with `FOR UPDATE`, which is the
-    /// PostgreSQL equivalent of starting the write transaction with the SQLite writer lock.
-    async fn persist_reconciliation_key_observations_pg(
-        &self,
-        candidate: &UpstreamReconciliationCandidate,
-        work_generation: i64,
-        observations: &[ReconciliationKeyObservation],
-        fence: Option<ReconciliationWorkFence>,
-    ) -> Result<ReconciliationKeyObservationPersistOutcome, ProxyError> {
         if observations.is_empty() {
             return Ok(ReconciliationKeyObservationPersistOutcome::Persisted);
         }
@@ -322,7 +167,10 @@ impl KeyStore {
             match current {
                 Some((current_generation, completed_generation))
                     if current_generation == work_generation
-                        && completed_generation < current_generation => Ok(None),
+                        && completed_generation < current_generation =>
+                {
+                    Ok(None)
+                }
                 _ => Ok(Some(
                     ReconciliationKeyObservationPersistOutcome::StaleGeneration,
                 )),
@@ -370,35 +218,6 @@ impl KeyStore {
         Ok(ReconciliationKeyObservationPersistOutcome::Persisted)
     }
 
-    async fn reconciliation_key_observation_source_rows(
-        &self,
-        connection: &mut sqlx::SqliteConnection,
-        candidate: &UpstreamReconciliationCandidate,
-    ) -> Result<Vec<(String, i64, i64, i64)>, sqlx::Error> {
-        sqlx::query_as::<_, (String, i64, i64, i64)>(
-            "SELECT key_id, request_count, first_used_at, last_used_at \
-             FROM upstream_reconciliation_usage \
-             WHERE token_id = ? AND period_code = ? ORDER BY key_id ASC",
-        )
-        .bind(&candidate.token_id)
-        .bind(&candidate.period_code)
-        .fetch_all(connection)
-        .await
-    }
-
-    async fn reconciliation_key_observation_source_identity(
-        &self,
-        candidate: &UpstreamReconciliationCandidate,
-    ) -> Result<ReconciliationKeyObservationSourceIdentity, ProxyError> {
-        let mut session = self.sqlite_runtime()?.begin_reconciliation_read(ReconciliationReadKind::CandidateHydrate)
-            .await?;
-        let rows_result = self
-            .reconciliation_key_observation_source_rows(&mut session, candidate)
-            .await;
-        let rows = session.complete_query_or_defer(rows_result).await?;
-        Ok(Self::reconciliation_key_observation_source_identity_from_rows(candidate, rows))
-    }
-
     fn reconciliation_key_observation_source_identity_from_rows(
         candidate: &UpstreamReconciliationCandidate,
         source_rows: Vec<(String, i64, i64, i64)>,
@@ -441,57 +260,17 @@ impl KeyStore {
         }
     }
 
-    async fn reconciliation_key_observation_fence_status(
+    async fn clear_reconciliation_key_observations<T>(
         &self,
-        tx: &mut SqliteImmediateTransaction,
+        tx: &mut T,
         candidate: &UpstreamReconciliationCandidate,
-        work_generation: i64,
-        fence: Option<ReconciliationWorkFence>,
-    ) -> Result<ReconciliationKeyObservationPersistOutcome, ProxyError> {
-        if fence.is_none() {
-            return Ok(ReconciliationKeyObservationPersistOutcome::Persisted);
-        }
-        if let Some((job_id, claim_generation)) = fence.and_then(|fence| fence.claimed_job) {
-            let current_claim = sqlx::query_scalar::<_, i64>(
-                "SELECT claim_generation FROM scheduled_jobs
-                  WHERE id = ? AND status = 'running'",
-            )
-            .bind(job_id)
-            .fetch_optional(&mut **tx)
-            .await?;
-            if current_claim != Some(claim_generation) {
-                return Ok(ReconciliationKeyObservationPersistOutcome::StaleClaim);
-            }
-        }
-
-        let Some((current_generation, completed_generation)) = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT work_generation, completed_generation
-               FROM upstream_reconciliation_work
-              WHERE token_id = ? AND period_code = ?",
-        )
-        .bind(&candidate.token_id)
-        .bind(&candidate.period_code)
-        .fetch_optional(&mut **tx)
-        .await?
-        else {
-            return Ok(ReconciliationKeyObservationPersistOutcome::StaleGeneration);
-        };
-
-        if current_generation != work_generation || completed_generation >= current_generation {
-            return Ok(ReconciliationKeyObservationPersistOutcome::StaleGeneration);
-        }
-
-        Ok(ReconciliationKeyObservationPersistOutcome::Persisted)
-    }
-
-    async fn clear_reconciliation_key_observations(
-        &self,
-        tx: &mut SqliteImmediateTransaction,
-        candidate: &UpstreamReconciliationCandidate,
-    ) -> Result<(), ProxyError> {
+    ) -> Result<(), ProxyError>
+    where
+        T: std::ops::DerefMut<Target = sqlx::PgConnection>,
+    {
         sqlx::query(
-            "DELETE FROM upstream_reconciliation_key_observations \
-             WHERE token_id = ? AND period_code = ?",
+            "DELETE FROM core.upstream_reconciliation_key_observations \
+             WHERE token_id = $1 AND period_code = $2",
         )
         .bind(&candidate.token_id)
         .bind(&candidate.period_code)
