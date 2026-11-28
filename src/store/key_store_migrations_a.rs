@@ -2302,6 +2302,19 @@ impl KeyStore {
         table: &str,
         column: &str,
     ) -> Result<bool, ProxyError> {
+        // `pragma_table_info` is SQLite-only; PostgreSQL answers from `information_schema`.
+        if let Some(pool) = self.pg_pool.as_ref() {
+            let exists = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.columns \
+                  WHERE table_schema = $1 AND table_name = $2 AND column_name = $3)",
+            )
+            .bind(if is_observability_table(table) { "observability" } else { "core" })
+            .bind(table)
+            .bind(column)
+            .fetch_one(pool)
+            .await?;
+            return Ok(exists);
+        }
         let query = if is_observability_table(table) {
             format!(
                 "SELECT 1 FROM pragma_table_info('{table}', 'observability') WHERE name = ? LIMIT 1"

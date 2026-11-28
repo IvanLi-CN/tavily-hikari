@@ -83,6 +83,22 @@ pub async fn run(args: &LoadArgs) -> Result<LoadSummary> {
 
     let outcome = async {
         let suspended = suspend_triggers(&mut pg).await?;
+        // The migrations seed singleton rows (for example
+        // `observability.admin_alert_canonical_groups_state`), so a freshly created schema is
+        // not empty and a plain COPY would hit a primary-key conflict. One statement clears
+        // every target table while foreign keys still reference each other; it runs inside the
+        // load transaction, so a failed load rolls the truncation back too.
+        let targets = ordered
+            .iter()
+            .filter_map(|name| plan_by_name.get(name.as_str()))
+            .map(|plan| plan.target.qualified())
+            .collect::<Vec<_>>();
+        if !targets.is_empty() {
+            sqlx::query(&format!("TRUNCATE {} CASCADE", targets.join(", ")))
+                .execute(&mut pg)
+                .await
+                .map_err(|err| postgres_error("truncate target tables", err))?;
+        }
         let rows = copy_all(&mut pg, &mut sqlite, &ordered, &plan_by_name).await?;
         resume_triggers(&mut pg, &suspended).await?;
         Ok::<u64, Error>(rows)

@@ -182,6 +182,15 @@ where
 
 impl KeyStore {
     async fn announcements_table_exists(&self) -> Result<bool, ProxyError> {
+        if let Some(pool) = self.pg_pool.as_ref() {
+            let exists = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.tables \
+                  WHERE table_schema = 'core' AND table_name = 'announcements')",
+            )
+            .fetch_one(pool)
+            .await?;
+            return Ok(exists);
+        }
         Ok(sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'announcements')",
         )
@@ -195,6 +204,16 @@ impl KeyStore {
     ) -> Result<std::collections::HashSet<String>, ProxyError> {
         if !self.announcements_table_exists().await? {
             return Ok(std::collections::HashSet::new());
+        }
+        if let Some(pool) = self.pg_pool.as_ref() {
+            return sqlx::query_scalar::<_, String>(
+                "SELECT column_name FROM information_schema.columns \
+                  WHERE table_schema = 'core' AND table_name = 'announcements'",
+            )
+            .fetch_all(pool)
+            .await
+            .map(|rows| rows.into_iter().collect())
+            .map_err(ProxyError::Database);
         }
         sqlx::query_scalar::<_, String>(
             "SELECT name FROM pragma_table_info('announcements', 'main')",

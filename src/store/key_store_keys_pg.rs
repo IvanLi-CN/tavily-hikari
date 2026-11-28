@@ -1099,7 +1099,7 @@ impl KeyStore {
         // and once when we actually record the attempt). Only return whether the
         // token exists and is enabled.
         let row = sqlx::query_as::<_, (i64, i64)>(
-            r#"SELECT t.enabled, COALESCE(u.active, 1) AS user_active
+            r#"SELECT t.enabled, COALESCE(u.active, 1)::bigint AS user_active
                FROM core.auth_tokens t
                LEFT JOIN core.user_token_bindings b ON b.token_id = t.id
                LEFT JOIN core.users u ON u.id = b.user_id

@@ -2433,6 +2433,19 @@ impl KeyStore {
     /// Whether `table` exists in the main SQLite database, or in the
     /// observability sidecar for tables that live there.
     pub(crate) async fn table_exists(&self, table: &str) -> Result<bool, ProxyError> {
+        // PostgreSQL keeps its catalog in `information_schema`; `sqlite_master` does not exist
+        // there, so the probe has to be dialect-specific.
+        if let Some(pool) = self.pg_pool.as_ref() {
+            let exists = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.tables \
+                  WHERE table_schema = $1 AND table_name = $2)",
+            )
+            .bind(if is_observability_table(table) { "observability" } else { "core" })
+            .bind(table)
+            .fetch_one(pool)
+            .await?;
+            return Ok(exists);
+        }
         let sql = if is_observability_table(table) {
             "SELECT EXISTS(SELECT 1 FROM observability.sqlite_master WHERE type = 'table' AND name = ?)"
         } else {
