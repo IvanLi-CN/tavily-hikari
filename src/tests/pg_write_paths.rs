@@ -191,7 +191,9 @@ impl StorePair {
             }
         };
         apply_postgres_migrations(&url).await;
-        let sqlite = open_proxy(&format!("{prefix}-sqlite"), now, None).await;
+        // Both legs run in one test: the SQLite leg must stay on SQLite even though the run
+        // exports `TAVILY_TEST_PG_URL`, because it is the oracle the other leg is compared to.
+        let sqlite = open_proxy_forcing_sqlite(&format!("{prefix}-sqlite"), now).await;
         let postgres = open_proxy(&format!("{prefix}-postgres"), now, Some(url)).await;
         Some(Self { sqlite, postgres })
     }
@@ -211,14 +213,32 @@ async fn apply_postgres_migrations(url: &str) {
 
 /// Build a store on a throwaway SQLite file. Passing `database_url` attaches the PostgreSQL
 /// pool through the same startup path production uses (`attach_postgres`).
+async fn open_proxy_forcing_sqlite(prefix: &str, now: i64) -> TavilyProxy {
+    crate::tavily_proxy::without_test_database_url_override(open_proxy_with_options(
+        prefix,
+        now,
+        TavilyProxyOptions::from_database_path_without_test_override,
+    ))
+    .await
+}
+
 async fn open_proxy(prefix: &str, now: i64, database_url: Option<String>) -> TavilyProxy {
+    open_proxy_with_options(prefix, now, |database_path| TavilyProxyOptions {
+        database_url,
+        ..TavilyProxyOptions::from_database_path(database_path)
+    })
+    .await
+}
+
+async fn open_proxy_with_options(
+    prefix: &str,
+    now: i64,
+    options: impl FnOnce(&str) -> TavilyProxyOptions,
+) -> TavilyProxy {
     let db_path = temp_db_path(prefix);
     let database_path = db_path.to_string_lossy().to_string();
     let (backend_time, _manual) = BackendTime::manual_from_ts(now);
-    let options = TavilyProxyOptions {
-        database_url,
-        ..TavilyProxyOptions::from_database_path(&database_path)
-    };
+    let options = options(&database_path);
     TavilyProxy::with_options_and_time(
         // An empty key set keeps `sync_keys` from soft-deleting rows other tests own in a
         // shared PostgreSQL database; every test seeds only the keys it needs.

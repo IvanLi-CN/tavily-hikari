@@ -2721,8 +2721,5 @@ impl KeyStore {
 /// follow the same selection.
 #[cfg(test)]
 fn test_postgres_url() -> Option<String> {
-    match std::env::var("TAVILY_TEST_PG_URL") {
-        Ok(url) if !url.trim().is_empty() => Some(url),
-        _ => None,
-    }
+    crate::tavily_proxy::test_database_url_override_for_store()
 }

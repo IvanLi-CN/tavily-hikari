@@ -823,14 +823,57 @@ impl TavilyProxyOptions {
             database_url: test_database_url_override(),
         }
     }
+
+    /// Same fields as [`Self::from_database_path`], but the SQLite choice stands even when the
+    /// run exports `TAVILY_TEST_PG_URL`. Cross-backend contract tests need one leg pinned to
+    /// SQLite as their oracle.
+    #[cfg(test)]
+    pub fn from_database_path_without_test_override(database_path: &str) -> Self {
+        let layout = SqliteDatabaseLayout::from_database_path(database_path);
+        Self {
+            xray_binary: forward_proxy::default_xray_binary(),
+            xray_runtime_dir: forward_proxy::default_xray_runtime_dir(&layout.core_database_path),
+            forward_proxy_trace_url: default_forward_proxy_trace_url(),
+            low_quota_depletion_threshold: low_quota_depletion_threshold_from_env(),
+            health_readiness_grace_period: Duration::from_secs(90),
+            database_url: None,
+        }
+    }
 }
 
 /// Tests reach PostgreSQL through `TAVILY_TEST_PG_URL`: the suite builds stores from a
 /// throwaway database path everywhere, so the override keeps those call sites unchanged
 /// while the storage layer runs on the configured server. Production builds always return
 /// `None` and stay on whatever the caller configured.
+/// Set while a test builds a store that must stay on SQLite regardless of the environment.
+///
+/// `tokio::task_local!` rather than `thread_local!`: constructing a store awaits, and the
+/// await points must keep the suspension visible to the nested constructor.
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_PG_OVERRIDE_SUSPENDED: bool;
+}
+
+/// Runs `body` with the `TAVILY_TEST_PG_URL` override suspended.
+#[cfg(test)]
+pub async fn without_test_database_url_override<F, T>(body: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    TEST_PG_OVERRIDE_SUSPENDED.scope(true, body).await
+}
+
+/// The store layer resolves the same override, including its suspension.
+#[cfg(test)]
+pub(crate) fn test_database_url_override_for_store() -> Option<String> {
+    test_database_url_override()
+}
+
 #[cfg(test)]
 fn test_database_url_override() -> Option<String> {
+    if TEST_PG_OVERRIDE_SUSPENDED.try_with(|suspended| *suspended).unwrap_or(false) {
+        return None;
+    }
     match std::env::var("TAVILY_TEST_PG_URL") {
         Ok(url) if !url.trim().is_empty() => Some(url),
         _ => None,
