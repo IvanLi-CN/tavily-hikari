@@ -1911,7 +1911,94 @@ impl UserBusinessCalls1hWindow {
         }
     }
 
+    /// PostgreSQL twin of [`Self::backfill_recent_impl`]. `INDEXED BY` and `?` placeholders are
+    /// SQLite-only, so the scan is spelled out separately rather than shared.
+    async fn backfill_recent_impl_pg(&self) -> Result<(), ProxyError> {
+        let now_ts = self.backend_time.now_ts();
+        let since_ts = now_ts.saturating_sub(self.retention_secs);
+        let upper_bound_request_log_id = sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(MAX(id), 0) FROM observability.request_logs",
+        )
+        .fetch_one(self.store.pg()?)
+        .await?;
+        if upper_bound_request_log_id == 0 {
+            self.backend
+                .replace_from_backfill(&[], upper_bound_request_log_id, now_ts, self.retention_secs)
+                .await;
+            return Ok(());
+        }
+        self.backend
+            .begin_backfill(upper_bound_request_log_id, now_ts, self.retention_secs)
+            .await;
+        let mut cursor_created_at = since_ts.saturating_sub(1);
+        let mut cursor_id = 0_i64;
+        loop {
+            let rows = sqlx::query(
+                r#"
+                SELECT id, request_user_id, created_at, result_status
+                FROM observability.request_logs
+                WHERE created_at >= $1
+                  AND request_user_id IS NOT NULL
+                  AND counts_business_quota = 1
+                  AND result_status != $2
+                  AND upstream_operation IS NOT NULL
+                  AND (created_at > $3 OR (created_at = $4 AND id > $5))
+                  AND id <= $6
+                ORDER BY created_at ASC, id ASC
+                LIMIT 500
+                "#,
+            )
+            .bind(since_ts)
+            .bind(OUTCOME_QUOTA_EXHAUSTED)
+            .bind(cursor_created_at)
+            .bind(cursor_created_at)
+            .bind(cursor_id)
+            .bind(upper_bound_request_log_id)
+            .fetch_all(self.store.pg()?)
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            if let Some(row) = rows.last() {
+                cursor_created_at = row
+                    .try_get::<i64, _>("created_at")
+                    .unwrap_or(cursor_created_at);
+                cursor_id = row.try_get::<i64, _>("id").unwrap_or(cursor_id);
+            }
+            let events = rows
+                .into_iter()
+                .filter_map(|row| {
+                    let request_log_id = row.try_get::<i64, _>("id").ok();
+                    let user_id = row.try_get::<String, _>("request_user_id").ok()?;
+                    let created_at = row.try_get::<i64, _>("created_at").ok()?;
+                    let result_status = row.try_get::<String, _>("result_status").ok()?;
+                    let outcome = if result_status == OUTCOME_SUCCESS {
+                        UserBusinessCallOutcome::Success
+                    } else {
+                        UserBusinessCallOutcome::Failure
+                    };
+                    Some(UserBusinessCalls1hBackfillRow {
+                        request_log_id,
+                        user_id,
+                        created_at,
+                        outcome,
+                    })
+                })
+                .collect::<Vec<_>>();
+            self.backend
+                .append_backfill_page(&events, now_ts, self.retention_secs)
+                .await;
+        }
+        self.backend
+            .finish_backfill(now_ts, self.retention_secs)
+            .await;
+        Ok(())
+    }
+
     async fn backfill_recent_impl(&self) -> Result<(), ProxyError> {
+        if self.store.pg_pool.is_some() {
+            return self.backfill_recent_impl_pg().await;
+        }
         let now_ts = self.backend_time.now_ts();
         let since_ts = now_ts.saturating_sub(self.retention_secs);
         let upper_bound_request_log_id = sqlx::query_scalar::<_, i64>(
