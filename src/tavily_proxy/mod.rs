@@ -820,9 +820,26 @@ impl TavilyProxyOptions {
             forward_proxy_trace_url: default_forward_proxy_trace_url(),
             low_quota_depletion_threshold: low_quota_depletion_threshold_from_env(),
             health_readiness_grace_period: Duration::from_secs(90),
-            database_url: None,
+            database_url: test_database_url_override(),
         }
     }
+}
+
+/// Tests reach PostgreSQL through `TAVILY_TEST_PG_URL`: the suite builds stores from a
+/// throwaway database path everywhere, so the override keeps those call sites unchanged
+/// while the storage layer runs on the configured server. Production builds always return
+/// `None` and stay on whatever the caller configured.
+#[cfg(test)]
+fn test_database_url_override() -> Option<String> {
+    match std::env::var("TAVILY_TEST_PG_URL") {
+        Ok(url) if !url.trim().is_empty() => Some(url),
+        _ => None,
+    }
+}
+
+#[cfg(not(test))]
+fn test_database_url_override() -> Option<String> {
+    None
 }
 
 #[derive(Debug)]
