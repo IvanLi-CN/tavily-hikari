@@ -604,87 +604,11 @@ impl KeyStore {
     pub(crate) async fn upstream_reconciliation_run_observation(
         &self,
     ) -> Result<ReconciliationRunObservation, ProxyError> {
-        if self.pg_pool.is_some() {
-            let pool = self.pg()?;
-            return async {
-                let mut conn = pool.acquire().await?;
-                let row: ReconciliationRunObservationRow = sqlx::query_as(
-                    r#"SELECT o.mode,
-                              CASE WHEN p.completed != 0 THEN 'complete'
-                                   WHEN p.last_defer_reason IS NOT NULL THEN 'deferred'
-                                   ELSE o.projection_state END AS projection_state,
-                              p.scanned_rows AS projection_scanned_rows,
-                              p.batch_size AS projection_batch_size,
-                              p.transaction_p95_ms AS projection_transaction_p95_ms,
-                              o.cursor_advanced, o.hydrate_ms, o.first_remote_ms,
-                              o.remote_ms, o.finalization_ms, o.research_ms,
-                              o.settled_count AS settled,
-                              o.no_adjustment_count AS no_adjustment,
-                              o.observed_count AS observed,
-                              o.upstream_429_count AS upstream_429,
-                              o.transport_failure_count AS transport_failure,
-                              o.semantic_failure_count AS semantic_failure,
-                              o.local_pressure_count AS local_pressure,
-                              o.partial_key_observation_count AS partial_key_observations,
-                              o.multi_key_pending_count AS multi_key_pending,
-                              o.remote_attempt_budget_defer_count AS remote_attempt_budget_defers,
-                              o.resumed_run_count AS resumed_runs,
-                              o.terminal_run_count AS terminal_runs,
-                              o.last_transport_kind,
-                              o.last_transport_kind_at,
-                              o.last_retryable_outcome,
-                              COALESCE(o.continuation_reason, p.last_defer_reason)
-                                  AS continuation_reason,
-                              CASE
-                                WHEN o.next_retry_at IS NULL AND p.next_retry_at <= 0 THEN NULL
-                                ELSE GREATEST(COALESCE(o.next_retry_at, 0), p.next_retry_at)
-                              END AS next_retry_at,
-                              o.observed_at
-                       FROM core.upstream_reconciliation_run_observation o
-                       JOIN core.upstream_reconciliation_projection_state p ON p.id = o.id
-                       WHERE o.id = 'local'"#,
-                )
-                .fetch_one(&mut *conn)
-                .await?;
-                Ok(ReconciliationRunObservation {
-                    mode: row.mode,
-                    projection_state: row.projection_state,
-                    projection_scanned_rows: row.projection_scanned_rows,
-                    projection_batch_size: row.projection_batch_size,
-                    projection_transaction_p95_ms: row.projection_transaction_p95_ms,
-                    cursor_advanced: row.cursor_advanced != 0,
-                    hydrate_ms: row.hydrate_ms,
-                    first_remote_ms: row.first_remote_ms,
-                    remote_ms: row.remote_ms,
-                    finalization_ms: row.finalization_ms,
-                    research_ms: row.research_ms,
-                    settled: row.settled,
-                    no_adjustment: row.no_adjustment,
-                    observed: row.observed,
-                    upstream_429: row.upstream_429,
-                    transport_failure: row.transport_failure,
-                    semantic_failure: row.semantic_failure,
-                    local_pressure: row.local_pressure,
-                    partial_key_observations: row.partial_key_observations,
-                    multi_key_pending: row.multi_key_pending,
-                    remote_attempt_budget_defers: row.remote_attempt_budget_defers,
-                    resumed_runs: row.resumed_runs,
-                    terminal_runs: row.terminal_runs,
-                    last_transport_kind: row.last_transport_kind,
-                    last_transport_kind_at: row.last_transport_kind_at,
-                    last_retryable_outcome: row.last_retryable_outcome,
-                    continuation_reason: row.continuation_reason,
-                    next_retry_at: row.next_retry_at,
-                    observed_at: (row.observed_at > 0).then_some(row.observed_at),
-                })
-            }
-            .await;
-        }
-
-        let mut conn = self.sqlite_runtime()?.acquire_operation_connection(SqliteOperation::ScheduledJobControl)
-            .await?;
-        let row: ReconciliationRunObservationRow = sqlx::query_as(
-            r#"SELECT o.mode,
+        let pool = self.pg()?;
+        return async {
+            let mut conn = pool.acquire().await?;
+            let row: ReconciliationRunObservationRow = sqlx::query_as(
+                r#"SELECT o.mode,
                           CASE WHEN p.completed != 0 THEN 'complete'
                                WHEN p.last_defer_reason IS NOT NULL THEN 'deferred'
                                ELSE o.projection_state END AS projection_state,
@@ -712,46 +636,47 @@ impl KeyStore {
                               AS continuation_reason,
                           CASE
                             WHEN o.next_retry_at IS NULL AND p.next_retry_at <= 0 THEN NULL
-                            ELSE MAX(COALESCE(o.next_retry_at, 0), p.next_retry_at)
+                            ELSE GREATEST(COALESCE(o.next_retry_at, 0), p.next_retry_at)
                           END AS next_retry_at,
                           o.observed_at
-                   FROM upstream_reconciliation_run_observation o
-                   JOIN upstream_reconciliation_projection_state p ON p.id = o.id
+                   FROM core.upstream_reconciliation_run_observation o
+                   JOIN core.upstream_reconciliation_projection_state p ON p.id = o.id
                    WHERE o.id = 'local'"#,
-        )
-        .fetch_one(&mut *conn)
-        .await?;
-        conn.close().await?;
-        Ok(ReconciliationRunObservation {
-            mode: row.mode,
-            projection_state: row.projection_state,
-            projection_scanned_rows: row.projection_scanned_rows,
-            projection_batch_size: row.projection_batch_size,
-            projection_transaction_p95_ms: row.projection_transaction_p95_ms,
-            cursor_advanced: row.cursor_advanced != 0,
-            hydrate_ms: row.hydrate_ms,
-            first_remote_ms: row.first_remote_ms,
-            remote_ms: row.remote_ms,
-            finalization_ms: row.finalization_ms,
-            research_ms: row.research_ms,
-            settled: row.settled,
-            no_adjustment: row.no_adjustment,
-            observed: row.observed,
-            upstream_429: row.upstream_429,
-            transport_failure: row.transport_failure,
-            semantic_failure: row.semantic_failure,
-            local_pressure: row.local_pressure,
-            partial_key_observations: row.partial_key_observations,
-            multi_key_pending: row.multi_key_pending,
-            remote_attempt_budget_defers: row.remote_attempt_budget_defers,
-            resumed_runs: row.resumed_runs,
-            terminal_runs: row.terminal_runs,
-            last_transport_kind: row.last_transport_kind,
-            last_transport_kind_at: row.last_transport_kind_at,
-            last_retryable_outcome: row.last_retryable_outcome,
-            continuation_reason: row.continuation_reason,
-            next_retry_at: row.next_retry_at,
-            observed_at: (row.observed_at > 0).then_some(row.observed_at),
-        })
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            Ok(ReconciliationRunObservation {
+                mode: row.mode,
+                projection_state: row.projection_state,
+                projection_scanned_rows: row.projection_scanned_rows,
+                projection_batch_size: row.projection_batch_size,
+                projection_transaction_p95_ms: row.projection_transaction_p95_ms,
+                cursor_advanced: row.cursor_advanced != 0,
+                hydrate_ms: row.hydrate_ms,
+                first_remote_ms: row.first_remote_ms,
+                remote_ms: row.remote_ms,
+                finalization_ms: row.finalization_ms,
+                research_ms: row.research_ms,
+                settled: row.settled,
+                no_adjustment: row.no_adjustment,
+                observed: row.observed,
+                upstream_429: row.upstream_429,
+                transport_failure: row.transport_failure,
+                semantic_failure: row.semantic_failure,
+                local_pressure: row.local_pressure,
+                partial_key_observations: row.partial_key_observations,
+                multi_key_pending: row.multi_key_pending,
+                remote_attempt_budget_defers: row.remote_attempt_budget_defers,
+                resumed_runs: row.resumed_runs,
+                terminal_runs: row.terminal_runs,
+                last_transport_kind: row.last_transport_kind,
+                last_transport_kind_at: row.last_transport_kind_at,
+                last_retryable_outcome: row.last_retryable_outcome,
+                continuation_reason: row.continuation_reason,
+                next_retry_at: row.next_retry_at,
+                observed_at: (row.observed_at > 0).then_some(row.observed_at),
+            })
+        }
+        .await;
     }
 }
