@@ -841,10 +841,10 @@ impl TavilyProxyOptions {
     }
 }
 
-/// Set while a test builds a store that must stay on SQLite regardless of the environment.
-///
-/// `tokio::task_local!` rather than `thread_local!`: constructing a store awaits, and the
-/// await points must keep the suspension visible to the nested constructor.
+// Set while a test builds a store that must stay on SQLite regardless of the environment.
+//
+// `tokio::task_local!` rather than `thread_local!`: constructing a store awaits, and the
+// await points must keep the suspension visible to the nested constructor.
 #[cfg(test)]
 tokio::task_local! {
     static TEST_PG_OVERRIDE_SUSPENDED: bool;

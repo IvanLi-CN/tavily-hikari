@@ -709,7 +709,7 @@ impl std::ops::Deref for HeldWriterTransaction<'_> {
     type Target = sqlx::PgConnection;
 
     fn deref(&self) -> &Self::Target {
-        &*self.tx.as_ref().expect("writer transaction")
+        self.tx.as_ref().expect("writer transaction")
     }
 }
 
@@ -887,7 +887,7 @@ pub(super) async fn seed_request_log_for_gc(
     created_at: i64,
     path: &str,
 ) -> i64 {
-    let insert = sqlx::query_scalar::<_, i64>(
+    sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO observability.request_logs (
             api_key_id,
@@ -907,6 +907,5 @@ pub(super) async fn seed_request_log_for_gc(
     .bind(created_at)
     .fetch_one(pool)
     .await
-    .expect("seed request log");
-    insert
+    .expect("seed request log")
 }

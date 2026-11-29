@@ -14,14 +14,14 @@ where
     let mut tx = pool.begin().await.map_err(ProxyError::Database)?;
     // Serialise rebase windows across processes; the meta row fences the marker update.
     crate::store::pg::locks::acquire_xact_lock(
-        &mut *tx,
+        &mut tx,
         crate::store::pg::locks::LockScope::QuotaRebase {
             month_start: windows.month_window_start,
         },
     )
     .await?;
     crate::store::pg::locks::lock_row_for_update(
-        &mut *tx,
+        &mut tx,
         crate::store::pg::locks::RowLock::MetaEntry { key: meta_key },
     )
     .await?;
@@ -57,14 +57,14 @@ where
 
     let mut tx = pool.begin().await.map_err(ProxyError::Database)?;
     crate::store::pg::locks::acquire_xact_lock(
-        &mut *tx,
+        &mut tx,
         crate::store::pg::locks::LockScope::QuotaRebase {
             month_start: windows.month_window_start,
         },
     )
     .await?;
     crate::store::pg::locks::lock_row_for_update(
-        &mut *tx,
+        &mut tx,
         crate::store::pg::locks::RowLock::MetaEntry { key: meta_key },
     )
     .await?;

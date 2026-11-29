@@ -3212,6 +3212,7 @@ pub(crate) struct AdminAlertsReadSession {
     operation: SqliteOperation,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum AdminAlertsReadSessionInner {
     /// One SQLite connection with the cooperative progress handler installed for the whole
     /// session: every statement shares a read view and one end-to-end budget.
@@ -3841,9 +3842,7 @@ impl AdminAlertsReadSession {
             Ok(value) => Ok(value),
             Err(error) => {
                 let error = ProxyError::Database(error);
-                if let Err(close_error) = self.finish().await {
-                    return Err(close_error);
-                }
+                self.finish().await?;
                 Err(error)
             }
         }

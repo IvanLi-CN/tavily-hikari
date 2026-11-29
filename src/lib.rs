@@ -1,3 +1,6 @@
+// Transitional: the SQLite-side modules stay compiled until the cutover deletes them,
+// so their remaining helpers and types have no reachable callers yet.
+#![allow(dead_code)]
 #[macro_use]
 mod runtime_logging;
 mod admin_mcp_session_bindings;
