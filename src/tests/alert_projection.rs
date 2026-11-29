@@ -2,7 +2,8 @@ use super::*;
 
 async fn insert_projected_rate_limit_alert(proxy: &TavilyProxy, token_id: &str, created_at: i64) {
     sqlx::query(
-        "INSERT OR IGNORE INTO users (id, display_name, username, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        r#"INSERT INTO users (id, display_name, username, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING"#,
     )
     .bind("projection-user")
     .bind("Projection User")

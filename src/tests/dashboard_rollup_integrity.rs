@@ -1079,9 +1079,9 @@ async fn integrity_restarts_after_a_cancelled_existing_source_mutation() {
     let closed = now - now.rem_euclid(SECS_PER_FIVE_MINUTES);
     sqlx::query(
         r#"
-        INSERT OR IGNORE INTO dashboard_rollup_integrity_state (
+        INSERT INTO dashboard_rollup_integrity_state (
             id, hot_cursor, hot_fence, hot_reaudit_cursor, history_cursor, updated_at
-        ) VALUES (1, ?, ?, ?, ?, ?)
+        ) VALUES (1, $1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING
         "#,
     )
     .bind(closed)
