@@ -1815,11 +1815,11 @@ impl KeyStore {
 
     pub(crate) async fn rollup_token_usage_stats(&self) -> Result<(i64, Option<i64>), ProxyError> {
         async fn read_meta_i64(
-            tx: &mut Transaction<'_, Sqlite>,
+            tx: &mut Transaction<'_, sqlx::Postgres>,
             key: &str,
         ) -> Result<Option<i64>, ProxyError> {
             let value =
-                sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key = ? LIMIT 1")
+                sqlx::query_scalar::<_, String>("SELECT value FROM core.meta WHERE key = ? LIMIT 1")
                     .bind(key)
                     .fetch_optional(&mut **tx)
                     .await?;
@@ -1827,14 +1827,14 @@ impl KeyStore {
         }
 
         async fn write_meta_i64(
-            tx: &mut Transaction<'_, Sqlite>,
+            tx: &mut Transaction<'_, sqlx::Postgres>,
             key: &str,
             value: i64,
         ) -> Result<(), ProxyError> {
             sqlx::query(
                 r#"
-                INSERT INTO meta (key, value)
-                VALUES (?, ?)
+                INSERT INTO core.meta (key, value)
+                VALUES ($1, $2)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 "#,
             )
@@ -1845,7 +1845,7 @@ impl KeyStore {
             Ok(())
         }
 
-        let mut tx = self.sqlite_pool()?.begin().await?;
+        let mut tx = self.pg()?.begin().await?;
 
         // v2 cursor: strictly monotonic auth_token_logs.id to guarantee idempotent rollup.
         // Backward compatibility: on first v2 run, legacy timestamp is used only to filter
@@ -1866,8 +1866,8 @@ impl KeyStore {
                     r#"
                     SELECT
                         MAX(id) AS max_log_id,
-                        MAX(CASE WHEN created_at >= ? THEN created_at END) AS max_created_at
-                    FROM auth_token_logs
+                        MAX(CASE WHEN created_at >= $1 THEN created_at END) AS max_created_at
+                    FROM core.auth_token_logs
                     WHERE counts_business_quota = 1
                     "#,
                 )
@@ -1880,9 +1880,9 @@ impl KeyStore {
                     SELECT
                         MAX(id) AS max_log_id,
                         MAX(created_at) AS max_created_at
-                    FROM auth_token_logs
+                    FROM core.auth_token_logs
                     WHERE counts_business_quota = 1
-                      AND id > ?
+                      AND id > $1
                     "#,
                 )
                 .bind(last_log_id)
@@ -1904,7 +1904,7 @@ impl KeyStore {
         let result = if let Some(legacy_ts) = migration_legacy_ts {
             sqlx::query(
                 r#"
-                INSERT INTO token_usage_stats (
+                INSERT INTO core.token_usage_stats (
                     token_id,
                     bucket_start,
                     bucket_secs,
@@ -1915,8 +1915,8 @@ impl KeyStore {
                 )
                 SELECT
                     token_id,
-                    (created_at / ?) * ? AS bucket_start,
-                    ? AS bucket_secs,
+                    (created_at / $1) * $2 AS bucket_start,
+                    $3 AS bucket_secs,
                     SUM(CASE WHEN result_status = 'success' THEN 1 ELSE 0 END) AS success_count,
                     SUM(
                         CASE
@@ -1941,9 +1941,9 @@ impl KeyStore {
                         END
                     ) AS external_failure_count,
                     SUM(CASE WHEN result_status = 'quota_exhausted' THEN 1 ELSE 0 END) AS quota_exhausted_count
-                FROM auth_token_logs
+                FROM core.auth_token_logs
                 WHERE counts_business_quota = 1
-                  AND created_at >= ? AND id <= ?
+                  AND created_at >= $4 AND id <= $5
                 GROUP BY token_id, bucket_start
                 ON CONFLICT(token_id, bucket_start, bucket_secs) DO UPDATE SET
                     success_count = token_usage_stats.success_count + excluded.success_count,
@@ -1965,7 +1965,7 @@ impl KeyStore {
         } else {
             sqlx::query(
                 r#"
-                INSERT INTO token_usage_stats (
+                INSERT INTO core.token_usage_stats (
                     token_id,
                     bucket_start,
                     bucket_secs,
@@ -1976,8 +1976,8 @@ impl KeyStore {
                 )
                 SELECT
                     token_id,
-                    (created_at / ?) * ? AS bucket_start,
-                    ? AS bucket_secs,
+                    (created_at / $1) * $2 AS bucket_start,
+                    $3 AS bucket_secs,
                     SUM(CASE WHEN result_status = 'success' THEN 1 ELSE 0 END) AS success_count,
                     SUM(
                         CASE
@@ -2002,9 +2002,9 @@ impl KeyStore {
                         END
                     ) AS external_failure_count,
                     SUM(CASE WHEN result_status = 'quota_exhausted' THEN 1 ELSE 0 END) AS quota_exhausted_count
-                FROM auth_token_logs
+                FROM core.auth_token_logs
                 WHERE counts_business_quota = 1
-                  AND id > ? AND id <= ?
+                  AND id > $4 AND id <= $5
                 GROUP BY token_id, bucket_start
                 ON CONFLICT(token_id, bucket_start, bucket_secs) DO UPDATE SET
                     success_count = token_usage_stats.success_count + excluded.success_count,
