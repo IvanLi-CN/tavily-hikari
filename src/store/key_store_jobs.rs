@@ -6,9 +6,11 @@ impl KeyStore {
         now_placeholder: usize,
     ) -> String {
         let priority_sql = Self::scheduled_job_priority_sql(job_type_column, trigger_source_column);
+        // The branches are integer literals, so PostgreSQL types the whole expression as
+        // `integer` while the row decoder reads it as `i64`.
         format!(
-            "CASE WHEN {trigger_source_column} = 'manual' THEN ({priority_sql}) \
-                 ELSE GREATEST({}, ({priority_sql}) - GREATEST(0, (${now_placeholder} - {queued_at_column}) / {})) END",
+            "(CASE WHEN {trigger_source_column} = 'manual' THEN ({priority_sql}) \
+                 ELSE GREATEST({}, ({priority_sql}) - GREATEST(0, (${now_placeholder} - {queued_at_column}) / {})) END)::bigint",
             Self::SCHEDULED_JOB_PRIORITY_AGING_FLOOR,
             Self::SCHEDULED_JOB_PRIORITY_AGING_SECS,
         )

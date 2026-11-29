@@ -613,7 +613,7 @@ impl KeyStore {
                             AND u.key_id = b.key_id
                       )
                 ), 0)
-            ))
+            ))::bigint
             FROM core.upstream_reconciliation_work w
             LEFT JOIN core.upstream_reconciliation_settlements s
               ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code
@@ -725,7 +725,7 @@ impl KeyStore {
              COALESCE((SELECT MAX(b.cooldown_until) FROM core.api_key_transient_backoffs b \
              WHERE b.key_id = r.key_id \
              AND b.scope IN ('period_reconciliation', 'reconciliation_research_credentials') \
-             AND b.cooldown_until > $2), 0))) \
+             AND b.cooldown_until > $2), 0)))::bigint \
              FROM core.upstream_reconciliation_research r WHERE r.terminal_at IS NULL \
              AND r.poll_resolution = 'pollable' \
              AND EXISTS (SELECT 1 FROM core.upstream_reconciliation_usage u \

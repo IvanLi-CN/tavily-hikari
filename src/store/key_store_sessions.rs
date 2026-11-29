@@ -1200,7 +1200,7 @@ impl KeyStore {
         self.ensure_account_quota_limits(user_id).await?;
         let base_limit = self.fetch_user_blocked_key_base_limit().await?;
         let delta = sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(monthly_blocked_key_limit_delta, monthly_broken_limit - $1) FROM core.account_quota_limits WHERE user_id = $2 LIMIT 1",
+            "SELECT COALESCE(monthly_blocked_key_limit_delta, monthly_broken_limit - $1)::bigint FROM core.account_quota_limits WHERE user_id = $2 LIMIT 1",
         )
         .bind(USER_MONTHLY_BROKEN_LIMIT_DEFAULT)
         .bind(user_id)
