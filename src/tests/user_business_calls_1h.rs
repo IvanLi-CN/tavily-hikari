@@ -60,7 +60,6 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert success request log");
-    let request_log_success = request_log_success;
     manual_clock.set_now_ts(now);
     proxy
         .record_token_attempt_with_kind_request_log_metadata(
@@ -111,7 +110,6 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert failure request log");
-    let request_log_failure = request_log_failure;
     manual_clock.set_now_ts(now);
     proxy
         .record_token_attempt_with_kind_request_log_metadata(
@@ -162,7 +160,6 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert quota exhausted request log");
-    let request_log_quota_exhausted = request_log_quota_exhausted;
     manual_clock.set_now_ts(now);
     proxy
         .record_token_attempt_with_kind_request_log_metadata(
@@ -213,7 +210,6 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert pre-upstream request log");
-    let request_log_pre_upstream = request_log_pre_upstream;
     manual_clock.set_now_ts(now);
     proxy
         .record_token_attempt_with_kind_request_log_metadata(
@@ -685,7 +681,6 @@ async fn user_business_calls_1h_backfill_preserves_live_events_after_snapshot_up
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert historical request log");
-    let historical_request_log_id = historical_request_log_id;
 
     let initial_summary = proxy
         .user_dashboard_summary(&user.user_id, None)
@@ -736,7 +731,6 @@ async fn user_business_calls_1h_backfill_preserves_live_events_after_snapshot_up
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert live request log");
-    let live_request_log_id = live_request_log_id;
     manual_clock.set_now_ts(now);
     proxy
         .record_token_attempt_with_kind_request_log_metadata(
@@ -851,7 +845,6 @@ async fn user_business_calls_1h_backfill_dedupes_same_request_log_event() {
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert request log");
-    let request_log_id = request_log_id;
     manual_clock.set_now_ts(now);
     proxy
         .record_token_attempt_with_kind_request_log_metadata(
