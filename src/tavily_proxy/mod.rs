@@ -876,7 +876,9 @@ fn test_database_url_override() -> Option<String> {
         return None;
     }
     match std::env::var("TAVILY_TEST_PG_URL") {
-        Ok(url) if !url.trim().is_empty() => Some(url),
+        Ok(url) if !url.trim().is_empty() => {
+            Some(crate::store::test_database_url_with_isolation(&url))
+        }
         _ => None,
     }
 }

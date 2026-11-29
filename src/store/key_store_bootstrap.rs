@@ -2725,6 +2725,22 @@ impl KeyStore {
 fn test_postgres_url() -> Option<String> {
     crate::tavily_proxy::test_database_url_override_for_store()
         .map(|url| test_database_url_with_isolation(&url))
+        .map(|url| with_test_search_path(&url))
+}
+
+/// The schemas are `core` and `observability`, while the suite asserts against bare names such
+/// as `request_logs`. Raising them in `search_path` keeps those statements unchanged.
+#[cfg(test)]
+fn with_test_search_path(url: &str) -> String {
+    const OPTION: &str = "options=-csearch_path%3Dcore%2Cobservability%2Cpublic";
+    if url.contains("search_path") {
+        return url.to_string();
+    }
+    if url.contains('?') {
+        format!("{url}&{OPTION}")
+    } else {
+        format!("{url}?{OPTION}")
+    }
 }
 
 /// Per-test database isolation.
