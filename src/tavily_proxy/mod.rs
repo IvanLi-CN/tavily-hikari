@@ -869,18 +869,18 @@ pub(crate) fn test_database_url_override_for_store() -> Option<String> {
     test_database_url_override()
 }
 
-
 #[cfg(test)]
 fn test_database_url_override() -> Option<String> {
-    if TEST_PG_OVERRIDE_SUSPENDED.try_with(|suspended| *suspended).unwrap_or(false) {
+    if TEST_PG_OVERRIDE_SUSPENDED
+        .try_with(|suspended| *suspended)
+        .unwrap_or(false)
+    {
         return None;
     }
     match std::env::var("TAVILY_TEST_PG_URL") {
-        Ok(url) if !url.trim().is_empty() => {
-            Some(crate::store::with_test_search_path(
-                &crate::store::test_database_url_with_isolation(&url),
-            ))
-        }
+        Ok(url) if !url.trim().is_empty() => Some(crate::store::with_test_search_path(
+            &crate::store::test_database_url_with_isolation(&url),
+        )),
         _ => None,
     }
 }

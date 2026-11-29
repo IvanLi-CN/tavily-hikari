@@ -3887,9 +3887,9 @@ impl AdminAlertsReadSession {
 
     async fn take_sqlite_snapshot(&mut self) -> SqliteReadSnapshot {
         match &mut self.inner {
-            AdminAlertsReadSessionInner::Sqlite(snapshot) => snapshot
-                .take()
-                .expect("SQLite admin Alerts read snapshot"),
+            AdminAlertsReadSessionInner::Sqlite(snapshot) => {
+                snapshot.take().expect("SQLite admin Alerts read snapshot")
+            }
             AdminAlertsReadSessionInner::Postgres(_) => {
                 unreachable!("SQLite snapshot requested from a PostgreSQL session")
             }
@@ -3899,9 +3899,12 @@ impl AdminAlertsReadSession {
     /// Connection handle for the surrounding storage code, which must pick its own SQL dialect.
     pub(crate) fn postgres_connection(&mut self) -> Option<&mut sqlx::PgConnection> {
         match &mut self.inner {
-            AdminAlertsReadSessionInner::Postgres(session) => {
-                Some(session.as_mut().expect("postgres admin Alerts read session").connection())
-            }
+            AdminAlertsReadSessionInner::Postgres(session) => Some(
+                session
+                    .as_mut()
+                    .expect("postgres admin Alerts read session")
+                    .connection(),
+            ),
             AdminAlertsReadSessionInner::Sqlite(_) => None,
         }
     }
@@ -3909,9 +3912,11 @@ impl AdminAlertsReadSession {
     /// SQLite connection handle, mirroring [`Self::postgres_connection`].
     pub(crate) fn sqlite_connection(&mut self) -> Option<&mut SqliteConnection> {
         match &mut self.inner {
-            AdminAlertsReadSessionInner::Sqlite(snapshot) => {
-                Some(snapshot.as_mut().expect("SQLite admin Alerts read snapshot"))
-            }
+            AdminAlertsReadSessionInner::Sqlite(snapshot) => Some(
+                snapshot
+                    .as_mut()
+                    .expect("SQLite admin Alerts read snapshot"),
+            ),
             AdminAlertsReadSessionInner::Postgres(_) => None,
         }
     }

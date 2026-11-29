@@ -288,11 +288,7 @@ async fn completed_seal_is_reaudited_after_an_external_source_update() {
     .fetch_one(store.pg().expect("pg pool"))
     .await
     .expect("insert source row");
-    seal_request_log_day_for_gc(
-        store.pg().expect("pg pool"),
-        target_day_start + 60,
-    )
-    .await;
+    seal_request_log_day_for_gc(store.pg().expect("pg pool"), target_day_start + 60).await;
 
     sqlx::query("UPDATE request_logs SET business_credits = 9 WHERE id = $1")
         .bind(request_log_id)
@@ -313,7 +309,7 @@ async fn completed_seal_is_reaudited_after_an_external_source_update() {
 }
 
 #[tokio::test]
-    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
+#[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing() {
     let db_path = temp_db_path("dashboard-rollup-integrity-legacy-gc-baseline-missing");
     let db_str = db_path.to_string_lossy().to_string();
@@ -435,13 +431,14 @@ async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing
         None
     );
 
-    let remaining_id: i64 =
-        sqlx::query_scalar("SELECT id FROM request_logs WHERE created_at >= $1 AND created_at < $2")
-            .bind(day)
-            .bind(day_end)
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
-            .await
-            .expect("find retained legacy source row");
+    let remaining_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM request_logs WHERE created_at >= $1 AND created_at < $2",
+    )
+    .bind(day)
+    .bind(day_end)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("find retained legacy source row");
     sqlx::query("UPDATE request_logs SET business_credits = 9 WHERE id = $1")
         .bind(remaining_id)
         .execute(proxy.key_store.pg().expect("pg pool"))
@@ -1905,11 +1902,7 @@ async fn request_log_gc_requires_a_daily_seal_before_deleting_source_rows() {
     );
 
     let day_start = local_day_bucket_start_utc_ts(old_created_at);
-    seal_request_log_day_for_gc(
-        proxy.key_store.pg().expect("pg pool"),
-        old_created_at,
-    )
-    .await;
+    seal_request_log_day_for_gc(proxy.key_store.pg().expect("pg pool"), old_created_at).await;
     assert_eq!(
         proxy
             .key_store
@@ -1964,11 +1957,7 @@ async fn request_log_gc_ignores_non_visible_days_when_selecting_a_seal() {
     .expect("insert suppressed-only day source log");
     insert_visible_dashboard_log(&proxy, visible_created_at).await;
     let visible_day_start = local_day_bucket_start_utc_ts(visible_created_at);
-    seal_request_log_day_for_gc(
-        proxy.key_store.pg().expect("pg pool"),
-        visible_created_at,
-    )
-    .await;
+    seal_request_log_day_for_gc(proxy.key_store.pg().expect("pg pool"), visible_created_at).await;
 
     assert_eq!(
         proxy
@@ -2797,11 +2786,7 @@ async fn request_log_gc_preserves_consistent_sealed_source_until_pending_recover
     let threshold = day + 2 * SECS_PER_DAY;
     insert_visible_dashboard_log(&proxy, day + 60).await;
     // Three equally stale derived views cannot stand in for unfinished source work.
-    seal_request_log_day_for_gc(
-        proxy.key_store.pg().expect("pg pool"),
-        day + 60,
-    )
-    .await;
+    seal_request_log_day_for_gc(proxy.key_store.pg().expect("pg pool"), day + 60).await;
     sqlx::query("INSERT INTO dashboard_rollup_integrity_work_items (range_start, range_end, source_fence, source_version, counts_json, status, priority, updated_at) VALUES (?, ?, 1, 0, '{}', 'pending', 1, ?)")
         .bind(day).bind(day + SECS_PER_FIVE_MINUTES).bind(now)
         .execute(proxy.key_store.pg().expect("pg pool")).await.expect("seed pending source page");

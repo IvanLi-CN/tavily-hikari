@@ -195,8 +195,7 @@ async fn request_logs_gc_stops_after_an_unsealed_day_without_repeating_work() {
         "/api/tavily/search",
     )
     .await;
-    seed_request_log_rollup_for_gc(proxy.key_store.pg().expect("pg pool"), old_ts)
-        .await;
+    seed_request_log_rollup_for_gc(proxy.key_store.pg().expect("pg pool"), old_ts).await;
 
     let report = proxy
         .gc_request_logs_with_options(RequestLogsGcOptions {

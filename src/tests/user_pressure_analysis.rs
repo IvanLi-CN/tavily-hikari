@@ -703,7 +703,7 @@ async fn analysis_pressure_snapshot_background_rebuild_rehydrates_server_pressur
 }
 
 #[tokio::test]
-    #[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
+#[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
 async fn analysis_pressure_background_rebuild_retries_after_transient_failure() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_350_000);
     let db_path = temp_db_path("analysis-pressure-background-retry");
@@ -814,7 +814,7 @@ async fn analysis_pressure_background_rebuild_retries_after_transient_failure() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "checkpoints on the SQLite writer-admission loop, which PostgreSQL never enters"]
+#[ignore = "checkpoints on the SQLite writer-admission loop, which PostgreSQL never enters"]
 async fn analysis_pressure_rebuild_does_not_hold_writer_during_source_aggregation() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_390_000);
     let db_path = temp_db_path("analysis-pressure-read-before-write");
@@ -983,7 +983,7 @@ async fn analysis_pressure_rebuild_never_deletes_the_live_generation() {
 }
 
 #[tokio::test]
-    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
+#[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn analysis_pressure_background_rebuild_cancels_and_can_be_rescheduled() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_400_000);
     let db_path = temp_db_path("analysis-pressure-background-cancel");
@@ -1091,7 +1091,7 @@ async fn analysis_pressure_background_rebuild_cancels_and_can_be_rescheduled() {
 }
 
 #[tokio::test]
-    #[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
+#[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
 async fn observability_deferred_writer_requeues_pressure_deltas_after_writer_contention() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_500_000);
     let db_path = temp_db_path("observability-deferred-writer");
@@ -1758,7 +1758,7 @@ async fn analysis_pressure_rebuild_drains_events_arriving_during_tail_replay() {
 }
 
 #[tokio::test]
-    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
+#[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn analysis_pressure_rebuild_releases_phase_after_tail_replay_error() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_475_000);
     let db_path = temp_db_path("analysis-pressure-tail-replay-error");

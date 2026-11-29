@@ -723,14 +723,13 @@ async fn print_admin_passkey_reset_url(
             "--base-url origin must exactly match the effective admin passkey RP origin".into(),
         );
     }
-    let token =
-        create_admin_passkey_reset_token_for_database(
-            &cli.db_path,
-            cli.database_url.as_deref(),
-            &scope,
-            command.ttl_secs,
-        )
-        .await?;
+    let token = create_admin_passkey_reset_token_for_database(
+        &cli.db_path,
+        cli.database_url.as_deref(),
+        &scope,
+        command.ttl_secs,
+    )
+    .await?;
     let raw_token = token
         .token
         .as_deref()

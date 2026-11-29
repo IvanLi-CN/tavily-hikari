@@ -1193,7 +1193,7 @@ impl KeyStore {
                     WHERE r.token_id = w.token_id
                       AND r.period_code = w.period_code
                       AND r.terminal_at IS NULL
-                ) THEN 1 ELSE 0 END AS pending_research,
+                ) THEN 1 ELSE 0 END::BIGINT AS pending_research,
                 COALESCE((
                     SELECT COUNT(*)
                     FROM core.upstream_reconciliation_key_observations o

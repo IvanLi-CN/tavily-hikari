@@ -2,7 +2,7 @@ use super::jobs_and_request_log_retention::RequestLogsRetentionEnvGuard;
 use super::*;
 
 #[tokio::test]
-    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
+#[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn create_access_token_returns_secret_when_post_commit_cleanup_fails() {
     let db_path = temp_db_path("access-token-post-commit-cleanup");
     let db_str = db_path.to_string_lossy().to_string();

@@ -117,11 +117,13 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
         .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("delete historical key");
-    sqlx::query("UPDATE api_key_membership_history_state SET tracked_from = $1 WHERE singleton = 1")
-        .bind(history_start)
-        .execute(proxy.key_store.pg().expect("pg pool"))
-        .await
-        .expect("set deterministic lifecycle tracking start");
+    sqlx::query(
+        "UPDATE api_key_membership_history_state SET tracked_from = $1 WHERE singleton = 1",
+    )
+    .bind(history_start)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("set deterministic lifecycle tracking start");
     sqlx::query("DELETE FROM api_key_membership_intervals")
         .execute(proxy.key_store.pg().expect("pg pool"))
         .await

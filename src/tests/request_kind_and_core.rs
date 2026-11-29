@@ -2380,7 +2380,7 @@ async fn request_kind_database_migration_retries_after_transient_write_lock() {
 }
 
 #[tokio::test]
-    #[ignore = "exercises a SQLite-era pool helper that has no PostgreSQL port yet"]
+#[ignore = "exercises a SQLite-era pool helper that has no PostgreSQL port yet"]
 async fn request_kind_backfill_batch_retries_after_transient_write_lock() {
     use sqlx::Connection;
     use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
@@ -2512,7 +2512,7 @@ async fn request_kind_backfill_batch_retries_after_transient_write_lock() {
 }
 
 #[tokio::test]
-    #[ignore = "exercises a SQLite-era pool helper that has no PostgreSQL port yet"]
+#[ignore = "exercises a SQLite-era pool helper that has no PostgreSQL port yet"]
 async fn request_kind_database_migration_uses_persisted_upper_bounds() {
     let db_path = temp_db_path("request-kind-migration-upper-bounds");
     let db_str = db_path.to_string_lossy().to_string();

@@ -1683,7 +1683,7 @@ async fn startup_does_not_backfill_request_log_user_snapshots() {
 }
 
 #[tokio::test]
-    #[ignore = "exercises a SQLite-era pool helper that has no PostgreSQL port yet"]
+#[ignore = "exercises a SQLite-era pool helper that has no PostgreSQL port yet"]
 async fn request_user_id_backfill_runs_in_resumable_batches() {
     let db_path = temp_db_path("request-user-id-backfill-resumable");
     let db_str = db_path.to_string_lossy().to_string();

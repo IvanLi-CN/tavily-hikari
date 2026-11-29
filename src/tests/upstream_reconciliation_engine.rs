@@ -749,7 +749,7 @@ async fn reconciliation_failure_states_are_independent() {
 }
 
 #[tokio::test]
-    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
+#[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn reconciliation_projection_is_cancellation_safe() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
@@ -834,7 +834,7 @@ async fn reconciliation_projection_is_cancellation_safe() {
 }
 
 #[tokio::test]
-    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
+#[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn reconciliation_projection_read_deadline_interrupts_without_discarding_connection() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
@@ -919,7 +919,7 @@ async fn reconciliation_projection_read_deadline_interrupts_without_discarding_c
 }
 
 #[tokio::test]
-    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
+#[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn reconciliation_candidate_read_deadline_defers_without_remote_or_billing_changes() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
@@ -1051,7 +1051,7 @@ async fn reconciliation_candidate_read_deadline_defers_without_remote_or_billing
 }
 
 #[tokio::test]
-    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
+#[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn reconciliation_research_read_deadline_defers_only_the_drain() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
@@ -1659,7 +1659,7 @@ async fn reconciliation_research_drain_progresses_past_a_cooled_key() {
 }
 
 #[tokio::test]
-    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
+#[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn reconciliation_projection_deadline_stops_a_run_before_remote_attempts() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
@@ -1765,7 +1765,7 @@ async fn reconciliation_projection_deadline_stops_a_run_before_remote_attempts()
 }
 
 #[tokio::test]
-    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
+#[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn claimed_engine_run_reaches_a_safe_boundary_after_the_caller_is_cancelled() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
@@ -1868,7 +1868,7 @@ async fn claimed_engine_run_reaches_a_safe_boundary_after_the_caller_is_cancelle
 }
 
 #[tokio::test]
-    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
+#[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn reconciliation_projection_rolls_back_sql_errors_without_discarding_connection() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
@@ -1943,7 +1943,7 @@ async fn reconciliation_projection_rolls_back_sql_errors_without_discarding_conn
 }
 
 #[tokio::test]
-    #[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
+#[ignore = "drives the SQLite admission runtime, which no longer exists after the PostgreSQL cutover"]
 async fn reconciliation_projection_returns_read_errors_without_discarding_connection() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();

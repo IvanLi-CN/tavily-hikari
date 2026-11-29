@@ -882,7 +882,11 @@ pub(super) async fn ensure_quota_subject_lock_schema_for_test(pool: &sqlx::PgPoo
     .expect("create quota_subject_locks expires index");
 }
 
-pub(super) async fn seed_request_log_for_gc(pool: &sqlx::PgPool, created_at: i64, path: &str) -> i64 {
+pub(super) async fn seed_request_log_for_gc(
+    pool: &sqlx::PgPool,
+    created_at: i64,
+    path: &str,
+) -> i64 {
     let insert = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO observability.request_logs (

@@ -1766,7 +1766,7 @@ async fn seed_charged_business_attempt(proxy: &TavilyProxy, token_id: &str, cred
 }
 
 #[tokio::test]
-    #[ignore = "exercises a SQLite-era pool helper that has no PostgreSQL port yet"]
+#[ignore = "exercises a SQLite-era pool helper that has no PostgreSQL port yet"]
 async fn begin_immediate_sqlite_connection_takes_write_lock_up_front() {
     use sqlx::Connection;
 
