@@ -400,7 +400,6 @@ impl KeyStore {
         scope: &str,
         excluded_key_id: Option<&str>,
     ) -> Result<ApiKeyLease, ProxyError> {
-        eprintln!("PPROBE acquire_avoiding");
         self.reset_monthly().await?;
 
         let now = self.backend_time.now_ts();

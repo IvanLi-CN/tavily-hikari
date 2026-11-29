@@ -426,7 +426,6 @@ impl KeyStore {
         &self,
         token_id: &str,
     ) -> Result<Option<String>, ProxyError> {
-        eprintln!("SPROBE k_user_by_token");
         let now = self.backend_time.now_ts();
         if let Some(cached) = {
             let cache = self.token_binding_cache.read().await;
@@ -755,7 +754,6 @@ impl KeyStore {
         owner_subject: &str,
         route_key_hash: &str,
     ) -> Result<Option<ApiRouteAffinityBinding>, ProxyError> {
-        eprintln!("SPROBE k_affinity");
         self.get_api_route_api_key_affinity_pg(owner_subject, route_key_hash)
             .await
     }
