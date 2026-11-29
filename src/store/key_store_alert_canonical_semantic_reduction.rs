@@ -808,7 +808,7 @@ impl KeyStore {
         chunks: Vec<String>,
         accepted_group: Option<AlertGroupRecord>,
         write_position: i64,
-        finish_partition: bool,
+        _finish_partition: bool,
         stage_complete: bool,
     ) -> Result<(), ProxyError> {
         let partition = state.build_partition_key.clone();

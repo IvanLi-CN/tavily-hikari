@@ -471,7 +471,6 @@ impl TavilyProxy {
             postgres = options.database_url.is_some(),
             "forward-proxy startup initialized the store"
         );
-        let key_store_started = Instant::now();
         if !sanitized.is_empty() {
             let sync_keys_started = Instant::now();
             key_store.sync_keys(&sanitized).await?;
