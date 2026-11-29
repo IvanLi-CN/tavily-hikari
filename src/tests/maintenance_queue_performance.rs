@@ -17,10 +17,10 @@ async fn scheduled_job_aging_prevents_request_logs_gc_from_starving_ha_gc() {
         .await
         .expect("enqueue request logs gc");
     let aged_at = Utc::now().timestamp() - 5 * 60;
-    sqlx::query("UPDATE scheduled_jobs SET queued_at = ? WHERE id = ?")
+    sqlx::query("UPDATE scheduled_jobs SET queued_at = $1 WHERE id = $2")
         .bind(aged_at)
         .bind(ha_gc.job_id)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("age HA outbox gc job");
 
@@ -51,12 +51,12 @@ async fn aged_reconciliation_is_discoverable_beyond_the_dequeue_page() {
     for index in 0..17 {
         let key_id = format!("fresh-quota-{index}");
         sqlx::query(
-            "INSERT INTO api_keys (id, api_key, status, created_at) VALUES (?, ?, 'active', ?)",
+            "INSERT INTO api_keys (id, api_key, status, created_at) VALUES ($1, $2, 'active', $3)",
         )
         .bind(&key_id)
         .bind(format!("tvly-{key_id}"))
         .bind(now)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("create queued quota key");
         proxy
@@ -68,11 +68,11 @@ async fn aged_reconciliation_is_discoverable_beyond_the_dequeue_page() {
         .scheduled_job_enqueue_at("upstream_reconciliation", "auto", None, 1, now - 121)
         .await
         .expect("enqueue aged reconciliation");
-    sqlx::query("UPDATE scheduled_jobs SET queued_at = ?, available_at = ? WHERE id = ?")
+    sqlx::query("UPDATE scheduled_jobs SET queued_at = $1, available_at = $2 WHERE id = $3")
         .bind(now - 121)
         .bind(now - 121)
         .bind(reconciliation.job_id)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("age reconciliation representative");
 
@@ -109,12 +109,12 @@ async fn blocked_remote_queue_page_does_not_hide_local_ha_gc_work() {
     for index in 0..17 {
         let key_id = format!("remote-head-{index}");
         sqlx::query(
-            "INSERT INTO api_keys (id, api_key, status, created_at) VALUES (?, ?, 'active', ?)",
+            "INSERT INTO api_keys (id, api_key, status, created_at) VALUES ($1, $2, 'active', $3)",
         )
         .bind(&key_id)
         .bind(format!("tvly-{key_id}"))
         .bind(Utc::now().timestamp())
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("create remote job key");
         proxy
@@ -204,9 +204,9 @@ async fn ha_gc_continuation_finishes_job_and_requeues_atomically() {
     assert_eq!(queued.status, "queued");
     assert_eq!(queued.trigger_source, "auto");
     let (queued_at, queued_available_at): (i64, i64) =
-        sqlx::query_as("SELECT queued_at, available_at FROM scheduled_jobs WHERE id = ?")
+        sqlx::query_as("SELECT queued_at, available_at FROM scheduled_jobs WHERE id = $1")
             .bind(continuation.job_id)
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("read continuation availability");
     assert_eq!(queued_available_at, available_at);
@@ -218,7 +218,7 @@ async fn ha_gc_continuation_finishes_job_and_requeues_atomically() {
         "SELECT next_retry_at, last_defer_reason, last_continuation_delay_secs \
          FROM ha_outbox_gc_channel_state WHERE channel = 'control'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read persisted GC continuation diagnostics");
     assert_eq!(next_retry_at, None);
@@ -376,9 +376,9 @@ async fn running_ha_gc_is_requeued_after_restart() {
     assert!(recovered.started_at.is_none());
     assert!(recovered.finished_at.is_none());
     let available_at: i64 =
-        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = ?")
+        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = $1")
             .bind(job_id)
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("read recovered availability");
     assert!(
@@ -408,10 +408,10 @@ async fn stale_claim_generation_cannot_finish_reclaimed_job() {
         .expect("claim first generation")
         .expect("first claim exists");
     sqlx::query(
-        "UPDATE scheduled_jobs SET status = 'queued', started_at = NULL, available_at = 0, claim_generation = claim_generation + 1 WHERE id = ?",
+        "UPDATE scheduled_jobs SET status = 'queued', started_at = NULL, available_at = 0, claim_generation = claim_generation + 1 WHERE id = $1",
     )
     .bind(queued.job_id)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("simulate stale recovery");
     let second = proxy
@@ -457,10 +457,10 @@ async fn stale_claim_cannot_be_misreported_as_a_non_running_job_when_requeueing(
         .expect("claim first generation")
         .expect("first claim exists");
     sqlx::query(
-        "UPDATE scheduled_jobs SET status = 'queued', started_at = NULL, available_at = 0, claim_generation = claim_generation + 1 WHERE id = ?",
+        "UPDATE scheduled_jobs SET status = 'queued', started_at = NULL, available_at = 0, claim_generation = claim_generation + 1 WHERE id = $1",
     )
     .bind(queued.job_id)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("simulate stale recovery");
     let _second = proxy
@@ -507,10 +507,10 @@ async fn stale_reaper_recovers_ha_gc_once_with_delay() {
         .await
         .expect("claim HA GC")
         .expect("claim exists");
-    sqlx::query("UPDATE scheduled_jobs SET started_at = ? WHERE id = ?")
+    sqlx::query("UPDATE scheduled_jobs SET started_at = $1 WHERE id = $2")
         .bind(Utc::now().timestamp() - 121)
         .bind(queued.job_id)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("age running job");
     assert_eq!(
@@ -534,9 +534,9 @@ async fn stale_reaper_recovers_ha_gc_once_with_delay() {
         .expect("recovered job exists");
     assert_eq!(recovered.status, "queued");
     let available_at: i64 =
-        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = ?")
+        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = $1")
             .bind(queued.job_id)
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("read retry time");
     assert!(available_at >= Utc::now().timestamp() + 29);
@@ -568,16 +568,16 @@ async fn stale_reaper_recovers_short_control_jobs_and_request_log_continuations(
         .expect("claim request-log GC")
         .expect("request-log GC is due");
     let now = Utc::now().timestamp();
-    sqlx::query("UPDATE scheduled_jobs SET started_at = ? WHERE id = ?")
+    sqlx::query("UPDATE scheduled_jobs SET started_at = $1 WHERE id = $2")
         .bind(now - 301)
         .bind(control.job_id)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("age short control job");
-    sqlx::query("UPDATE scheduled_jobs SET started_at = ? WHERE id = ?")
+    sqlx::query("UPDATE scheduled_jobs SET started_at = $1 WHERE id = $2")
         .bind(now - 121)
         .bind(request_logs.job_id)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("age unresolved request-log continuation");
 
@@ -589,11 +589,11 @@ async fn stale_reaper_recovers_short_control_jobs_and_request_log_continuations(
         2
     );
     let recovered: Vec<(i64, String, i64, String)> = sqlx::query_as(
-        "SELECT id, status, available_at, message FROM scheduled_jobs WHERE id IN (?, ?) ORDER BY id",
+        "SELECT id, status, available_at, message FROM scheduled_jobs WHERE id IN ($1, $2) ORDER BY id",
     )
     .bind(control.job_id)
     .bind(request_logs.job_id)
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read recovered rows");
     assert_eq!(recovered[0].0, control.job_id);
@@ -629,12 +629,12 @@ async fn request_log_body_gc_candidate_query_uses_time_cursor_index() {
             method, path, result_status, request_kind_key,
             request_body, response_body, visibility, created_at
         )
-        SELECT 'POST', '/api/tavily/search', 'success', 'api:search', NULL, NULL, ?, id
+        SELECT 'POST', '/api/tavily/search', 'success', 'api:search', NULL, NULL, $1, id
         FROM candidates
         "#,
     )
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed body-less request logs");
     sqlx::query(
@@ -642,12 +642,12 @@ async fn request_log_body_gc_candidate_query_uses_time_cursor_index() {
         INSERT INTO observability.request_logs (
             method, path, result_status, request_kind_key,
             request_body, response_body, visibility, created_at
-        ) VALUES ('POST', '/api/tavily/search', 'success', 'api:search', ?, NULL, ?, 513)
+        ) VALUES ('POST', '/api/tavily/search', 'success', 'api:search', $1, NULL, $2, 513)
         "#,
     )
     .bind(br#"{"query":"index"}"#.as_slice())
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed body-bearing request log");
     let plan = sqlx::query(
@@ -661,7 +661,7 @@ async fn request_log_body_gc_candidate_query_uses_time_cursor_index() {
         LIMIT 100
         "#,
     )
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("explain request log body GC candidate query");
     let details = plan

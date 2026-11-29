@@ -9,7 +9,7 @@ async fn scheduled_job_start_respects_control_transaction_budget_under_sqlite_wr
         .await
         .expect("proxy created");
     let release = hold_sqlite_write_lock_for_test_for(
-        proxy.key_store.sqlite_pool().expect("sqlite pool"),
+        proxy.key_store.pg().expect("pg pool"),
         Duration::from_millis(500),
     )
     .await;
@@ -54,7 +54,7 @@ async fn admin_api_key_mutation_yields_to_sqlite_writer_and_recovers() {
         .await
         .expect("proxy created");
     let release = hold_sqlite_write_lock_for_test_for(
-        proxy.key_store.sqlite_pool().expect("sqlite pool"),
+        proxy.key_store.pg().expect("pg pool"),
         Duration::from_millis(500),
     )
     .await;
@@ -108,7 +108,7 @@ async fn scheduled_job_enqueue_reuses_ha_gc_representative_under_writer_lock() {
         .await
         .expect("enqueue HA GC representative");
     let mut immediate_conn =
-        begin_held_sqlite_write_lock_for_test(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        begin_held_sqlite_write_lock_for_test(proxy.key_store.pg().expect("pg pool"))
             .await;
 
     let started = Instant::now();
@@ -315,9 +315,9 @@ async fn reconciliation_candidate_preparation_defers_before_a_saturated_pool() {
         started.elapsed()
     );
     drop((third, second, first));
-    let status: String = sqlx::query_scalar("SELECT status FROM scheduled_jobs WHERE id = ?")
+    let status: String = sqlx::query_scalar("SELECT status FROM scheduled_jobs WHERE id = $1")
         .bind(claimed.id)
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("read claimed representative after typed defer");
     assert_eq!(

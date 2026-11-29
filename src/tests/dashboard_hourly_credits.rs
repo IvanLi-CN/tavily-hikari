@@ -28,7 +28,7 @@ async fn dashboard_hourly_request_window_reports_local_and_sampled_upstream_cred
             ('credit-key-3', 'tvly-dashboard-credit-3', 'active', 1)
         "#,
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert additional credit test keys");
 
@@ -51,14 +51,14 @@ async fn dashboard_hourly_request_window_reports_local_and_sampled_upstream_cred
             captured_at,
             source
         ) VALUES
-            (?, 1000, 100, ?, 'hourly_credit_test'),
-            (?, 1000, 90, ?, 'hourly_credit_test'),
-            (?, 1000, 95, ?, 'hourly_credit_test'),
-            (?, 1000, 80, ?, 'hourly_credit_test'),
-            ('credit-key-2', 1000, 200, ?, 'hourly_credit_test'),
-            ('credit-key-2', 1000, 193, ?, 'hourly_credit_test'),
-            ('credit-key-2', 1000, 190, ?, 'hourly_credit_test'),
-            ('credit-key-3', 1000, 300, ?, 'hourly_credit_test')
+            ($1, 1000, 100, $2, 'hourly_credit_test'),
+            ($3, 1000, 90, $4, 'hourly_credit_test'),
+            ($5, 1000, 95, $6, 'hourly_credit_test'),
+            ($7, 1000, 80, $8, 'hourly_credit_test'),
+            ('credit-key-2', 1000, 200, $9, 'hourly_credit_test'),
+            ('credit-key-2', 1000, 193, $10, 'hourly_credit_test'),
+            ('credit-key-2', 1000, 190, $11, 'hourly_credit_test'),
+            ('credit-key-3', 1000, 300, $12, 'hourly_credit_test')
         "#,
     )
     .bind(&key_id)
@@ -73,7 +73,7 @@ async fn dashboard_hourly_request_window_reports_local_and_sampled_upstream_cred
     .bind(current_bucket_start - 600 + 40)
     .bind(current_bucket_start - 600 + 40)
     .bind(current_bucket_start - 900 + 30)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert quota samples for hourly credits");
 

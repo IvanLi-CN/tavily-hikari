@@ -78,7 +78,7 @@ async fn fetch_scalar(store: &KeyStore, backend: Backend, sql: &str, binds: &[Bi
                 };
             }
             query
-                .fetch_one(store.sqlite_pool().expect("sqlite pool"))
+                .fetch_one(store.pg().expect("pg pool"))
                 .await
                 .unwrap_or_else(|err| panic!("sqlite scalar `{sql}`: {err}"))
         }
@@ -115,7 +115,7 @@ async fn fetch_pairs(
                 };
             }
             query
-                .fetch_all(store.sqlite_pool().expect("sqlite pool"))
+                .fetch_all(store.pg().expect("pg pool"))
                 .await
                 .unwrap_or_else(|err| panic!("sqlite rows `{sql}`: {err}"))
         }
@@ -152,7 +152,7 @@ async fn execute_statement(
                 };
             }
             query
-                .execute(store.sqlite_pool().expect("sqlite pool"))
+                .execute(store.pg().expect("pg pool"))
                 .await
                 .unwrap_or_else(|err| panic!("sqlite execute `{sql}`: {err}"))
                 .rows_affected()
@@ -597,7 +597,7 @@ async fn run_request_log_flush_sequence(
     execute_statement(
         store,
         backend,
-        "UPDATE observability.request_logs SET visibility = ? WHERE id = ?",
+        "UPDATE observability.request_logs SET visibility = $1 WHERE id = $2",
         &[Bind::Text("hidden"), Bind::Int(request_log_ids[0])],
     )
     .await;
@@ -610,7 +610,7 @@ async fn run_request_log_flush_sequence(
     let detail_count = fetch_scalar(
         store,
         backend,
-        "SELECT CAST(COUNT(*) AS BIGINT) FROM observability.request_logs WHERE api_key_id = ?",
+        "SELECT CAST(COUNT(*) AS BIGINT) FROM observability.request_logs WHERE api_key_id = $1",
         &[Bind::Text(&key_id)],
     )
     .await;
@@ -618,7 +618,7 @@ async fn run_request_log_flush_sequence(
         store,
         backend,
         "SELECT visibility, CAST(COUNT(*) AS BIGINT) FROM observability.request_logs \
-         WHERE api_key_id = ? GROUP BY visibility ORDER BY visibility",
+         WHERE api_key_id = $1 GROUP BY visibility ORDER BY visibility",
         &[Bind::Text(&key_id)],
     )
     .await;
@@ -626,7 +626,7 @@ async fn run_request_log_flush_sequence(
         store,
         backend,
         "SELECT CAST(COALESCE(SUM(total_requests), 0) AS BIGINT) FROM observability.api_key_usage_buckets \
-         WHERE api_key_id = ?",
+         WHERE api_key_id = $1",
         &[Bind::Text(&key_id)],
     )
     .await;
@@ -634,7 +634,7 @@ async fn run_request_log_flush_sequence(
         store,
         backend,
         "SELECT CAST(COALESCE(SUM(success_count), 0) AS BIGINT) FROM observability.api_key_usage_buckets \
-         WHERE api_key_id = ?",
+         WHERE api_key_id = $1",
         &[Bind::Text(&key_id)],
     )
     .await;
@@ -642,7 +642,7 @@ async fn run_request_log_flush_sequence(
         store,
         backend,
         "SELECT CAST(COALESCE(SUM(error_count), 0) AS BIGINT) FROM observability.api_key_usage_buckets \
-         WHERE api_key_id = ?",
+         WHERE api_key_id = $1",
         &[Bind::Text(&key_id)],
     )
     .await;
@@ -651,7 +651,7 @@ async fn run_request_log_flush_sequence(
         store,
         backend,
         "SELECT CAST(COALESCE(SUM(total_requests), 0) AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
-         WHERE bucket_start = ? AND bucket_secs = ?",
+         WHERE bucket_start = $1 AND bucket_secs = $2",
         &[Bind::Int(bucket_start), Bind::Int(SECS_PER_MINUTE_I64)],
     )
     .await;
@@ -659,7 +659,7 @@ async fn run_request_log_flush_sequence(
         store,
         backend,
         "SELECT CAST(COALESCE(SUM(success_count), 0) AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
-         WHERE bucket_start = ? AND bucket_secs = ?",
+         WHERE bucket_start = $1 AND bucket_secs = $2",
         &[Bind::Int(bucket_start), Bind::Int(SECS_PER_MINUTE_I64)],
     )
     .await;
@@ -667,7 +667,7 @@ async fn run_request_log_flush_sequence(
         store,
         backend,
         "SELECT CAST(COALESCE(SUM(error_count), 0) AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
-         WHERE bucket_start = ? AND bucket_secs = ?",
+         WHERE bucket_start = $1 AND bucket_secs = $2",
         &[Bind::Int(bucket_start), Bind::Int(SECS_PER_MINUTE_I64)],
     )
     .await;
@@ -1329,7 +1329,7 @@ async fn canonical_alert_page_matches_across_backends() {
                 backend,
                 "INSERT INTO observability.admin_alert_canonical_group_events \
                  (build_generation, source_kind, source_id, occurred_at, row_sort_id, \
-                  partition_key, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                  partition_key, payload_json) VALUES ($1, $2, $3, $4, $5, $6, $7)",
                 &binds,
             )
             .await;
@@ -1393,7 +1393,7 @@ async fn filtered_alert_page_reads_the_postgres_projection() {
             Backend::Postgres,
             "INSERT INTO observability.dashboard_alert_projection_events \
              (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5, $6)",
             &binds,
         )
         .await;
@@ -1551,7 +1551,7 @@ async fn projected_alert_groups_sql_runs_on_postgres() {
             Backend::Postgres,
             "INSERT INTO observability.dashboard_alert_projection_events \
              (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5, $6)",
             &binds,
         )
         .await;
@@ -1636,7 +1636,7 @@ async fn research_unavailable_write_lands_on_postgres() {
     let row = fetch_pairs(
         &pair.postgres.key_store,
         Backend::Postgres,
-        "SELECT poll_resolution, next_poll_at FROM core.upstream_reconciliation_research WHERE request_id = ?",
+        "SELECT poll_resolution, next_poll_at FROM core.upstream_reconciliation_research WHERE request_id = $1",
         &[Bind::Text(&request_id)],
     )
     .await;
@@ -1786,7 +1786,7 @@ async fn alert_groups_page_runs_on_postgres() {
             Backend::Postgres,
             "INSERT INTO observability.dashboard_alert_projection_events \
              (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5, $6)",
             &binds,
         )
         .await;
@@ -1966,7 +1966,7 @@ async fn canonical_groups_build_runs_on_postgres() {
         Backend::Postgres,
         "INSERT INTO observability.dashboard_alert_projection_events \
          (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6)",
         &[
             Bind::Text("auth_token_log"),
             Bind::Text(&source_id),

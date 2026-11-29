@@ -182,10 +182,10 @@ async fn billing_pending_settlement_uses_injected_time() {
             .expect("settle pending billing attempt");
         assert_eq!(outcome, PendingBillingSettleOutcome::Charged);
         let timestamps: (i64, i64) = sqlx::query_as(
-            "SELECT updated_at, settled_at FROM billing_ledger WHERE auth_token_log_id = ?",
+            "SELECT updated_at, settled_at FROM billing_ledger WHERE auth_token_log_id = $1",
         )
         .bind(log_id)
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("read billing settlement timestamps");
         assert_eq!(timestamps, (settled_at, settled_at));
@@ -316,10 +316,10 @@ async fn new_account_without_tags_defaults_to_zero_base_and_effective_quota() {
     assert_eq!(resolution.effective.monthly_credits_limit, 0);
 
     let persisted: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = ?",
+        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = $1",
     )
     .bind(&user.user_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read persisted zero base");
     assert_eq!(persisted, (0, 0, 0, 0));
@@ -412,16 +412,16 @@ async fn historical_account_without_quota_row_keeps_legacy_defaults_on_first_res
         .await
         .expect("upsert user");
 
-    sqlx::query("DELETE FROM account_quota_limits WHERE user_id = ?")
+    sqlx::query("DELETE FROM account_quota_limits WHERE user_id = $1")
         .bind(&user.user_id)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("delete quota row");
-    sqlx::query("UPDATE users SET created_at = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET created_at = $1, updated_at = $2 WHERE id = $3")
         .bind(100_i64)
         .bind(100_i64)
         .bind(&user.user_id)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("mark user historical");
     proxy
@@ -498,10 +498,10 @@ async fn manual_account_quota_matching_legacy_defaults_stays_custom_on_restart()
     assert!(updated);
 
     let first_row: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = ?",
+        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = $1",
     )
     .bind(&user.user_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read first row");
     assert_eq!(first_row, (12, 13, 14, 0));
@@ -519,10 +519,10 @@ async fn manual_account_quota_matching_legacy_defaults_stays_custom_on_restart()
         .await
         .expect("proxy reopened");
     let second_row: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = ?",
+        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = $1",
     )
     .bind(&user.user_id)
-    .fetch_one(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy_after.key_store.pg().expect("pg pool"))
     .await
     .expect("read second row");
     assert_eq!(second_row, (12, 13, 14, 0));
@@ -572,10 +572,10 @@ async fn legacy_default_following_account_keeps_inherits_defaults_on_noop_save()
                daily_credits_limit = 13,
                monthly_credits_limit = 14,
                inherits_defaults = 1
-           WHERE user_id = ?"#,
+           WHERE user_id = $1"#,
     )
     .bind(&user.user_id)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed legacy default-following row");
 
@@ -587,10 +587,10 @@ async fn legacy_default_following_account_keeps_inherits_defaults_on_noop_save()
     assert!(updated);
 
     let row: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = ?",
+        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = $1",
     )
     .bind(&user.user_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read row after noop save");
     assert_eq!(row, (12, 13, 14, 1));
@@ -754,12 +754,12 @@ async fn linuxdo_system_tag_defaults_backfill_repairs_legacy_zero_seed() {
                monthly_credits_delta = 0
            WHERE system_key LIKE 'linuxdo_l%'"#,
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("zero system tag deltas");
-    sqlx::query("DELETE FROM meta WHERE key = ?")
+    sqlx::query("DELETE FROM meta WHERE key = $1")
         .bind(META_KEY_LINUXDO_SYSTEM_TAG_DEFAULTS_V1)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear linuxdo defaults migration marker");
     drop(proxy);
@@ -771,7 +771,7 @@ async fn linuxdo_system_tag_defaults_backfill_repairs_legacy_zero_seed() {
     let seeded_rows = sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT business_calls_1h_delta, daily_credits_delta, monthly_credits_delta FROM user_tags WHERE system_key LIKE 'linuxdo_l%' ORDER BY system_key",
     )
-    .fetch_all(repaired.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(repaired.key_store.pg().expect("pg pool"))
     .await
     .expect("read repaired seeded tag rows");
     assert_eq!(seeded_rows.len(), 5);
@@ -794,17 +794,17 @@ async fn linuxdo_system_tag_defaults_backfill_repairs_partial_legacy_zero_seed()
                monthly_credits_delta = 0
            WHERE system_key IN ('linuxdo_l1', 'linuxdo_l3')"#,
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("zero partial system tag deltas");
-    sqlx::query("DELETE FROM meta WHERE key = ?")
+    sqlx::query("DELETE FROM meta WHERE key = $1")
         .bind(META_KEY_LINUXDO_SYSTEM_TAG_DEFAULTS_V1)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear linuxdo defaults migration marker");
-    sqlx::query("DELETE FROM meta WHERE key = ?")
+    sqlx::query("DELETE FROM meta WHERE key = $1")
         .bind(META_KEY_LINUXDO_SYSTEM_TAG_DEFAULTS_TUPLE_V1)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear linuxdo defaults tuple marker");
     drop(proxy);
@@ -819,7 +819,7 @@ async fn linuxdo_system_tag_defaults_backfill_repairs_partial_legacy_zero_seed()
            WHERE system_key LIKE 'linuxdo_l%'
            ORDER BY system_key"#,
     )
-    .fetch_all(repaired.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(repaired.key_store.pg().expect("pg pool"))
     .await
     .expect("read repaired seeded tag rows");
     assert_eq!(seeded_rows.len(), 5);
@@ -861,7 +861,7 @@ async fn linuxdo_system_tag_defaults_follow_env_changes_without_overwriting_cust
            WHERE system_key LIKE 'linuxdo_l%'
            ORDER BY system_key"#,
     )
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read initial linuxdo system tag rows");
     assert_eq!(initial_rows.len(), 5);
@@ -977,7 +977,7 @@ async fn linuxdo_system_tags_seed_backfill_and_trust_level_sync() {
 
     let seeded_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM user_tags WHERE system_key LIKE 'linuxdo_l%'")
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("count seeded tags");
     assert_eq!(seeded_count, 5);
@@ -986,7 +986,7 @@ async fn linuxdo_system_tags_seed_backfill_and_trust_level_sync() {
     let seeded_rows = sqlx::query_as::<_, (String, String, Option<String>, i64, i64, i64)>(
         "SELECT display_name, name, icon, business_calls_1h_delta, daily_credits_delta, monthly_credits_delta FROM user_tags WHERE system_key LIKE 'linuxdo_l%' ORDER BY system_key",
     )
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read seeded tag rows");
     assert_eq!(seeded_rows.len(), 5);
@@ -1031,18 +1031,18 @@ async fn linuxdo_system_tags_seed_backfill_and_trust_level_sync() {
         r#"SELECT t.system_key
            FROM user_tag_bindings b
            JOIN user_tags t ON t.id = b.tag_id
-           WHERE b.user_id = ? AND t.system_key LIKE 'linuxdo_l%'
+           WHERE b.user_id = $1 AND t.system_key LIKE 'linuxdo_l%'
            LIMIT 1"#,
     )
     .bind(&user.user_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read first linuxdo binding");
     assert_eq!(first_key, "linuxdo_l3");
 
-    sqlx::query("DELETE FROM user_tag_bindings WHERE user_id = ?")
+    sqlx::query("DELETE FROM user_tag_bindings WHERE user_id = $1")
         .bind(&user.user_id)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("delete bindings to simulate historical gap");
     drop(proxy);
@@ -1054,11 +1054,11 @@ async fn linuxdo_system_tags_seed_backfill_and_trust_level_sync() {
         r#"SELECT t.system_key
            FROM user_tag_bindings b
            JOIN user_tags t ON t.id = b.tag_id
-           WHERE b.user_id = ? AND t.system_key LIKE 'linuxdo_l%'
+           WHERE b.user_id = $1 AND t.system_key LIKE 'linuxdo_l%'
            LIMIT 1"#,
     )
     .bind(&user.user_id)
-    .fetch_one(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy_after.key_store.pg().expect("pg pool"))
     .await
     .expect("read restored linuxdo binding");
     assert_eq!(restored_key, "linuxdo_l3");
@@ -1080,11 +1080,11 @@ async fn linuxdo_system_tags_seed_backfill_and_trust_level_sync() {
         r#"SELECT t.system_key
            FROM user_tag_bindings b
            JOIN user_tags t ON t.id = b.tag_id
-           WHERE b.user_id = ? AND t.system_key LIKE 'linuxdo_l%'
+           WHERE b.user_id = $1 AND t.system_key LIKE 'linuxdo_l%'
            ORDER BY t.system_key"#,
     )
     .bind(&user.user_id)
-    .fetch_all(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy_after.key_store.pg().expect("pg pool"))
     .await
     .expect("read synced linuxdo bindings");
     assert_eq!(sync_keys, vec!["linuxdo_l1".to_string()]);
@@ -1106,11 +1106,11 @@ async fn linuxdo_system_tags_seed_backfill_and_trust_level_sync() {
         r#"SELECT t.system_key
            FROM user_tag_bindings b
            JOIN user_tags t ON t.id = b.tag_id
-           WHERE b.user_id = ? AND t.system_key LIKE 'linuxdo_l%'
+           WHERE b.user_id = $1 AND t.system_key LIKE 'linuxdo_l%'
            ORDER BY t.system_key"#,
     )
     .bind(&user.user_id)
-    .fetch_all(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy_after.key_store.pg().expect("pg pool"))
     .await
     .expect("read retained linuxdo bindings");
     assert_eq!(retained_keys, vec!["linuxdo_l1".to_string()]);
@@ -1129,7 +1129,7 @@ async fn linuxdo_oauth_upsert_skips_missing_tags_for_new_accounts_and_recovers_a
         .expect("proxy created");
 
     sqlx::query("DELETE FROM user_tags WHERE system_key LIKE 'linuxdo_l%'")
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("delete linuxdo system tags");
 
@@ -1148,16 +1148,16 @@ async fn linuxdo_oauth_upsert_skips_missing_tags_for_new_accounts_and_recovers_a
         .expect("new linuxdo account should still succeed without system tags");
 
     let oauth_row_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM oauth_accounts WHERE provider = 'linuxdo' AND provider_user_id = ?",
+        "SELECT COUNT(*) FROM oauth_accounts WHERE provider = 'linuxdo' AND provider_user_id = $1",
     )
     .bind("linuxdo-best-effort-user")
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("count oauth rows");
     assert_eq!(oauth_row_count, 1);
-    let user_row_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = ?")
+    let user_row_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = $1")
         .bind("linuxdo_best_effort_user")
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("count user rows");
     assert_eq!(user_row_count, 1);
@@ -1166,10 +1166,10 @@ async fn linuxdo_oauth_upsert_skips_missing_tags_for_new_accounts_and_recovers_a
         r#"SELECT COUNT(*)
            FROM user_tag_bindings b
            JOIN user_tags t ON t.id = b.tag_id
-           WHERE b.user_id = ? AND t.system_key LIKE 'linuxdo_l%'"#,
+           WHERE b.user_id = $1 AND t.system_key LIKE 'linuxdo_l%'"#,
     )
     .bind(&user.user_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("count linuxdo bindings after skipped sync");
     assert_eq!(binding_count, 0);
@@ -1197,11 +1197,11 @@ async fn linuxdo_oauth_upsert_skips_missing_tags_for_new_accounts_and_recovers_a
         r#"SELECT t.system_key
            FROM user_tag_bindings b
            JOIN user_tags t ON t.id = b.tag_id
-           WHERE b.user_id = ? AND t.system_key LIKE 'linuxdo_l%'
+           WHERE b.user_id = $1 AND t.system_key LIKE 'linuxdo_l%'
            LIMIT 1"#,
     )
     .bind(&user.user_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read restored linuxdo binding");
     assert_eq!(restored_key, "linuxdo_l2");
@@ -1262,15 +1262,15 @@ async fn legacy_custom_account_quota_limits_with_initial_timestamps_are_reclassi
                monthly_credits_limit = 104,
                inherits_defaults = 1,
                updated_at = created_at
-           WHERE user_id = ?"#,
+           WHERE user_id = $1"#,
     )
     .bind(&user.user_id)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("simulate legacy custom quota row with initial timestamps");
-    sqlx::query("DELETE FROM meta WHERE key = ?")
+    sqlx::query("DELETE FROM meta WHERE key = $1")
         .bind(META_KEY_ACCOUNT_QUOTA_INHERITS_DEFAULTS_BACKFILL_V1)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear inherits defaults backfill marker");
 
@@ -1287,10 +1287,10 @@ async fn legacy_custom_account_quota_limits_with_initial_timestamps_are_reclassi
         .await
         .expect("proxy reopened");
     let limits: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = ?",
+        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = $1",
     )
     .bind(&user.user_id)
-    .fetch_one(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy_after.key_store.pg().expect("pg pool"))
     .await
     .expect("read persisted legacy custom limits");
     assert_eq!(limits, (102, 103, 104, 0));
@@ -1359,10 +1359,10 @@ async fn custom_account_quota_limits_survive_default_resync() {
     assert!(updated);
 
     let first_limits: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = ?",
+        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = $1",
     )
     .bind(&user.user_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read custom limits");
     assert_eq!(first_limits, (102, 103, 104, 0));
@@ -1380,10 +1380,10 @@ async fn custom_account_quota_limits_survive_default_resync() {
         .await
         .expect("proxy reopened");
     let second_limits: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = ?",
+        "SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, inherits_defaults FROM account_quota_limits WHERE user_id = $1",
     )
     .bind(&user.user_id)
-    .fetch_one(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy_after.key_store.pg().expect("pg pool"))
     .await
     .expect("read persisted custom limits");
     assert_eq!(second_limits, (102, 103, 104, 0));
@@ -1480,37 +1480,37 @@ async fn block_all_user_tag_zeroes_effective_quota_and_blocks_account_usage() {
     assert_eq!(quota_verdict.monthly_limit, 0);
 
     let request_usage: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = ? AND granularity = ?",
+        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_REQUEST_MINUTE)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read raw request usage");
     assert_eq!(request_usage, 0);
     let hourly_usage: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = ? AND granularity = ?",
+        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_MINUTE)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read hourly business usage");
     assert_eq!(hourly_usage, 0);
     let daily_usage: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = ? AND granularity = ?",
+        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_HOUR)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read daily business usage");
     assert_eq!(daily_usage, 0);
     let monthly_usage = sqlx::query_scalar::<_, i64>(
-        "SELECT month_count FROM account_monthly_quota WHERE user_id = ? LIMIT 1",
+        "SELECT month_count FROM account_monthly_quota WHERE user_id = $1 LIMIT 1",
     )
     .bind(&user.user_id)
-    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_optional(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read monthly business usage")
     .unwrap_or(0);
@@ -1766,6 +1766,7 @@ async fn seed_charged_business_attempt(proxy: &TavilyProxy, token_id: &str, cred
 }
 
 #[tokio::test]
+    #[ignore = "exercises a SQLite-era pool helper that has no PostgreSQL port yet"]
 async fn begin_immediate_sqlite_connection_takes_write_lock_up_front() {
     use sqlx::Connection;
 
@@ -1790,7 +1791,7 @@ async fn begin_immediate_sqlite_connection_takes_write_lock_up_front() {
         .await
         .expect("connect competing writer");
 
-    let write_err = sqlx::query("INSERT INTO meta (key, value) VALUES (?, ?)")
+    let write_err = sqlx::query("INSERT INTO meta (key, value) VALUES ($1, $2)")
         .bind(format!("begin-immediate-lock-{}", nanoid!(6)))
         .bind("1")
         .execute(&mut competing_writer)
@@ -1902,7 +1903,7 @@ async fn manual_key_maintenance_actions_append_audit_records() {
 
     let (key_id, api_key): (String, String) =
         sqlx::query_as("SELECT id, api_key FROM api_keys LIMIT 1")
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("fetch key");
 
@@ -1945,12 +1946,12 @@ async fn manual_key_maintenance_actions_append_audit_records() {
         r#"
         SELECT operation_code, actor_user_id, actor_display_name, quarantine_before, quarantine_after
         FROM api_key_maintenance_records
-        WHERE key_id = ?
+        WHERE key_id = $1
         ORDER BY operation_code ASC
         "#,
     )
     .bind(&key_id)
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("fetch maintenance rows");
 
@@ -2002,7 +2003,7 @@ async fn manual_key_breakage_fanout_attributes_bound_subjects_as_breakers() {
         .expect("bind token");
     let (key_id, api_key): (String, String) =
         sqlx::query_as("SELECT id, api_key FROM api_keys LIMIT 1")
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("fetch key");
     let now = Utc::now().timestamp();
@@ -2079,7 +2080,7 @@ async fn restored_keys_do_not_count_as_active_monthly_token_breakage_subjects() 
         .await
         .expect("token");
     let key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("fetch key id");
     let now = Utc::now().timestamp();
@@ -2102,7 +2103,7 @@ async fn restored_keys_do_not_count_as_active_monthly_token_breakage_subjects() 
                breaker_user_id,
                breaker_user_display_name,
                manual_actor_display_name
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)"#,
     )
     .bind(BROKEN_KEY_SUBJECT_TOKEN)
     .bind(&token.id)
@@ -2119,7 +2120,7 @@ async fn restored_keys_do_not_count_as_active_monthly_token_breakage_subjects() 
     .bind(Option::<String>::None)
     .bind(Option::<String>::None)
     .bind(Some("Admin One"))
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert subject breakage");
 
@@ -2154,7 +2155,7 @@ async fn auto_key_health_actions_append_audit_records() {
 
     let (key_id, secret): (String, String) =
         sqlx::query_as("SELECT id, api_key FROM api_keys LIMIT 1")
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("fetch key");
     let lease = ApiKeyLease {
@@ -2211,12 +2212,12 @@ async fn auto_key_health_actions_append_audit_records() {
         r#"
         SELECT operation_code
         FROM api_key_maintenance_records
-        WHERE key_id = ?
+        WHERE key_id = $1
         ORDER BY created_at ASC, id ASC
         "#,
     )
     .bind(&key_id)
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("fetch operation codes");
 

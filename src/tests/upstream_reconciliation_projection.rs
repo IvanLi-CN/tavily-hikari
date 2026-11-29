@@ -37,7 +37,7 @@ async fn reconciliation_candidates_prioritize_partial_observations() {
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
                 request_count, first_used_at, last_used_at, updated_at, settlement_mode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
             "#,
         )
         .bind(token_id)
@@ -50,20 +50,20 @@ async fn reconciliation_candidates_prioritize_partial_observations() {
         .bind(period_start)
         .bind(period_end)
         .bind(period_end)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("insert candidate usage");
     }
     sqlx::query(
         r#"INSERT INTO upstream_reconciliation_key_observations (
              token_id, period_code, work_generation, key_id, upstream_usage, observed_at
-           ) VALUES (?, ?, 1, ?, 5, ?)"#,
+           ) VALUES ($1, $2, 1, $3, 5, $4)"#,
     )
     .bind("token-partial-observation")
     .bind("2026-07-15/S1-partial")
     .bind(&key_id)
     .bind(now - 10)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert partial key observation");
 
@@ -98,7 +98,7 @@ async fn reconciliation_projection_micro_slices_resume() {
     .await
     .expect("create proxy");
     sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("disable live projection for backfill fixture");
     proxy
@@ -112,7 +112,7 @@ async fn reconciliation_projection_micro_slices_resume() {
     sqlx::query(
         "UPDATE upstream_reconciliation_projection_state SET completed = 0 WHERE id = 'local'",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("reset projection controller state");
     sqlx::query(
@@ -126,7 +126,7 @@ async fn reconciliation_projection_micro_slices_resume() {
            )
            SELECT printf('slice-token-%03d', n), printf('slice-key-%03d', n),
                   '2026-07-15/S1', printf('slice-project-%03d', n),
-                  printf('token:slice-%03d', n), ?, ?, 1, ?, ?, ?, 'shadow'
+                  printf('token:slice-%03d', n), $1, $2, 1, $3, $4, $5, 'shadow'
            FROM rows"#,
     )
     .bind(now - 4_000)
@@ -134,7 +134,7 @@ async fn reconciliation_projection_micro_slices_resume() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert projection fixture");
 
@@ -144,7 +144,7 @@ async fn reconciliation_projection_micro_slices_resume() {
         .await
         .expect("advance one projection slice");
     let projected: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upstream_reconciliation_work")
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("count projected work");
     assert_eq!(
@@ -192,7 +192,7 @@ async fn reconciliation_research_sweep_stays_bounded_without_main_work() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, $11)
         "#,
     )
     .bind("research-budget-token")
@@ -206,14 +206,14 @@ async fn reconciliation_research_sweep_stays_bounded_without_main_work() {
     .bind(now - 900)
     .bind(now - 900)
     .bind("shadow")
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert research usage");
     sqlx::query(
         r#"
         INSERT INTO upstream_reconciliation_research (
             request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, NULL, ?)
+        ) VALUES ($1, $2, $3, $4, $5, NULL, $6)
         "#,
     )
     .bind("research-budget-slow")
@@ -222,7 +222,7 @@ async fn reconciliation_research_sweep_stays_bounded_without_main_work() {
     .bind("2026-07-15/R1")
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert pending research");
     sqlx::query(
@@ -232,7 +232,7 @@ async fn reconciliation_research_sweep_stays_bounded_without_main_work() {
         WHERE token_id = 'research-budget-token' AND period_code = '2026-07-15/R1'
         "#,
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("complete main work before research-only run");
 
@@ -323,7 +323,7 @@ async fn reconciliation_research_sweep_stays_bounded_without_main_work() {
         "SELECT last_poll_outcome, last_poll_error_kind, next_poll_at, poll_attempt_count \
          FROM upstream_reconciliation_research WHERE request_id = 'research-budget-slow'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read the durable outcome for the timed-out Research probe");
     assert_eq!(
@@ -340,7 +340,7 @@ async fn reconciliation_research_sweep_stays_bounded_without_main_work() {
         "SELECT cursor_next_poll_at, cursor_key_id, cursor_request_id \
          FROM upstream_reconciliation_research_scan_state WHERE id = 'local'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read unaccepted scan cursor after a bounded Research timeout");
     assert_eq!(cursor.2, "research-budget-slow");
@@ -349,7 +349,7 @@ async fn reconciliation_research_sweep_stays_bounded_without_main_work() {
         "SELECT work_generation, completed_generation FROM upstream_reconciliation_work \
          WHERE token_id = 'research-budget-token' AND period_code = '2026-07-15/R1'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read preserved main terminal work");
     assert_eq!(completed_generation, work_generation);
@@ -403,7 +403,7 @@ async fn reconciliation_research_selector_rotates_with_a_claim_fenced_cursor() {
                  token_id, key_id, period_code, project_id, billing_subject,
                  period_start, period_end, request_count, first_used_at, last_used_at,
                  updated_at, settlement_mode
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')"#,
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')"#,
         )
         .bind(&token_id)
         .bind(&key_id)
@@ -415,13 +415,13 @@ async fn reconciliation_research_selector_rotates_with_a_claim_fenced_cursor() {
         .bind(now - 4_000)
         .bind(now - 900)
         .bind(now - 900)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed selector usage");
         sqlx::query(
             r#"INSERT INTO upstream_reconciliation_research (
                  request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, NULL, ?)"#,
+               ) VALUES ($1, $2, $3, $4, $5, NULL, $6)"#,
         )
         .bind(request_id)
         .bind(token_id)
@@ -429,7 +429,7 @@ async fn reconciliation_research_selector_rotates_with_a_claim_fenced_cursor() {
         .bind(period_code)
         .bind(now - 900)
         .bind(now - 900)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed selector research");
     }
@@ -439,7 +439,7 @@ async fn reconciliation_research_selector_rotates_with_a_claim_fenced_cursor() {
           WHERE terminal_at IS NULL AND next_poll_at <= 9999999999
           ORDER BY next_poll_at, key_id, request_id LIMIT 80",
     )
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("explain research selector")
     .into_iter()
@@ -558,7 +558,7 @@ async fn reconciliation_due_research_uses_reserved_budget_after_a_slow_main_atte
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
                 request_count, first_used_at, last_used_at, updated_at, settlement_mode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
             "#,
         )
         .bind(token_id)
@@ -571,7 +571,7 @@ async fn reconciliation_due_research_uses_reserved_budget_after_a_slow_main_atte
         .bind(now - 1_000)
         .bind(now - 900)
         .bind(now - 900)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed reconciliation usage");
     }
@@ -579,7 +579,7 @@ async fn reconciliation_due_research_uses_reserved_budget_after_a_slow_main_atte
         r#"
         INSERT INTO upstream_reconciliation_research (
             request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, NULL, ?)
+        ) VALUES ($1, $2, $3, $4, $5, NULL, $6)
         "#,
     )
     .bind("reserved-research-request")
@@ -588,7 +588,7 @@ async fn reconciliation_due_research_uses_reserved_budget_after_a_slow_main_atte
     .bind("2026-07-15/R1")
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed due research");
     sqlx::query(
@@ -598,7 +598,7 @@ async fn reconciliation_due_research_uses_reserved_budget_after_a_slow_main_atte
         WHERE token_id = 'reserved-research-token' AND period_code = '2026-07-15/R1'
         "#,
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("keep pending research out of main settlement work");
 
@@ -663,7 +663,7 @@ async fn reconciliation_due_research_uses_reserved_budget_after_a_slow_main_atte
         WHERE token_id = 'slow-main-token' AND period_code = '2026-07-15/S1'
         "#,
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read retryable main work");
     assert!(main_work.1 < main_work.0);
@@ -671,7 +671,7 @@ async fn reconciliation_due_research_uses_reserved_budget_after_a_slow_main_atte
     let research_terminal_at: Option<i64> = sqlx::query_scalar(
         "SELECT terminal_at FROM upstream_reconciliation_research WHERE request_id = 'reserved-research-request'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read research terminal state");
     assert_eq!(research_terminal_at, Some(now));
@@ -686,7 +686,7 @@ async fn reconciliation_due_research_uses_reserved_budget_after_a_slow_main_atte
     );
     let actual_adjustments: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM billing_reconciliation_adjustments")
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("count actual billing adjustments");
     assert_eq!(actual_adjustments, 0);
@@ -739,7 +739,7 @@ async fn reconciliation_unknown_research_eligibility_preserves_two_main_remote_a
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
                 request_count, first_used_at, last_used_at, updated_at, settlement_mode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
             "#,
         )
         .bind("two-main-attempts-token")
@@ -752,7 +752,7 @@ async fn reconciliation_unknown_research_eligibility_preserves_two_main_remote_a
         .bind(now - 1_000)
         .bind(now - 900)
         .bind(now - 900)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed two-key reconciliation usage");
     }
@@ -761,7 +761,7 @@ async fn reconciliation_unknown_research_eligibility_preserves_two_main_remote_a
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
         "#,
     )
     .bind("current-period-research-token")
@@ -774,14 +774,14 @@ async fn reconciliation_unknown_research_eligibility_preserves_two_main_remote_a
     .bind(now - 900)
     .bind(now)
     .bind(now)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed current-period research usage");
     sqlx::query(
         r#"
         INSERT INTO upstream_reconciliation_research (
             request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, NULL, ?)
+        ) VALUES ($1, $2, $3, $4, $5, NULL, $6)
         "#,
     )
     .bind("current-period-research-request")
@@ -790,7 +790,7 @@ async fn reconciliation_unknown_research_eligibility_preserves_two_main_remote_a
     .bind("2026-07-15/S2")
     .bind(now)
     .bind(now)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed current-period research");
     sqlx::query(
@@ -800,7 +800,7 @@ async fn reconciliation_unknown_research_eligibility_preserves_two_main_remote_a
         WHERE token_id = 'current-period-research-token' AND period_code = '2026-07-15/S2'
         "#,
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("keep current-period research out of main settlement work");
     assert!(
@@ -858,7 +858,7 @@ async fn reconciliation_unknown_research_eligibility_preserves_two_main_remote_a
     let research_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM upstream_reconciliation_research WHERE terminal_at IS NULL",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("count current-period research");
     assert_eq!(
@@ -867,7 +867,7 @@ async fn reconciliation_unknown_research_eligibility_preserves_two_main_remote_a
     );
     let actual_adjustments: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM billing_reconciliation_adjustments")
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("count actual billing adjustments");
     assert_eq!(actual_adjustments, 0);
@@ -902,7 +902,7 @@ async fn reconciliation_projection_preserves_global_min_across_backfill_pages() 
         .await
         .expect("enable reconciliation shadow gate");
     sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("disable live projection for backfill fixture");
     proxy
@@ -916,7 +916,7 @@ async fn reconciliation_projection_preserves_global_min_across_backfill_pages() 
     sqlx::query(
         "UPDATE upstream_reconciliation_projection_state SET completed = 0 WHERE id = 'local'",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("reset projection controller state");
     sqlx::query(
@@ -931,7 +931,7 @@ async fn reconciliation_projection_preserves_global_min_across_backfill_pages() 
            SELECT 'projection-token', printf('key-%03d', n), '2026-07-15/S1',
                   CASE WHEN n = 501 THEN 'project-a' ELSE 'project-z' END,
                   CASE WHEN n = 501 THEN 'account:a' ELSE 'account:z' END,
-                  ?, ?, 1, ?, ?, ?,
+                  $1, $2, 1, $3, $4, $5,
                   CASE WHEN n = 501 THEN 'actual' ELSE 'shadow' END
            FROM rows"#,
     )
@@ -940,13 +940,13 @@ async fn reconciliation_projection_preserves_global_min_across_backfill_pages() 
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert paged projection fixture");
     let projection_plan: Vec<String> = sqlx::query(
         "EXPLAIN QUERY PLAN SELECT token_id, key_id, period_code FROM upstream_reconciliation_usage WHERE (token_id, key_id, period_code) > ('', '', '') ORDER BY token_id, key_id, period_code LIMIT 25",
     )
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("explain projection continuation cursor")
     .into_iter()
@@ -978,7 +978,7 @@ async fn reconciliation_projection_preserves_global_min_across_backfill_pages() 
     let projected: (String, String, String) = sqlx::query_as(
         "SELECT project_id, billing_subject, settlement_mode FROM upstream_reconciliation_work WHERE token_id = 'projection-token' AND period_code = '2026-07-15/S1'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read merged projection");
     assert_eq!(
@@ -1019,7 +1019,7 @@ async fn reconciliation_projection_continues_after_a_settled_backfill_page() {
         .await
         .expect("enable reconciliation shadow gate");
     sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("disable live projection for backfill fixture");
     proxy
@@ -1033,7 +1033,7 @@ async fn reconciliation_projection_continues_after_a_settled_backfill_page() {
     sqlx::query(
         "UPDATE upstream_reconciliation_projection_state SET completed = 0 WHERE id = 'local'",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("reset projection controller state");
     sqlx::query(
@@ -1047,7 +1047,7 @@ async fn reconciliation_projection_continues_after_a_settled_backfill_page() {
            )
            SELECT printf('projection-page-%03d', n), printf('key-%03d', n),
                   '2026-07-15/S1', printf('project-%03d', n), printf('account:%03d', n),
-                  ?, ?, 1, ?, ?, ?, 'shadow'
+                  $1, $2, 1, $3, $4, $5, 'shadow'
            FROM rows"#,
     )
     .bind(now - 4_000)
@@ -1055,7 +1055,7 @@ async fn reconciliation_projection_continues_after_a_settled_backfill_page() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert paged projection fixture");
 
@@ -1065,7 +1065,7 @@ async fn reconciliation_projection_continues_after_a_settled_backfill_page() {
         .await
         .expect("project first page");
     sqlx::query("UPDATE upstream_reconciliation_work SET completed_generation = work_generation")
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("settle first projection page");
 
@@ -1085,7 +1085,7 @@ async fn reconciliation_projection_continues_after_a_settled_backfill_page() {
     let continuation: (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), MAX(available_at) FROM scheduled_jobs WHERE job_type = 'upstream_reconciliation' AND status = 'queued'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read next-page representative");
     assert_eq!(continuation, (1, now + 1));
@@ -1129,10 +1129,10 @@ async fn projection_no_progress_gate_uses_durable_ladder_and_maximum() {
         .disable_test_admission_bypass();
     let existing_gate = now + 90;
     sqlx::query(
-        "UPDATE upstream_reconciliation_projection_state SET completed = 0, next_retry_at = ?, last_defer_reason = NULL WHERE id = 'local'",
+        "UPDATE upstream_reconciliation_projection_state SET completed = 0, next_retry_at = $1, last_defer_reason = NULL WHERE id = 'local'",
     )
     .bind(existing_gate)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed incomplete projection gate");
 
@@ -1155,9 +1155,9 @@ async fn projection_no_progress_gate_uses_durable_ladder_and_maximum() {
         .await
         .expect("persist first projection defer");
     let first_available_at: i64 =
-        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = ?")
+        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = $1")
             .bind(first.job_id)
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("read first continuation");
     assert_eq!(first_available_at, existing_gate);
@@ -1171,7 +1171,7 @@ async fn projection_no_progress_gate_uses_durable_ladder_and_maximum() {
     let first_state: (i64, Option<String>) = sqlx::query_as(
         "SELECT next_retry_at, last_defer_reason FROM upstream_reconciliation_projection_state WHERE id = 'local'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read first projection gate");
     assert_eq!(first_state, (existing_gate, Some("bulk_busy".to_string())));
@@ -1192,16 +1192,16 @@ async fn projection_no_progress_gate_uses_durable_ladder_and_maximum() {
         .await
         .expect("persist second projection defer");
     let second_available_at: i64 =
-        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = ?")
+        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = $1")
             .bind(second.job_id)
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("read second continuation");
     assert_eq!(second_available_at, existing_gate + 60);
     let second_state: (i64, Option<String>) = sqlx::query_as(
         "SELECT next_retry_at, last_defer_reason FROM upstream_reconciliation_projection_state WHERE id = 'local'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read second projection gate");
     assert_eq!(
@@ -1225,16 +1225,16 @@ async fn projection_no_progress_gate_uses_durable_ladder_and_maximum() {
         .await
         .expect("persist third projection defer");
     let third_available_at: i64 =
-        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = ?")
+        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = $1")
             .bind(third.job_id)
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("read third continuation");
     assert_eq!(third_available_at, existing_gate + 180);
     let third_state: (i64, Option<String>) = sqlx::query_as(
         "SELECT next_retry_at, last_defer_reason FROM upstream_reconciliation_projection_state WHERE id = 'local'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read third projection gate");
     assert_eq!(
@@ -1258,16 +1258,16 @@ async fn projection_no_progress_gate_uses_durable_ladder_and_maximum() {
         .await
         .expect("persist fourth projection defer");
     let fourth_available_at: i64 =
-        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = ?")
+        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = $1")
             .bind(fourth.job_id)
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("read fourth continuation");
     assert_eq!(fourth_available_at, existing_gate + 480);
     let fourth_state: (i64, Option<String>) = sqlx::query_as(
         "SELECT next_retry_at, last_defer_reason FROM upstream_reconciliation_projection_state WHERE id = 'local'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read fourth projection gate");
     assert_eq!(
@@ -1289,7 +1289,7 @@ async fn projection_no_progress_gate_uses_durable_ladder_and_maximum() {
     let stale_state: (i64, Option<String>) = sqlx::query_as(
         "SELECT next_retry_at, last_defer_reason FROM upstream_reconciliation_projection_state WHERE id = 'local'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read stale projection gate");
     assert_eq!(stale_state, fourth_state);
@@ -1315,10 +1315,10 @@ async fn projection_backoff_preserves_existing_durable_gate() {
     .expect("create proxy");
     let existing_gate = now + 300;
     sqlx::query(
-        "UPDATE upstream_reconciliation_projection_state SET completed = 0, next_retry_at = ?, last_defer_reason = 'bulk_busy' WHERE id = 'local'",
+        "UPDATE upstream_reconciliation_projection_state SET completed = 0, next_retry_at = $1, last_defer_reason = 'bulk_busy' WHERE id = 'local'",
     )
     .bind(existing_gate)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed projection backoff");
 
@@ -1341,9 +1341,9 @@ async fn projection_backoff_preserves_existing_durable_gate() {
         .await
         .expect("persist projection backoff");
     let continuation_available_at: i64 =
-        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = ?")
+        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = $1")
             .bind(continuation.job_id)
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("read continuation schedule");
     assert_eq!(
@@ -1353,7 +1353,7 @@ async fn projection_backoff_preserves_existing_durable_gate() {
     let local_pressure_streak: String = sqlx::query_scalar(
         "SELECT COALESCE((SELECT value FROM meta WHERE key = 'upstream_reconciliation_local_pressure_streak_v1'), '0')",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read local pressure streak");
     assert_eq!(
@@ -1383,7 +1383,7 @@ async fn projection_progress_does_not_reapply_defer_gate() {
     sqlx::query(
         "UPDATE upstream_reconciliation_projection_state SET completed = 0, next_retry_at = 0, last_defer_reason = NULL WHERE id = 'local'",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("reset projection gate");
     let queued = proxy
@@ -1408,7 +1408,7 @@ async fn projection_progress_does_not_reapply_defer_gate() {
     let state: (i64, Option<String>) = sqlx::query_as(
         "SELECT next_retry_at, last_defer_reason FROM upstream_reconciliation_projection_state WHERE id = 'local'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read projection state");
     assert_eq!(state, (0, None));
@@ -1436,7 +1436,7 @@ async fn projection_cursor_conflict_uses_durable_gate_reason() {
     sqlx::query(
         "UPDATE upstream_reconciliation_projection_state SET completed = 0, next_retry_at = 0, last_defer_reason = NULL WHERE id = 'local'",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("reset projection gate");
     let queued = proxy
@@ -1460,7 +1460,7 @@ async fn projection_cursor_conflict_uses_durable_gate_reason() {
     let state: (i64, Option<String>) = sqlx::query_as(
         "SELECT next_retry_at, last_defer_reason FROM upstream_reconciliation_projection_state WHERE id = 'local'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read cursor-conflict state");
     assert_eq!(state, (now + 30, Some("cursor_conflict".to_string())));
@@ -1495,13 +1495,13 @@ async fn projection_defer_skips_research_candidates_in_the_same_turn() {
         .await
         .expect("enable compare reconciliation");
     sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("disable live projection trigger");
     sqlx::query(
         "UPDATE upstream_reconciliation_projection_state SET completed = 0 WHERE id = 'local'",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("mark projection incomplete");
     sqlx::query(
@@ -1510,15 +1510,15 @@ async fn projection_defer_skips_research_candidates_in_the_same_turn() {
              period_start, period_end, request_count, first_used_at,
              last_used_at, updated_at, settlement_mode
            ) VALUES ('projection-isolation-source', 'projection-isolation-key', '2026-08-21/S0',
-                     'projection-isolation-project', 'token:projection-isolation-source', ?, ?,
-                     1, ?, ?, ?, 'shadow')"#,
+                     'projection-isolation-project', 'token:projection-isolation-source', $1, $2,
+                     1, $3, $4, $5, 'shadow')"#,
     )
     .bind(now - 4_000)
     .bind(now - 900)
     .bind(now - 4_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed historical projection source");
     sqlx::query(
@@ -1526,13 +1526,13 @@ async fn projection_defer_skips_research_candidates_in_the_same_turn() {
              token_id, period_code, project_id, billing_subject, settlement_mode,
              period_start, period_end, scheduling_key_id, updated_at
            ) VALUES ('projection-isolation-main', '2026-08-21/S1', 'main-project',
-                     'token:projection-isolation-main', 'shadow', ?, ?,
-                     'missing-key', ?)"#,
+                     'token:projection-isolation-main', 'shadow', $1, $2,
+                     'missing-key', $3)"#,
     )
     .bind(now - 4_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed existing main candidate");
     sqlx::query(
@@ -1541,26 +1541,26 @@ async fn projection_defer_skips_research_candidates_in_the_same_turn() {
              period_start, period_end, request_count, first_used_at,
              last_used_at, updated_at, settlement_mode
            ) VALUES ('projection-isolation-research', 'research-key', '2026-08-21/R0',
-                     'research-project', 'token:projection-isolation-research', ?, ?,
-                     1, ?, ?, ?, 'shadow')"#,
+                     'research-project', 'token:projection-isolation-research', $1, $2,
+                     1, $3, $4, $5, 'shadow')"#,
     )
     .bind(now - 4_000)
     .bind(now - 900)
     .bind(now - 4_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed research source");
     sqlx::query(
         r#"INSERT INTO upstream_reconciliation_research (
              request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
            ) VALUES ('projection-isolation-request', 'projection-isolation-research',
-                     'research-key', '2026-08-21/R0', ?, NULL, ?)"#,
+                     'research-key', '2026-08-21/R0', $1, NULL, $2)"#,
     )
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed due research candidate");
     sqlx::query(
@@ -1570,7 +1570,7 @@ async fn projection_defer_skips_research_candidates_in_the_same_turn() {
              SELECT RAISE(ABORT, 'database is locked');
            END"#,
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("inject projection defer");
     proxy.fail_next_reconciliation_research_read_for_test();

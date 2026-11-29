@@ -121,7 +121,7 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
             inherits_defaults,
             created_at,
             updated_at
-        ) VALUES (?, 60, 12, 345, 6789, 7, 2, 0, ?, ?)
+        ) VALUES ($1, 60, 12, 345, 6789, 7, 2, 0, $2, $3)
         "#,
     )
     .bind(&user.user_id)
@@ -140,7 +140,7 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
             hourly_limit,
             daily_limit,
             monthly_limit
-        ) VALUES (?, ?, 60, 12, 345, 6789)
+        ) VALUES ($1, $2, 60, 12, 345, 6789)
         "#,
     )
     .bind(&user.user_id)
@@ -164,7 +164,7 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
             monthly_delta,
             created_at,
             updated_at
-        ) VALUES (?, 'legacy_vip', 'Legacy VIP', 'star', NULL, 'quota_delta', 999, 4, 5, 6, ?, ?)
+        ) VALUES ($1, 'legacy_vip', 'Legacy VIP', 'star', NULL, 'quota_delta', 999, 4, 5, 6, $2, $3)
         "#,
     )
     .bind("tag_legacy_vip")
@@ -186,7 +186,7 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
 
     let pragma_rows: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('account_quota_limits')")
-            .fetch_all(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_all(proxy_after.key_store.pg().expect("pg pool"))
             .await
             .expect("quota limits pragma");
     assert!(pragma_rows.contains(&"business_calls_1h_limit".to_string()));
@@ -199,7 +199,7 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
 
     let snapshot_pragma_rows: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('account_quota_limit_snapshots')")
-            .fetch_all(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_all(proxy_after.key_store.pg().expect("pg pool"))
             .await
             .expect("snapshot pragma");
     assert!(snapshot_pragma_rows.contains(&"business_calls_1h_limit".to_string()));
@@ -209,7 +209,7 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
 
     let tag_pragma_rows: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('user_tags')")
-            .fetch_all(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_all(proxy_after.key_store.pg().expect("pg pool"))
             .await
             .expect("tag pragma");
     assert!(tag_pragma_rows.contains(&"business_calls_1h_delta".to_string()));
@@ -230,11 +230,11 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
             monthly_blocked_key_limit_delta,
             inherits_defaults
         FROM account_quota_limits
-        WHERE user_id = ?
+        WHERE user_id = $1
         "#,
     )
     .bind(&user.user_id)
-    .fetch_one(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy_after.key_store.pg().expect("pg pool"))
     .await
     .expect("read migrated quota limits");
     assert_eq!(migrated_limits, (12, 345, 6789, 7, 2, 0));
@@ -243,15 +243,15 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
         r#"
         SELECT business_calls_1h_limit, daily_credits_limit, monthly_credits_limit
         FROM account_quota_limit_snapshots
-        WHERE user_id = ?
-        AND changed_at = ?
+        WHERE user_id = $1
+        AND changed_at = $2
         ORDER BY id DESC
         LIMIT 1
         "#,
     )
     .bind(&user.user_id)
     .bind(changed_at)
-    .fetch_one(proxy_after.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy_after.key_store.pg().expect("pg pool"))
     .await
     .expect("read migrated quota snapshot");
     assert_eq!(migrated_snapshot, (12, 345, 6789));
@@ -362,7 +362,7 @@ async fn startup_quota_schema_migration_is_idempotent() {
             inherits_defaults,
             created_at,
             updated_at
-        ) VALUES (?, 60, 22, 333, 4444, 5, 0, 1, 1, 1)
+        ) VALUES ($1, 60, 22, 333, 4444, 5, 0, 1, 1, 1)
         "#,
     )
     .bind(&user.user_id)
@@ -380,7 +380,7 @@ async fn startup_quota_schema_migration_is_idempotent() {
             .await
             .expect("first reopen");
     let first_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM account_quota_limits WHERE user_id = ?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM account_quota_limits WHERE user_id = $1")
             .bind(&user.user_id)
             .fetch_one(
                 proxy_after_first
@@ -405,7 +405,7 @@ async fn startup_quota_schema_migration_is_idempotent() {
             monthly_credits_limit,
             inherits_defaults
         FROM account_quota_limits
-        WHERE user_id = ?
+        WHERE user_id = $1
         "#,
     )
     .bind(&user.user_id)
@@ -422,7 +422,7 @@ async fn startup_quota_schema_migration_is_idempotent() {
         r#"
         SELECT COUNT(*)
         FROM account_entitlements
-        WHERE user_id = ? AND scope_kind = 'base'
+        WHERE user_id = $1 AND scope_kind = 'base'
         "#,
     )
     .bind(&user.user_id)
@@ -436,7 +436,7 @@ async fn startup_quota_schema_migration_is_idempotent() {
     .expect("count migrated base entitlements");
     assert_eq!(migrated_base_rows, 0);
     let second_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM account_quota_limits WHERE user_id = ?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM account_quota_limits WHERE user_id = $1")
             .bind(&user.user_id)
             .fetch_one(
                 proxy_after_second
