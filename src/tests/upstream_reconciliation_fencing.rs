@@ -22,13 +22,13 @@ async fn reconciliation_rejects_reclaimed_claim_before_research_writes() {
             r#"
             INSERT INTO upstream_reconciliation_research (
                 request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-            ) VALUES (?, 'stale-research-token', 'stale-research-key', '2026-07-15/S1', ?, NULL, ?)
+            ) VALUES ($1, 'stale-research-token', 'stale-research-key', '2026-07-15/S1', $2, NULL, $3)
             "#,
         )
         .bind(request_id)
         .bind(now)
         .bind(now)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("insert pending research");
     }
@@ -113,7 +113,7 @@ async fn reconciliation_rejects_reclaimed_claim_before_research_writes() {
         ORDER BY request_id
         "#,
     )
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read unchanged research rows");
     assert_eq!(
@@ -134,7 +134,7 @@ async fn reconciliation_rejects_reclaimed_claim_before_research_writes() {
     let transient_backoff_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM api_key_transient_backoffs WHERE key_id = 'stale-research-key' AND scope = 'period_reconciliation'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read unchanged key backoff");
     assert_eq!(transient_backoff_count, 0);
@@ -161,11 +161,11 @@ async fn reconciliation_research_drain_stale_claim_does_not_commit_cursor_or_res
         "INSERT INTO upstream_reconciliation_research \
          (request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at) \
          VALUES ('stale-drain-request', 'stale-drain-token', 'stale-drain-key', \
-                 '2026-07-16/S1', ?, NULL, ?)",
+                 '2026-07-16/S1', $1, NULL, $2)",
     )
     .bind(now - 100)
     .bind(now - 100)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed drain row");
     let queued = proxy
@@ -209,7 +209,7 @@ async fn reconciliation_research_drain_stale_claim_does_not_commit_cursor_or_res
         "SELECT terminal_at, poll_attempt_count FROM upstream_reconciliation_research \
          WHERE request_id = 'stale-drain-request'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read unchanged stale drain row");
     assert_eq!(row, (None, 0));
@@ -217,7 +217,7 @@ async fn reconciliation_research_drain_stale_claim_does_not_commit_cursor_or_res
         "SELECT cursor_next_poll_at, cursor_key_id, cursor_request_id \
          FROM upstream_reconciliation_research_scan_state WHERE id = 'local'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read unchanged cursor");
     assert_eq!(persisted_cursor, (-1, String::new(), String::new()));
@@ -264,7 +264,7 @@ async fn reconciliation_ignores_429_text_in_non_429_responses() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES (?, ?, '2026-07-15/S1', 'project-real-status', ?, ?, ?, 1, ?, ?, ?, 'shadow')
+        ) VALUES ($1, $2, '2026-07-15/S1', 'project-real-status', $3, $4, $5, 1, $6, $7, $8, 'shadow')
         "#,
     )
     .bind(&token.id)
@@ -275,7 +275,7 @@ async fn reconciliation_ignores_429_text_in_non_429_responses() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert main reconciliation usage");
     sqlx::query(
@@ -283,7 +283,7 @@ async fn reconciliation_ignores_429_text_in_non_429_responses() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES (?, ?, '2026-07-15/S2', 'project-real-status-research', ?, ?, ?, 1, ?, ?, ?, 'shadow')
+        ) VALUES ($1, $2, '2026-07-15/S2', 'project-real-status-research', $3, $4, $5, 1, $6, $7, $8, 'shadow')
         "#,
     )
     .bind(&token.id)
@@ -294,21 +294,21 @@ async fn reconciliation_ignores_429_text_in_non_429_responses() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert research reconciliation usage");
     sqlx::query(
         r#"
         INSERT INTO upstream_reconciliation_research (
             request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-        ) VALUES ('research-real-status', ?, ?, '2026-07-15/S2', ?, NULL, ?)
+        ) VALUES ('research-real-status', $1, $2, '2026-07-15/S2', $3, NULL, $4)
         "#,
     )
     .bind(&token.id)
     .bind(&key_id)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert pending research");
 
@@ -355,25 +355,25 @@ async fn reconciliation_ignores_429_text_in_non_429_responses() {
         (0, 0, 0)
     );
     let transient_backoff_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM api_key_transient_backoffs WHERE key_id = ? AND scope = 'period_reconciliation'",
+        "SELECT COUNT(*) FROM api_key_transient_backoffs WHERE key_id = $1 AND scope = 'period_reconciliation'",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read key backoff state");
     assert_eq!(transient_backoff_count, 0);
     let main_status: String = sqlx::query_scalar(
-        "SELECT status FROM upstream_reconciliation_settlements WHERE token_id = ? AND period_code = '2026-07-15/S1'",
+        "SELECT status FROM upstream_reconciliation_settlements WHERE token_id = $1 AND period_code = '2026-07-15/S1'",
     )
     .bind(&token.id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read semantic failure settlement");
     assert_eq!(main_status, "waiting");
     let research_poll: (String, Option<String>) = sqlx::query_as(
         "SELECT last_poll_outcome, last_poll_error_kind FROM upstream_reconciliation_research WHERE request_id = 'research-real-status'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read semantic failure research poll");
     assert_eq!(
@@ -493,7 +493,7 @@ async fn startup_resume_schedules_pending_research_with_default_poll_time() {
         "INSERT INTO upstream_reconciliation_usage (token_id, key_id, period_code, project_id, \
          billing_subject, period_start, period_end, request_count, first_used_at, last_used_at, \
          updated_at, settlement_mode) VALUES ('default-poll-token', 'default-poll-key', \
-         '2026-07-15/S1', 'default-poll-project', 'token:default-poll-token', ?, ?, 1, ?, ?, ?, \
+         '2026-07-15/S1', 'default-poll-project', 'token:default-poll-token', $1, $2, 1, $3, $4, $5, \
          'shadow')",
     )
     .bind(now - 4_000)
@@ -501,7 +501,7 @@ async fn startup_resume_schedules_pending_research_with_default_poll_time() {
     .bind(now - 4_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed eligible Research usage");
     sqlx::query(
@@ -509,12 +509,12 @@ async fn startup_resume_schedules_pending_research_with_default_poll_time() {
         INSERT INTO upstream_reconciliation_research (
             request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
         ) VALUES ('default-poll-research', 'default-poll-token', 'default-poll-key',
-                  '2026-07-15/S1', ?, NULL, ?)
+                  '2026-07-15/S1', $1, NULL, $2)
         "#,
     )
     .bind(now)
     .bind(now)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("persist historical pending research with default poll time");
     drop(proxy);
@@ -540,7 +540,7 @@ async fn startup_resume_schedules_pending_research_with_default_poll_time() {
           AND status IN ('queued', 'running')
         "#,
     )
-    .fetch_one(restarted.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(restarted.key_store.pg().expect("pg pool"))
     .await
     .expect("read resumed representative job");
     assert_eq!(representative, (1, now));
@@ -580,8 +580,8 @@ async fn reconciliation_research_not_found_is_unavailable_without_repoll_wake() 
     sqlx::query(
         "INSERT INTO upstream_reconciliation_usage (token_id, key_id, period_code, \
          project_id, billing_subject, period_start, period_end, request_count, first_used_at, \
-         last_used_at, updated_at, settlement_mode) VALUES (?, ?, '2026-08-02/R1', ?, ?, \
-         ?, ?, 1, ?, ?, ?, 'shadow')",
+         last_used_at, updated_at, settlement_mode) VALUES ($1, $2, '2026-08-02/R1', $3, $4, \
+         $5, $6, 1, $7, $8, $9, 'shadow')",
     )
     .bind("research-not-found-token")
     .bind(&key_id)
@@ -592,19 +592,19 @@ async fn reconciliation_research_not_found_is_unavailable_without_repoll_wake() 
     .bind(now - 4_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed research usage");
     sqlx::query(
         "INSERT INTO upstream_reconciliation_research (request_id, token_id, key_id, \
-         period_code, created_at, terminal_at, updated_at) VALUES (?, ?, ?, '2026-08-02/R1', ?, NULL, ?)",
+         period_code, created_at, terminal_at, updated_at) VALUES ($1, $2, $3, '2026-08-02/R1', $4, NULL, $5)",
     )
     .bind("research-not-found-request")
     .bind("research-not-found-token")
     .bind(&key_id)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed due research");
     let hits = Arc::new(AtomicUsize::new(0));
@@ -662,7 +662,7 @@ async fn reconciliation_research_not_found_is_unavailable_without_repoll_wake() 
         "SELECT terminal_at, next_poll_at, poll_resolution, last_poll_outcome, last_poll_error_kind \
          FROM upstream_reconciliation_research WHERE request_id = 'research-not-found-request'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read unavailable Research outcome");
     assert_eq!(
@@ -725,16 +725,16 @@ async fn reconciliation_research_missing_secret_uses_key_scoped_cooldown_without
         .add_or_undelete_key(key_id)
         .await
         .expect("create key with missing secret");
-    sqlx::query("UPDATE api_keys SET api_key = '' WHERE id = ?")
+    sqlx::query("UPDATE api_keys SET api_key = '' WHERE id = $1")
         .bind(&key_id)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear local secret for test");
     sqlx::query(
         "INSERT INTO upstream_reconciliation_usage (token_id, key_id, period_code, \
          project_id, billing_subject, period_start, period_end, request_count, first_used_at, \
-         last_used_at, updated_at, settlement_mode) VALUES (?, ?, '2026-08-03/R1', ?, ?, \
-         ?, ?, 1, ?, ?, ?, 'shadow')",
+         last_used_at, updated_at, settlement_mode) VALUES ($1, $2, '2026-08-03/R1', $3, $4, \
+         $5, $6, 1, $7, $8, $9, 'shadow')",
     )
     .bind("research-missing-secret-token")
     .bind(&key_id)
@@ -745,19 +745,19 @@ async fn reconciliation_research_missing_secret_uses_key_scoped_cooldown_without
     .bind(now - 4_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed missing-secret usage");
     sqlx::query(
         "INSERT INTO upstream_reconciliation_research (request_id, token_id, key_id, \
-         period_code, created_at, terminal_at, updated_at) VALUES (?, ?, ?, '2026-08-03/R1', ?, NULL, ?)",
+         period_code, created_at, terminal_at, updated_at) VALUES ($1, $2, $3, '2026-08-03/R1', $4, NULL, $5)",
     )
     .bind("research-missing-secret-request")
     .bind("research-missing-secret-token")
     .bind(&key_id)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed missing-secret research");
     let hits = Arc::new(AtomicUsize::new(0));
@@ -819,7 +819,7 @@ async fn reconciliation_research_missing_secret_uses_key_scoped_cooldown_without
         "SELECT terminal_at, next_poll_at, poll_resolution, last_poll_outcome, last_poll_error_kind \
          FROM upstream_reconciliation_research WHERE request_id = 'research-missing-secret-request'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read missing-secret Research outcome");
     assert_eq!(
@@ -833,10 +833,10 @@ async fn reconciliation_research_missing_secret_uses_key_scoped_cooldown_without
         )
     );
     let backoff: (String, i64) = sqlx::query_as(
-        "SELECT scope, cooldown_until FROM api_key_transient_backoffs WHERE key_id = ?",
+        "SELECT scope, cooldown_until FROM api_key_transient_backoffs WHERE key_id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read credentials cooldown");
     assert_eq!(

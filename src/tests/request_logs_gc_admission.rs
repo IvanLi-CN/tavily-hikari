@@ -10,10 +10,10 @@ async fn request_logs_gc_scans_bodies_without_online_schema_work() {
         .await
         .expect("proxy created");
     let index_before: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM observability.sqlite_master WHERE type = 'index' AND name = ?",
+        "SELECT name FROM observability.sqlite_master WHERE type = 'index' AND name = $1",
     )
     .bind("idx_request_logs_body_gc_cursor")
-    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_optional(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read optional body index before online GC");
     assert!(index_before.is_none());
@@ -21,13 +21,13 @@ async fn request_logs_gc_scans_bodies_without_online_schema_work() {
         r#"
         INSERT INTO observability.request_logs (
             method, path, result_status, visibility, created_at, request_body
-        ) VALUES ('POST', '/api/tavily/search', 'success', ?, ?, ?)
+        ) VALUES ('POST', '/api/tavily/search', 'success', $1, $2, $3)
         "#,
     )
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(Utc::now().timestamp())
     .bind(br#"{"query":"index-pending"}"#.as_slice())
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed body-bearing request log");
 
@@ -43,10 +43,10 @@ async fn request_logs_gc_scans_bodies_without_online_schema_work() {
 
     assert!(report.scanned_body_candidates >= 1);
     let index_after: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM observability.sqlite_master WHERE type = 'index' AND name = ?",
+        "SELECT name FROM observability.sqlite_master WHERE type = 'index' AND name = $1",
     )
     .bind("idx_request_logs_body_gc_cursor")
-    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_optional(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read optional body index after online GC");
     assert!(
@@ -76,13 +76,13 @@ async fn request_logs_gc_does_not_hydrate_bodyless_cursor_windows() {
         INSERT INTO observability.request_logs (
             method, path, result_status, visibility, created_at
         )
-        SELECT 'POST', '/api/tavily/search', 'success', ?, ? + id
+        SELECT 'POST', '/api/tavily/search', 'success', $1, $2 + id
         FROM candidates
         "#,
     )
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(Utc::now().timestamp())
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed bodyless cursor window");
 
@@ -139,13 +139,13 @@ async fn request_logs_gc_completed_bodyless_scan_is_not_durable_progress_when_bl
     .expect("create proxy");
     let now = Utc::now().timestamp();
     seed_request_log_for_gc(
-        proxy.key_store.sqlite_pool().expect("sqlite pool"),
+        proxy.key_store.pg().expect("pg pool"),
         now - 40 * SECS_PER_DAY,
         "/api/tavily/search",
     )
     .await;
-    sqlx::query("INSERT INTO request_logs (method, path, result_status, visibility, created_at) VALUES ('POST', '/api/tavily/search', 'success', 'visible', ?)")
-        .bind(now).execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("seed retained bodyless log");
+    sqlx::query("INSERT INTO request_logs (method, path, result_status, visibility, created_at) VALUES ('POST', '/api/tavily/search', 'success', 'visible', $1)")
+        .bind(now).execute(proxy.key_store.pg().expect("pg pool")).await.expect("seed retained bodyless log");
     for _ in 0..2 {
         let report = proxy
             .gc_request_logs_with_options(RequestLogsGcOptions {
@@ -171,7 +171,7 @@ async fn request_logs_gc_completed_bodyless_scan_is_not_durable_progress_when_bl
         let cursor: Option<String> = sqlx::query_scalar(
             "SELECT value FROM meta WHERE key = 'request_log_body_gc_cursor_v1'",
         )
-        .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_optional(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("read retained cursor");
         assert!(cursor.is_none());
@@ -190,12 +190,12 @@ async fn request_logs_gc_stops_after_an_unsealed_day_without_repeating_work() {
         .expect("proxy created");
     let old_ts = Utc::now().timestamp() - 40 * SECS_PER_DAY;
     let old_id = seed_request_log_for_gc(
-        proxy.key_store.sqlite_pool().expect("sqlite pool"),
+        proxy.key_store.pg().expect("pg pool"),
         old_ts,
         "/api/tavily/search",
     )
     .await;
-    seed_request_log_rollup_for_gc(proxy.key_store.sqlite_pool().expect("sqlite pool"), old_ts)
+    seed_request_log_rollup_for_gc(proxy.key_store.pg().expect("pg pool"), old_ts)
         .await;
 
     let report = proxy
@@ -215,9 +215,9 @@ async fn request_logs_gc_stops_after_an_unsealed_day_without_repeating_work() {
     assert_eq!(report.deleted_request_logs, 0);
     assert_eq!(report.deleted_rollups, 0);
     let retained_id: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM observability.request_logs WHERE id = ?")
+        sqlx::query_scalar("SELECT id FROM observability.request_logs WHERE id = $1")
             .bind(old_id)
-            .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_optional(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("read retained unsealed request log");
     assert_eq!(retained_id, Some(old_id));
@@ -247,10 +247,10 @@ async fn request_logs_gc_remains_queued_after_process_restart() {
         .expect("apply process-restart recovery");
 
     let row: (String, Option<i64>, Option<i64>, Option<String>) = sqlx::query_as(
-        "SELECT status, started_at, finished_at, message FROM scheduled_jobs WHERE id = ?",
+        "SELECT status, started_at, finished_at, message FROM scheduled_jobs WHERE id = $1",
     )
     .bind(job_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read request-log GC restart state");
     assert_eq!(row.0, "queued");
@@ -264,9 +264,9 @@ async fn request_logs_gc_remains_queued_after_process_restart() {
         row.3
     );
 
-    sqlx::query("UPDATE scheduled_jobs SET available_at = 0 WHERE id = ?")
+    sqlx::query("UPDATE scheduled_jobs SET available_at = 0 WHERE id = $1")
         .bind(job_id)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("let restart backoff elapse");
     let queued = proxy
@@ -320,9 +320,9 @@ async fn request_logs_gc_admission_retry_uses_controlled_backend_clock() {
         .await
         .expect("queue the short admission retry");
     let queued: (i64, i64) =
-        sqlx::query_as("SELECT queued_at, available_at FROM scheduled_jobs WHERE id = ?")
+        sqlx::query_as("SELECT queued_at, available_at FROM scheduled_jobs WHERE id = $1")
             .bind(continuation.job_id)
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("read controlled-clock continuation");
     assert_eq!(queued, (now, now + 5));
@@ -367,14 +367,14 @@ async fn blocked_integrity_range_does_not_advance_pending_work_before_probe() {
     let day_start = local_day_bucket_start_utc_ts(now - 3 * SECS_PER_DAY);
     let day_end = next_local_day_start_utc_ts(day_start);
     let next_probe_at = now + SECS_PER_FIVE_MINUTES;
-    sqlx::query("INSERT INTO dashboard_rollup_integrity_blocked_ranges (day_start, day_end, reason, next_probe_at, source_fence, source_revision, probe_generation, updated_at) VALUES (?, ?, 'source_baseline', ?, NULL, 0, 0, ?)")
-        .bind(day_start).bind(day_end).bind(next_probe_at).bind(now).execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await
+    sqlx::query("INSERT INTO dashboard_rollup_integrity_blocked_ranges (day_start, day_end, reason, next_probe_at, source_fence, source_revision, probe_generation, updated_at) VALUES ($1, $2, 'source_baseline', $3, NULL, 0, 0, $4)")
+        .bind(day_start).bind(day_end).bind(next_probe_at).bind(now).execute(proxy.key_store.pg().expect("pg pool")).await
         .expect("seed not-yet-due blocked range");
-    sqlx::query("INSERT INTO dashboard_rollup_integrity_day_reaudits (bucket_start, bucket_end, cursor, status, updated_at, gc_blocking) VALUES (?, ?, ?, 'pending', ?, 1)")
-        .bind(day_start).bind(day_end).bind(day_start).bind(now).execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await
+    sqlx::query("INSERT INTO dashboard_rollup_integrity_day_reaudits (bucket_start, bucket_end, cursor, status, updated_at, gc_blocking) VALUES ($1, $2, $3, 'pending', $4, 1)")
+        .bind(day_start).bind(day_end).bind(day_start).bind(now).execute(proxy.key_store.pg().expect("pg pool")).await
         .expect("seed blocked day reaudit");
     sqlx::query("INSERT INTO dashboard_rollup_integrity_work_items (range_start, range_end, source_fence, source_version, counts_json, status, priority, updated_at) VALUES (?, ?, 1, 0, '{}', 'pending', 3, ?)")
-        .bind(day_start).bind(day_start + SECS_PER_FIVE_MINUTES).bind(now).execute(proxy.key_store.sqlite_pool().expect("sqlite pool")).await
+        .bind(day_start).bind(day_start + SECS_PER_FIVE_MINUTES).bind(now).execute(proxy.key_store.pg().expect("pg pool")).await
         .expect("seed blocked pending work");
 
     proxy
@@ -382,23 +382,23 @@ async fn blocked_integrity_range_does_not_advance_pending_work_before_probe() {
         .await
         .expect("skip blocked range before its probe is due");
     let work_status: String = sqlx::query_scalar(
-        "SELECT status FROM dashboard_rollup_integrity_work_items WHERE range_start = ?",
+        "SELECT status FROM dashboard_rollup_integrity_work_items WHERE range_start = $1",
     )
     .bind(day_start)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read blocked pending work");
     assert_eq!(work_status, "pending");
     let reaudit: (i64, String) = sqlx::query_as(
-        "SELECT cursor, status FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?",
+        "SELECT cursor, status FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = $1",
     )
     .bind(day_start)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read blocked day reaudit");
     assert_eq!(reaudit, (day_start, "pending".to_string()));
-    let blocked: (i64, i64) = sqlx::query_as("SELECT next_probe_at, probe_generation FROM dashboard_rollup_integrity_blocked_ranges WHERE day_start = ?")
-        .bind(day_start).fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool")).await.expect("read unchanged blocked range");
+    let blocked: (i64, i64) = sqlx::query_as("SELECT next_probe_at, probe_generation FROM dashboard_rollup_integrity_blocked_ranges WHERE day_start = $1")
+        .bind(day_start).fetch_one(proxy.key_store.pg().expect("pg pool")).await.expect("read unchanged blocked range");
     assert_eq!(blocked, (next_probe_at, 0));
 }
 
@@ -417,22 +417,22 @@ async fn recovery_baseline_deficit_registers_blocked_range() {
         ..Default::default()
     };
     sqlx::query(
-        "INSERT INTO dashboard_rollup_daily_seals (bucket_start, counts_json, verified_at, source_fence, source_version, durable_source_version) VALUES (?, ?, ?, 0, 0, 0)",
+        "INSERT INTO dashboard_rollup_daily_seals (bucket_start, counts_json, verified_at, source_fence, source_version, durable_source_version) VALUES ($1, $2, $3, 0, 0, 0)",
     )
     .bind(day_start)
     .bind(serde_json::to_string(&counts).expect("serialize baseline deficit seal"))
     .bind(now)
-    .execute(store.sqlite_pool().expect("sqlite pool"))
+    .execute(store.pg().expect("pg pool"))
     .await
     .expect("seed incomplete source baseline");
     sqlx::query(
-        "INSERT INTO dashboard_rollup_integrity_blocked_ranges (day_start, day_end, reason, next_probe_at, source_fence, source_revision, probe_generation, updated_at) VALUES (?, ?, 'reaudit_pending', ?, NULL, 0, 0, ?)",
+        "INSERT INTO dashboard_rollup_integrity_blocked_ranges (day_start, day_end, reason, next_probe_at, source_fence, source_revision, probe_generation, updated_at) VALUES ($1, $2, 'reaudit_pending', $3, NULL, 0, 0, $4)",
     )
     .bind(day_start)
     .bind(next_local_day_start_utc_ts(day_start))
     .bind(now + 60)
     .bind(now)
-    .execute(store.sqlite_pool().expect("sqlite pool"))
+    .execute(store.pg().expect("pg pool"))
     .await
     .expect("seed prior nonbaseline block");
 
@@ -456,10 +456,10 @@ async fn recovery_baseline_deficit_registers_blocked_range() {
         }
     ));
     let blocked: (String, i64, Option<i64>, i64) = sqlx::query_as(
-        "SELECT reason, next_probe_at, source_fence, source_revision FROM dashboard_rollup_integrity_blocked_ranges WHERE day_start = ?",
+        "SELECT reason, next_probe_at, source_fence, source_revision FROM dashboard_rollup_integrity_blocked_ranges WHERE day_start = $1",
     )
     .bind(day_start)
-    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(store.pg().expect("pg pool"))
     .await
     .expect("read persisted baseline eligibility");
     assert_eq!(blocked.0, "deleted_source_baseline_unavailable");
@@ -484,14 +484,14 @@ async fn integrity_selects_recovery_work_inside_a_closed_fence() {
     let closed = now - now.rem_euclid(SECS_PER_FIVE_MINUTES);
     let range_start = local_day_bucket_start_utc_ts(now - 3 * SECS_PER_DAY);
     sqlx::query(
-        "INSERT INTO dashboard_rollup_integrity_state (id, hot_cursor, hot_fence, hot_reaudit_cursor, history_cursor, updated_at) VALUES (1, ?, ?, ?, ?, ?)",
+        "INSERT INTO dashboard_rollup_integrity_state (id, hot_cursor, hot_fence, hot_reaudit_cursor, history_cursor, updated_at) VALUES (1, $1, $2, $3, $4, $5)",
     )
     .bind(closed)
     .bind(closed)
     .bind(closed)
     .bind(closed)
     .bind(now)
-    .execute(store.sqlite_pool().expect("sqlite pool"))
+    .execute(store.pg().expect("pg pool"))
     .await
     .expect("pin caught-up integrity state");
     sqlx::query(
@@ -500,7 +500,7 @@ async fn integrity_selects_recovery_work_inside_a_closed_fence() {
     .bind(range_start)
     .bind(range_start + SECS_PER_FIVE_MINUTES)
     .bind(now)
-    .execute(store.sqlite_pool().expect("sqlite pool"))
+    .execute(store.pg().expect("pg pool"))
     .await
     .expect("seed recovery work");
 
@@ -509,10 +509,10 @@ async fn integrity_selects_recovery_work_inside_a_closed_fence() {
         .await
         .expect("process recovery work after a non-boundary now");
     let status: String = sqlx::query_scalar(
-        "SELECT status FROM dashboard_rollup_integrity_work_items WHERE range_start = ?",
+        "SELECT status FROM dashboard_rollup_integrity_work_items WHERE range_start = $1",
     )
     .bind(range_start)
-    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(store.pg().expect("pg pool"))
     .await
     .expect("read recovery work status");
     assert_eq!(status, "done");
@@ -535,7 +535,7 @@ async fn integrity_skips_blocked_reaudit_and_advances_the_next_eligible_day() {
     let blocked_day = local_day_bucket_start_utc_ts(now - 4 * SECS_PER_DAY);
     let eligible_day = blocked_day + SECS_PER_DAY;
     sqlx::query(
-        "INSERT INTO dashboard_rollup_integrity_state (id, hot_cursor, hot_fence, hot_reaudit_cursor, history_cursor, last_day_reaudit_attempt_at, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO dashboard_rollup_integrity_state (id, hot_cursor, hot_fence, hot_reaudit_cursor, history_cursor, last_day_reaudit_attempt_at, updated_at) VALUES (1, $1, $2, $3, $4, $5, $6)",
     )
     .bind(closed)
     .bind(closed)
@@ -543,28 +543,28 @@ async fn integrity_skips_blocked_reaudit_and_advances_the_next_eligible_day() {
     .bind(closed)
     .bind(now - 60)
     .bind(now)
-    .execute(store.sqlite_pool().expect("sqlite pool"))
+    .execute(store.pg().expect("pg pool"))
     .await
     .expect("pin caught-up state for reaudit selection");
     sqlx::query(
-        "INSERT INTO dashboard_rollup_integrity_blocked_ranges (day_start, day_end, reason, next_probe_at, source_fence, source_revision, probe_generation, updated_at) VALUES (?, ?, 'source_baseline', ?, NULL, 0, 0, ?)",
+        "INSERT INTO dashboard_rollup_integrity_blocked_ranges (day_start, day_end, reason, next_probe_at, source_fence, source_revision, probe_generation, updated_at) VALUES ($1, $2, 'source_baseline', $3, NULL, 0, 0, $4)",
     )
     .bind(blocked_day)
     .bind(next_local_day_start_utc_ts(blocked_day))
     .bind(now + SECS_PER_FIVE_MINUTES)
     .bind(now)
-    .execute(store.sqlite_pool().expect("sqlite pool"))
+    .execute(store.pg().expect("pg pool"))
     .await
     .expect("seed not-yet-due blocked day");
     for (day, updated_at) in [(blocked_day, now - 2), (eligible_day, now - 1)] {
         sqlx::query(
-            "INSERT INTO dashboard_rollup_integrity_day_reaudits (bucket_start, bucket_end, cursor, status, updated_at, gc_blocking) VALUES (?, ?, ?, 'pending', ?, 1)",
+            "INSERT INTO dashboard_rollup_integrity_day_reaudits (bucket_start, bucket_end, cursor, status, updated_at, gc_blocking) VALUES ($1, $2, $3, 'pending', $4, 1)",
         )
         .bind(day)
         .bind(next_local_day_start_utc_ts(day))
         .bind(day)
         .bind(updated_at)
-        .execute(store.sqlite_pool().expect("sqlite pool"))
+        .execute(store.pg().expect("pg pool"))
         .await
         .expect("seed pending day reaudit");
     }
@@ -574,11 +574,11 @@ async fn integrity_skips_blocked_reaudit_and_advances_the_next_eligible_day() {
         .await
         .expect("advance eligible reaudit after blocked day");
     let cursors: (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT cursor FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?), (SELECT cursor FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = ?)",
+        "SELECT (SELECT cursor FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = $1), (SELECT cursor FROM dashboard_rollup_integrity_day_reaudits WHERE bucket_start = $2)",
     )
     .bind(blocked_day)
     .bind(eligible_day)
-    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(store.pg().expect("pg pool"))
     .await
     .expect("read blocked and eligible cursors");
     assert_eq!(cursors.0, blocked_day);

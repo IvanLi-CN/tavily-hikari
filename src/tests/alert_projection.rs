@@ -9,24 +9,24 @@ async fn insert_projected_rate_limit_alert(proxy: &TavilyProxy, token_id: &str, 
     .bind("projection-user")
     .bind(created_at)
     .bind(created_at)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert projection user");
-    sqlx::query("INSERT INTO auth_tokens (id, secret, created_at) VALUES (?, ?, ?)")
+    sqlx::query("INSERT INTO auth_tokens (id, secret, created_at) VALUES ($1, $2, $3)")
         .bind(token_id)
         .bind(format!("secret-{token_id}"))
         .bind(created_at)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("insert projection token");
     sqlx::query(
-        "INSERT INTO user_token_bindings (user_id, token_id, created_at, updated_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO user_token_bindings (user_id, token_id, created_at, updated_at) VALUES ($1, $2, $3, $4)",
     )
     .bind("projection-user")
     .bind(token_id)
     .bind(created_at)
     .bind(created_at)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("bind projection token");
     sqlx::query(
@@ -34,13 +34,13 @@ async fn insert_projected_rate_limit_alert(proxy: &TavilyProxy, token_id: &str, 
              token_id, method, path, request_kind_key, request_kind_label,
              request_kind_detail, result_status, error_message, key_effect_code,
              binding_effect_code, selection_effect_code, counts_business_quota, created_at
-           ) VALUES (?, 'POST', '/mcp', 'mcp_call', 'MCP call', 'MCP call',
+           ) VALUES ($1, 'POST', '/mcp', 'mcp_call', 'MCP call', 'MCP call',
                      'quota_exhausted', 'user request rate limit exceeded on rolling 5m window (limit 25, used 25)',
-                     'none', 'none', 'none', 0, ?)"#,
+                     'none', 'none', 'none', 0, $2)"#,
     )
     .bind(token_id)
     .bind(created_at)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert projection alert");
 }
@@ -65,7 +65,7 @@ async fn advance_alert_projection_until(proxy: &TavilyProxy, projected_events: i
         let event_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM observability.dashboard_alert_projection_events",
         )
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("count projected alert events");
         if event_count == projected_events && status.coverage == "ok" {
@@ -78,7 +78,7 @@ async fn advance_alert_projection_until(proxy: &TavilyProxy, projected_events: i
         .expect("read final projection coverage");
     let event_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM observability.dashboard_alert_projection_events")
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("count final projected alert events");
     panic!(
@@ -142,8 +142,8 @@ async fn admin_alerts_canonical_groups_payload_read_handles_exact_chunk_boundari
     };
     sqlx::query(
         "UPDATE observability.admin_alert_canonical_groups_state \
-            SET active_generation = ?, active_projection_revision = ?, \
-                source_recent_generation = ?, source_history_generation = ?, \
+            SET active_generation = $1, active_projection_revision = $2, \
+                source_recent_generation = $3, source_history_generation = $4, \
                 build_generation = 0, build_phase = 'idle' \
           WHERE singleton = 1",
     )
@@ -151,7 +151,7 @@ async fn admin_alerts_canonical_groups_payload_read_handles_exact_chunk_boundari
     .bind(snapshot.projection_revision)
     .bind(snapshot.source_fence.0)
     .bind(snapshot.source_fence.1)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed active canonical groups owner");
 
@@ -163,13 +163,13 @@ async fn admin_alerts_canonical_groups_payload_read_handles_exact_chunk_boundari
             sqlx::query(
                 "INSERT INTO observability.admin_alert_canonical_group_payload_chunks \
                        (build_generation, position, chunk_position, payload_chunk) \
-                 VALUES (?, ?, ?, ?)",
+                 VALUES ($1, $2, $3, $4)",
             )
             .bind(snapshot.build_generation)
             .bind(position)
             .bind(chunk_position)
             .bind(format!("{chunk_position:02}"))
-            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .execute(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("seed canonical group payload chunk");
         }
@@ -224,9 +224,9 @@ async fn alert_projection_bounds_display_diagnostics_without_mutating_raw_log() 
 
     insert_projected_rate_limit_alert(&proxy, "projection-display-boundary-token", now).await;
     let raw_error = "x".repeat(4 * 1024);
-    sqlx::query("UPDATE auth_token_logs SET error_message = ?")
+    sqlx::query("UPDATE auth_token_logs SET error_message = $1")
         .bind(&raw_error)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed an oversized raw diagnostic");
 
@@ -234,7 +234,7 @@ async fn alert_projection_bounds_display_diagnostics_without_mutating_raw_log() 
     let projected_payload: String = sqlx::query_scalar(
         "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read the normalized display projection");
     let projected_value = serde_json::from_str::<serde_json::Value>(&projected_payload)
@@ -246,7 +246,7 @@ async fn alert_projection_bounds_display_diagnostics_without_mutating_raw_log() 
     assert!(projected_error.chars().count() <= 1025);
     let persisted_raw_error: String =
         sqlx::query_scalar("SELECT error_message FROM auth_token_logs LIMIT 1")
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("read the authoritative raw diagnostic");
     assert_eq!(persisted_raw_error, raw_error);
@@ -258,15 +258,15 @@ async fn alert_projection_bounds_display_diagnostics_without_mutating_raw_log() 
         .expect("parse the normalized projection payload");
     legacy_payload["error_message"] = serde_json::Value::String("legacy".repeat(32 * 1024));
     let legacy_payload = serde_json::to_string(&legacy_payload).expect("serialize legacy payload");
-    sqlx::query("UPDATE observability.dashboard_alert_projection_events SET payload_json = ?")
+    sqlx::query("UPDATE observability.dashboard_alert_projection_events SET payload_json = $1")
         .bind(&legacy_payload)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed a legacy oversized projection payload");
     sqlx::query(
         "UPDATE observability.dashboard_alert_projection_revision_state SET revision = revision + 1 WHERE singleton = 1",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("advance the projection revision for the legacy row");
     let groups = warm_canonical_alert_groups_until_published(&proxy).await;
@@ -275,7 +275,7 @@ async fn alert_projection_bounds_display_diagnostics_without_mutating_raw_log() 
         "SELECT COALESCE(MAX(LENGTH(payload_json)), 0) \
            FROM observability.admin_alert_canonical_group_events",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("measure compact canonical sidecar payload");
     assert!(
@@ -312,7 +312,7 @@ async fn alert_projection_reclaims_rows_outside_its_32_day_retention_window() {
     )
     .bind(now - 33 * 24 * 60 * 60)
     .bind(now)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed an expired projected alert");
 
@@ -331,7 +331,7 @@ async fn alert_projection_reclaims_rows_outside_its_32_day_retention_window() {
     ));
     let remaining: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM observability.dashboard_alert_projection_events")
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("count retained projection rows");
     assert_eq!(remaining, 0);
@@ -348,7 +348,7 @@ async fn alert_projection_reclaims_rows_outside_its_32_day_retention_window() {
     let current_payload: String = sqlx::query_scalar(
         "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read a current projection payload for canonical Events");
     for (source_id, occurred_at) in [
@@ -359,14 +359,14 @@ async fn alert_projection_reclaims_rows_outside_its_32_day_retention_window() {
             r#"INSERT INTO observability.admin_alert_canonical_group_events
                    (build_generation, source_kind, source_id, occurred_at, row_sort_id,
                     partition_key, payload_json)
-               VALUES (77, 'auth_token_log', ?, ?, ?, 'retention', ?)
+               VALUES (77, 'auth_token_log', $1, $2, $3, 'retention', $4)
             "#,
         )
         .bind(source_id)
         .bind(occurred_at)
         .bind(format!("atl:{source_id}"))
         .bind(&current_payload)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed canonical Events retention rows");
     }
@@ -566,14 +566,14 @@ async fn alert_projection_materializes_empty_dashboard_summary_without_read_side
     let cached_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM observability.dashboard_alert_projection_recent_summaries WHERE window_hours = 24",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read empty materialized summary row");
     assert_eq!(cached_rows, 1);
 
     // A missing raw source must not cause Dashboard reads to rebuild the CTE.
     sqlx::query("DROP TABLE auth_token_logs")
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("remove unused raw alert source");
     let summary = proxy
@@ -610,7 +610,7 @@ async fn alert_projection_summary_refresh_is_rate_limited_across_generation_chan
     let first_computed_at: i64 = sqlx::query_scalar(
         "SELECT computed_at FROM observability.dashboard_alert_projection_recent_summaries WHERE window_hours = 24",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read initial summary timestamp");
 
@@ -626,7 +626,7 @@ async fn alert_projection_summary_refresh_is_rate_limited_across_generation_chan
     let computed_at: i64 = sqlx::query_scalar(
         "SELECT computed_at FROM observability.dashboard_alert_projection_recent_summaries WHERE window_hours = 24",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read throttled summary timestamp");
     assert_eq!(computed_at, first_computed_at);
@@ -681,7 +681,7 @@ async fn alert_projection_materializes_dashboard_summary_before_dashboard_reads(
     let cached_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM observability.dashboard_alert_projection_recent_summaries WHERE window_hours = 24",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read materialized summary row");
     assert_eq!(cached_rows, 1);
@@ -689,7 +689,7 @@ async fn alert_projection_materializes_dashboard_summary_before_dashboard_reads(
     // Dashboard reads must not rebuild the alert CTE. The source table is not
     // needed once the tail is idle and the summary has been materialized.
     sqlx::query("DROP TABLE auth_token_logs")
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("remove raw alert source after projection is idle");
     let summary = proxy
@@ -734,7 +734,7 @@ async fn alert_projection_serves_admin_events_and_groups_after_full_coverage() {
     // original alert source makes this regression fail if events or groups
     // accidentally rebuild their CTE from auth_token_logs.
     sqlx::query("DROP TABLE auth_token_logs")
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("remove raw alert source after projection completed");
 
@@ -822,7 +822,7 @@ async fn admin_alerts_canonical_groups_model_is_generation_fenced() {
         "SELECT active_generation, active_row_count, source_recent_generation, source_history_generation \
          FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read canonical groups state");
     assert!(state.0 > 0, "the complete Groups model must be published");
@@ -840,7 +840,7 @@ async fn admin_alerts_canonical_groups_model_is_generation_fenced() {
         "UPDATE observability.dashboard_alert_projection_history_state \
          SET generation = generation + 1",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("advance source generation");
     let rebuilt = warm_canonical_alert_groups_until_published(&proxy).await;
@@ -849,7 +849,7 @@ async fn admin_alerts_canonical_groups_model_is_generation_fenced() {
         "SELECT active_generation, active_row_count, source_recent_generation, source_history_generation \
          FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read rebuilt canonical groups state");
     assert_ne!(rebuilt_state.0, state.0);
@@ -890,12 +890,12 @@ async fn admin_alerts_canonical_groups_preserve_event_id_tie_breaking() {
     let payload_json: String = sqlx::query_scalar(
         "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read a valid projected event payload");
 
     sqlx::query("DELETE FROM observability.dashboard_alert_projection_events")
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear the template projection event");
     for (source_id, row_sort_id) in [
@@ -905,14 +905,14 @@ async fn admin_alerts_canonical_groups_preserve_event_id_tie_breaking() {
         sqlx::query(
             r#"INSERT INTO observability.dashboard_alert_projection_events
                    (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at)
-               VALUES ('auth_token_log', ?, ?, ?, ?, ?)"#,
+               VALUES ('auth_token_log', $1, $2, $3, $4, $5)"#,
         )
         .bind(source_id)
         .bind(now)
         .bind(row_sort_id)
         .bind(&payload_json)
         .bind(now)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed same-time projected events");
     }
@@ -920,7 +920,7 @@ async fn admin_alerts_canonical_groups_preserve_event_id_tie_breaking() {
         "UPDATE observability.dashboard_alert_projection_history_state \
          SET generation = generation + 1",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("fence a new canonical Groups generation");
 
@@ -961,14 +961,14 @@ async fn admin_alerts_canonical_groups_discards_a_build_when_the_source_fence_mo
     let active_generation: i64 = sqlx::query_scalar(
         "SELECT active_generation FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read active generation");
 
     sqlx::query(
         "UPDATE observability.dashboard_alert_projection_history_state SET generation = generation + 1",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("start a replacement build");
     let first = proxy
@@ -984,7 +984,7 @@ async fn admin_alerts_canonical_groups_discards_a_build_when_the_source_fence_mo
     sqlx::query(
         "UPDATE observability.dashboard_alert_projection_history_state SET generation = generation + 1",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("move the source fence while the build is staged");
     let replaced = proxy
@@ -1000,7 +1000,7 @@ async fn admin_alerts_canonical_groups_discards_a_build_when_the_source_fence_mo
         "SELECT active_generation, build_generation FROM observability.admin_alert_canonical_groups_state \
          WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read discarded state");
     assert_eq!(state.0, active_generation, "last-good remains readable");
@@ -1042,15 +1042,15 @@ async fn admin_alerts_canonical_groups_resets_legacy_rowid_cursor_before_resume(
             (SELECT COALESCE(SUM(generation), 0) FROM observability.dashboard_alert_projection_state),
             (SELECT COALESCE(SUM(generation), 0) FROM observability.dashboard_alert_projection_history_state)",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read source fence");
     sqlx::query(
         "UPDATE observability.admin_alert_canonical_groups_state
             SET build_generation = 99,
-                build_projection_revision = ?,
-                build_source_recent_generation = ?,
-                build_source_history_generation = ?,
+                build_projection_revision = $1,
+                build_source_recent_generation = $2,
+                build_source_history_generation = $3,
                 build_cursor_occurred_at = -9223372036854775808,
                 build_cursor_row_sort_id = '',
                 build_phase = 'copying'
@@ -1059,7 +1059,7 @@ async fn admin_alerts_canonical_groups_resets_legacy_rowid_cursor_before_resume(
     .bind(revision)
     .bind(recent_generation)
     .bind(history_generation)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed legacy in-flight cursor");
 
@@ -1075,7 +1075,7 @@ async fn admin_alerts_canonical_groups_resets_legacy_rowid_cursor_before_resume(
     let build_generation: i64 = sqlx::query_scalar(
         "SELECT build_generation FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read discarded legacy build");
     assert_eq!(build_generation, 0);
@@ -1084,7 +1084,7 @@ async fn admin_alerts_canonical_groups_resets_legacy_rowid_cursor_before_resume(
         "UPDATE observability.dashboard_alert_projection_history_state
             SET generation = generation + 1",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("make the resumed build necessary");
 
@@ -1098,7 +1098,7 @@ async fn admin_alerts_canonical_groups_resets_legacy_rowid_cursor_before_resume(
             "SELECT build_cursor_occurred_at, build_cursor_row_sort_id
                FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
         )
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("read resumed time cursor");
         if resumed_cursor != (i64::MIN, String::new()) {
@@ -1142,7 +1142,7 @@ async fn admin_alerts_canonical_groups_model_serves_active_while_reclaiming_reti
         "SELECT active_generation, active_row_count FROM observability.admin_alert_canonical_groups_state \
          WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read active generation");
 
@@ -1154,7 +1154,7 @@ async fn admin_alerts_canonical_groups_model_serves_active_while_reclaiming_reti
             r#"INSERT INTO observability.admin_alert_canonical_groups (
                    build_generation, position, last_seen, total_count,
                    alert_type, group_id, payload_json
-               ) VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
         )
         .bind(active_generation)
         .bind(active_row_count + position)
@@ -1163,7 +1163,7 @@ async fn admin_alerts_canonical_groups_model_serves_active_while_reclaiming_reti
         .bind("retired")
         .bind(format!("retired-{position}"))
         .bind("{}")
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed a retired staged generation");
     }
@@ -1179,11 +1179,11 @@ async fn admin_alerts_canonical_groups_model_serves_active_while_reclaiming_reti
         assert!(has_more);
         let remaining: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM observability.admin_alert_canonical_groups \
-             WHERE build_generation = ? AND position > ?",
+             WHERE build_generation = $1 AND position > $2",
         )
         .bind(active_generation)
         .bind(active_row_count)
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("count remaining retired rows");
         assert_eq!(remaining, remaining_after_batch);
@@ -1199,11 +1199,11 @@ async fn admin_alerts_canonical_groups_model_serves_active_while_reclaiming_reti
     assert_eq!(reclaimed, active);
     let retired_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM observability.admin_alert_canonical_groups \
-         WHERE build_generation = ? AND position > ?",
+         WHERE build_generation = $1 AND position > $2",
     )
     .bind(active_generation)
     .bind(active_row_count)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("confirm retired generations are gone");
     assert_eq!(retired_rows, 0);
@@ -1239,7 +1239,7 @@ async fn admin_alerts_canonical_groups_reclaimer_preserves_inflight_build_genera
         "SELECT active_generation FROM observability.admin_alert_canonical_groups_state \
          WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read published Groups generation");
 
@@ -1247,7 +1247,7 @@ async fn admin_alerts_canonical_groups_reclaimer_preserves_inflight_build_genera
         "UPDATE observability.dashboard_alert_projection_history_state \
          SET generation = generation + 1",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("advance the source fence for a replacement build");
 
@@ -1279,15 +1279,15 @@ async fn admin_alerts_canonical_groups_reclaimer_preserves_inflight_build_genera
             "SELECT build_generation FROM observability.admin_alert_canonical_groups_state \
              WHERE singleton = 1",
         )
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("read in-flight Groups generation after a bounded build slice");
         staged_rows = sqlx::query_scalar(
             "SELECT COUNT(*) FROM observability.admin_alert_canonical_groups \
-             WHERE build_generation = ?",
+             WHERE build_generation = $1",
         )
         .bind(current_build_generation)
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("count staged Groups rows after a bounded build slice");
         if staged_rows > 0 {
@@ -1298,7 +1298,7 @@ async fn admin_alerts_canonical_groups_reclaimer_preserves_inflight_build_genera
         "SELECT build_generation FROM observability.admin_alert_canonical_groups_state \
          WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read in-flight Groups generation");
     assert!(build_generation > active_generation);
@@ -1314,10 +1314,10 @@ async fn admin_alerts_canonical_groups_reclaimer_preserves_inflight_build_genera
         .expect("reclaim retired Groups generations while a build is in flight");
     let retained_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM observability.admin_alert_canonical_groups \
-         WHERE build_generation = ?",
+         WHERE build_generation = $1",
     )
     .bind(build_generation)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("count retained in-flight Groups rows");
     assert_eq!(retained_rows, staged_rows);
@@ -1354,7 +1354,7 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
     let payload_json: String = sqlx::query_scalar(
         "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read a valid projected event payload");
     let source_fence = proxy
@@ -1365,7 +1365,7 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
         r#"UPDATE observability.admin_alert_canonical_groups_state
               SET active_generation = 1, active_row_count = 0,
                   build_generation = 2, build_projection_revision = 1,
-                  build_source_recent_generation = ?, build_source_history_generation = ?,
+                  build_source_recent_generation = $1, build_source_history_generation = $2,
                   build_phase = 'aggregating', build_partition_key = 'partition',
                   build_partition_after_key = '',
                   build_partition_cursor_occurred_at = -9223372036854775808,
@@ -1375,7 +1375,7 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
     )
     .bind(source_fence.0)
     .bind(source_fence.1)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed a resumable aggregate build");
     for index in 0..501_i64 {
@@ -1383,13 +1383,13 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
             r#"INSERT INTO observability.admin_alert_canonical_group_events
                    (build_generation, source_kind, source_id, occurred_at, row_sort_id,
                     partition_key, payload_json)
-               VALUES (2, 'auth_token_log', ?, ?, ?, 'partition', ?)"#,
+               VALUES (2, 'auth_token_log', $1, $2, $3, 'partition', $4)"#,
         )
         .bind(format!("partition-source-{index}"))
         .bind(now + index)
         .bind(format!("partition:{index:020}"))
         .bind(&payload_json)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed an aggregate partition event");
     }
@@ -1411,7 +1411,7 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
                 build_partition_fragment_next_position \
          FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read the first durable aggregate checkpoint");
     assert_eq!((first_cursor, first_complete), (now + 24, false));
@@ -1419,7 +1419,7 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
         "SELECT COUNT(*) FROM observability.admin_alert_canonical_group_fragments \
          WHERE build_generation = 2 AND partition_key = 'partition'",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("count persisted aggregate fragments");
     assert!(first_fragment_count >= 1);
@@ -1444,7 +1444,7 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
                     build_partition_fragment_next_position \
              FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
         )
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("read the second durable aggregate checkpoint");
     assert_eq!((second_cursor, second_complete), (now + 49, false));
@@ -1462,7 +1462,7 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
             "SELECT build_partition_source_complete FROM observability.admin_alert_canonical_groups_state \
              WHERE singleton = 1",
         )
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("read the source-complete aggregate checkpoint");
         if complete {
@@ -1473,7 +1473,7 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
         "SELECT build_partition_source_complete, build_partition_events_json \
          FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read the source-complete aggregate checkpoint");
     assert_eq!(source_complete, (true, "[]".to_string()));
@@ -1487,7 +1487,7 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
             "SELECT build_partition_key FROM observability.admin_alert_canonical_groups_state \
              WHERE singleton = 1",
         )
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("read streamed reduction partition state");
         if partition_key.is_empty() {
@@ -1498,7 +1498,7 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
         "SELECT build_partition_key, build_partition_events_json, build_next_position \
          FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read the finalized partition state");
     assert_eq!(
@@ -1526,7 +1526,7 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
                    FROM observability.admin_alert_canonical_group_payload_chunks \
                   WHERE build_generation = 2)",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read bounded staged input and output records");
     assert!(fragment_count >= 3);
@@ -1586,7 +1586,7 @@ async fn admin_alerts_canonical_groups_copy_uses_fixed_source_membership() {
     let payload_json: String = sqlx::query_scalar(
         "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read a valid projected event payload");
     for index in 0..300_i64 {
@@ -1594,14 +1594,14 @@ async fn admin_alerts_canonical_groups_copy_uses_fixed_source_membership() {
             r#"INSERT INTO observability.dashboard_alert_projection_events
                    (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at,
                     projection_revision)
-               VALUES ('auth_token_log', ?, ?, ?, ?, ?, 1)"#,
+               VALUES ('auth_token_log', $1, $2, $3, $4, $5, 1)"#,
         )
         .bind(format!("membership-before-{index}"))
         .bind(now + index)
         .bind(format!("membership-before:{index:020}"))
         .bind(&payload_json)
         .bind(now)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed a source member before snapshot capture");
     }
@@ -1619,7 +1619,7 @@ async fn admin_alerts_canonical_groups_copy_uses_fixed_source_membership() {
         "SELECT build_source_rowid_upper_bound \
          FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read captured source membership bound");
     for index in 0..1_000_i64 {
@@ -1627,21 +1627,21 @@ async fn admin_alerts_canonical_groups_copy_uses_fixed_source_membership() {
             r#"INSERT INTO observability.dashboard_alert_projection_events
                    (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at,
                     projection_revision)
-               VALUES ('auth_token_log', ?, ?, ?, ?, ?, 2)"#,
+               VALUES ('auth_token_log', $1, $2, $3, $4, $5, 2)"#,
         )
         .bind(format!("membership-after-{index}"))
         .bind(now + 10_000 + index)
         .bind(format!("membership-after:{index:020}"))
         .bind(&payload_json)
         .bind(now)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed a post-snapshot source row");
     }
     let latest_rowid: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(rowid), 0) FROM observability.dashboard_alert_projection_events",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read post-snapshot source tail");
     assert!(latest_rowid > source_rowid_upper_bound);
@@ -1649,11 +1649,11 @@ async fn admin_alerts_canonical_groups_copy_uses_fixed_source_membership() {
         r#"EXPLAIN QUERY PLAN
            SELECT current.rowid
              FROM observability.dashboard_alert_projection_events AS current
-            WHERE current.rowid > 0 AND current.rowid <= ?
+            WHERE current.rowid > 0 AND current.rowid <= $1
             ORDER BY current.rowid ASC LIMIT 250"#,
     )
     .bind(source_rowid_upper_bound)
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("explain fixed-membership source copy")
     .into_iter()
@@ -1675,15 +1675,15 @@ async fn admin_alerts_canonical_groups_copy_uses_fixed_source_membership() {
         "SELECT active_generation FROM observability.admin_alert_canonical_groups_state \
          WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read published Groups generation");
     let staged_event_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM observability.admin_alert_canonical_group_events \
-         WHERE build_generation = ?",
+         WHERE build_generation = $1",
     )
     .bind(active_generation)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("count immutable snapshot members");
     assert_eq!(
@@ -1721,7 +1721,7 @@ async fn admin_alerts_canonical_groups_model_uses_fenced_generations_without_wai
         "SELECT active_generation FROM observability.admin_alert_canonical_groups_state \
          WHERE singleton = 1",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read active generation");
 
@@ -1734,7 +1734,7 @@ async fn admin_alerts_canonical_groups_model_uses_fenced_generations_without_wai
             r#"INSERT INTO observability.admin_alert_canonical_groups (
                    build_generation, position, last_seen, total_count,
                    alert_type, group_id, payload_json
-               ) VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
         )
         .bind(staging_generation)
         .bind(position)
@@ -1743,7 +1743,7 @@ async fn admin_alerts_canonical_groups_model_uses_fenced_generations_without_wai
         .bind("retired")
         .bind(format!("retired-{position}"))
         .bind("{}")
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed a retired staged generation");
     }
@@ -1751,7 +1751,7 @@ async fn admin_alerts_canonical_groups_model_uses_fenced_generations_without_wai
         "UPDATE observability.dashboard_alert_projection_history_state \
          SET generation = generation + 1",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("advance the source fence");
 
@@ -1766,7 +1766,7 @@ async fn admin_alerts_canonical_groups_model_uses_fenced_generations_without_wai
                     FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1), \
                  (SELECT COUNT(*) FROM observability.admin_alert_canonical_groups)",
         )
-        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("inspect the fenced canonical model");
         assert!(
@@ -1783,7 +1783,7 @@ async fn admin_alerts_canonical_groups_model_uses_fenced_generations_without_wai
                 "UPDATE observability.dashboard_alert_projection_history_state \
                  SET generation = generation + 1",
             )
-            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .execute(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("advance source fence for the next replacement");
         }
@@ -1941,7 +1941,7 @@ async fn alert_projection_recent_summary_does_not_silently_truncate_events() {
         sqlx::query(
             r#"INSERT INTO observability.dashboard_alert_projection_events
                     (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at)
-               VALUES (?, ?, ?, ?, ?, ?)"#,
+               VALUES ($1, $2, $3, $4, $5, $6)"#,
         )
         .bind(ALERT_SOURCE_AUTH_TOKEN_LOG)
         .bind(source_id)
@@ -1956,10 +1956,10 @@ async fn alert_projection_recent_summary_does_not_silently_truncate_events() {
     tx.commit().await.expect("commit sidecar seed");
     sqlx::query(
         "UPDATE observability.dashboard_alert_projection_state \
-         SET phase = 'idle', observed_at = ?, stale_reason = NULL",
+         SET phase = 'idle', observed_at = $1, stale_reason = NULL",
     )
     .bind(now)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("mark Dashboard tail complete");
     proxy
@@ -2021,12 +2021,12 @@ async fn alert_projection_preempts_backlog_for_a_new_idle_source() {
     sqlx::query(
         r#"INSERT INTO scheduled_jobs
                 (job_type, trigger_source, status, attempt, message, queued_at, started_at, finished_at)
-           VALUES ('projection_fairness', 'scheduler', 'failed', 1, 'fresh failure', ?, ?, ?)"#,
+           VALUES ('projection_fairness', 'scheduler', 'failed', 1, 'fresh failure', $1, $2, $3)"#,
     )
     .bind(now + 1)
     .bind(now + 1)
     .bind(now + 1)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert a fresh failed job alert");
 
@@ -2042,7 +2042,7 @@ async fn alert_projection_preempts_backlog_for_a_new_idle_source() {
            (SELECT phase FROM observability.dashboard_alert_projection_state \
              WHERE source_kind = 'auth_token_log')",
     )
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("verify idle-source preemption");
     assert_eq!(
@@ -2080,17 +2080,17 @@ async fn alert_projection_pages_same_second_scheduled_jobs_with_bounded_cursor_s
         "UPDATE observability.dashboard_alert_projection_state \
             SET phase = 'idle', generation = 100, fence_occurred_at = NULL, fence_row_sort_id = NULL",
     )
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("reset non-scheduled source lanes");
     sqlx::query(
         "UPDATE observability.dashboard_alert_projection_state \
-            SET cursor_occurred_at = ?, cursor_row_sort_id = 'job:00000000000000000000', \
+            SET cursor_occurred_at = $1, cursor_row_sort_id = 'job:00000000000000000000', \
                 fence_occurred_at = NULL, fence_row_sort_id = NULL, phase = 'catching_up', generation = 0 \
           WHERE source_kind = 'scheduled_job'",
     )
     .bind(now - 2)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed the scheduled-job cursor before its fence");
 
@@ -2101,13 +2101,13 @@ async fn alert_projection_pages_same_second_scheduled_jobs_with_bounded_cursor_s
         sqlx::query(
             r#"INSERT INTO scheduled_jobs
                 (job_type, trigger_source, status, attempt, message, queued_at, started_at, finished_at)
-           VALUES (?, 'scheduler', 'failed', 1, 'same-second projection failure', ?, ?, ?)"#,
+           VALUES ($1, 'scheduler', 'failed', 1, 'same-second projection failure', $2, $3, $4)"#,
         )
         .bind(format!("projection_same_second_{index}"))
         .bind(occurred_at)
         .bind(occurred_at)
         .bind(occurred_at)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("insert scheduled-job projection source row");
     }
@@ -2137,7 +2137,7 @@ async fn alert_projection_pages_same_second_scheduled_jobs_with_bounded_cursor_s
           WHERE source_kind = 'scheduled_job' \
           ORDER BY occurred_at ASC, row_sort_id ASC",
     )
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read scheduled-job projection rows");
     assert_eq!(projected_rows.len(), 31);
@@ -2179,7 +2179,7 @@ async fn alert_projection_idle_probe_does_not_persist_empty_cursors() {
          UNION ALL \
          SELECT SUM(generation) FROM observability.dashboard_alert_projection_history_state",
     )
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read cursor generations before idle probe")
     .into_iter()
@@ -2191,7 +2191,7 @@ async fn alert_projection_idle_probe_does_not_persist_empty_cursors() {
          UNION ALL \
          SELECT SUM(generation) FROM observability.dashboard_alert_projection_history_state",
     )
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read cursor generations after idle probe")
     .into_iter()
@@ -2218,7 +2218,7 @@ async fn alert_projection_idle_probe_does_not_persist_empty_cursors() {
          UNION ALL \
          SELECT SUM(generation) FROM observability.dashboard_alert_projection_history_state",
     )
-    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read cursor generations after idle heartbeat")
     .into_iter()
@@ -2258,10 +2258,10 @@ async fn alert_projection_marks_expired_observation_as_stale() {
     }
     sqlx::query(
         "UPDATE observability.dashboard_alert_projection_state \
-         SET phase = 'idle', observed_at = ?, stale_reason = NULL",
+         SET phase = 'idle', observed_at = $1, stale_reason = NULL",
     )
     .bind(now - 91)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("expire projection observations");
 

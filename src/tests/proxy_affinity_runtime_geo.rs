@@ -53,7 +53,7 @@ async fn add_or_undelete_key_with_status_keeps_tx_clean_after_insert_failure() {
 
     let inserted_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM api_keys WHERE api_key = 'tvly-after-failure'")
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("count inserted keys");
     assert_eq!(
@@ -97,10 +97,10 @@ async fn add_or_undelete_key_with_status_refreshes_existing_registration_metadat
     assert_eq!(existed_status, ApiKeyUpsertStatus::Existed);
 
     let row: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT group_name, registration_ip, registration_region FROM api_keys WHERE id = ?",
+        "SELECT group_name, registration_ip, registration_region FROM api_keys WHERE id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("fetch refreshed key");
     assert_eq!(row.0.as_deref(), Some("old"));
@@ -118,10 +118,10 @@ async fn add_or_undelete_key_with_status_refreshes_existing_registration_metadat
         .expect("existing key refreshed to empty region");
 
     let refreshed_row: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT group_name, registration_ip, registration_region FROM api_keys WHERE id = ?",
+        "SELECT group_name, registration_ip, registration_region FROM api_keys WHERE id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("fetch refreshed key after region clear");
     assert_eq!(refreshed_row.0.as_deref(), Some("old"));
@@ -274,10 +274,10 @@ async fn select_proxy_affinity_persists_forward_proxy_runtime_geo_metadata() {
     );
 
     let row: (String, String) = sqlx::query_as(
-        "SELECT resolved_ips_json, resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ips_json, resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind("http://1.1.1.1:8080")
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load persisted runtime geo metadata");
     let resolved_ips: Vec<String> =
@@ -339,10 +339,10 @@ async fn select_proxy_affinity_persists_forward_proxy_runtime_geo_metadata_from_
     );
 
     let row: (String, String) = sqlx::query_as(
-        "SELECT resolved_ips_json, resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ips_json, resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&proxy_url)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load persisted trace-driven runtime geo metadata");
     let resolved_ips: Vec<String> =
@@ -415,10 +415,10 @@ async fn select_proxy_affinity_persists_forward_proxy_runtime_geo_metadata_for_x
     );
 
     let row: (String, String) = sqlx::query_as(
-        "SELECT resolved_ips_json, resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ips_json, resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&primary)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load persisted runtime geo metadata for xray route");
     let resolved_ips: Vec<String> =
@@ -576,10 +576,10 @@ async fn select_proxy_affinity_refreshes_incomplete_persisted_forward_proxy_runt
         .expect("seed persisted runtime geo metadata");
 
     sqlx::query(
-        "UPDATE forward_proxy_runtime SET resolved_regions_json = '[]', geo_refreshed_at = 0 WHERE proxy_key = ?",
+        "UPDATE forward_proxy_runtime SET resolved_regions_json = '[]', geo_refreshed_at = 0 WHERE proxy_key = $1",
     )
     .bind("http://1.1.1.1:8080")
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("clear persisted runtime regions");
 
@@ -607,10 +607,10 @@ async fn select_proxy_affinity_refreshes_incomplete_persisted_forward_proxy_runt
     );
 
     let row: String = sqlx::query_scalar(
-        "SELECT resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind("http://1.1.1.1:8080")
-    .fetch_one(reloaded.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(reloaded.key_store.pg().expect("pg pool"))
     .await
     .expect("load refreshed runtime region metadata");
     let resolved_regions: Vec<String> =
@@ -657,10 +657,10 @@ async fn select_proxy_affinity_refreshes_legacy_host_based_runtime_geo_metadata(
         .expect("seed persisted runtime geo metadata");
 
     sqlx::query(
-        "UPDATE forward_proxy_runtime SET resolved_ips_json = '[\"1.1.1.1\"]', resolved_regions_json = '[\"HK\"]', resolved_ip_source = '' WHERE proxy_key = ?",
+        "UPDATE forward_proxy_runtime SET resolved_ips_json = '[\"1.1.1.1\"]', resolved_regions_json = '[\"HK\"]', resolved_ip_source = '' WHERE proxy_key = $1",
     )
     .bind("http://1.1.1.1:8080")
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed legacy host-based runtime geo metadata");
 
@@ -699,10 +699,10 @@ async fn select_proxy_affinity_refreshes_legacy_host_based_runtime_geo_metadata(
     );
 
     let row: (String, String, String) = sqlx::query_as(
-        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind("http://1.1.1.1:8080")
-    .fetch_one(reloaded.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(reloaded.key_store.pg().expect("pg pool"))
     .await
     .expect("load refreshed legacy runtime geo metadata");
     assert_eq!(row.0, "trace".to_string());
@@ -865,10 +865,10 @@ async fn select_proxy_affinity_reuses_negative_forward_proxy_runtime_geo_metadat
     );
 
     let first_row: (String, i64) = sqlx::query_as(
-        "SELECT resolved_ip_source, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ip_source, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&proxy_url)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load first negative runtime row");
     assert_eq!(first_row.0, "negative");
@@ -892,10 +892,10 @@ async fn select_proxy_affinity_reuses_negative_forward_proxy_runtime_geo_metadat
     );
 
     let second_row: (String, i64) = sqlx::query_as(
-        "SELECT resolved_ip_source, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ip_source, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&proxy_url)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load second negative runtime row");
     assert_eq!(second_row.0, "negative");
@@ -1030,10 +1030,10 @@ async fn select_proxy_affinity_marks_trace_without_region_as_retriable_trace_cac
     );
 
     let first_row: (String, String, String, i64) = sqlx::query_as(
-        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&proxy_url)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load retriable trace cache row");
     assert_eq!(first_row.0, "trace");
@@ -1046,10 +1046,10 @@ async fn select_proxy_affinity_marks_trace_without_region_as_retriable_trace_cac
         .lock()
         .await
         .remove(&proxy_url);
-    sqlx::query("UPDATE forward_proxy_runtime SET geo_refreshed_at = ? WHERE proxy_key = ?")
+    sqlx::query("UPDATE forward_proxy_runtime SET geo_refreshed_at = $1 WHERE proxy_key = $2")
         .bind(first_row.3)
         .bind(&proxy_url)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("preserve trace cache timestamp");
 
@@ -1069,10 +1069,10 @@ async fn select_proxy_affinity_marks_trace_without_region_as_retriable_trace_cac
     );
 
     let second_row: (String, String, String, i64) = sqlx::query_as(
-        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&proxy_url)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("reload retriable trace cache row");
     assert_eq!(second_row.0, "trace");
@@ -1121,10 +1121,10 @@ async fn persist_forward_proxy_geo_candidates_preserves_runtime_health_columns()
     };
 
     sqlx::query(
-        "UPDATE forward_proxy_runtime SET weight = 9.25, success_ema = 0.11, latency_ema_ms = 321.0, consecutive_failures = 7, is_penalized = 1 WHERE proxy_key = ?",
+        "UPDATE forward_proxy_runtime SET weight = 9.25, success_ema = 0.11, latency_ema_ms = 321.0, consecutive_failures = 7, is_penalized = 1 WHERE proxy_key = $1",
     )
     .bind(&proxy_url)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed updated runtime health metrics");
 
@@ -1140,10 +1140,10 @@ async fn persist_forward_proxy_geo_candidates_preserves_runtime_health_columns()
         .expect("persist geo metadata only");
 
     let row: (f64, f64, Option<f64>, i64, i64, String, String, String) = sqlx::query_as(
-        "SELECT weight, success_ema, latency_ema_ms, consecutive_failures, is_penalized, resolved_ip_source, resolved_ips_json, resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT weight, success_ema, latency_ema_ms, consecutive_failures, is_penalized, resolved_ip_source, resolved_ips_json, resolved_regions_json FROM forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&proxy_url)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load runtime row after geo-only update");
     assert_eq!(row.0, 9.25);
@@ -1197,7 +1197,7 @@ async fn select_proxy_affinity_keeps_in_memory_match_when_runtime_geo_persist_fa
         .await;
 
     sqlx::query("DROP TABLE forward_proxy_runtime")
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("drop runtime table to force persist failure");
 
@@ -1270,11 +1270,11 @@ async fn record_forward_proxy_attempt_preserves_geo_metadata_written_by_other_ta
         .expect("proxy settings updated");
 
     sqlx::query(
-        "UPDATE forward_proxy_runtime SET resolved_ip_source = 'trace', resolved_ips_json = '[\"1.1.1.1\"]', resolved_regions_json = '[\"HK\"]', geo_refreshed_at = ? WHERE proxy_key = ?",
+        "UPDATE forward_proxy_runtime SET resolved_ip_source = 'trace', resolved_ips_json = '[\"1.1.1.1\"]', resolved_regions_json = '[\"HK\"]', geo_refreshed_at = $1 WHERE proxy_key = $2",
     )
     .bind(refreshed_at)
     .bind(&proxy_url)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed fresher GEO metadata in store");
 
@@ -1284,10 +1284,10 @@ async fn record_forward_proxy_attempt_preserves_geo_metadata_written_by_other_ta
         .expect("record attempt should not clobber stored GEO metadata");
 
     let row: (String, String, String, i64) = sqlx::query_as(
-        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&proxy_url)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load runtime row after health-only persist");
     assert_eq!(row.0, "trace");
@@ -1332,10 +1332,10 @@ async fn force_refresh_replaces_stale_trace_with_negative_placeholder() {
         .expect("first force refresh should persist trace metadata");
 
     let first_row: (String, String, String, i64) = sqlx::query_as(
-        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&proxy_url)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load initial trace runtime row");
     assert_eq!(first_row.0, "trace");
@@ -1348,10 +1348,10 @@ async fn force_refresh_replaces_stale_trace_with_negative_placeholder() {
         .lock()
         .await
         .remove(&proxy_url);
-    sqlx::query("UPDATE forward_proxy_runtime SET geo_refreshed_at = ? WHERE proxy_key = ?")
+    sqlx::query("UPDATE forward_proxy_runtime SET geo_refreshed_at = $1 WHERE proxy_key = $2")
         .bind(first_row.3 - 1)
         .bind(&proxy_url)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("force later timestamp after failed refresh");
 
@@ -1361,10 +1361,10 @@ async fn force_refresh_replaces_stale_trace_with_negative_placeholder() {
         .expect("second force refresh should replace stale trace with negative placeholder");
 
     let second_row: (String, String, String, i64) = sqlx::query_as(
-        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = ?",
+        "SELECT resolved_ip_source, resolved_ips_json, resolved_regions_json, geo_refreshed_at FROM forward_proxy_runtime WHERE proxy_key = $1",
     )
     .bind(&proxy_url)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load refreshed negative runtime row");
     assert_eq!(second_row.0, "negative");
@@ -1831,10 +1831,10 @@ async fn add_or_undelete_key_with_registration_proxy_affinity_persists_and_refre
     assert_eq!(created_status, ApiKeyUpsertStatus::Created);
 
     let created_affinity: (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
+        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load created affinity");
     assert_eq!(
@@ -1856,10 +1856,10 @@ async fn add_or_undelete_key_with_registration_proxy_affinity_persists_and_refre
     assert_eq!(existed_status, ApiKeyUpsertStatus::Existed);
 
     let row: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT group_name, registration_ip, registration_region FROM api_keys WHERE id = ?",
+        "SELECT group_name, registration_ip, registration_region FROM api_keys WHERE id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load refreshed key");
     assert_eq!(row.0.as_deref(), Some("alpha"));
@@ -1867,10 +1867,10 @@ async fn add_or_undelete_key_with_registration_proxy_affinity_persists_and_refre
     assert_eq!(row.2.as_deref(), Some("HK"));
 
     let refreshed_affinity: (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
+        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load refreshed affinity");
     assert_eq!(refreshed_affinity.0.as_deref(), Some("http://1.1.1.1:8080"));
@@ -1921,10 +1921,10 @@ async fn add_or_undelete_key_with_registration_proxy_affinity_hint_keeps_validat
         .expect("key created with hinted proxy affinity");
 
     let created_affinity: (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
+        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load hinted affinity");
     assert_eq!(
@@ -1987,9 +1987,9 @@ async fn key_sticky_nodes_preview_is_read_only_but_uses_effective_assignment() {
     );
 
     let persisted_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM forward_proxy_key_affinity WHERE key_id = ?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM forward_proxy_key_affinity WHERE key_id = $1")
             .bind(&key_id)
-            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("count affinity rows");
     assert_eq!(
@@ -2043,10 +2043,10 @@ async fn add_or_undelete_key_with_hint_only_proxy_affinity_persists_across_upser
     assert_eq!(created_status, ApiKeyUpsertStatus::Created);
 
     let created_affinity: (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
+        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load created hint-only affinity");
     assert_eq!(created_affinity.0.as_deref(), Some("http://1.1.1.1:8080"));
@@ -2066,10 +2066,10 @@ async fn add_or_undelete_key_with_hint_only_proxy_affinity_persists_across_upser
     assert_eq!(existed_status, ApiKeyUpsertStatus::Existed);
 
     let refreshed_affinity: (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
+        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load refreshed hint-only affinity");
     assert_eq!(
@@ -2096,19 +2096,19 @@ async fn add_or_undelete_key_with_hint_only_proxy_affinity_persists_across_upser
     assert_eq!(undeleted_status, ApiKeyUpsertStatus::Undeleted);
 
     let undeleted_affinity: (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
+        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load undeleted hint-only affinity");
     assert_eq!(undeleted_affinity.0.as_deref(), Some("http://1.1.1.1:8080"));
 
     let row: (Option<i64>, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT deleted_at, registration_ip, registration_region FROM api_keys WHERE id = ?",
+        "SELECT deleted_at, registration_ip, registration_region FROM api_keys WHERE id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load undeleted key");
     assert!(row.0.is_none(), "undelete should clear deleted_at");
@@ -2163,10 +2163,10 @@ async fn add_or_undelete_key_with_stale_hint_only_proxy_affinity_does_not_persis
     assert_eq!(status, ApiKeyUpsertStatus::Created);
 
     let affinity_row: (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
+        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("query affinity row");
     assert!(
@@ -2184,10 +2184,10 @@ async fn add_or_undelete_key_with_stale_hint_only_proxy_affinity_does_not_persis
     );
 
     let affinity_row_after_plan: (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
+        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("query affinity row after building stale hint plan");
     assert!(
@@ -2247,10 +2247,10 @@ async fn add_or_undelete_key_with_hint_only_proxy_affinity_keeps_selected_node_w
     assert_eq!(status, ApiKeyUpsertStatus::Created);
 
     let affinity_row: (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = ?",
+        "SELECT primary_proxy_key, secondary_proxy_key FROM forward_proxy_key_affinity WHERE key_id = $1",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("query persisted unavailable hint affinity");
     assert_eq!(affinity_row.0.as_deref(), Some("http://1.1.1.1:8080"));

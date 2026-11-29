@@ -1350,7 +1350,7 @@ async fn linuxdo_credit_recharge_backfill_uses_historical_order_month() {
             trade_no, payment_url, order_name, notify_payload, created_at, updated_at,
             paid_at, refunded_at, refund_actor, refund_payload, last_notify_at, last_error
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
         "#,
     )
     .bind("ldc_legacy_backfill")
@@ -1371,7 +1371,7 @@ async fn linuxdo_credit_recharge_backfill_uses_historical_order_month() {
     .bind(Option::<String>::None)
     .bind(Option::<i64>::None)
     .bind(Option::<String>::None)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert legacy recharge order");
 

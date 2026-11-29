@@ -35,7 +35,7 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
     let request_kind = TokenRequestKind::new("api:search", "API | search", None);
     let now = manual_clock.now_ts();
 
-    let request_log_success = sqlx::query(
+    let request_log_success = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO observability.request_logs (
             api_key_id,
@@ -50,15 +50,17 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
             request_user_id,
             upstream_operation,
             created_at
-        ) VALUES ('key-live-success', 'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, ?, 'http_search', ?)
+        ) VALUES ('key-live-success', 'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, $1, 'http_search', $2)
+        "
+        RETURNING id
         "#,
     )
     .bind(&user.user_id)
     .bind(now - 10 * 60)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert success request log");
-    let request_log_success = request_log_success.last_insert_rowid();
+    let request_log_success = request_log_success;
     manual_clock.set_now_ts(now);
     proxy
         .record_token_attempt_with_kind_request_log_metadata(
@@ -84,7 +86,7 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
         .await
         .expect("record success attempt");
 
-    let request_log_failure = sqlx::query(
+    let request_log_failure = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO observability.request_logs (
             api_key_id,
@@ -99,15 +101,17 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
             request_user_id,
             upstream_operation,
             created_at
-        ) VALUES ('key-live-failure', 'POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, ?, 'http_search', ?)
+        ) VALUES ('key-live-failure', 'POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, $1, 'http_search', $2)
+        "
+        RETURNING id
         "#,
     )
     .bind(&user.user_id)
     .bind(now - 5 * 60)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert failure request log");
-    let request_log_failure = request_log_failure.last_insert_rowid();
+    let request_log_failure = request_log_failure;
     manual_clock.set_now_ts(now);
     proxy
         .record_token_attempt_with_kind_request_log_metadata(
@@ -133,7 +137,7 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
         .await
         .expect("record failure attempt");
 
-    let request_log_quota_exhausted = sqlx::query(
+    let request_log_quota_exhausted = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO observability.request_logs (
             api_key_id,
@@ -148,15 +152,17 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
             request_user_id,
             upstream_operation,
             created_at
-        ) VALUES (NULL, 'POST', '/api/tavily/search', 429, 429, 'quota_exhausted', 'api:search', 'API | search', 1, ?, 'http_search', ?)
+        ) VALUES (NULL, 'POST', '/api/tavily/search', 429, 429, 'quota_exhausted', 'api:search', 'API | search', 1, $1, 'http_search', $2)
+        "
+        RETURNING id
         "#,
     )
     .bind(&user.user_id)
     .bind(now - 2 * 60)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert quota exhausted request log");
-    let request_log_quota_exhausted = request_log_quota_exhausted.last_insert_rowid();
+    let request_log_quota_exhausted = request_log_quota_exhausted;
     manual_clock.set_now_ts(now);
     proxy
         .record_token_attempt_with_kind_request_log_metadata(
@@ -182,7 +188,7 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
         .await
         .expect("record quota exhausted attempt");
 
-    let request_log_pre_upstream = sqlx::query(
+    let request_log_pre_upstream = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO observability.request_logs (
             api_key_id,
@@ -197,15 +203,17 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
             request_user_id,
             upstream_operation,
             created_at
-        ) VALUES (NULL, 'POST', '/api/tavily/search', 429, 429, 'blocked', 'api:search', 'API | search', 1, ?, NULL, ?)
+        ) VALUES (NULL, 'POST', '/api/tavily/search', 429, 429, 'blocked', 'api:search', 'API | search', 1, $1, NULL, $2)
+        "
+        RETURNING id
         "#,
     )
     .bind(&user.user_id)
     .bind(now - 60)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert pre-upstream request log");
-    let request_log_pre_upstream = request_log_pre_upstream.last_insert_rowid();
+    let request_log_pre_upstream = request_log_pre_upstream;
     manual_clock.set_now_ts(now);
     proxy
         .record_token_attempt_with_kind_request_log_metadata(
@@ -316,11 +324,11 @@ async fn user_business_calls_1h_backfill_rehydrates_recent_request_logs() {
             upstream_operation,
             created_at
         ) VALUES
-            ('key-backfill-success', 'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, ?, 'http_search', ?),
-            ('key-backfill-failure', 'POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, ?, 'http_search', ?),
-            (NULL, 'POST', '/api/tavily/search', 429, 429, 'quota_exhausted', 'api:search', 'API | search', 1, ?, 'http_search', ?),
-            (NULL, 'POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, ?, NULL, ?),
-            (NULL, 'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, ?, 'http_search', ?)
+            ('key-backfill-success', 'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, $1, 'http_search', $2),
+            ('key-backfill-failure', 'POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, $3, 'http_search', $4),
+            (NULL, 'POST', '/api/tavily/search', 429, 429, 'quota_exhausted', 'api:search', 'API | search', 1, $5, 'http_search', $6),
+            (NULL, 'POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, $7, NULL, $8),
+            (NULL, 'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, $9, 'http_search', $10)
         "#,
     )
     .bind(&user.user_id)
@@ -333,7 +341,7 @@ async fn user_business_calls_1h_backfill_rehydrates_recent_request_logs() {
     .bind(now - 3 * 60)
     .bind(&user.user_id)
     .bind(now - 26 * SECS_PER_HOUR)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed request logs for backfill");
     drop(proxy);
@@ -510,10 +518,10 @@ async fn user_business_calls_1h_sqlite_bridge_returns_applied_receipt() {
     );
 
     let stored_request_log_id: Option<i64> = sqlx::query_scalar(
-        "SELECT request_log_id FROM auth_token_logs WHERE token_id = ? ORDER BY id DESC LIMIT 1",
+        "SELECT request_log_id FROM auth_token_logs WHERE token_id = $1 ORDER BY id DESC LIMIT 1",
     )
     .bind(&token.id)
-    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load token log bridge source");
     assert_eq!(stored_request_log_id, Some(request_log_id));
@@ -570,13 +578,13 @@ async fn user_business_calls_1h_backfill_pages_same_timestamp_without_gaps() {
             request_user_id, upstream_operation, created_at
         )
         SELECT 'POST', '/api/tavily/search', 200, 200, 'success',
-               'api:search', 'API | search', 1, ?, 'http_search', ?
+               'api:search', 'API | search', 1, $1, 'http_search', $2
         FROM sequence
         "#,
     )
     .bind(&user.user_id)
     .bind(now - 20 * SECS_PER_MINUTE)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed one full page plus one same-timestamp row");
     sqlx::query(
@@ -586,12 +594,12 @@ async fn user_business_calls_1h_backfill_pages_same_timestamp_without_gaps() {
             request_kind_key, request_kind_label, counts_business_quota,
             request_user_id, upstream_operation, created_at
         ) VALUES ('POST', '/api/tavily/search', 500, 500, 'error',
-                  'api:search', 'API | search', 1, ?, 'http_search', ?)
+                  'api:search', 'API | search', 1, $1, 'http_search', $2)
         "#,
     )
     .bind(&user.user_id)
     .bind(now - 20 * SECS_PER_MINUTE)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed same-timestamp second page row");
     drop(proxy);
@@ -653,7 +661,7 @@ async fn user_business_calls_1h_backfill_preserves_live_events_after_snapshot_up
     let request_kind = TokenRequestKind::new("api:search", "API | search", None);
     let now = manual_clock.now_ts();
 
-    let historical_request_log_id = sqlx::query(
+    let historical_request_log_id = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO observability.request_logs (
             method,
@@ -667,15 +675,17 @@ async fn user_business_calls_1h_backfill_preserves_live_events_after_snapshot_up
             request_user_id,
             upstream_operation,
             created_at
-        ) VALUES ('POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, ?, 'http_search', ?)
+        ) VALUES ('POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, $1, 'http_search', $2)
+        "
+        RETURNING id
         "#,
     )
     .bind(&user.user_id)
     .bind(now - 20 * 60)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert historical request log");
-    let historical_request_log_id = historical_request_log_id.last_insert_rowid();
+    let historical_request_log_id = historical_request_log_id;
 
     let initial_summary = proxy
         .user_dashboard_summary(&user.user_id, None)
@@ -702,7 +712,7 @@ async fn user_business_calls_1h_backfill_preserves_live_events_after_snapshot_up
     .await
     .expect("initial background backfill should complete in time");
 
-    let live_request_log_id = sqlx::query(
+    let live_request_log_id = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO observability.request_logs (
             method,
@@ -716,15 +726,17 @@ async fn user_business_calls_1h_backfill_preserves_live_events_after_snapshot_up
             request_user_id,
             upstream_operation,
             created_at
-        ) VALUES ('POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, ?, 'http_search', ?)
+        ) VALUES ('POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, $1, 'http_search', $2)
+        "
+        RETURNING id
         "#,
     )
     .bind(&user.user_id)
     .bind(now - 5 * 60)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert live request log");
-    let live_request_log_id = live_request_log_id.last_insert_rowid();
+    let live_request_log_id = live_request_log_id;
     manual_clock.set_now_ts(now);
     proxy
         .record_token_attempt_with_kind_request_log_metadata(
@@ -815,7 +827,7 @@ async fn user_business_calls_1h_backfill_dedupes_same_request_log_event() {
     let request_kind = TokenRequestKind::new("api:search", "API | search", None);
     let now = manual_clock.now_ts();
 
-    let request_log_id = sqlx::query(
+    let request_log_id = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO observability.request_logs (
             method,
@@ -829,15 +841,17 @@ async fn user_business_calls_1h_backfill_dedupes_same_request_log_event() {
             request_user_id,
             upstream_operation,
             created_at
-        ) VALUES ('POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, ?, 'http_search', ?)
+        ) VALUES ('POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, $1, 'http_search', $2)
+        "
+        RETURNING id
         "#,
     )
     .bind(&user.user_id)
     .bind(now - 6 * 60)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert request log");
-    let request_log_id = request_log_id.last_insert_rowid();
+    let request_log_id = request_log_id;
     manual_clock.set_now_ts(now);
     proxy
         .record_token_attempt_with_kind_request_log_metadata(

@@ -255,8 +255,8 @@ pub(super) fn temp_db_path(prefix: &str) -> PathBuf {
 
 /// SQLite pool of a store under test. Tests that exercise the SQLite dialect hold a real
 /// pool, so an absent one is a broken fixture rather than a condition to handle.
-pub(super) fn test_sqlite_pool(store: &KeyStore) -> &SqlitePool {
-    store.sqlite_pool().expect("sqlite pool")
+pub(super) fn test_pg_pool(store: &KeyStore) -> &sqlx::PgPool {
+    store.pg().expect("pg pool")
 }
 
 fn cleanup_stale_test_db_dirs() {
@@ -359,7 +359,7 @@ pub(super) async fn insert_summary_window_bucket(
             other_failure_count,
             unknown_count,
             updated_at
-        ) VALUES (?, ?, 86400, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?)
+        ) VALUES ($1, $2, 86400, $3, $4, $5, $6, $7, $8, 0, 0, 0, $9)
         "#,
     )
     .bind(key_id)
@@ -371,7 +371,7 @@ pub(super) async fn insert_summary_window_bucket(
     .bind(success_count)
     .bind(error_count + quota_exhausted_count)
     .bind(bucket_start + 60)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert summary window bucket");
 }
@@ -405,7 +405,7 @@ pub(super) async fn insert_dashboard_summary_rollup_day_bucket(
             api_billable,
             local_estimated_credits,
             updated_at
-        ) VALUES (?, 86400, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, 0, ?)
+        ) VALUES ($1, 86400, $2, $3, $4, $5, $6, $7, 0, 0, 0, 0, 0, 0, 0, $8, 0, $9)
         "#,
     )
     .bind(bucket_start)
@@ -417,7 +417,7 @@ pub(super) async fn insert_dashboard_summary_rollup_day_bucket(
     .bind(error_count + quota_exhausted_count)
     .bind(total_requests)
     .bind(bucket_start + 60)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert dashboard summary rollup day bucket");
 }
@@ -467,14 +467,14 @@ pub(super) async fn insert_summary_window_logs_with_visibility(
                 dropped_headers,
                 visibility,
                 created_at
-            ) VALUES (?, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, ?, NULL, NULL, '[]', '[]', ?, ?)
+            ) VALUES ($1, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, $2, NULL, NULL, '[]', '[]', $3, $4)
             "#,
         )
         .bind(key_id)
         .bind(outcome)
         .bind(visibility)
         .bind(created_at + offset as i64)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("insert summary window log");
     }
@@ -542,7 +542,7 @@ pub(super) async fn insert_dashboard_hourly_log(
             visibility,
             failure_kind,
             created_at
-        ) VALUES (?, NULL, 'POST', ?, NULL, ?, ?, NULL, ?, ?, ?, ?, NULL, '[]', '[]', ?, ?, ?)
+        ) VALUES ($1, NULL, 'POST', $2, NULL, $3, $4, NULL, $5, $6, $7, $8, NULL, '[]', '[]', $9, $10, $11)
         "#,
     )
     .bind(key_id)
@@ -556,7 +556,7 @@ pub(super) async fn insert_dashboard_hourly_log(
     .bind(seed.visibility)
     .bind(seed.failure_kind)
     .bind(seed.created_at)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert dashboard hourly log");
 
@@ -597,7 +597,7 @@ pub(super) async fn insert_summary_window_charged_logs(
                 dropped_headers,
                 visibility,
                 created_at
-            ) VALUES (?, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, ?, ?, NULL, NULL, '[]', '[]', ?, ?)
+            ) VALUES ($1, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, $2, $3, NULL, NULL, '[]', '[]', $4, $5)
             "#,
         )
         .bind(key_id)
@@ -605,7 +605,7 @@ pub(super) async fn insert_summary_window_charged_logs(
         .bind(credits)
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(created_at + offset as i64)
-        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("insert summary window charged log");
     }
@@ -650,7 +650,7 @@ pub(super) async fn insert_summary_window_maintenance_record(
             quarantine_before,
             quarantine_after,
             created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $8)
         "#,
     )
     .bind(format!("summary-window-maint-{}", nanoid!(8)))
@@ -661,7 +661,7 @@ pub(super) async fn insert_summary_window_maintenance_record(
     .bind(reason_code)
     .bind(reason_summary)
     .bind(created_at)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert summary window maintenance record");
 }
@@ -685,66 +685,114 @@ pub(super) async fn insert_auth_token_metric_log(
             error_message,
             created_at,
             counts_business_quota
-        ) VALUES (?, 'POST', '/api/tavily/search', NULL, 200, 200, ?, NULL, ?, 1)
+        ) VALUES ($1, 'POST', '/api/tavily/search', NULL, 200, 200, $2, NULL, $3, 1)
         "#,
     )
     .bind(token_id)
     .bind(result_status)
     .bind(created_at)
-    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert auth token metric log");
 }
 
+/// PostgreSQL stand-in for SQLite's single-writer lock. Tests that gate work on "a writer holds
+/// the database" take a session advisory lock, which blocks the same way for their purposes.
+const TEST_WRITER_LOCK_KEY: i64 = 0x5448_0001;
+
+/// Handle returned by [`begin_held_sqlite_write_lock_for_test`].
+pub(super) struct HeldWriterTransaction<'a> {
+    tx: Option<sqlx::Transaction<'a, sqlx::Postgres>>,
+}
+
+impl std::ops::Deref for HeldWriterTransaction<'_> {
+    type Target = sqlx::PgConnection;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.tx.as_ref().expect("writer transaction")
+    }
+}
+
+impl std::ops::DerefMut for HeldWriterTransaction<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.tx.as_mut().expect("writer transaction")
+    }
+}
+
+impl HeldWriterTransaction<'_> {
+    pub(super) async fn commit(mut self) -> Result<(), sqlx::Error> {
+        match self.tx.take() {
+            Some(tx) => tx.commit().await,
+            None => Ok(()),
+        }
+    }
+
+    pub(super) async fn rollback(mut self) -> Result<(), sqlx::Error> {
+        match self.tx.take() {
+            Some(tx) => tx.rollback().await,
+            None => Ok(()),
+        }
+    }
+}
+
 pub(super) async fn hold_sqlite_write_lock_for_test(
-    pool: &SqlitePool,
+    pool: &sqlx::PgPool,
 ) -> tokio::task::JoinHandle<()> {
     hold_sqlite_write_lock_for_test_for(pool, Duration::from_millis(120)).await
 }
 
-pub(super) async fn begin_held_sqlite_write_lock_for_test(
-    pool: &SqlitePool,
-) -> crate::store::ImmediateSqliteTransaction {
-    begin_immediate_sqlite_connection(pool)
+pub(super) async fn begin_held_sqlite_write_lock_for_test<'a>(
+    pool: &'a sqlx::PgPool,
+) -> HeldWriterTransaction<'a> {
+    let mut tx = pool.begin().await.expect("begin writer transaction");
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(TEST_WRITER_LOCK_KEY)
+        .execute(&mut *tx)
         .await
-        .expect("begin immediate transaction")
+        .expect("take writer lock");
+    HeldWriterTransaction { tx: Some(tx) }
 }
 
 pub(super) async fn hold_sqlite_write_lock_for_test_for(
-    pool: &SqlitePool,
+    pool: &sqlx::PgPool,
     hold_for: Duration,
 ) -> tokio::task::JoinHandle<()> {
     hold_sqlite_write_lock_for_test_for_with_release(pool, hold_for, None).await
 }
 
 pub(super) async fn hold_sqlite_write_lock_for_test_for_with_release(
-    pool: &SqlitePool,
+    pool: &sqlx::PgPool,
     hold_for: Duration,
     release: Option<crate::ManualBackendTime>,
 ) -> tokio::task::JoinHandle<()> {
-    let immediate_conn = begin_immediate_sqlite_connection(pool)
-        .await
-        .expect("begin immediate transaction");
+    let pool = pool.clone();
     tokio::spawn(async move {
+        let mut conn = pool.acquire().await.expect("acquire writer connection");
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(TEST_WRITER_LOCK_KEY)
+            .execute(&mut *conn)
+            .await
+            .expect("take writer lock");
         if let Some(release) = release {
             release.advance(hold_for).await;
         } else {
             tokio::time::sleep(hold_for).await;
         }
-        immediate_conn
-            .rollback()
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(TEST_WRITER_LOCK_KEY)
+            .execute(&mut *conn)
             .await
-            .expect("rollback immediate transaction");
+            .expect("release writer lock");
     })
 }
 
-pub(super) async fn seal_request_log_day_for_gc(pool: &SqlitePool, created_at: i64) {
+pub(super) async fn seal_request_log_day_for_gc(pool: &sqlx::PgPool, created_at: i64) {
     let empty_seal = serde_json::to_string(&DashboardRequestRollupCounts::default())
         .expect("serialize empty day seal");
     let day_start = local_day_bucket_start_utc_ts(created_at);
     let day_end = next_local_day_start_utc_ts(day_start);
     let source_fence: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(id), 0) FROM request_logs WHERE visibility = 'visible' AND created_at >= ? AND created_at < ?",
+        "SELECT COALESCE(MAX(id), 0) FROM request_logs WHERE visibility = 'visible' AND created_at >= $1 AND created_at < $2",
     )
     .bind(day_start)
     .bind(day_end)
@@ -752,7 +800,7 @@ pub(super) async fn seal_request_log_day_for_gc(pool: &SqlitePool, created_at: i
     .await
     .expect("read request-log source fence for GC seal");
     let source_version: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(revision), 0) FROM dashboard_rollup_source_revisions WHERE bucket_start >= ? AND bucket_start < ?",
+        "SELECT COALESCE(SUM(revision), 0) FROM dashboard_rollup_source_revisions WHERE bucket_start >= $1 AND bucket_start < $2",
     )
     .bind(day_start)
     .bind(day_end)
@@ -764,7 +812,7 @@ pub(super) async fn seal_request_log_day_for_gc(pool: &SqlitePool, created_at: i
         INSERT INTO dashboard_rollup_daily_seals (
             bucket_start, counts_json, verified_at, source_fence, source_version, durable_source_version
         )
-        VALUES (?, ?, ?, ?, ?, ?)
+        VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT(bucket_start) DO UPDATE SET
             counts_json = excluded.counts_json,
             verified_at = excluded.verified_at,
@@ -784,7 +832,7 @@ pub(super) async fn seal_request_log_day_for_gc(pool: &SqlitePool, created_at: i
     .expect("seal request-log day for GC");
 }
 
-pub(super) async fn seed_request_log_rollup_for_gc(pool: &SqlitePool, bucket_start: i64) {
+pub(super) async fn seed_request_log_rollup_for_gc(pool: &sqlx::PgPool, bucket_start: i64) {
     sqlx::query(
         r#"
         INSERT INTO observability.request_log_catalog_rollups (
@@ -801,7 +849,7 @@ pub(super) async fn seed_request_log_rollup_for_gc(pool: &SqlitePool, bucket_sta
             request_count,
             updated_at
         )
-        VALUES (?, 'search', 'Search', 'success', 'none', 'none', 'none', '', '', 'api', 1, ?)
+        VALUES ($1, 'search', 'Search', 'success', 'none', 'none', 'none', '', '', 'api', 1, $2)
         "#,
     )
     .bind(bucket_start)
@@ -811,7 +859,7 @@ pub(super) async fn seed_request_log_rollup_for_gc(pool: &SqlitePool, bucket_sta
     .expect("seed request log rollup");
 }
 
-pub(super) async fn ensure_quota_subject_lock_schema_for_test(pool: &SqlitePool) {
+pub(super) async fn ensure_quota_subject_lock_schema_for_test(pool: &sqlx::PgPool) {
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS quota_subject_locks (
@@ -834,8 +882,8 @@ pub(super) async fn ensure_quota_subject_lock_schema_for_test(pool: &SqlitePool)
     .expect("create quota_subject_locks expires index");
 }
 
-pub(super) async fn seed_request_log_for_gc(pool: &SqlitePool, created_at: i64, path: &str) -> i64 {
-    let insert = sqlx::query(
+pub(super) async fn seed_request_log_for_gc(pool: &sqlx::PgPool, created_at: i64, path: &str) -> i64 {
+    let insert = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO observability.request_logs (
             api_key_id,
@@ -846,14 +894,16 @@ pub(super) async fn seed_request_log_for_gc(pool: &SqlitePool, created_at: i64, 
             visibility,
             created_at
         )
-        VALUES (NULL, NULL, 'POST', ?, 'success', ?, ?)
+        VALUES (NULL, NULL, 'POST', $1, 'success', $2, $3)
+        "
+        RETURNING id
         "#,
     )
     .bind(path)
     .bind("visible")
     .bind(created_at)
-    .execute(pool)
+    .fetch_one(pool)
     .await
     .expect("seed request log");
-    insert.last_insert_rowid()
+    insert
 }
