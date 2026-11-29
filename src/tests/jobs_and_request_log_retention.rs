@@ -879,7 +879,6 @@ async fn abandon_active_scheduled_jobs_abandons_queued_and_running_rows() {
         INSERT INTO scheduled_jobs
             (job_type, trigger_source, status, queued_at, available_at, claim_generation)
         VALUES ('upstream_reconciliation', 'manual', 'queued', $1, 0, 0)
-        "
         RETURNING id
         "#,
     )
@@ -893,7 +892,6 @@ async fn abandon_active_scheduled_jobs_abandons_queued_and_running_rows() {
         INSERT INTO scheduled_jobs
             (job_type, trigger_source, status, queued_at, available_at, claim_generation, started_at)
         VALUES ('upstream_reconciliation_research_drain', 'auto', 'running', $1, 0, 1, $2)
-        "
         RETURNING id
         "#,
     )
@@ -1727,7 +1725,6 @@ async fn request_logs_gc_clears_expired_body_without_deleting_visible_row() {
             method, path, result_status, request_kind_key, request_body, response_body,
             visibility, created_at
         ) VALUES ('POST', '/api/tavily/search', 'success', 'api:search', $1, $2, $3, $4)
-        "
         RETURNING id
         "#,
     )
@@ -1791,7 +1788,6 @@ async fn request_logs_gc_skips_body_cleanup_for_rows_past_row_retention() {
             method, path, result_status, request_kind_key, request_body, response_body,
             visibility, created_at
         ) VALUES ('POST', '/api/tavily/search', 'success', 'api:search', $1, NULL, $2, $3)
-        "
         RETURNING id
         "#,
     )

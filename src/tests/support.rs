@@ -895,7 +895,6 @@ pub(super) async fn seed_request_log_for_gc(pool: &sqlx::PgPool, created_at: i64
             created_at
         )
         VALUES (NULL, NULL, 'POST', $1, 'success', $2, $3)
-        "
         RETURNING id
         "#,
     )
