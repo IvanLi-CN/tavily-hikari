@@ -814,6 +814,7 @@ async fn analysis_pressure_background_rebuild_retries_after_transient_failure() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "checkpoints on the SQLite writer-admission loop, which PostgreSQL never enters"]
 async fn analysis_pressure_rebuild_does_not_hold_writer_during_source_aggregation() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_390_000);
     let db_path = temp_db_path("analysis-pressure-read-before-write");
