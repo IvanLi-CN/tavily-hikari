@@ -1254,7 +1254,7 @@ async fn request_stats_chunked_flush_preserves_exact_deltas() {
 
     let durable_total: i64 = sqlx::query_scalar(
         r#"
-        SELECT COALESCE(SUM(total_requests), 0)
+        SELECT COALESCE(SUM(total_requests), 0)::BIGINT
         FROM dashboard_request_rollup_buckets
         WHERE bucket_secs = $1
         "#,
@@ -1308,7 +1308,7 @@ async fn request_stats_background_slice_bounds_work_and_requeues_the_tail() {
         .expect("bounded background admission flushes a finite transaction group");
 
     let durable_total: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = $1",
+        "SELECT COALESCE(SUM(total_requests), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = $1",
     )
     .bind(SECS_PER_MINUTE)
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
@@ -1332,7 +1332,7 @@ async fn request_stats_background_slice_bounds_work_and_requeues_the_tail() {
         .await
         .expect("the explicit drain persists the returned tail");
     let final_total: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = $1",
+        "SELECT COALESCE(SUM(total_requests), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = $1",
     )
     .bind(SECS_PER_MINUTE)
     .fetch_one(proxy.key_store.pg().expect("pg pool"))

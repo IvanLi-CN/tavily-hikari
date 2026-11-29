@@ -566,7 +566,7 @@ impl KeyStore {
             .fetch_one(self.pg()?)
             .await?;
             let current_source_revision: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(revision), 0)::bigint FROM observability.dashboard_rollup_source_revisions WHERE bucket_start >= $1 AND bucket_start < $2",
+                "SELECT COALESCE(SUM(revision), 0)::BIGINT::bigint FROM observability.dashboard_rollup_source_revisions WHERE bucket_start >= $1 AND bucket_start < $2",
             )
             .bind(day_start)
             .bind(day_end)
@@ -625,7 +625,7 @@ impl KeyStore {
         .fetch_one(self.pg()?)
         .await?;
         let current_source_revision: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(revision), 0) FROM dashboard_rollup_source_revisions WHERE bucket_start >= ? AND bucket_start < ?",
+            "SELECT COALESCE(SUM(revision), 0)::BIGINT FROM dashboard_rollup_source_revisions WHERE bucket_start >= ? AND bucket_start < ?",
         )
         .bind(day_start)
         .bind(day_end)
@@ -710,7 +710,7 @@ impl KeyStore {
                 .fetch_one(&mut *tx)
                 .await?;
                 let source_revision: i64 = sqlx::query_scalar(
-                    "SELECT COALESCE(SUM(revision), 0)::bigint FROM observability.dashboard_rollup_source_revisions WHERE bucket_start >= $1 AND bucket_start < $2",
+                    "SELECT COALESCE(SUM(revision), 0)::BIGINT::bigint FROM observability.dashboard_rollup_source_revisions WHERE bucket_start >= $1 AND bucket_start < $2",
                 )
                 .bind(day_start)
                 .bind(day_end)
@@ -826,7 +826,7 @@ impl KeyStore {
             .fetch_one(&mut *conn)
             .await?;
             let source_revision: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(revision), 0) FROM dashboard_rollup_source_revisions WHERE bucket_start >= ? AND bucket_start < ?",
+                "SELECT COALESCE(SUM(revision), 0)::BIGINT FROM dashboard_rollup_source_revisions WHERE bucket_start >= ? AND bucket_start < ?",
             )
             .bind(day_start)
             .bind(day_end)
@@ -1172,7 +1172,7 @@ impl KeyStore {
         .fetch_one(self.pg()?)
         .await?;
         let current_durable_source_version: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(revision), 0)::bigint FROM observability.dashboard_rollup_source_revisions WHERE bucket_start >= $1 AND bucket_start < $2",
+            "SELECT COALESCE(SUM(revision), 0)::BIGINT::bigint FROM observability.dashboard_rollup_source_revisions WHERE bucket_start >= $1 AND bucket_start < $2",
         )
         .bind(day_start)
         .bind(day_end)
@@ -1383,7 +1383,7 @@ impl KeyStore {
                     .fetch_one(&mut *tx)
                     .await?;
                     let deleted_source_rows: i64 = sqlx::query_scalar(
-                        "SELECT COALESCE(SUM((counts_json::jsonb ->> 'total_requests')::bigint), 0)::bigint FROM observability.dashboard_rollup_gc_deleted_source_contributions WHERE bucket_start >= $1 AND bucket_start < $2",
+                        "SELECT COALESCE(SUM((counts_json::jsonb ->> 'total_requests')::bigint), 0)::BIGINT::bigint FROM observability.dashboard_rollup_gc_deleted_source_contributions WHERE bucket_start >= $1 AND bucket_start < $2",
                     )
                     .bind(day_start)
                     .bind(day_end)
@@ -1422,7 +1422,7 @@ impl KeyStore {
             .fetch_one(&mut *snapshot)
             .await?;
             let deleted_source_rows = sqlx::query_scalar::<_, i64>(
-                "SELECT COALESCE(SUM(CAST(json_extract(counts_json, '$.total_requests') AS INTEGER)), 0) FROM dashboard_rollup_gc_deleted_source_contributions WHERE bucket_start >= ? AND bucket_start < ?",
+                "SELECT COALESCE(SUM(CAST(json_extract(counts_json, '$.total_requests') AS INTEGER)), 0)::BIGINT FROM dashboard_rollup_gc_deleted_source_contributions WHERE bucket_start >= ? AND bucket_start < ?",
             )
             .bind(day_start)
             .bind(day_end)

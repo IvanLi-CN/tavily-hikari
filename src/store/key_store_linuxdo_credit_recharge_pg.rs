@@ -562,7 +562,7 @@ impl KeyStore {
         query: &LinuxDoCreditRechargeAdminListQuery,
     ) -> Result<Vec<LinuxDoCreditRechargeAdminUserGroup>, ProxyError> {
         let mut builder = QueryBuilder::<sqlx::Postgres>::new(
-            "SELECT o.user_id, u.display_name AS user_display_name, u.username AS user_username, u.avatar_template AS user_avatar_template, COUNT(*) AS order_count, SUM(CASE WHEN o.status = 'paid' THEN 1 ELSE 0 END)::bigint AS paid_order_count, SUM(CASE WHEN o.status IN ('refunded', 'refundOnly') THEN 1 ELSE 0 END)::bigint AS refunded_order_count, COALESCE(SUM(o.credits * o.months), 0)::bigint AS total_credits, COALESCE(SUM(o.final_money_cents), 0)::bigint AS total_money_cents, MAX(o.created_at) AS latest_order_created_at, MAX(o.paid_at) AS latest_paid_at, MAX(o.refunded_at) AS latest_refunded_at FROM core.linuxdo_credit_recharge_orders o LEFT JOIN core.users u ON u.id = o.user_id WHERE 1 = 1",
+            "SELECT o.user_id, u.display_name AS user_display_name, u.username AS user_username, u.avatar_template AS user_avatar_template, COUNT(*) AS order_count, SUM(CASE WHEN o.status = 'paid' THEN 1 ELSE 0 END)::bigint AS paid_order_count, SUM(CASE WHEN o.status IN ('refunded', 'refundOnly') THEN 1 ELSE 0 END)::bigint AS refunded_order_count, COALESCE(SUM(o.credits * o.months), 0)::BIGINT::bigint AS total_credits, COALESCE(SUM(o.final_money_cents), 0)::BIGINT::bigint AS total_money_cents, MAX(o.created_at) AS latest_order_created_at, MAX(o.paid_at) AS latest_paid_at, MAX(o.refunded_at) AS latest_refunded_at FROM core.linuxdo_credit_recharge_orders o LEFT JOIN core.users u ON u.id = o.user_id WHERE 1 = 1",
         );
         push_admin_recharge_filters_pg(
             &mut builder,
@@ -1261,9 +1261,9 @@ impl KeyStore {
         let row = sqlx::query(
             r#"
             SELECT
-                COALESCE(SUM(business_calls_1h_delta), 0)::bigint AS hourly_delta,
-                COALESCE(SUM(daily_credits_delta), 0)::bigint AS daily_delta,
-                COALESCE(SUM(monthly_credits_delta), 0)::bigint AS monthly_delta
+                COALESCE(SUM(business_calls_1h_delta), 0)::BIGINT::bigint AS hourly_delta,
+                COALESCE(SUM(daily_credits_delta), 0)::BIGINT::bigint AS daily_delta,
+                COALESCE(SUM(monthly_credits_delta), 0)::BIGINT::bigint AS monthly_delta
             FROM core.account_entitlements
             WHERE user_id = $1
               AND scope_kind = $2
@@ -1293,7 +1293,7 @@ impl KeyStore {
             return Ok(HashMap::new());
         }
         let mut builder = QueryBuilder::new(
-            "SELECT user_id, COALESCE(SUM(business_calls_1h_delta), 0)::bigint AS hourly_delta, COALESCE(SUM(daily_credits_delta), 0)::bigint AS daily_delta, COALESCE(SUM(monthly_credits_delta), 0)::bigint AS monthly_delta FROM core.account_entitlements WHERE scope_kind = ",
+            "SELECT user_id, COALESCE(SUM(business_calls_1h_delta), 0)::BIGINT::bigint AS hourly_delta, COALESCE(SUM(daily_credits_delta), 0)::BIGINT::bigint AS daily_delta, COALESCE(SUM(monthly_credits_delta), 0)::BIGINT::bigint AS monthly_delta FROM core.account_entitlements WHERE scope_kind = ",
         );
         builder.push_bind(ACCOUNT_ENTITLEMENT_SCOPE_MONTH);
         builder.push(" AND source_kind = ");
@@ -1489,31 +1489,31 @@ impl KeyStore {
                 COALESCE(SUM(CASE
                     WHEN ae.source_kind = $1 THEN COALESCE(le.credits, ae.monthly_credits_delta)
                     ELSE 0
-                END), 0)::bigint AS recharge_credits,
+                END), 0)::BIGINT::bigint AS recharge_credits,
                 COALESCE(SUM(CASE
                     WHEN ae.source_kind = $2 THEN ae.business_calls_1h_delta
                     ELSE 0
-                END), 0)::bigint AS recharge_hourly_delta,
+                END), 0)::BIGINT::bigint AS recharge_hourly_delta,
                 COALESCE(SUM(CASE
                     WHEN ae.source_kind = $3 THEN ae.daily_credits_delta
                     ELSE 0
-                END), 0)::bigint AS recharge_daily_delta,
+                END), 0)::BIGINT::bigint AS recharge_daily_delta,
                 COALESCE(SUM(CASE
                     WHEN ae.source_kind = $4 THEN ae.monthly_credits_delta
                     ELSE 0
-                END), 0)::bigint AS recharge_monthly_delta,
+                END), 0)::BIGINT::bigint AS recharge_monthly_delta,
                 COALESCE(SUM(CASE
                     WHEN ae.source_kind != $5 THEN ae.business_calls_1h_delta
                     ELSE 0
-                END), 0)::bigint AS adjustment_hourly_delta,
+                END), 0)::BIGINT::bigint AS adjustment_hourly_delta,
                 COALESCE(SUM(CASE
                     WHEN ae.source_kind != $6 THEN ae.daily_credits_delta
                     ELSE 0
-                END), 0)::bigint AS adjustment_daily_delta,
+                END), 0)::BIGINT::bigint AS adjustment_daily_delta,
                 COALESCE(SUM(CASE
                     WHEN ae.source_kind != $7 THEN ae.monthly_credits_delta
                     ELSE 0
-                END), 0)::bigint AS adjustment_monthly_delta
+                END), 0)::BIGINT::bigint AS adjustment_monthly_delta
             FROM core.account_entitlements ae
             LEFT JOIN core.linuxdo_credit_recharge_entitlements le
               ON le.out_trade_no = ae.source_id
@@ -1618,9 +1618,9 @@ impl KeyStore {
         let row = sqlx::query_as::<_, (i64, i64, i64)>(
             r#"
             SELECT
-                COALESCE(SUM(business_calls_1h_delta), 0)::bigint,
-                COALESCE(SUM(daily_credits_delta), 0)::bigint,
-                COALESCE(SUM(monthly_credits_delta), 0)::bigint
+                COALESCE(SUM(business_calls_1h_delta), 0)::BIGINT::bigint,
+                COALESCE(SUM(daily_credits_delta), 0)::BIGINT::bigint,
+                COALESCE(SUM(monthly_credits_delta), 0)::BIGINT::bigint
             FROM core.account_entitlements
             WHERE user_id = $1 AND scope_kind = $2 AND month_start = $3
             "#,
@@ -1660,9 +1660,9 @@ impl KeyStore {
             SELECT
                 user_id,
                 scope_kind,
-                COALESCE(SUM(business_calls_1h_delta), 0)::bigint,
-                COALESCE(SUM(daily_credits_delta), 0)::bigint,
-                COALESCE(SUM(monthly_credits_delta), 0)::bigint
+                COALESCE(SUM(business_calls_1h_delta), 0)::BIGINT::bigint,
+                COALESCE(SUM(daily_credits_delta), 0)::BIGINT::bigint,
+                COALESCE(SUM(monthly_credits_delta), 0)::BIGINT::bigint
             FROM core.account_entitlements
             WHERE user_id IN (
             "#,
@@ -1721,9 +1721,9 @@ impl KeyStore {
         let row = sqlx::query_as::<_, (i64, i64, i64)>(
             r#"
             SELECT
-                COALESCE(SUM(business_calls_1h_delta), 0)::bigint,
-                COALESCE(SUM(daily_credits_delta), 0)::bigint,
-                COALESCE(SUM(monthly_credits_delta), 0)::bigint
+                COALESCE(SUM(business_calls_1h_delta), 0)::BIGINT::bigint,
+                COALESCE(SUM(daily_credits_delta), 0)::BIGINT::bigint,
+                COALESCE(SUM(monthly_credits_delta), 0)::BIGINT::bigint
             FROM core.account_entitlements
             WHERE user_id = $1 AND scope_kind = $2
             "#,

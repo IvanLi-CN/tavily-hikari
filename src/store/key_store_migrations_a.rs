@@ -1153,7 +1153,7 @@ impl KeyStore {
             SELECT
                 l.user_id,
                 l.latest_month_start,
-                COALESCE(SUM(CASE WHEN m.month_start = l.latest_month_start THEN m.month_count ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN m.month_start = l.latest_month_start THEN m.month_count ELSE 0 END), 0)::BIGINT
             FROM latest l
             LEFT JOIN mapped m ON m.user_id = l.user_id
             GROUP BY l.user_id, l.latest_month_start

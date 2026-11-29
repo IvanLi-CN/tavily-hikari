@@ -906,11 +906,11 @@ impl KeyStore {
                       AND build_partition_key = $4
                       AND build_partition_events_json = $5
                       AND build_source_recent_generation = (
-                          SELECT COALESCE(SUM(generation), 0)
+                          SELECT COALESCE(SUM(generation), 0)::BIGINT
                             FROM observability.dashboard_alert_projection_state
                       )
                       AND build_source_history_generation = (
-                          SELECT COALESCE(SUM(generation), 0)
+                          SELECT COALESCE(SUM(generation), 0)::BIGINT
                             FROM observability.dashboard_alert_projection_history_state
                       )"#,
             )
@@ -930,11 +930,11 @@ impl KeyStore {
                       AND build_partition_key = $4
                       AND build_partition_events_json = $5
                       AND build_source_recent_generation = (
-                          SELECT COALESCE(SUM(generation), 0)
+                          SELECT COALESCE(SUM(generation), 0)::BIGINT
                             FROM observability.dashboard_alert_projection_state
                       )
                       AND build_source_history_generation = (
-                          SELECT COALESCE(SUM(generation), 0)
+                          SELECT COALESCE(SUM(generation), 0)::BIGINT
                             FROM observability.dashboard_alert_projection_history_state
                       )"#,
             )

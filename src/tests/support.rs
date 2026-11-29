@@ -800,7 +800,7 @@ pub(super) async fn seal_request_log_day_for_gc(pool: &sqlx::PgPool, created_at:
     .await
     .expect("read request-log source fence for GC seal");
     let source_version: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(revision), 0) FROM dashboard_rollup_source_revisions WHERE bucket_start >= $1 AND bucket_start < $2",
+        "SELECT COALESCE(SUM(revision), 0)::BIGINT FROM dashboard_rollup_source_revisions WHERE bucket_start >= $1 AND bucket_start < $2",
     )
     .bind(day_start)
     .bind(day_end)

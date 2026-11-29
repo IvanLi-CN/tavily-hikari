@@ -12,7 +12,7 @@ impl KeyStore {
     ) -> Result<i64, ProxyError> {
         let mut session = self.begin_pg_read_session().await?;
         let value = sqlx::query_scalar::<_, i64>(
-            r#"SELECT CAST(COALESCE(SUM(length(event_json)), 0) AS BIGINT)
+            r#"SELECT CAST(COALESCE(SUM(length(event_json)), 0)::BIGINT AS BIGINT)
                  FROM observability.admin_alert_canonical_group_reduction_events
                 WHERE build_generation = $1 AND partition_key = $2 AND child_ordinal = $3"#,
         )
@@ -284,11 +284,11 @@ impl KeyStore {
                   AND build_partition_finalize_fragment_position = $6
                   AND build_partition_events_json = $7
                   AND build_source_recent_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                         FROM observability.dashboard_alert_projection_state
                   )
                   AND build_source_history_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                         FROM observability.dashboard_alert_projection_history_state
                   )"#,
         )

@@ -877,7 +877,7 @@ impl KeyStore {
 
         sqlx::query_scalar::<_, i64>(
             r#"
-            SELECT COALESCE(SUM(success_count), 0)
+            SELECT COALESCE(SUM(success_count), 0)::BIGINT
             FROM dashboard_request_rollup_buckets
             WHERE bucket_secs = ?
               AND bucket_start >= ?
@@ -960,7 +960,7 @@ impl KeyStore {
 
         sqlx::query_scalar::<_, i64>(
             r#"
-            SELECT COALESCE(SUM(CASE WHEN result_status = ? THEN 1 ELSE 0 END), 0)
+            SELECT COALESCE(SUM(CASE WHEN result_status = ? THEN 1 ELSE 0 END), 0)::BIGINT
             FROM observability.request_logs
             WHERE visibility = ?
               AND created_at >= ?

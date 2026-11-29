@@ -86,7 +86,7 @@ impl KeyStore {
         match sort {
             AdminUserListSortField::DailyCreditsUsed => {
                 builder.push(
-                    "SELECT user_id, COALESCE(SUM(total), 0)::bigint, 0, 0, 0 FROM (\
+                    "SELECT user_id, COALESCE(SUM(total), 0)::BIGINT::bigint, 0, 0, 0 FROM (\
                      SELECT aub.user_id, SUM(aub.count) AS total \
                      FROM core.account_usage_buckets aub \
                      JOIN filtered_users fu ON fu.id = aub.user_id \
@@ -118,10 +118,10 @@ impl KeyStore {
                      COALESCE(SUM(CASE WHEN l.result_status = ",
                 );
                 builder.push_bind(OUTCOME_SUCCESS);
-                builder.push(" THEN 1 ELSE 0 END), 0), 0, COUNT(*), COALESCE(SUM(CASE WHEN l.result_status = ");
+                builder.push(" THEN 1 ELSE 0 END), 0)::BIGINT, 0, COUNT(*), COALESCE(SUM(CASE WHEN l.result_status = ");
                 builder.push_bind(OUTCOME_ERROR);
                 builder.push(
-                    " THEN 1 ELSE 0 END), 0) \
+                    " THEN 1 ELSE 0 END), 0)::BIGINT \
                      FROM filtered_users fu \
                      JOIN core.user_token_bindings b ON b.user_id = fu.id \
                      JOIN core.auth_token_logs l ON l.token_id = b.token_id \
@@ -142,10 +142,10 @@ impl KeyStore {
                      COALESCE(SUM(CASE WHEN l.result_status = ",
                 );
                 builder.push_bind(OUTCOME_SUCCESS);
-                builder.push(" THEN 1 ELSE 0 END), 0), 0, COUNT(*), COALESCE(SUM(CASE WHEN l.result_status = ");
+                builder.push(" THEN 1 ELSE 0 END), 0)::BIGINT, 0, COUNT(*), COALESCE(SUM(CASE WHEN l.result_status = ");
                 builder.push_bind(OUTCOME_ERROR);
                 builder.push(
-                    " THEN 1 ELSE 0 END), 0) \
+                    " THEN 1 ELSE 0 END), 0)::BIGINT \
                      FROM filtered_users fu \
                      JOIN core.user_token_bindings b ON b.user_id = fu.id \
                      JOIN core.auth_token_logs l ON l.token_id = b.token_id \

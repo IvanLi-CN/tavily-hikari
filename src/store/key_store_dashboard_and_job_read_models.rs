@@ -266,12 +266,12 @@ impl KeyStore {
             r#"
             SELECT
                 COUNT(*) AS all_count,
-                COALESCE(SUM(CASE WHEN job_type = 'quota_sync' OR job_type = 'quota_sync/manual' OR job_type = 'quota_sync/hot' THEN 1 ELSE 0 END), 0)::bigint AS quota_count,
-                COALESCE(SUM(CASE WHEN job_type = 'token_usage_rollup' OR job_type = 'usage_aggregation' THEN 1 ELSE 0 END), 0)::bigint AS usage_count,
-                COALESCE(SUM(CASE WHEN job_type = 'auth_token_logs_gc' OR job_type = 'ha_outbox_gc' OR job_type = 'request_logs_gc' OR job_type = 'mcp_sessions_gc' OR job_type = 'mcp_session_init_backoffs_gc' OR job_type = 'log_cleanup' THEN 1 ELSE 0 END), 0)::bigint AS logs_count,
-                COALESCE(SUM(CASE WHEN job_type = 'db_compaction' THEN 1 ELSE 0 END), 0)::bigint AS db_count,
-                COALESCE(SUM(CASE WHEN job_type = 'forward_proxy_geo_refresh' THEN 1 ELSE 0 END), 0)::bigint AS geo_count,
-                COALESCE(SUM(CASE WHEN job_type = 'linuxdo_user_status_sync' OR job_type = 'linuxdo_user_tag_binding_refresh' THEN 1 ELSE 0 END), 0)::bigint AS linuxdo_count
+                COALESCE(SUM(CASE WHEN job_type = 'quota_sync' OR job_type = 'quota_sync/manual' OR job_type = 'quota_sync/hot' THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS quota_count,
+                COALESCE(SUM(CASE WHEN job_type = 'token_usage_rollup' OR job_type = 'usage_aggregation' THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS usage_count,
+                COALESCE(SUM(CASE WHEN job_type = 'auth_token_logs_gc' OR job_type = 'ha_outbox_gc' OR job_type = 'request_logs_gc' OR job_type = 'mcp_sessions_gc' OR job_type = 'mcp_session_init_backoffs_gc' OR job_type = 'log_cleanup' THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS logs_count,
+                COALESCE(SUM(CASE WHEN job_type = 'db_compaction' THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS db_count,
+                COALESCE(SUM(CASE WHEN job_type = 'forward_proxy_geo_refresh' THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS geo_count,
+                COALESCE(SUM(CASE WHEN job_type = 'linuxdo_user_status_sync' OR job_type = 'linuxdo_user_tag_binding_refresh' THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS linuxdo_count
             FROM core.scheduled_jobs
             "#,
         )
@@ -295,10 +295,10 @@ impl KeyStore {
         let totals_row = sqlx::query(
             r#"
             SELECT
-                COALESCE(SUM(total_requests), 0) AS total_requests,
-                COALESCE(SUM(success_count), 0) AS success_count,
-                COALESCE(SUM(error_count), 0) AS error_count,
-                COALESCE(SUM(quota_exhausted_count), 0) AS quota_exhausted_count
+                COALESCE(SUM(total_requests), 0)::BIGINT AS total_requests,
+                COALESCE(SUM(success_count), 0)::BIGINT AS success_count,
+                COALESCE(SUM(error_count), 0)::BIGINT AS error_count,
+                COALESCE(SUM(quota_exhausted_count), 0)::BIGINT AS quota_exhausted_count
             FROM api_key_usage_buckets
             WHERE bucket_secs = 86400
             "#,
@@ -309,10 +309,10 @@ impl KeyStore {
         let key_counts_row = sqlx::query(
             r#"
             SELECT
-                COALESCE(SUM(CASE WHEN ak.status = ? AND aq.key_id IS NULL AND tb.key_id IS NULL THEN 1 ELSE 0 END), 0) AS active_keys,
-                COALESCE(SUM(CASE WHEN ak.status = ? AND aq.key_id IS NULL THEN 1 ELSE 0 END), 0) AS exhausted_keys,
-                COALESCE(SUM(CASE WHEN aq.key_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS quarantined_keys,
-                COALESCE(SUM(CASE WHEN ak.status = ? AND aq.key_id IS NULL AND tb.key_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS temporary_isolated_keys
+                COALESCE(SUM(CASE WHEN ak.status = ? AND aq.key_id IS NULL AND tb.key_id IS NULL THEN 1 ELSE 0 END), 0)::BIGINT AS active_keys,
+                COALESCE(SUM(CASE WHEN ak.status = ? AND aq.key_id IS NULL THEN 1 ELSE 0 END), 0)::BIGINT AS exhausted_keys,
+                COALESCE(SUM(CASE WHEN aq.key_id IS NOT NULL THEN 1 ELSE 0 END), 0)::BIGINT AS quarantined_keys,
+                COALESCE(SUM(CASE WHEN ak.status = ? AND aq.key_id IS NULL AND tb.key_id IS NOT NULL THEN 1 ELSE 0 END), 0)::BIGINT AS temporary_isolated_keys
             FROM api_keys ak
             LEFT JOIN api_key_quarantines aq
               ON aq.key_id = ak.id AND aq.cleared_at IS NULL
@@ -343,8 +343,8 @@ impl KeyStore {
         // Aggregate quotas for overview
         let quotas_row = sqlx::query(
             r#"
-            SELECT COALESCE(SUM(quota_limit), 0) AS total_quota_limit,
-                   COALESCE(SUM(quota_remaining), 0) AS total_quota_remaining
+            SELECT COALESCE(SUM(quota_limit), 0)::BIGINT AS total_quota_limit,
+                   COALESCE(SUM(quota_remaining), 0)::BIGINT AS total_quota_remaining
             FROM api_keys ak
             LEFT JOIN api_key_quarantines aq
               ON aq.key_id = ak.id AND aq.cleared_at IS NULL

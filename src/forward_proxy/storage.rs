@@ -768,19 +768,19 @@ async fn query_forward_proxy_window_stats_set(
         r#"
         SELECT proxy_key,
                COUNT(*) AS attempts_7d,
-               COALESCE(SUM(CASE WHEN is_success != 0 THEN 1 ELSE 0 END), 0) AS success_count_7d,
+               COALESCE(SUM(CASE WHEN is_success != 0 THEN 1 ELSE 0 END), 0)::BIGINT AS success_count_7d,
                AVG(CASE WHEN is_success != 0 THEN latency_ms END) AS avg_latency_ms_7d,
-               COALESCE(SUM(CASE WHEN occurred_at >= $1 THEN 1 ELSE 0 END), 0) AS attempts_1m,
-               COALESCE(SUM(CASE WHEN occurred_at >= $1 AND is_success != 0 THEN 1 ELSE 0 END), 0) AS success_count_1m,
+               COALESCE(SUM(CASE WHEN occurred_at >= $1 THEN 1 ELSE 0 END), 0)::BIGINT AS attempts_1m,
+               COALESCE(SUM(CASE WHEN occurred_at >= $1 AND is_success != 0 THEN 1 ELSE 0 END), 0)::BIGINT AS success_count_1m,
                AVG(CASE WHEN occurred_at >= $1 AND is_success != 0 THEN latency_ms END) AS avg_latency_ms_1m,
-               COALESCE(SUM(CASE WHEN occurred_at >= $2 THEN 1 ELSE 0 END), 0) AS attempts_15m,
-               COALESCE(SUM(CASE WHEN occurred_at >= $2 AND is_success != 0 THEN 1 ELSE 0 END), 0) AS success_count_15m,
+               COALESCE(SUM(CASE WHEN occurred_at >= $2 THEN 1 ELSE 0 END), 0)::BIGINT AS attempts_15m,
+               COALESCE(SUM(CASE WHEN occurred_at >= $2 AND is_success != 0 THEN 1 ELSE 0 END), 0)::BIGINT AS success_count_15m,
                AVG(CASE WHEN occurred_at >= $2 AND is_success != 0 THEN latency_ms END) AS avg_latency_ms_15m,
-               COALESCE(SUM(CASE WHEN occurred_at >= $3 THEN 1 ELSE 0 END), 0) AS attempts_1h,
-               COALESCE(SUM(CASE WHEN occurred_at >= $3 AND is_success != 0 THEN 1 ELSE 0 END), 0) AS success_count_1h,
+               COALESCE(SUM(CASE WHEN occurred_at >= $3 THEN 1 ELSE 0 END), 0)::BIGINT AS attempts_1h,
+               COALESCE(SUM(CASE WHEN occurred_at >= $3 AND is_success != 0 THEN 1 ELSE 0 END), 0)::BIGINT AS success_count_1h,
                AVG(CASE WHEN occurred_at >= $3 AND is_success != 0 THEN latency_ms END) AS avg_latency_ms_1h,
-               COALESCE(SUM(CASE WHEN occurred_at >= $4 THEN 1 ELSE 0 END), 0) AS attempts_1d,
-               COALESCE(SUM(CASE WHEN occurred_at >= $4 AND is_success != 0 THEN 1 ELSE 0 END), 0) AS success_count_1d,
+               COALESCE(SUM(CASE WHEN occurred_at >= $4 THEN 1 ELSE 0 END), 0)::BIGINT AS attempts_1d,
+               COALESCE(SUM(CASE WHEN occurred_at >= $4 AND is_success != 0 THEN 1 ELSE 0 END), 0)::BIGINT AS success_count_1d,
                AVG(CASE WHEN occurred_at >= $4 AND is_success != 0 THEN latency_ms END) AS avg_latency_ms_1d
         FROM core.forward_proxy_attempts
         WHERE occurred_at >= $5
@@ -899,15 +899,15 @@ pub(crate) async fn query_forward_proxy_error_stats_bundle(
         r#"
         SELECT proxy_key,
                COUNT(*) AS total_7d,
-               COALESCE(SUM(CASE WHEN is_success = 0 THEN 1 ELSE 0 END), 0) AS error_7d,
-               COALESCE(SUM(CASE WHEN occurred_at >= $1 THEN 1 ELSE 0 END), 0) AS total_1m,
-               COALESCE(SUM(CASE WHEN occurred_at >= $1 AND is_success = 0 THEN 1 ELSE 0 END), 0) AS error_1m,
-               COALESCE(SUM(CASE WHEN occurred_at >= $2 THEN 1 ELSE 0 END), 0) AS total_15m,
-               COALESCE(SUM(CASE WHEN occurred_at >= $2 AND is_success = 0 THEN 1 ELSE 0 END), 0) AS error_15m,
-               COALESCE(SUM(CASE WHEN occurred_at >= $3 THEN 1 ELSE 0 END), 0) AS total_1h,
-               COALESCE(SUM(CASE WHEN occurred_at >= $3 AND is_success = 0 THEN 1 ELSE 0 END), 0) AS error_1h,
-               COALESCE(SUM(CASE WHEN occurred_at >= $4 THEN 1 ELSE 0 END), 0) AS total_1d,
-               COALESCE(SUM(CASE WHEN occurred_at >= $4 AND is_success = 0 THEN 1 ELSE 0 END), 0) AS error_1d
+               COALESCE(SUM(CASE WHEN is_success = 0 THEN 1 ELSE 0 END), 0)::BIGINT AS error_7d,
+               COALESCE(SUM(CASE WHEN occurred_at >= $1 THEN 1 ELSE 0 END), 0)::BIGINT AS total_1m,
+               COALESCE(SUM(CASE WHEN occurred_at >= $1 AND is_success = 0 THEN 1 ELSE 0 END), 0)::BIGINT AS error_1m,
+               COALESCE(SUM(CASE WHEN occurred_at >= $2 THEN 1 ELSE 0 END), 0)::BIGINT AS total_15m,
+               COALESCE(SUM(CASE WHEN occurred_at >= $2 AND is_success = 0 THEN 1 ELSE 0 END), 0)::BIGINT AS error_15m,
+               COALESCE(SUM(CASE WHEN occurred_at >= $3 THEN 1 ELSE 0 END), 0)::BIGINT AS total_1h,
+               COALESCE(SUM(CASE WHEN occurred_at >= $3 AND is_success = 0 THEN 1 ELSE 0 END), 0)::BIGINT AS error_1h,
+               COALESCE(SUM(CASE WHEN occurred_at >= $4 THEN 1 ELSE 0 END), 0)::BIGINT AS total_1d,
+               COALESCE(SUM(CASE WHEN occurred_at >= $4 AND is_success = 0 THEN 1 ELSE 0 END), 0)::BIGINT AS error_1d
         FROM core.forward_proxy_attempts
         WHERE occurred_at >= $5 AND is_probe = 0
         GROUP BY proxy_key
@@ -965,7 +965,7 @@ pub(crate) async fn query_forward_proxy_error_stats_bundle(
         SELECT proxy_key,
                (occurred_at / 3600) * 3600 AS bucket_start_epoch,
                COUNT(*) AS total_count,
-               COALESCE(SUM(CASE WHEN is_success != 0 THEN 1 ELSE 0 END), 0) AS success_count
+               COALESCE(SUM(CASE WHEN is_success != 0 THEN 1 ELSE 0 END), 0)::BIGINT AS success_count
         FROM core.forward_proxy_attempts
         WHERE occurred_at >= $1 AND occurred_at < $2 AND is_probe = 0
         GROUP BY proxy_key, bucket_start_epoch

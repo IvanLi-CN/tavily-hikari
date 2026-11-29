@@ -92,9 +92,9 @@ impl KeyStore {
             r#"SELECT
                    (SELECT revision FROM observability.dashboard_alert_projection_revision_state
                      WHERE singleton = 1),
-                   (SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                   (SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                       FROM observability.dashboard_alert_projection_state),
-                   (SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                   (SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                       FROM observability.dashboard_alert_projection_history_state),
                    active_generation,
                    build_generation
@@ -480,11 +480,11 @@ impl KeyStore {
                       AND build_cursor_occurred_at = $6
                       AND build_cursor_row_sort_id = $7
                       AND build_source_recent_generation = (
-                          SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                          SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                             FROM observability.dashboard_alert_projection_state
                       )
                       AND build_source_history_generation = (
-                          SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                          SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                             FROM observability.dashboard_alert_projection_history_state
                       )"#,
             )
@@ -620,11 +620,11 @@ impl KeyStore {
                   AND build_partition_cursor_occurred_at = $8
                   AND build_partition_cursor_row_sort_id = $9
                   AND build_source_recent_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                         FROM observability.dashboard_alert_projection_state
                   )
                   AND build_source_history_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                         FROM observability.dashboard_alert_projection_history_state
                   )"#,
         )
@@ -718,11 +718,11 @@ impl KeyStore {
                   AND build_partition_key = $5
                   AND build_partition_finalize_fragment_position = $6
                   AND build_source_recent_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                         FROM observability.dashboard_alert_projection_state
                   )
                   AND build_source_history_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                         FROM observability.dashboard_alert_projection_history_state
                   )"#,
         )
@@ -1111,11 +1111,11 @@ impl KeyStore {
                   AND build_partition_key = $5
                   AND build_partition_finalize_fragment_position = $6
                   AND build_source_recent_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                         FROM observability.dashboard_alert_projection_state
                   )
                   AND build_source_history_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                         FROM observability.dashboard_alert_projection_history_state
                   )"#,
         )
@@ -1235,11 +1235,11 @@ impl KeyStore {
                 WHERE singleton = 1 AND build_generation = $6
                   AND build_projection_revision = $7
                   AND build_source_recent_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                         FROM observability.dashboard_alert_projection_state
                   )
                   AND build_source_history_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0) AS BIGINT)
+                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
                         FROM observability.dashboard_alert_projection_history_state
                   )"#,
         )

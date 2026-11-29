@@ -1040,8 +1040,8 @@ async fn admin_alerts_canonical_groups_resets_legacy_rowid_cursor_before_resume(
     let (revision, recent_generation, history_generation): (i64, i64, i64) = sqlx::query_as(
         "SELECT
             (SELECT revision FROM observability.dashboard_alert_projection_revision_state WHERE singleton = 1),
-            (SELECT COALESCE(SUM(generation), 0) FROM observability.dashboard_alert_projection_state),
-            (SELECT COALESCE(SUM(generation), 0) FROM observability.dashboard_alert_projection_history_state)",
+            (SELECT COALESCE(SUM(generation), 0)::BIGINT FROM observability.dashboard_alert_projection_state),
+            (SELECT COALESCE(SUM(generation), 0)::BIGINT FROM observability.dashboard_alert_projection_history_state)",
     )
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await

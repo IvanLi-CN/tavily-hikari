@@ -9,22 +9,22 @@ impl KeyStore {
                 COALESCE(COUNT(*), 0) AS bucket_count,
                 COALESCE(MAX(updated_at), 0) AS max_updated_at,
                 COALESCE(MAX(bucket_start), 0) AS max_bucket_start,
-                COALESCE(SUM(bucket_secs), 0) AS bucket_secs_sum,
-                COALESCE(SUM(total_requests), 0) AS total_requests_sum,
-                COALESCE(SUM(success_count), 0) AS success_count_sum,
-                COALESCE(SUM(error_count), 0) AS error_count_sum,
-                COALESCE(SUM(quota_exhausted_count), 0) AS quota_exhausted_count_sum,
-                COALESCE(SUM(valuable_success_count), 0) AS valuable_success_count_sum,
-                COALESCE(SUM(valuable_failure_count), 0) AS valuable_failure_count_sum,
-                COALESCE(SUM(valuable_failure_429_count), 0) AS valuable_failure_429_count_sum,
-                COALESCE(SUM(other_success_count), 0) AS other_success_count_sum,
-                COALESCE(SUM(other_failure_count), 0) AS other_failure_count_sum,
-                COALESCE(SUM(unknown_count), 0) AS unknown_count_sum,
-                COALESCE(SUM(mcp_non_billable), 0) AS mcp_non_billable_sum,
-                COALESCE(SUM(mcp_billable), 0) AS mcp_billable_sum,
-                COALESCE(SUM(api_non_billable), 0) AS api_non_billable_sum,
-                COALESCE(SUM(api_billable), 0) AS api_billable_sum,
-                COALESCE(SUM(local_estimated_credits), 0) AS local_estimated_credits_sum
+                COALESCE(SUM(bucket_secs), 0)::BIGINT AS bucket_secs_sum,
+                COALESCE(SUM(total_requests), 0)::BIGINT AS total_requests_sum,
+                COALESCE(SUM(success_count), 0)::BIGINT AS success_count_sum,
+                COALESCE(SUM(error_count), 0)::BIGINT AS error_count_sum,
+                COALESCE(SUM(quota_exhausted_count), 0)::BIGINT AS quota_exhausted_count_sum,
+                COALESCE(SUM(valuable_success_count), 0)::BIGINT AS valuable_success_count_sum,
+                COALESCE(SUM(valuable_failure_count), 0)::BIGINT AS valuable_failure_count_sum,
+                COALESCE(SUM(valuable_failure_429_count), 0)::BIGINT AS valuable_failure_429_count_sum,
+                COALESCE(SUM(other_success_count), 0)::BIGINT AS other_success_count_sum,
+                COALESCE(SUM(other_failure_count), 0)::BIGINT AS other_failure_count_sum,
+                COALESCE(SUM(unknown_count), 0)::BIGINT AS unknown_count_sum,
+                COALESCE(SUM(mcp_non_billable), 0)::BIGINT AS mcp_non_billable_sum,
+                COALESCE(SUM(mcp_billable), 0)::BIGINT AS mcp_billable_sum,
+                COALESCE(SUM(api_non_billable), 0)::BIGINT AS api_non_billable_sum,
+                COALESCE(SUM(api_billable), 0)::BIGINT AS api_billable_sum,
+                COALESCE(SUM(local_estimated_credits), 0)::BIGINT AS local_estimated_credits_sum
             FROM dashboard_request_rollup_buckets
             WHERE bucket_start >= ?
             "#,
@@ -115,7 +115,7 @@ impl KeyStore {
             SELECT
                 COALESCE(COUNT(*), 0) AS key_count,
                 COALESCE(MAX(created_at), 0) AS max_created_at,
-                COALESCE(SUM(created_at), 0)::bigint AS created_at_sum
+                COALESCE(SUM(created_at), 0)::BIGINT::bigint AS created_at_sum
             FROM core.api_keys
             WHERE created_at >= $1
             "#,
@@ -146,7 +146,7 @@ impl KeyStore {
             SELECT
                 COALESCE(COUNT(*), 0) AS quarantine_count,
                 COALESCE(MAX(created_at), 0) AS max_created_at,
-                COALESCE(SUM(created_at), 0)::bigint AS created_at_sum
+                COALESCE(SUM(created_at), 0)::BIGINT::bigint AS created_at_sum
             FROM core.api_key_quarantines
             WHERE created_at >= $1
             "#,
@@ -179,7 +179,7 @@ impl KeyStore {
             SELECT
                 COALESCE(COUNT(*), 0) AS exhausted_count,
                 COALESCE(MAX(created_at), 0) AS max_created_at,
-                COALESCE(SUM(created_at), 0)::bigint AS created_at_sum
+                COALESCE(SUM(created_at), 0)::BIGINT::bigint AS created_at_sum
             FROM core.api_key_maintenance_records
             WHERE source = $1
               AND operation_code = $2
@@ -252,8 +252,8 @@ impl KeyStore {
             SELECT
                 COALESCE(COUNT(*), 0) AS sample_count,
                 COALESCE(MAX(captured_at), 0) AS max_captured_at,
-                COALESCE(SUM(captured_at), 0)::bigint AS captured_at_sum,
-                COALESCE(SUM(quota_remaining), 0)::bigint AS remaining_sum
+                COALESCE(SUM(captured_at), 0)::BIGINT::bigint AS captured_at_sum,
+                COALESCE(SUM(quota_remaining), 0)::BIGINT::bigint AS remaining_sum
             FROM signature_rows
             "#,
         )
@@ -495,10 +495,10 @@ impl KeyStore {
             aggregated AS (
                 SELECT
                     ((bucket_start - ?) / ?) * ? + ? AS hour_bucket_start,
-                    COALESCE(SUM(other_success_count), 0) AS secondary_success,
-                    COALESCE(SUM(valuable_success_count), 0) AS primary_success,
-                    COALESCE(SUM(other_failure_count), 0) AS secondary_failure,
-                    COALESCE(SUM(valuable_failure_429_count), 0) AS primary_failure_429,
+                    COALESCE(SUM(other_success_count), 0)::BIGINT AS secondary_success,
+                    COALESCE(SUM(valuable_success_count), 0)::BIGINT AS primary_success,
+                    COALESCE(SUM(other_failure_count), 0)::BIGINT AS secondary_failure,
+                    COALESCE(SUM(valuable_failure_429_count), 0)::BIGINT AS primary_failure_429,
                     COALESCE(
                         SUM(
                             CASE
@@ -509,12 +509,12 @@ impl KeyStore {
                         ),
                         0
                     ) AS primary_failure_other,
-                    COALESCE(SUM(unknown_count), 0) AS unknown_count,
-                    COALESCE(SUM(mcp_non_billable), 0) AS mcp_non_billable,
-                    COALESCE(SUM(mcp_billable), 0) AS mcp_billable,
-                    COALESCE(SUM(api_non_billable), 0) AS api_non_billable,
-                    COALESCE(SUM(api_billable), 0) AS api_billable,
-                    COALESCE(SUM(local_estimated_credits), 0) AS local_estimated_credits
+                    COALESCE(SUM(unknown_count), 0)::BIGINT AS unknown_count,
+                    COALESCE(SUM(mcp_non_billable), 0)::BIGINT AS mcp_non_billable,
+                    COALESCE(SUM(mcp_billable), 0)::BIGINT AS mcp_billable,
+                    COALESCE(SUM(api_non_billable), 0)::BIGINT AS api_non_billable,
+                    COALESCE(SUM(api_billable), 0)::BIGINT AS api_billable,
+                    COALESCE(SUM(local_estimated_credits), 0)::BIGINT AS local_estimated_credits
                 FROM dashboard_request_rollup_buckets
                 WHERE bucket_secs = ?
                   AND bucket_start >= ?
@@ -834,8 +834,8 @@ impl KeyStore {
         let row = sqlx::query(
             r#"
             SELECT
-              COALESCE(SUM(CASE WHEN created_at >= $1 AND result_status = $2 THEN 1 ELSE 0 END), 0)::bigint AS monthly_success,
-              COALESCE(SUM(CASE WHEN created_at >= $3 AND created_at < $4 AND result_status = $5 THEN 1 ELSE 0 END), 0)::bigint AS daily_success
+              COALESCE(SUM(CASE WHEN created_at >= $1 AND result_status = $2 THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS monthly_success,
+              COALESCE(SUM(CASE WHEN created_at >= $3 AND created_at < $4 AND result_status = $5 THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS daily_success
             FROM observability.request_logs
             WHERE visibility = $6
               AND created_at >= $7

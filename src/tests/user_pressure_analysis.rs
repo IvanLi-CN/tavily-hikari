@@ -16,7 +16,7 @@ async fn wait_for_server_pressure_totals(
         loop {
             let (success_count, failure_count): (i64, i64) = sqlx::query_as(
                 r#"
-                SELECT COALESCE(SUM(success_count), 0), COALESCE(SUM(failure_count), 0)
+                SELECT COALESCE(SUM(success_count), 0)::BIGINT, COALESCE(SUM(failure_count), 0)::BIGINT
                 FROM observability.server_pressure_buckets
                 WHERE bucket_kind = 'five_minute'
                 "#,
@@ -463,7 +463,7 @@ async fn analysis_pressure_snapshot_live_local_mcp_logs_update_server_buckets() 
 
     let five_minute_pressure: i64 = sqlx::query_scalar(
         r#"
-        SELECT COALESCE(SUM(success_count + failure_count), 0)
+        SELECT COALESCE(SUM(success_count + failure_count), 0)::BIGINT
         FROM observability.server_pressure_buckets
         WHERE bucket_kind = 'five_minute'
         "#,
@@ -475,7 +475,7 @@ async fn analysis_pressure_snapshot_live_local_mcp_logs_update_server_buckets() 
 
     let hour_pressure: i64 = sqlx::query_scalar(
         r#"
-        SELECT COALESCE(SUM(success_count + failure_count), 0)
+        SELECT COALESCE(SUM(success_count + failure_count), 0)::BIGINT
         FROM observability.server_pressure_buckets
         WHERE bucket_kind = 'hour'
         "#,
@@ -513,7 +513,7 @@ async fn analysis_pressure_snapshot_live_local_mcp_logs_update_server_buckets() 
 
     let five_minute_pressure_after_rebuild: i64 = sqlx::query_scalar(
         r#"
-        SELECT COALESCE(SUM(success_count + failure_count), 0)
+        SELECT COALESCE(SUM(success_count + failure_count), 0)::BIGINT
         FROM observability.server_pressure_buckets
         WHERE bucket_kind = 'five_minute'
         "#,
@@ -525,7 +525,7 @@ async fn analysis_pressure_snapshot_live_local_mcp_logs_update_server_buckets() 
 
     let hour_pressure_after_rebuild: i64 = sqlx::query_scalar(
         r#"
-        SELECT COALESCE(SUM(success_count + failure_count), 0)
+        SELECT COALESCE(SUM(success_count + failure_count), 0)::BIGINT
         FROM observability.server_pressure_buckets
         WHERE bucket_kind = 'hour'
         "#,
@@ -967,7 +967,7 @@ async fn analysis_pressure_rebuild_never_deletes_the_live_generation() {
         .expect("staged rebuild should publish without deleting live buckets");
     let total: i64 = sqlx::query_scalar(
         r#"
-        SELECT COALESCE(SUM(success_count + failure_count), 0)
+        SELECT COALESCE(SUM(success_count + failure_count), 0)::BIGINT
         FROM observability.server_pressure_buckets
         WHERE generation = (
             SELECT active_generation FROM observability.server_pressure_rebuild_state WHERE singleton = 1
@@ -1230,7 +1230,7 @@ async fn observability_deferred_writer_source_fence_does_not_double_count_rebuil
             if !proxy.server_pressure_rebuild_is_active_for_test() {
                 let (success_count, failure_count): (i64, i64) = sqlx::query_as(
                     r#"
-                    SELECT COALESCE(SUM(success_count), 0), COALESCE(SUM(failure_count), 0)
+                    SELECT COALESCE(SUM(success_count), 0)::BIGINT, COALESCE(SUM(failure_count), 0)::BIGINT
                     FROM observability.server_pressure_buckets
                     WHERE bucket_kind = 'five_minute'
                     "#,
@@ -1320,7 +1320,7 @@ async fn rebalance_audit_writer_is_best_effort_and_payload_bounded() {
                 .await
                 .expect("flush deferred audit dashboard rollup");
             let total: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60",
+                "SELECT COALESCE(SUM(total_requests), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60",
             )
             .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
@@ -1488,7 +1488,7 @@ async fn analysis_pressure_background_rebuild_releases_latch_after_success() {
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let total_pressure: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(success_count + failure_count), 0) FROM observability.server_pressure_buckets WHERE bucket_kind = 'five_minute'",
+                "SELECT COALESCE(SUM(success_count + failure_count), 0)::BIGINT FROM observability.server_pressure_buckets WHERE bucket_kind = 'five_minute'",
             )
             .fetch_one(reopened.key_store.pg().expect("pg pool"))
             .await
@@ -1530,7 +1530,7 @@ async fn analysis_pressure_background_rebuild_releases_latch_after_success() {
         loop {
             let (success_count, failure_count): (i64, i64) = sqlx::query_as(
                 r#"
-                SELECT COALESCE(SUM(success_count), 0), COALESCE(SUM(failure_count), 0)
+                SELECT COALESCE(SUM(success_count), 0)::BIGINT, COALESCE(SUM(failure_count), 0)::BIGINT
                 FROM observability.server_pressure_buckets
                 WHERE bucket_kind = 'five_minute'
                 "#,
@@ -1639,7 +1639,7 @@ async fn analysis_pressure_cancel_requeues_buffered_events_for_next_generation()
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let total_pressure: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(success_count + failure_count), 0) FROM observability.server_pressure_buckets WHERE bucket_kind = 'five_minute'",
+                "SELECT COALESCE(SUM(success_count + failure_count), 0)::BIGINT FROM observability.server_pressure_buckets WHERE bucket_kind = 'five_minute'",
             )
             .fetch_one(reopened.key_store.pg().expect("pg pool"))
             .await
@@ -1734,7 +1734,7 @@ async fn analysis_pressure_rebuild_drains_events_arriving_during_tail_replay() {
         loop {
             let counts: (i64, i64) = sqlx::query_as(
                 r#"
-                SELECT COALESCE(SUM(success_count), 0), COALESCE(SUM(failure_count), 0)
+                SELECT COALESCE(SUM(success_count), 0)::BIGINT, COALESCE(SUM(failure_count), 0)::BIGINT
                 FROM observability.server_pressure_buckets
                 WHERE bucket_kind = 'five_minute'
                 "#,

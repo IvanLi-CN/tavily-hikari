@@ -2517,7 +2517,7 @@ where
         r#"
         SELECT
             COUNT(*) AS charged_rows,
-            COALESCE(SUM(business_credits), 0) AS charged_credits
+            COALESCE(SUM(business_credits), 0)::BIGINT AS charged_credits
         FROM billing_ledger
         WHERE billing_state = ?
           AND COALESCE(business_credits, 0) > 0
@@ -2545,7 +2545,7 @@ where
         r#"
         SELECT
             billing_subject,
-            COALESCE(SUM(business_credits), 0) AS total_credits,
+            COALESCE(SUM(business_credits), 0)::BIGINT AS total_credits,
             COUNT(*) AS charged_rows
         FROM billing_ledger
         WHERE billing_state = ?
@@ -2577,7 +2577,7 @@ where
         r#"
         SELECT
             token_id,
-            COALESCE(SUM(count), 0) AS total_credits
+            COALESCE(SUM(count), 0)::BIGINT AS total_credits
         FROM token_usage_buckets
         WHERE granularity = ?
           AND bucket_start >= ?
@@ -2607,7 +2607,7 @@ where
         r#"
         SELECT
             user_id,
-            COALESCE(SUM(count), 0) AS total_credits
+            COALESCE(SUM(count), 0)::BIGINT AS total_credits
         FROM account_usage_buckets
         WHERE granularity = ?
           AND bucket_start >= ?

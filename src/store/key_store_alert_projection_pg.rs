@@ -669,11 +669,11 @@ impl KeyStore {
         let (sources, observed_at, idle_sources, fresh_sources, stale_reason, history_sources, idle_history_sources) =
             sqlx::query_as::<_, (i64, Option<i64>, i64, i64, Option<String>, i64, i64)>(
                 r#"SELECT COUNT(tail.source_kind), MIN(tail.observed_at),
-                          CAST(COALESCE(SUM(CASE WHEN tail.phase = 'idle' THEN 1 ELSE 0 END), 0) AS BIGINT),
-                          CAST(COALESCE(SUM(CASE WHEN tail.observed_at IS NOT NULL AND tail.observed_at >= $1 THEN 1 ELSE 0 END), 0) AS BIGINT),
+                          CAST(COALESCE(SUM(CASE WHEN tail.phase = 'idle' THEN 1 ELSE 0 END), 0)::BIGINT AS BIGINT),
+                          CAST(COALESCE(SUM(CASE WHEN tail.observed_at IS NOT NULL AND tail.observed_at >= $1 THEN 1 ELSE 0 END), 0)::BIGINT AS BIGINT),
                           MAX(tail.stale_reason),
                           COUNT(history.source_kind),
-                          CAST(COALESCE(SUM(CASE WHEN history.phase = 'idle' THEN 1 ELSE 0 END), 0) AS BIGINT)
+                          CAST(COALESCE(SUM(CASE WHEN history.phase = 'idle' THEN 1 ELSE 0 END), 0)::BIGINT AS BIGINT)
                      FROM observability.dashboard_alert_projection_state AS tail
                      LEFT JOIN observability.dashboard_alert_projection_history_state AS history
                        ON history.source_kind = tail.source_kind"#,

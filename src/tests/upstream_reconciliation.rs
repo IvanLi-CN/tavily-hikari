@@ -923,7 +923,7 @@ async fn reconciliation_no_adjustment_completes_only_the_current_usage_generatio
     assert_eq!(second_generation, (2, 2, "no_adjustment".to_string()));
     assert_eq!(usage_hits.load(Ordering::SeqCst), 2);
     let adjustment_delta: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(delta_credits), 0) FROM billing_reconciliation_shadow_adjustments WHERE token_id = $1",
+        "SELECT COALESCE(SUM(delta_credits), 0)::BIGINT FROM billing_reconciliation_shadow_adjustments WHERE token_id = $1",
     )
     .bind(&token.id)
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
@@ -2171,7 +2171,7 @@ async fn reconciliation_all_key_cooldowns_defer_to_earliest_retry() {
         "all-key cooldown must retain its earliest wake: {outcome:?}"
     );
     let work_counts: (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*), COALESCE(SUM(completed_generation), 0) FROM upstream_reconciliation_work WHERE token_id LIKE 'all-cooldown-token-%'",
+        "SELECT COUNT(*), COALESCE(SUM(completed_generation), 0)::BIGINT FROM upstream_reconciliation_work WHERE token_id LIKE 'all-cooldown-token-%'",
     )
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await

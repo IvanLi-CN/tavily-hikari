@@ -656,10 +656,10 @@ impl KeyStore {
             LEFT JOIN (
                 SELECT
                     api_key_id,
-                    COALESCE(SUM(total_requests), 0) AS total_requests,
-                    COALESCE(SUM(success_count), 0) AS success_count,
-                    COALESCE(SUM(error_count), 0) AS error_count,
-                    COALESCE(SUM(quota_exhausted_count), 0) AS quota_exhausted_count
+                    COALESCE(SUM(total_requests), 0)::BIGINT AS total_requests,
+                    COALESCE(SUM(success_count), 0)::BIGINT AS success_count,
+                    COALESCE(SUM(error_count), 0)::BIGINT AS error_count,
+                    COALESCE(SUM(quota_exhausted_count), 0)::BIGINT AS quota_exhausted_count
                 FROM api_key_usage_buckets
                 WHERE bucket_secs = 86400
                 GROUP BY api_key_id

@@ -800,7 +800,7 @@ async fn pending_billing_for_previous_subject_stays_pending_after_token_binding_
         .expect("reconcile pending billing after subject flip");
 
     let token_minute_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
     )
     .bind(&token.id)
     .bind(GRANULARITY_MINUTE)
@@ -1469,7 +1469,7 @@ async fn pending_billing_for_previous_account_subject_stays_pending_after_token_
         .expect("reconcile pending billing after unbind");
 
     let account_minute_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_MINUTE)
@@ -1612,7 +1612,7 @@ async fn pending_billing_attempt_for_subject_charges_original_subject_after_bind
         .expect("settle pending billing attempt");
 
     let token_minute_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
     )
     .bind(&token.id)
     .bind(GRANULARITY_MINUTE)
@@ -1622,7 +1622,7 @@ async fn pending_billing_attempt_for_subject_charges_original_subject_after_bind
     assert_eq!(token_minute_sum, 2);
 
     let account_minute_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_MINUTE)
@@ -2002,7 +2002,7 @@ async fn settle_pending_billing_attempt_is_idempotent_across_instances() {
     tokio::try_join!(settle_a, settle_b).expect("join settle tasks");
 
     let token_minute_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
     )
     .bind(&token.id)
     .bind(GRANULARITY_MINUTE)
@@ -2195,7 +2195,7 @@ async fn bound_token_quota_checks_use_account_counters() {
         .expect("charge business quota credits");
 
     let account_minute_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_MINUTE)
@@ -2208,7 +2208,7 @@ async fn bound_token_quota_checks_use_account_counters() {
     );
 
     let token_minute_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
     )
     .bind(&token.id)
     .bind(GRANULARITY_MINUTE)
@@ -2350,7 +2350,7 @@ async fn business_quota_credits_cutover_preserves_existing_counters_once() {
         .expect("proxy restarted");
 
     let token_minute_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
     )
     .bind(&unbound_token.id)
     .bind(GRANULARITY_MINUTE)
@@ -2363,7 +2363,7 @@ async fn business_quota_credits_cutover_preserves_existing_counters_once() {
     );
 
     let token_hour_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
     )
     .bind(&unbound_token.id)
     .bind(GRANULARITY_HOUR)
@@ -2376,7 +2376,7 @@ async fn business_quota_credits_cutover_preserves_existing_counters_once() {
     );
 
     let token_request_minute_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
     )
     .bind(&unbound_token.id)
     .bind(GRANULARITY_REQUEST_MINUTE)
@@ -2402,7 +2402,7 @@ async fn business_quota_credits_cutover_preserves_existing_counters_once() {
     );
 
     let account_minute_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_MINUTE)
@@ -2415,7 +2415,7 @@ async fn business_quota_credits_cutover_preserves_existing_counters_once() {
     );
 
     let account_hour_sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_HOUR)
@@ -2458,7 +2458,7 @@ async fn business_quota_credits_cutover_preserves_existing_counters_once() {
         .expect("proxy restarted again");
 
     let token_minute_sum_after: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM token_usage_buckets WHERE token_id = $1 AND granularity = $2",
     )
     .bind(&unbound_token.id)
     .bind(GRANULARITY_MINUTE)
@@ -2558,7 +2558,7 @@ async fn account_quota_backfill_is_idempotent() {
         .expect("proxy reopened for first backfill");
 
     let first_account_minute: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_MINUTE)
@@ -2566,7 +2566,7 @@ async fn account_quota_backfill_is_idempotent() {
     .await
     .expect("read account minute after first backfill");
     let first_account_hour: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_HOUR)
@@ -2591,7 +2591,7 @@ async fn account_quota_backfill_is_idempotent() {
         .await
         .expect("proxy reopened for idempotent check");
     let second_account_minute: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_MINUTE)
@@ -2599,7 +2599,7 @@ async fn account_quota_backfill_is_idempotent() {
     .await
     .expect("read account minute after second init");
     let second_account_hour: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_HOUR)

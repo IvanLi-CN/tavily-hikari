@@ -1480,7 +1480,7 @@ async fn block_all_user_tag_zeroes_effective_quota_and_blocks_account_usage() {
     assert_eq!(quota_verdict.monthly_limit, 0);
 
     let request_usage: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_REQUEST_MINUTE)
@@ -1489,7 +1489,7 @@ async fn block_all_user_tag_zeroes_effective_quota_and_blocks_account_usage() {
     .expect("read raw request usage");
     assert_eq!(request_usage, 0);
     let hourly_usage: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_MINUTE)
@@ -1498,7 +1498,7 @@ async fn block_all_user_tag_zeroes_effective_quota_and_blocks_account_usage() {
     .expect("read hourly business usage");
     assert_eq!(hourly_usage, 0);
     let daily_usage: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(count), 0) FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
+        "SELECT COALESCE(SUM(count), 0)::BIGINT FROM account_usage_buckets WHERE user_id = $1 AND granularity = $2",
     )
     .bind(&user.user_id)
     .bind(GRANULARITY_HOUR)

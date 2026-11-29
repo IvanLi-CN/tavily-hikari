@@ -216,7 +216,7 @@ impl KeyStore {
 
         sqlx::query_scalar::<_, i64>(
             r#"
-            SELECT COALESCE(SUM(success_count), 0)::bigint
+            SELECT COALESCE(SUM(success_count), 0)::BIGINT::bigint
             FROM observability.dashboard_request_rollup_buckets
             WHERE bucket_secs = $1
               AND bucket_start >= $2
@@ -295,7 +295,7 @@ impl KeyStore {
 
         sqlx::query_scalar::<_, i64>(
             r#"
-            SELECT COALESCE(SUM(CASE WHEN result_status = $1 THEN 1 ELSE 0 END), 0)::bigint
+            SELECT COALESCE(SUM(CASE WHEN result_status = $1 THEN 1 ELSE 0 END), 0)::BIGINT::bigint
             FROM observability.request_logs
             WHERE visibility = $2
               AND created_at >= $3
@@ -739,7 +739,7 @@ impl KeyStore {
         filters: RequestLogsCatalogFilters<'_>,
     ) -> Result<i64, ProxyError> {
         let mut query = QueryBuilder::<sqlx::Postgres>::new(
-            "SELECT COALESCE(SUM(request_count), 0)::bigint FROM observability.request_log_catalog_rollups",
+            "SELECT COALESCE(SUM(request_count), 0)::BIGINT::bigint FROM observability.request_log_catalog_rollups",
         );
         Self::push_request_log_catalog_rollup_filters_pg(&mut query, scoped_key_id, since, filters);
         query
@@ -2067,14 +2067,14 @@ impl KeyStore {
             )
             SELECT
                 COUNT(*) AS total_requests,
-                COALESCE(SUM(CASE WHEN result_status = $4 THEN 1 ELSE 0 END), 0)::bigint AS success_count,
-                COALESCE(SUM(CASE WHEN result_status = $5 THEN 1 ELSE 0 END), 0)::bigint AS error_count,
-                COALESCE(SUM(CASE WHEN result_status = $6 THEN 1 ELSE 0 END), 0)::bigint AS quota_exhausted_count,
-                COALESCE(SUM(CASE WHEN request_value_bucket = 'valuable' AND result_status = $7 THEN 1 ELSE 0 END), 0)::bigint AS valuable_success_count,
-                COALESCE(SUM(CASE WHEN request_value_bucket = 'valuable' AND result_status IN ($8, $9) THEN 1 ELSE 0 END), 0)::bigint AS valuable_failure_count,
-                COALESCE(SUM(CASE WHEN request_value_bucket = 'other' AND result_status = $10 THEN 1 ELSE 0 END), 0)::bigint AS other_success_count,
-                COALESCE(SUM(CASE WHEN request_value_bucket = 'other' AND result_status IN ($11, $12) THEN 1 ELSE 0 END), 0)::bigint AS other_failure_count,
-                COALESCE(SUM(CASE WHEN request_value_bucket = 'unknown' THEN 1 ELSE 0 END), 0)::bigint AS unknown_count
+                COALESCE(SUM(CASE WHEN result_status = $4 THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS success_count,
+                COALESCE(SUM(CASE WHEN result_status = $5 THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS error_count,
+                COALESCE(SUM(CASE WHEN result_status = $6 THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS quota_exhausted_count,
+                COALESCE(SUM(CASE WHEN request_value_bucket = 'valuable' AND result_status = $7 THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS valuable_success_count,
+                COALESCE(SUM(CASE WHEN request_value_bucket = 'valuable' AND result_status IN ($8, $9) THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS valuable_failure_count,
+                COALESCE(SUM(CASE WHEN request_value_bucket = 'other' AND result_status = $10 THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS other_success_count,
+                COALESCE(SUM(CASE WHEN request_value_bucket = 'other' AND result_status IN ($11, $12) THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS other_failure_count,
+                COALESCE(SUM(CASE WHEN request_value_bucket = 'unknown' THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS unknown_count
             FROM scoped_logs
             "#,
         );
@@ -2121,15 +2121,15 @@ impl KeyStore {
             sqlx::query(
                 r#"
                 SELECT
-                    COALESCE(SUM(total_requests), 0)::bigint AS total_requests,
-                    COALESCE(SUM(success_count), 0)::bigint AS success_count,
-                    COALESCE(SUM(error_count), 0)::bigint AS error_count,
-                    COALESCE(SUM(quota_exhausted_count), 0)::bigint AS quota_exhausted_count,
-                    COALESCE(SUM(valuable_success_count), 0)::bigint AS valuable_success_count,
-                    COALESCE(SUM(valuable_failure_count), 0)::bigint AS valuable_failure_count,
-                    COALESCE(SUM(other_success_count), 0)::bigint AS other_success_count,
-                    COALESCE(SUM(other_failure_count), 0)::bigint AS other_failure_count,
-                    COALESCE(SUM(unknown_count), 0)::bigint AS unknown_count
+                    COALESCE(SUM(total_requests), 0)::BIGINT::bigint AS total_requests,
+                    COALESCE(SUM(success_count), 0)::BIGINT::bigint AS success_count,
+                    COALESCE(SUM(error_count), 0)::BIGINT::bigint AS error_count,
+                    COALESCE(SUM(quota_exhausted_count), 0)::BIGINT::bigint AS quota_exhausted_count,
+                    COALESCE(SUM(valuable_success_count), 0)::BIGINT::bigint AS valuable_success_count,
+                    COALESCE(SUM(valuable_failure_count), 0)::BIGINT::bigint AS valuable_failure_count,
+                    COALESCE(SUM(other_success_count), 0)::BIGINT::bigint AS other_success_count,
+                    COALESCE(SUM(other_failure_count), 0)::BIGINT::bigint AS other_failure_count,
+                    COALESCE(SUM(unknown_count), 0)::BIGINT::bigint AS unknown_count
                 FROM observability.api_key_usage_buckets
                 WHERE bucket_secs = 86400
                   AND bucket_start >= $1
@@ -2144,15 +2144,15 @@ impl KeyStore {
             sqlx::query(
                 r#"
                 SELECT
-                    COALESCE(SUM(total_requests), 0)::bigint AS total_requests,
-                    COALESCE(SUM(success_count), 0)::bigint AS success_count,
-                    COALESCE(SUM(error_count), 0)::bigint AS error_count,
-                    COALESCE(SUM(quota_exhausted_count), 0)::bigint AS quota_exhausted_count,
-                    COALESCE(SUM(valuable_success_count), 0)::bigint AS valuable_success_count,
-                    COALESCE(SUM(valuable_failure_count), 0)::bigint AS valuable_failure_count,
-                    COALESCE(SUM(other_success_count), 0)::bigint AS other_success_count,
-                    COALESCE(SUM(other_failure_count), 0)::bigint AS other_failure_count,
-                    COALESCE(SUM(unknown_count), 0)::bigint AS unknown_count
+                    COALESCE(SUM(total_requests), 0)::BIGINT::bigint AS total_requests,
+                    COALESCE(SUM(success_count), 0)::BIGINT::bigint AS success_count,
+                    COALESCE(SUM(error_count), 0)::BIGINT::bigint AS error_count,
+                    COALESCE(SUM(quota_exhausted_count), 0)::BIGINT::bigint AS quota_exhausted_count,
+                    COALESCE(SUM(valuable_success_count), 0)::BIGINT::bigint AS valuable_success_count,
+                    COALESCE(SUM(valuable_failure_count), 0)::BIGINT::bigint AS valuable_failure_count,
+                    COALESCE(SUM(other_success_count), 0)::BIGINT::bigint AS other_success_count,
+                    COALESCE(SUM(other_failure_count), 0)::BIGINT::bigint AS other_failure_count,
+                    COALESCE(SUM(unknown_count), 0)::BIGINT::bigint AS unknown_count
                 FROM observability.api_key_usage_buckets
                 WHERE bucket_secs = 86400
                   AND bucket_start >= $1

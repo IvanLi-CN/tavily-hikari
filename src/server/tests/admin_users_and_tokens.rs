@@ -253,7 +253,7 @@ use super::upstream_support_and_manual_jobs::*;
             &pool,
             r#"
             EXPLAIN QUERY PLAN
-            SELECT user_id, COALESCE(SUM(value), 0) AS total
+            SELECT user_id, COALESCE(SUM(value), 0)::BIGINT AS total
             FROM account_usage_rollup_buckets
             WHERE metric_kind = 'primary_success'
               AND bucket_kind = 'five_minute'

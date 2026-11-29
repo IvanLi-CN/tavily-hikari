@@ -2496,7 +2496,7 @@ impl KeyStore {
         let mut projections = HashMap::<String, AccountShadowDailyProjection>::new();
         let mut delta_query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
             "SELECT SUBSTRING(billing_subject FROM 9) AS user_id, \
-             CAST(COALESCE(SUM(delta_credits), 0) AS BIGINT) \
+             CAST(COALESCE(SUM(delta_credits), 0)::BIGINT AS BIGINT) \
              FROM core.billing_reconciliation_shadow_adjustments \
              WHERE billing_subject IN (",
         );
@@ -2561,16 +2561,16 @@ impl KeyStore {
             .push(", ")
             .push_bind(RECONCILIATION_STATUS_SHADOW_DEGRADED)
             .push(
-                ") THEN 1 ELSE 0 END), 0) AS BIGINT) AS terminal_windows, \
+                ") THEN 1 ELSE 0 END), 0)::BIGINT AS BIGINT) AS terminal_windows, \
                  CAST(COALESCE(SUM(CASE WHEN s.status IN (",
             )
             .push_bind(RECONCILIATION_STATUS_SHADOW_SETTLED)
             .push(", ")
             .push_bind(RECONCILIATION_STATUS_SHADOW_DEGRADED)
             .push(
-                ") THEN COALESCE(s.upstream_usage, 0) ELSE 0 END), 0) AS BIGINT) AS settled_shadow_usage, \
-                 CAST(COALESCE(SUM(CASE WHEN s.status = 'shadow_settled' THEN 1 ELSE 0 END), 0) AS BIGINT) AS settled_windows, \
-                 CAST(COALESCE(SUM(CASE WHEN s.status = 'shadow_degraded' THEN 1 ELSE 0 END), 0) AS BIGINT) AS degraded_windows \
+                ") THEN COALESCE(s.upstream_usage, 0) ELSE 0 END), 0)::BIGINT AS BIGINT) AS settled_shadow_usage, \
+                 CAST(COALESCE(SUM(CASE WHEN s.status = 'shadow_settled' THEN 1 ELSE 0 END), 0)::BIGINT AS BIGINT) AS settled_windows, \
+                 CAST(COALESCE(SUM(CASE WHEN s.status = 'shadow_degraded' THEN 1 ELSE 0 END), 0)::BIGINT AS BIGINT) AS degraded_windows \
                  FROM relevant_windows w \
                  LEFT JOIN core.upstream_reconciliation_settlements s \
                    ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code \
@@ -2650,7 +2650,7 @@ impl KeyStore {
             .push(", ")
             .push_bind(RECONCILIATION_STATUS_DEGRADED)
             .push(
-                ") THEN 1 ELSE 0 END), 0) AS BIGINT) AS terminal_windows \
+                ") THEN 1 ELSE 0 END), 0)::BIGINT AS BIGINT) AS terminal_windows \
                  FROM actual_only_windows w \
                  LEFT JOIN core.upstream_reconciliation_settlements s \
                    ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code \

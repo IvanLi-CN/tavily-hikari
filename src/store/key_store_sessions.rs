@@ -1922,7 +1922,7 @@ impl KeyStore {
              t.business_calls_1h_delta,
              t.daily_credits_delta,
              t.monthly_credits_delta,
-             COALESCE(COUNT(b.user_id), 0) AS user_count
+             COALESCE(COUNT(b.user_id), 0)::BIGINT AS user_count
            FROM core.user_tags t
            LEFT JOIN core.user_tag_bindings b ON b.tag_id = t.id
            WHERE t.id = $1

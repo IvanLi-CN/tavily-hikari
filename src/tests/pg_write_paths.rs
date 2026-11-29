@@ -324,7 +324,7 @@ async fn token_log_credit_sum(store: &KeyStore, backend: Backend, token_id: &str
         store,
         backend,
         &format!(
-            "SELECT CAST(COALESCE(SUM(business_credits), 0) AS BIGINT) FROM {relation} WHERE token_id = ?"
+            "SELECT CAST(COALESCE(SUM(business_credits), 0)::BIGINT AS BIGINT) FROM {relation} WHERE token_id = ?"
         ),
         &[Bind::Text(token_id)],
     )
@@ -628,7 +628,7 @@ async fn run_request_log_flush_sequence(
     let key_bucket_total = fetch_scalar(
         store,
         backend,
-        "SELECT CAST(COALESCE(SUM(total_requests), 0) AS BIGINT) FROM observability.api_key_usage_buckets \
+        "SELECT CAST(COALESCE(SUM(total_requests), 0)::BIGINT AS BIGINT) FROM observability.api_key_usage_buckets \
          WHERE api_key_id = $1",
         &[Bind::Text(&key_id)],
     )
@@ -636,7 +636,7 @@ async fn run_request_log_flush_sequence(
     let key_bucket_success = fetch_scalar(
         store,
         backend,
-        "SELECT CAST(COALESCE(SUM(success_count), 0) AS BIGINT) FROM observability.api_key_usage_buckets \
+        "SELECT CAST(COALESCE(SUM(success_count), 0)::BIGINT AS BIGINT) FROM observability.api_key_usage_buckets \
          WHERE api_key_id = $1",
         &[Bind::Text(&key_id)],
     )
@@ -644,7 +644,7 @@ async fn run_request_log_flush_sequence(
     let key_bucket_error = fetch_scalar(
         store,
         backend,
-        "SELECT CAST(COALESCE(SUM(error_count), 0) AS BIGINT) FROM observability.api_key_usage_buckets \
+        "SELECT CAST(COALESCE(SUM(error_count), 0)::BIGINT AS BIGINT) FROM observability.api_key_usage_buckets \
          WHERE api_key_id = $1",
         &[Bind::Text(&key_id)],
     )
@@ -653,7 +653,7 @@ async fn run_request_log_flush_sequence(
     let dashboard_bucket_total = fetch_scalar(
         store,
         backend,
-        "SELECT CAST(COALESCE(SUM(total_requests), 0) AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
+        "SELECT CAST(COALESCE(SUM(total_requests), 0)::BIGINT AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
          WHERE bucket_start = $1 AND bucket_secs = $2",
         &[Bind::Int(bucket_start), Bind::Int(SECS_PER_MINUTE_I64)],
     )
@@ -661,7 +661,7 @@ async fn run_request_log_flush_sequence(
     let dashboard_bucket_success = fetch_scalar(
         store,
         backend,
-        "SELECT CAST(COALESCE(SUM(success_count), 0) AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
+        "SELECT CAST(COALESCE(SUM(success_count), 0)::BIGINT AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
          WHERE bucket_start = $1 AND bucket_secs = $2",
         &[Bind::Int(bucket_start), Bind::Int(SECS_PER_MINUTE_I64)],
     )
@@ -669,7 +669,7 @@ async fn run_request_log_flush_sequence(
     let dashboard_bucket_error = fetch_scalar(
         store,
         backend,
-        "SELECT CAST(COALESCE(SUM(error_count), 0) AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
+        "SELECT CAST(COALESCE(SUM(error_count), 0)::BIGINT AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
          WHERE bucket_start = $1 AND bucket_secs = $2",
         &[Bind::Int(bucket_start), Bind::Int(SECS_PER_MINUTE_I64)],
     )

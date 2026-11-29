@@ -715,7 +715,7 @@ async fn request_stats_shutdown_drains_pending_rollups() {
         .expect("drain request stats coalescer");
 
     let persisted: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60",
+        "SELECT COALESCE(SUM(total_requests), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60",
     )
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
@@ -906,7 +906,7 @@ async fn integrity_audits_work_when_daily_seal_verification_is_due() {
         .expect("run due seal verification and audit work together");
     assert_eq!(result.state, "repaired");
     let repaired: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
+        "SELECT COALESCE(SUM(total_requests), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
     )
     .bind(range_start)
     .bind(latest_closed)
@@ -955,7 +955,7 @@ async fn integrity_keeps_initial_hot_scan_ahead_of_history() {
         .expect("run initial hot slice");
     assert_eq!(result.state, "repaired");
     let hot_rollup: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
+        "SELECT COALESCE(SUM(total_requests), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
     )
     .bind(hot_range_start)
     .bind(hot_range_end)
@@ -964,7 +964,7 @@ async fn integrity_keeps_initial_hot_scan_ahead_of_history() {
     .expect("read hot repair result");
     assert_eq!(hot_rollup, 1);
     let history_rollup: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start = $1",
+        "SELECT COALESCE(SUM(total_requests), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start = $1",
     )
     .bind(history_created_at.div_euclid(SECS_PER_MINUTE) * SECS_PER_MINUTE)
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
@@ -1025,7 +1025,7 @@ async fn integrity_resets_persisted_checkpoint_after_restart() {
         .expect("repair from the refreshed source checkpoint");
     assert_eq!(repaired.state, "repaired");
     let credits: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(local_estimated_credits), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
+        "SELECT COALESCE(SUM(local_estimated_credits), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
     )
     .bind(range_start)
     .bind(range_end)
@@ -1602,7 +1602,7 @@ async fn rebalance_rollup_recovery_is_fenced_and_resumable() {
     assert!(matches!(third.state.as_str(), "verified" | "repaired"));
 
     let recovered_total: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
+        "SELECT COALESCE(SUM(total_requests), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
     )
     .bind(recovery_start)
     .bind(recovery_start + SECS_PER_FIVE_MINUTES)
@@ -1622,7 +1622,7 @@ async fn rebalance_rollup_recovery_is_fenced_and_resumable() {
         .await
         .expect("verify completed recovery is idempotent");
     let idempotent_total: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
+        "SELECT COALESCE(SUM(total_requests), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
     )
     .bind(recovery_start)
     .bind(recovery_start + SECS_PER_FIVE_MINUTES)
@@ -1699,7 +1699,7 @@ async fn integrity_pages_dense_source_without_partial_rollup_writes() {
         .expect("second integrity slice");
     assert_eq!(second.state, "repaired");
     let repaired_total: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
+        "SELECT COALESCE(SUM(total_requests), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
     )
     .bind(range_start)
     .bind(range_end)
@@ -2361,12 +2361,12 @@ async fn integrity_seal_restores_a_corrupted_daily_rollup() {
         "UPDATE dashboard_rollup_integrity_work_items
          SET source_fence = $1,
              source_version = (
-                 SELECT COALESCE(SUM(revision), 0)
+                 SELECT COALESCE(SUM(revision), 0)::BIGINT
                  FROM dashboard_rollup_source_revisions
                  WHERE bucket_start >= range_start AND bucket_start < range_end
              ),
              durable_source_version = (
-                 SELECT COALESCE(SUM(revision), 0)
+                 SELECT COALESCE(SUM(revision), 0)::BIGINT
                  FROM dashboard_rollup_source_revisions
                  WHERE bucket_start >= range_start AND bucket_start < range_end
              )
