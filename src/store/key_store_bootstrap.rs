@@ -386,6 +386,8 @@ impl KeyStore {
         database_url: &str,
         backend_time: BackendTime,
     ) -> Result<Self, ProxyError> {
+        #[cfg(test)]
+        ensure_test_database(database_url).await;
         let pg_store = crate::store::pg::PgStore::connect(database_url)
             .await
             .map_err(|err| ProxyError::Other(format!("failed to connect to postgresql: {err}")))?;
@@ -2722,4 +2724,111 @@ impl KeyStore {
 #[cfg(test)]
 fn test_postgres_url() -> Option<String> {
     crate::tavily_proxy::test_database_url_override_for_store()
+        .map(|url| test_database_url_with_isolation(&url))
+}
+
+/// Per-test database isolation.
+///
+/// The suite shares one PostgreSQL server and seeds rows freely, so a single database makes the
+/// pass/fail count depend on execution order (observed 394/482 vs 374/491 on identical code).
+/// `libtest` names the worker thread after the running test, which gives a stable per-test key.
+#[cfg(test)]
+pub(crate) fn test_database_url_with_isolation(base: &str) -> String {
+    let key = std::thread::current()
+        .name()
+        .map(test_database_key)
+        .unwrap_or_else(|| "main".to_string());
+    with_test_database_name(base, &format!("th_t_{key}"))
+}
+
+/// Database names are limited to 63 bytes and test names are long, so the key is a hash.
+#[cfg(test)]
+fn test_database_key(name: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Replaces the database component of a `postgres://` URL, keeping credentials, host and query.
+#[cfg(test)]
+fn with_test_database_name(url: &str, database: &str) -> String {
+    match url.rsplit_once('/') {
+        Some((prefix, tail)) => {
+            let suffix = match tail.find('?') {
+                Some(index) => &tail[index..],
+                None => "",
+            };
+            format!("{prefix}/{database}{suffix}")
+        }
+        None => url.to_string(),
+    }
+}
+
+/// Creates the per-test database by cloning `th_test_template`, so each test starts from the
+/// migrated-but-empty schema without paying for a migration run.
+#[cfg(test)]
+pub(crate) async fn ensure_test_database(database_url: &str) {
+    use sqlx::postgres::PgPoolOptions;
+
+    const TEMPLATE: &str = "th_test_template";
+
+    let Some(base) = std::env::var("TAVILY_TEST_PG_URL").ok() else {
+        return;
+    };
+    let database = database_url
+        .rsplit_once('/')
+        .map(|(_, tail)| tail.split('?').next().unwrap_or(tail).to_string())
+        .unwrap_or_default();
+    if database.is_empty() {
+        return;
+    }
+
+    let Ok(admin) = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&base)
+        .await
+    else {
+        return;
+    };
+
+    // The template carries the migrated schema with no rows. Build it once per server.
+    let template_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)",
+    )
+    .bind(TEMPLATE)
+    .fetch_one(&admin)
+    .await
+    .unwrap_or(false);
+    if !template_exists {
+        let _ = sqlx::query(&format!("CREATE DATABASE \"{TEMPLATE}\""))
+            .execute(&admin)
+            .await;
+        if let Ok(pool) = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&with_test_database_name(&base, TEMPLATE))
+            .await
+        {
+            let _ = crate::store::pg::PgStore::run_migrations(&pool).await;
+            pool.close().await;
+        }
+    }
+
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)",
+    )
+    .bind(&database)
+    .fetch_one(&admin)
+    .await
+    .unwrap_or(false);
+    if !exists {
+        let _ = sqlx::query(&format!(
+            "CREATE DATABASE \"{database}\" TEMPLATE \"{TEMPLATE}\""
+        ))
+        .execute(&admin)
+        .await;
+    }
+    admin.close().await;
 }
