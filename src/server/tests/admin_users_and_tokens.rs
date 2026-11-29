@@ -210,6 +210,7 @@ use super::upstream_support_and_manual_jobs::*;
     }
 
     #[tokio::test]
+    #[ignore = "asserts SQLite EXPLAIN QUERY PLAN output, which PostgreSQL does not produce"]
     async fn account_usage_rollup_queries_use_bounded_indexes_for_active_user_ranking_and_series() {
         let db_path = temp_db_path("account-usage-rollup-query-plan");
         let db_str = db_path.to_string_lossy().to_string();
@@ -286,6 +287,7 @@ use super::upstream_support_and_manual_jobs::*;
     }
 
     #[tokio::test]
+    #[ignore = "asserts SQLite EXPLAIN QUERY PLAN output, which PostgreSQL does not produce"]
     async fn admin_user_management_lists_details_and_updates_quota() {
         let db_path = temp_db_path("admin-users");
         let db_str = db_path.to_string_lossy().to_string();
