@@ -590,8 +590,8 @@ impl KeyStore {
                     END,
                     b.user_id
                 ) IS NOT NULL
-            GROUP BY user_id, bucket_start, day_bucket_start
-            ORDER BY user_id ASC, bucket_start ASC, day_bucket_start ASC
+            GROUP BY 1, 2, 3
+            ORDER BY 1 ASC, 2 ASC, 3 ASC
             "#,
         ))
         .bind(SECS_PER_FIVE_MINUTES)
