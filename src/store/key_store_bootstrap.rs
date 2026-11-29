@@ -2721,22 +2721,5 @@ impl KeyStore {
 /// follow the same selection.
 #[cfg(test)]
 fn test_postgres_url() -> Option<String> {
-    let url = crate::tavily_proxy::test_database_url_override_for_store()?;
-    Some(with_test_search_path(&url))
-}
-
-/// Tests assert against bare table names (`api_keys`, `request_logs`), while the schemas live in
-/// `core` and `observability`. Setting `search_path` keeps those assertions readable instead of
-/// qualifying 1151 call sites by hand.
-#[cfg(test)]
-pub(crate) fn with_test_search_path(url: &str) -> String {
-    const OPTION: &str = "options=-csearch_path%3Dcore%2Cobservability%2Cpublic";
-    if url.contains("search_path") {
-        return url.to_string();
-    }
-    if url.contains('?') {
-        format!("{url}&{OPTION}")
-    } else {
-        format!("{url}?{OPTION}")
-    }
+    crate::tavily_proxy::test_database_url_override_for_store()
 }
