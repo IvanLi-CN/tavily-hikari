@@ -493,6 +493,7 @@ impl TavilyProxy {
             .key_store
             .list_active_api_key_transient_backoffs(ranked, API_REBALANCE_HTTP_BACKOFF_SCOPE, now)
             .await?;
+        eprintln!("CPROBE cooldowns");
         let recent_rate_limited_counts = self
             .key_store
             .list_recent_rate_limited_request_counts_for_keys(
@@ -500,6 +501,7 @@ impl TavilyProxy {
                 now - HTTP_PROJECT_AFFINITY_RECENT_PRESSURE_WINDOW_SECS,
             )
             .await?;
+        eprintln!("CPROBE rate_limited");
         let recent_billable_counts = self
             .key_store
             .list_recent_billable_request_counts_for_keys(
@@ -507,7 +509,9 @@ impl TavilyProxy {
                 now - HTTP_PROJECT_AFFINITY_RECENT_PRESSURE_WINDOW_SECS,
             )
             .await?;
+        eprintln!("CPROBE billable");
         let last_used_at = self.key_store.list_api_key_last_used_at(ranked).await?;
+        eprintln!("CPROBE last_used");
 
         let mut candidates = ranked
             .iter()
@@ -632,6 +636,7 @@ impl TavilyProxy {
         auth_token_id: Option<&str>,
         project_id: Option<&str>,
     ) -> Result<Option<HttpProjectAffinitySelection>, ProxyError> {
+        eprintln!("KPROBE acquire_key_for_http_project");
         let Some(context) = self
             .resolve_http_project_affinity_context(auth_token_id, project_id)
             .await?
@@ -762,9 +767,11 @@ impl TavilyProxy {
         auth_token_id: Option<&str>,
         route_key: Option<&str>,
     ) -> Result<ApiRouteAffinitySelection, ProxyError> {
+        eprintln!("KPROBE acquire_key_for_api_route");
         let context = self
             .resolve_api_route_affinity_context(auth_token_id, route_key)
             .await?;
+        eprintln!("RPROBE after_context");
         let now = self.backend_time.now_ts();
 
         if let Some(context) = context.as_ref() {
@@ -785,6 +792,7 @@ impl TavilyProxy {
                         now,
                     )
                     .await?;
+        eprintln!("RPROBE after_backoff");
                 if !backoff.contains_key(existing_key_id)
                     && let Some(lease) = self
                         .key_store
@@ -811,6 +819,7 @@ impl TavilyProxy {
                 )
                 .await?;
             let ordered = self.build_api_rebalance_candidates(&ranked, now).await?;
+        eprintln!("RPROBE after_candidates");
             let selection_effect = Self::api_rebalance_selection_effect(&ordered);
             let existing_key_cooled = existing_key_id.as_ref().is_some_and(|key_id| {
                 ordered
@@ -1022,6 +1031,7 @@ impl TavilyProxy {
         &self,
         auth_token_id: Option<&str>,
     ) -> Result<ApiKeyLease, ProxyError> {
+        eprintln!("KPROBE acquire_key_for");
         let Some(token_id) = auth_token_id else {
             // No token id (e.g. certain internal or dev flows) → plain global scheduling.
             return self

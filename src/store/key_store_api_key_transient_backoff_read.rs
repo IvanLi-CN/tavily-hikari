@@ -5,6 +5,7 @@ impl KeyStore {
         scope: &str,
         now: i64,
     ) -> Result<HashMap<String, ApiKeyTransientBackoffState>, ProxyError> {
+        eprintln!("SPROBE k_backoff");
         self.list_active_api_key_transient_backoffs_pg(key_ids, scope, now).await
     }
 

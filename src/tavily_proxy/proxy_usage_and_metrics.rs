@@ -416,6 +416,7 @@ impl TavilyProxy {
         result_status: &str,
         error_message: Option<&str>,
     ) -> Result<(), ProxyError> {
+        eprintln!("PPROBE record_token_attempt");
         self.record_token_attempt_metadata(
             token_id,
             method,

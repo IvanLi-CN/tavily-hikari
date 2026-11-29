@@ -368,6 +368,7 @@ impl TavilyProxy {
         inject_upstream_bearer_auth: bool,
         client_ip: Option<&ClientIpInfo>,
     ) -> Result<(ProxyResponse, AttemptAnalysis), ProxyError> {
+        eprintln!("PPROBE json_endpoint");
         let upstream_operation = http_upstream_operation(upstream_path);
         let key_selection_started = std::time::Instant::now();
         let (
@@ -386,6 +387,7 @@ impl TavilyProxy {
             )
             .await?
         };
+        eprintln!("EPROBE key_selected");
         crate::observability::global_metrics().record_http_phase_legacy(
             display_path,
             method.as_str(),
@@ -500,10 +502,11 @@ impl TavilyProxy {
                     self.record_research_request_affinity(&request_id, &lease.id, token_id)
                         .await?;
                 }
-
+                eprintln!("HPROBE before_reconcile");
                 let mut key_effect = self
                     .reconcile_key_health(&lease, display_path, &analysis, auth_token_id)
                     .await?;
+                eprintln!("HPROBE after_reconcile");
                 if key_effect.code == KEY_EFFECT_NONE && analysis.status == OUTCOME_SUCCESS {
                     key_effect = self
                         .clear_transient_backoffs_after_success(&lease.id, display_path, auth_token_id)

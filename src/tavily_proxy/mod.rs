@@ -1348,18 +1348,22 @@ impl TokenQuota {
         let month_start = start_of_month(now).timestamp();
         match subject {
             QuotaSubject::Account(user_id) => {
+                eprintln!("QPROBE limits");
                 let limits = self
                     .store
                     .resolve_account_quota_resolution(user_id)
                     .await?
                     .effective;
+                eprintln!("QPROBE acct_hourly");
                 let hourly_used = self
                     .store
                     .sum_account_usage_buckets(user_id, GRANULARITY_MINUTE, hour_window_start)
                     .await?;
+                eprintln!("QPROBE acct_daily");
                 let daily_used = self
                     .current_account_daily_used(user_id, day_window_start, day_window_end)
                     .await?;
+                eprintln!("QPROBE acct_monthly");
                 let monthly_used = self
                     .store
                     .fetch_account_monthly_count(user_id, month_start)
@@ -1374,13 +1378,16 @@ impl TokenQuota {
                 ))
             }
             QuotaSubject::Token(token_id) => {
+                eprintln!("QPROBE tok_hourly");
                 let hourly_used = self
                     .store
                     .sum_usage_buckets(token_id, GRANULARITY_MINUTE, hour_window_start)
                     .await?;
+                eprintln!("QPROBE tok_daily");
                 let daily_used = self
                     .current_token_daily_used(token_id, day_window_start, day_window_end)
                     .await?;
+                eprintln!("QPROBE tok_monthly");
                 let monthly_used = self
                     .store
                     .fetch_monthly_count(token_id, month_start)

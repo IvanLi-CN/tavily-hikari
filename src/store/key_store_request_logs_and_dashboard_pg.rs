@@ -1756,7 +1756,7 @@ impl KeyStore {
         record: ApiKeyMaintenanceRecord,
     ) -> Result<(), ProxyError> {
         let auth_token_id = if let Some(auth_token_id) = record.auth_token_id.as_deref() {
-            sqlx::query_scalar::<_, i64>("SELECT 1 FROM core.auth_tokens WHERE id = $1 LIMIT 1")
+            sqlx::query_scalar::<_, i64>("SELECT 1::bigint FROM core.auth_tokens WHERE id = $1 LIMIT 1")
                 .bind(auth_token_id)
                 .fetch_optional(self.pg()?)
                 .await?

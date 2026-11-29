@@ -1272,6 +1272,7 @@ async fn proxy_tavily_http_endpoint(
                     .release_business_calls_1h_reservation(business_calls_reservation.take())
                     .await;
                 eprintln!("tavily http {} proxy error: {err}", config.upstream_path);
+            eprintln!("DBERR {}", std::backtrace::Backtrace::force_capture());
                 if let Some(tid) = token_id_for_logs.as_deref() {
                     let msg = err.to_string();
                     let _ = state
