@@ -28,9 +28,7 @@ pub(crate) const PG_TEST_URL_ENV: &str = "TAVILY_TEST_PG_URL";
 
 pub(crate) fn pg_test_database_url() -> Option<String> {
     match std::env::var(PG_TEST_URL_ENV) {
-        Ok(url) if !url.trim().is_empty() => Some(crate::store::with_test_search_path(
-            &crate::store::test_database_url_with_isolation(&url),
-        )),
+        Ok(url) if !url.trim().is_empty() => Some(url),
         _ => {
             println!("postgresql test: skipped ({PG_TEST_URL_ENV} unset)");
             None

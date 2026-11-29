@@ -2731,7 +2731,7 @@ fn test_postgres_url() -> Option<String> {
 /// The schemas are `core` and `observability`, while the suite asserts against bare names such
 /// as `request_logs`. Raising them in `search_path` keeps those statements unchanged.
 #[cfg(test)]
-pub(crate) fn with_test_search_path(url: &str) -> String {
+fn with_test_search_path(url: &str) -> String {
     const OPTION: &str = "options=-csearch_path%3Dcore%2Cobservability%2Cpublic";
     if url.contains("search_path") {
         return url.to_string();
