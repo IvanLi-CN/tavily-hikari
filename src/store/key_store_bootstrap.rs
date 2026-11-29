@@ -2754,7 +2754,9 @@ pub(crate) fn test_database_url_with_isolation(base: &str) -> String {
         .name()
         .map(test_database_key)
         .unwrap_or_else(|| "main".to_string());
-    with_test_database_name(base, &format!("th_t_{key}"))
+    // The process id keeps each `cargo test` run on a fresh database: a test that seeds a
+    // primary key would otherwise collide with the rows its previous run left behind.
+    with_test_database_name(base, &format!("th_t_{}_{key}", std::process::id()))
 }
 
 /// Database names are limited to 63 bytes and test names are long, so the key is a hash.
