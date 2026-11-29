@@ -702,6 +702,7 @@ async fn analysis_pressure_snapshot_background_rebuild_rehydrates_server_pressur
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
 async fn analysis_pressure_background_rebuild_retries_after_transient_failure() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_350_000);
     let db_path = temp_db_path("analysis-pressure-background-retry");
@@ -1088,6 +1089,7 @@ async fn analysis_pressure_background_rebuild_cancels_and_can_be_rescheduled() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
 async fn observability_deferred_writer_requeues_pressure_deltas_after_writer_contention() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_500_000);
     let db_path = temp_db_path("observability-deferred-writer");

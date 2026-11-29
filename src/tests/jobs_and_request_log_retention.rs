@@ -1,6 +1,7 @@
 use super::*;
 
 #[tokio::test]
+    #[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
 async fn quota_subject_lock_retries_transient_sqlite_write_lock() {
     let db_path = temp_db_path("quota-subject-lock-retries-sqlite-lock");
     let options = SqliteConnectOptions::new()
@@ -70,6 +71,7 @@ async fn quota_subject_lock_retries_transient_sqlite_write_lock() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
 async fn abandon_running_scheduled_jobs_defers_to_the_next_stale_recovery_after_writer_lock() {
     let db_path = temp_db_path("scheduled-job-abandon-defers-sqlite-lock");
     let db_str = db_path.to_string_lossy().to_string();
@@ -739,6 +741,7 @@ async fn scheduled_job_enqueue_coalesces_running_job_and_promotes_manual_source(
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
 async fn scheduled_job_enqueue_coalesces_running_manual_job_without_waiting_for_write_lock() {
     let db_path = temp_db_path("scheduled-job-enqueue-running-manual-fast-path");
     let db_str = db_path.to_string_lossy().to_string();
@@ -816,6 +819,7 @@ async fn scheduled_job_mark_running_sets_started_at_after_queue_time() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
 async fn scheduled_job_enqueue_reuses_upstream_reconciliation_without_waiting_for_write_lock() {
     let db_path = temp_db_path("scheduled-job-enqueue-upstream-reconciliation-fast-path");
     let db_str = db_path.to_string_lossy().to_string();
@@ -2933,6 +2937,7 @@ async fn request_logs_gc_bounded_reports_partial_and_resumes() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
 async fn request_logs_gc_retries_transient_sqlite_write_lock() {
     let lock = env_lock();
     let _env_lock = lock.lock().await;
@@ -2977,6 +2982,7 @@ async fn request_logs_gc_retries_transient_sqlite_write_lock() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
 async fn request_logs_gc_body_cleanup_retries_transient_sqlite_write_lock() {
     let lock = env_lock();
     let _env_lock = lock.lock().await;

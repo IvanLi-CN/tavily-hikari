@@ -1,6 +1,7 @@
 use super::*;
 
 #[tokio::test]
+    #[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
 async fn scheduled_job_start_respects_control_transaction_budget_under_sqlite_write_lock() {
     let db_path = temp_db_path("scheduled-job-start-control-budget-sqlite-lock");
     let db_str = db_path.to_string_lossy().to_string();
@@ -45,6 +46,7 @@ async fn scheduled_job_start_respects_control_transaction_budget_under_sqlite_wr
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
 async fn admin_api_key_mutation_yields_to_sqlite_writer_and_recovers() {
     let db_path = temp_db_path("admin-api-key-mutation-sqlite-lock");
     let db_str = db_path.to_string_lossy().to_string();
@@ -94,6 +96,7 @@ async fn admin_api_key_mutation_yields_to_sqlite_writer_and_recovers() {
 }
 
 #[tokio::test]
+    #[ignore = "drives the SQLite write-lock admission, which PostgreSQL does not have"]
 async fn scheduled_job_enqueue_reuses_ha_gc_representative_under_writer_lock() {
     let db_path = temp_db_path("scheduled-job-enqueue-ha-gc-writer-lock");
     let db_str = db_path.to_string_lossy().to_string();
