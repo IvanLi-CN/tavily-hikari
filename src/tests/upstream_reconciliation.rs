@@ -77,10 +77,10 @@ async fn reconciliation_controlled_retry_advances_the_claim_attempt_before_succe
     assert!(continuation.created);
 
     let first_row: (i64, String, i64, i64, String) = sqlx::query_as(
-        "SELECT id, status, attempt, claim_generation, message FROM scheduled_jobs WHERE id = $1",
+        "SELECT id, status, attempt, claim_generation, message FROM scheduled_jobs WHERE id = ?",
     )
     .bind(first_claim.id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read completed first attempt");
     assert_eq!(first_row.0, first_claim.id);
@@ -124,10 +124,10 @@ async fn reconciliation_controlled_retry_advances_the_claim_attempt_before_succe
         .expect("finish successful retry");
 
     let retry_row: (i64, String, i64, i64) = sqlx::query_as(
-        "SELECT id, status, attempt, claim_generation FROM scheduled_jobs WHERE id = $1",
+        "SELECT id, status, attempt, claim_generation FROM scheduled_jobs WHERE id = ?",
     )
     .bind(second_claim.id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read completed retry");
     assert_eq!(retry_row.0, continuation.job_id);
@@ -367,7 +367,7 @@ async fn shadow_usage_records_even_when_active_upstream_mcp_sessions_block_preci
             expires_at,
             revoked_at,
             revoke_reason
-        ) VALUES ($1, $2, NULL, $3, NULL, '2025-03-26', NULL, $4, 'control', NULL, NULL, NULL, NULL, NULL, NULL, $5, $6, $7, NULL, NULL)
+        ) VALUES (?, ?, NULL, ?, NULL, '2025-03-26', NULL, ?, 'control', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL)
         "#,
     )
     .bind("sess-shadow-blocker")
@@ -377,7 +377,7 @@ async fn shadow_usage_records_even_when_active_upstream_mcp_sessions_block_preci
     .bind(now - 300)
     .bind(now - 60)
     .bind(now + 3_600)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert active upstream session");
 
@@ -405,13 +405,13 @@ async fn shadow_usage_records_even_when_active_upstream_mcp_sessions_block_preci
         r#"
         SELECT period_code, settlement_mode, project_id
         FROM upstream_reconciliation_usage
-        WHERE token_id = $1 AND key_id = $2
+        WHERE token_id = ? AND key_id = ?
         LIMIT 1
         "#,
     )
     .bind(&token.id)
     .bind("key-shadow-compare")
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fetch shadow usage row");
     assert_eq!(row.0, period.code);
@@ -511,7 +511,7 @@ async fn run_upstream_reconciliation_once_updates_runtime_markers() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, $11)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
         "#,
     )
     .bind(&token.id)
@@ -525,7 +525,7 @@ async fn run_upstream_reconciliation_once_updates_runtime_markers() {
     .bind(now - 900)
     .bind(now - 900)
     .bind("shadow")
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert due reconciliation usage");
     for candidate_index in 1..20 {
@@ -535,7 +535,7 @@ async fn run_upstream_reconciliation_once_updates_runtime_markers() {
                 token_id, key_id, period_code, project_id, billing_subject, period_start,
                 period_end, request_count, first_used_at, last_used_at, updated_at,
                 settlement_mode
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
             "#,
         )
         .bind(&token.id)
@@ -548,7 +548,7 @@ async fn run_upstream_reconciliation_once_updates_runtime_markers() {
         .bind(now - 20_000 - i64::from(candidate_index) * 10)
         .bind(now - 10_000 - i64::from(candidate_index) * 10)
         .bind(now - 10_000 - i64::from(candidate_index) * 10)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert additional main reconciliation candidate");
     }
@@ -557,7 +557,7 @@ async fn run_upstream_reconciliation_once_updates_runtime_markers() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, $11)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
         "#,
     )
     .bind("research-token")
@@ -571,14 +571,14 @@ async fn run_upstream_reconciliation_once_updates_runtime_markers() {
     .bind(now - 900)
     .bind(now - 900)
     .bind("shadow")
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert research usage row");
     sqlx::query(
         r#"
         INSERT INTO upstream_reconciliation_research (
             request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, NULL, $6)
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?)
         "#,
     )
     .bind("research-runtime-marker")
@@ -587,7 +587,7 @@ async fn run_upstream_reconciliation_once_updates_runtime_markers() {
     .bind("2026-07-15/R1")
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert pending research");
     for research_index in 1..80 {
@@ -595,7 +595,7 @@ async fn run_upstream_reconciliation_once_updates_runtime_markers() {
             r#"
             INSERT INTO upstream_reconciliation_research (
                 request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, NULL, $6)
+            ) VALUES (?, ?, ?, ?, ?, NULL, ?)
             "#,
         )
         .bind(format!("research-runtime-marker-{research_index}"))
@@ -604,18 +604,18 @@ async fn run_upstream_reconciliation_once_updates_runtime_markers() {
         .bind("2026-07-15/R1")
         .bind(now - 800 + i64::from(research_index))
         .bind(now - 800 + i64::from(research_index))
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert additional pending research");
     }
     sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("disable live projection for historical source fixture");
     sqlx::query(
         "UPDATE upstream_reconciliation_projection_state SET completed = 0 WHERE id = 'local'",
     )
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("mark historical projection incomplete");
     sqlx::query(
@@ -623,9 +623,9 @@ async fn run_upstream_reconciliation_once_updates_runtime_markers() {
              token_id, key_id, period_code, project_id, billing_subject,
              period_start, period_end, request_count, first_used_at,
              last_used_at, updated_at, settlement_mode
-           ) VALUES ('historical-projection-token', $1, '2026-07-15/H1',
+           ) VALUES ('historical-projection-token', ?, '2026-07-15/H1',
                      'historical-projection-project',
-                     'token:historical-projection-token', $2, $3, 1, $4, $5, $6, 'shadow')"#,
+                     'token:historical-projection-token', ?, ?, 1, ?, ?, ?, 'shadow')"#,
     )
     .bind(&key_id)
     .bind(now - 8_000)
@@ -633,7 +633,7 @@ async fn run_upstream_reconciliation_once_updates_runtime_markers() {
     .bind(now - 8_000)
     .bind(now - 7_000)
     .bind(now - 7_000)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert historical projection source");
 
@@ -720,16 +720,16 @@ async fn run_upstream_reconciliation_once_updates_runtime_markers() {
     assert_eq!(last_research_sweep_at, Some(now));
     assert_eq!(last_research_terminal_at, Some(now));
     let work_outcome: String = sqlx::query_scalar(
-        "SELECT last_outcome FROM upstream_reconciliation_work WHERE token_id = $1 AND period_code = '2026-07-15/S1'",
+        "SELECT last_outcome FROM upstream_reconciliation_work WHERE token_id = ? AND period_code = '2026-07-15/S1'",
     )
     .bind(&token.id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read reconciliation work outcome");
     assert_eq!(work_outcome, "observed");
     let actual_adjustments: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM billing_reconciliation_adjustments")
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("count actual reconciliation adjustments");
     assert_eq!(
@@ -747,14 +747,14 @@ async fn run_upstream_reconciliation_once_updates_runtime_markers() {
     let terminal_at: Option<i64> = sqlx::query_scalar(
         "SELECT terminal_at FROM upstream_reconciliation_research WHERE request_id = 'research-runtime-marker'",
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read terminal research");
     assert_eq!(terminal_at, Some(now));
     let projection_state: (i64, i64) = sqlx::query_as(
         "SELECT scanned_rows, transaction_p95_ms FROM upstream_reconciliation_projection_state WHERE id = 'local'",
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read projection progress after primary reconciliation");
     assert!(
@@ -808,7 +808,7 @@ async fn reconciliation_no_adjustment_completes_only_the_current_usage_generatio
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ($1, $2, '2026-07-15/S1', 'project-no-adjustment', $3, $4, $5, 1, $6, $7, $8, 'shadow')
+        ) VALUES (?, ?, '2026-07-15/S1', 'project-no-adjustment', ?, ?, ?, 1, ?, ?, ?, 'shadow')
         "#,
     )
     .bind(&token.id)
@@ -819,7 +819,7 @@ async fn reconciliation_no_adjustment_completes_only_the_current_usage_generatio
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert due reconciliation usage");
 
@@ -851,10 +851,10 @@ async fn reconciliation_no_adjustment_completes_only_the_current_usage_generatio
         1
     );
     let first_generation: (i64, i64, String) = sqlx::query_as(
-        "SELECT work_generation, completed_generation, last_outcome FROM upstream_reconciliation_work WHERE token_id = $1",
+        "SELECT work_generation, completed_generation, last_outcome FROM upstream_reconciliation_work WHERE token_id = ?",
     )
     .bind(&token.id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read completed no-adjustment generation");
     assert_eq!(first_generation, (1, 1, "no_adjustment".to_string()));
@@ -878,7 +878,7 @@ async fn reconciliation_no_adjustment_completes_only_the_current_usage_generatio
     let queued_continuations: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'upstream_reconciliation' AND status = 'queued'",
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count queued continuations");
     assert_eq!(
@@ -898,12 +898,12 @@ async fn reconciliation_no_adjustment_completes_only_the_current_usage_generatio
         r#"
         UPDATE upstream_reconciliation_usage
         SET request_count = request_count + 1, updated_at = updated_at + 1
-        WHERE token_id = $1 AND key_id = $2 AND period_code = '2026-07-15/S1'
+        WHERE token_id = ? AND key_id = ? AND period_code = '2026-07-15/S1'
         "#,
     )
     .bind(&token.id)
     .bind(&key_id)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("record new usage in the same settlement window");
     assert_eq!(
@@ -914,19 +914,19 @@ async fn reconciliation_no_adjustment_completes_only_the_current_usage_generatio
         1
     );
     let second_generation: (i64, i64, String) = sqlx::query_as(
-        "SELECT work_generation, completed_generation, last_outcome FROM upstream_reconciliation_work WHERE token_id = $1",
+        "SELECT work_generation, completed_generation, last_outcome FROM upstream_reconciliation_work WHERE token_id = ?",
     )
     .bind(&token.id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read completed replacement generation");
     assert_eq!(second_generation, (2, 2, "no_adjustment".to_string()));
     assert_eq!(usage_hits.load(Ordering::SeqCst), 2);
     let adjustment_delta: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(delta_credits), 0) FROM billing_reconciliation_shadow_adjustments WHERE token_id = $1",
+        "SELECT COALESCE(SUM(delta_credits), 0) FROM billing_reconciliation_shadow_adjustments WHERE token_id = ?",
     )
     .bind(&token.id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("sum durable shadow adjustment impact");
     assert_eq!(
@@ -976,7 +976,7 @@ async fn reconciliation_rejects_usage_generation_changed_during_remote_fetch() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ($1, $2, '2026-07-15/S1', 'project-generation-fence', $3, $4, $5, 1, $6, $7, $8, 'shadow')
+        ) VALUES (?, ?, '2026-07-15/S1', 'project-generation-fence', ?, ?, ?, 1, ?, ?, ?, 'shadow')
         "#,
     )
     .bind(&token.id)
@@ -987,7 +987,7 @@ async fn reconciliation_rejects_usage_generation_changed_during_remote_fetch() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert due reconciliation usage");
     let fetch_started = Arc::new(Notify::new());
@@ -1032,12 +1032,12 @@ async fn reconciliation_rejects_usage_generation_changed_during_remote_fetch() {
         r#"
         UPDATE upstream_reconciliation_usage
         SET request_count = request_count + 1, updated_at = updated_at + 1
-        WHERE token_id = $1 AND key_id = $2 AND period_code = '2026-07-15/S1'
+        WHERE token_id = ? AND key_id = ? AND period_code = '2026-07-15/S1'
         "#,
     )
     .bind(&token.id)
     .bind(&key_id)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("record usage while the remote result is in flight");
     release_first_fetch.notify_one();
@@ -1051,10 +1051,10 @@ async fn reconciliation_rejects_usage_generation_changed_during_remote_fetch() {
         "the stale remote result must not settle a newer work generation"
     );
     let stale_generation: (i64, i64, Option<String>) = sqlx::query_as(
-        "SELECT work_generation, completed_generation, last_outcome FROM upstream_reconciliation_work WHERE token_id = $1",
+        "SELECT work_generation, completed_generation, last_outcome FROM upstream_reconciliation_work WHERE token_id = ?",
     )
     .bind(&token.id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read fenced generation");
     assert_eq!(stale_generation, (2, 0, None));
@@ -1084,10 +1084,10 @@ async fn reconciliation_rejects_usage_generation_changed_during_remote_fetch() {
     .expect("settle current generation after foreground-safe admission");
     assert_eq!(settled, 1);
     let current_generation: (i64, i64, String) = sqlx::query_as(
-        "SELECT work_generation, completed_generation, last_outcome FROM upstream_reconciliation_work WHERE token_id = $1",
+        "SELECT work_generation, completed_generation, last_outcome FROM upstream_reconciliation_work WHERE token_id = ?",
     )
     .bind(&token.id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read completed current generation");
     assert_eq!(current_generation, (2, 2, "no_adjustment".to_string()));
@@ -1134,7 +1134,7 @@ async fn reconciliation_startup_resume_keeps_one_pending_representative_job() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ($1, $2, '2026-07-15/S1', 'project-startup-resume', $3, $4, $5, 1, $6, $7, $8, 'shadow')
+        ) VALUES (?, ?, '2026-07-15/S1', 'project-startup-resume', ?, ?, ?, 1, ?, ?, ?, 'shadow')
         "#,
     )
     .bind(&token.id)
@@ -1145,7 +1145,7 @@ async fn reconciliation_startup_resume_keeps_one_pending_representative_job() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed durable pending work without a live request wake");
 
@@ -1160,7 +1160,7 @@ async fn reconciliation_startup_resume_keeps_one_pending_representative_job() {
     let representative_jobs: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'upstream_reconciliation' AND status IN ('queued', 'running')",
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count startup representative jobs");
     assert_eq!(representative_jobs, 1);
@@ -1206,7 +1206,7 @@ async fn reconciliation_rejects_reclaimed_scheduled_job_claim() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ($1, $2, '2026-07-15/S1', 'project-stale-claim', $3, $4, $5, 1, $6, $7, $8, 'shadow')
+        ) VALUES (?, ?, '2026-07-15/S1', 'project-stale-claim', ?, ?, ?, 1, ?, ?, ?, 'shadow')
         "#,
     )
     .bind(&token.id)
@@ -1217,7 +1217,7 @@ async fn reconciliation_rejects_reclaimed_scheduled_job_claim() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed durable reconciliation work");
     proxy
@@ -1257,10 +1257,10 @@ async fn reconciliation_rejects_reclaimed_scheduled_job_claim() {
         ClaimedReconciliationRunOutcome::StaleClaim
     ));
     let work: (i64, i64) = sqlx::query_as(
-        "SELECT work_generation, completed_generation FROM upstream_reconciliation_work WHERE token_id = $1",
+        "SELECT work_generation, completed_generation FROM upstream_reconciliation_work WHERE token_id = ?",
     )
     .bind(&token.id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read pending work after stale claim rejection");
     assert_eq!(work, (1, 0));
@@ -1307,7 +1307,7 @@ async fn reconciliation_rejects_reclaimed_claim_after_remote_fetch() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ($1, $2, '2026-07-15/S1', 'project-reclaimed-during-fetch', $3, $4, $5, 1, $6, $7, $8, 'shadow')
+        ) VALUES (?, ?, '2026-07-15/S1', 'project-reclaimed-during-fetch', ?, ?, ?, 1, ?, ?, ?, 'shadow')
         "#,
     )
     .bind(&token.id)
@@ -1318,7 +1318,7 @@ async fn reconciliation_rejects_reclaimed_claim_after_remote_fetch() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert reconciliation usage");
     proxy
@@ -1409,10 +1409,10 @@ async fn reconciliation_rejects_reclaimed_claim_after_remote_fetch() {
         (0, 0, 0)
     );
     let work: (i64, i64) = sqlx::query_as(
-        "SELECT work_generation, completed_generation FROM upstream_reconciliation_work WHERE token_id = $1",
+        "SELECT work_generation, completed_generation FROM upstream_reconciliation_work WHERE token_id = ?",
     )
     .bind(&token.id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read pending work after stale worker");
     assert_eq!(work, (1, 0));
@@ -1469,7 +1469,7 @@ async fn reconciliation_request_cap_never_settles_partially_observed_candidate()
                  token_id, key_id, period_code, project_id, billing_subject,
                  period_start, period_end, request_count, first_used_at,
                  last_used_at, updated_at, settlement_mode
-               ) VALUES ($1, $2, '2026-07-15/S1', $3, $4, $5, $6, 1, $7, $8, $9, 'shadow')"#,
+               ) VALUES (?, ?, '2026-07-15/S1', ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')"#,
         )
         .bind(&token.id)
         .bind(key_id)
@@ -1480,7 +1480,7 @@ async fn reconciliation_request_cap_never_settles_partially_observed_candidate()
         .bind(now - 1_000)
         .bind(now - 900)
         .bind(now - 900)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert multi-key candidate usage");
     }
@@ -1490,9 +1490,9 @@ async fn reconciliation_request_cap_never_settles_partially_observed_candidate()
              token_id, key_id, period_code, project_id, billing_subject,
              period_start, period_end, request_count, first_used_at,
              last_used_at, updated_at, settlement_mode
-           ) VALUES ('reconciliation-cap-research', $1, '2026-07-15/S2',
+           ) VALUES ('reconciliation-cap-research', ?, '2026-07-15/S2',
              'project-reconciliation-cap-research', 'token:reconciliation-cap-research',
-             $2, $3, 1, $4, $5, $6, 'shadow')"#,
+             ?, ?, 1, ?, ?, ?, 'shadow')"#,
     )
     .bind(&key_ids[0])
     .bind(now - 4_000)
@@ -1500,19 +1500,19 @@ async fn reconciliation_request_cap_never_settles_partially_observed_candidate()
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert pending research usage");
     sqlx::query(
         r#"INSERT INTO upstream_reconciliation_research (
              request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-           ) VALUES ('reconciliation-cap-research', 'reconciliation-cap-research', $1,
-             '2026-07-15/S2', $2, NULL, $3)"#,
+           ) VALUES ('reconciliation-cap-research', 'reconciliation-cap-research', ?,
+             '2026-07-15/S2', ?, NULL, ?)"#,
     )
     .bind(&key_ids[0])
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert pending research");
 
@@ -1565,18 +1565,18 @@ async fn reconciliation_request_cap_never_settles_partially_observed_candidate()
     );
     assert_eq!(settled, 0);
     let settlement_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM upstream_reconciliation_settlements WHERE token_id = $1",
+        "SELECT COUNT(*) FROM upstream_reconciliation_settlements WHERE token_id = ?",
     )
     .bind(&token.id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read partial settlement count");
     assert_eq!(settlement_count, 1, "the candidate keeps a typed retry");
     let retry_outcome: String = sqlx::query_scalar(
-        "SELECT last_outcome FROM upstream_reconciliation_work WHERE token_id = $1",
+        "SELECT last_outcome FROM upstream_reconciliation_work WHERE token_id = ?",
     )
     .bind(&token.id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read capped candidate outcome");
     assert_eq!(retry_outcome, RECONCILIATION_OUTCOME_REMOTE_ATTEMPT_BUDGET);
@@ -1647,7 +1647,7 @@ async fn run_upstream_reconciliation_once_applies_key_scoped_backoff_for_429() {
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
                 request_count, first_used_at, last_used_at, updated_at, settlement_mode
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
             "#,
         )
         .bind(token_id)
@@ -1660,7 +1660,7 @@ async fn run_upstream_reconciliation_once_applies_key_scoped_backoff_for_429() {
         .bind(now - 1_000)
         .bind(now - 900)
         .bind(now - 900)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert due reconciliation usage");
     }
@@ -1729,11 +1729,11 @@ async fn run_upstream_reconciliation_once_applies_key_scoped_backoff_for_429() {
         WHERE token_id IN ('token-hot-a', 'token-hot-b')
           AND status = 'rate_limited'
           AND degraded_reason = 'upstream429'
-          AND next_attempt_at >= $1
+          AND next_attempt_at >= ?
         "#,
     )
     .bind(now + 300)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count hot key backoff settlements");
     assert_eq!(hot_rate_limited, 1);
@@ -1746,10 +1746,10 @@ async fn run_upstream_reconciliation_once_applies_key_scoped_backoff_for_429() {
     assert_eq!(settled, 0);
     assert_eq!(hot_hits.load(Ordering::SeqCst), 2);
     let hot_retry_after_secs: i64 = sqlx::query_scalar(
-        "SELECT retry_after_secs FROM api_key_transient_backoffs WHERE key_id = $1 AND scope = 'period_reconciliation'",
+        "SELECT retry_after_secs FROM api_key_transient_backoffs WHERE key_id = ? AND scope = 'period_reconciliation'",
     )
     .bind(&hot_key_id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read escalated hot key cooldown");
     assert_eq!(hot_retry_after_secs, 600);
@@ -1761,7 +1761,7 @@ async fn run_upstream_reconciliation_once_applies_key_scoped_backoff_for_429() {
         WHERE token_id = 'token-cool'
         "#,
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read cool settlement");
     assert_eq!(cool_status, "shadow_settled");
@@ -1831,7 +1831,7 @@ async fn reconciliation_global_backoff_counts_only_attempted_candidates() {
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
                 request_count, first_used_at, last_used_at, updated_at, settlement_mode
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
             "#,
         )
         .bind(format!("shared-429-token-{candidate}"))
@@ -1844,7 +1844,7 @@ async fn reconciliation_global_backoff_counts_only_attempted_candidates() {
         .bind(now - 1_000)
         .bind(now - 900)
         .bind(now - 900)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert reconciliation candidate");
         clock.set_now_ts(timestamp);
@@ -1914,8 +1914,8 @@ async fn reconciliation_key_429_does_not_stop_other_key_research() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ('global-gate-main', $1, '2026-07-15/S1', 'global-gate-main-project',
-                  'account:global-gate-main', $2, $3, 1, $4, $5, $6, 'shadow')
+        ) VALUES ('global-gate-main', ?, '2026-07-15/S1', 'global-gate-main-project',
+                  'account:global-gate-main', ?, ?, 1, ?, ?, ?, 'shadow')
         "#,
     )
     .bind(&hot_key_id)
@@ -1924,11 +1924,11 @@ async fn reconciliation_key_429_does_not_stop_other_key_research() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert main candidate");
     sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("keep research fixture out of main work");
     sqlx::query(
@@ -1936,8 +1936,8 @@ async fn reconciliation_key_429_does_not_stop_other_key_research() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ('global-gate-research', $1, '2026-07-15/R1', 'global-gate-research-project',
-                  'account:global-gate-research', $2, $3, 1, $4, $5, $6, 'shadow')
+        ) VALUES ('global-gate-research', ?, '2026-07-15/R1', 'global-gate-research-project',
+                  'account:global-gate-research', ?, ?, 1, ?, ?, ?, 'shadow')
         "#,
     )
     .bind(&research_key_id)
@@ -1946,20 +1946,20 @@ async fn reconciliation_key_429_does_not_stop_other_key_research() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert research usage");
     sqlx::query(
         r#"
         INSERT INTO upstream_reconciliation_research (
             request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-        ) VALUES ('global-gate-research-request', 'global-gate-research', $1, '2026-07-15/R1', $2, NULL, $3)
+        ) VALUES ('global-gate-research-request', 'global-gate-research', ?, '2026-07-15/R1', ?, NULL, ?)
         "#,
     )
     .bind(&research_key_id)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert due research");
     sqlx::query(
@@ -1967,14 +1967,14 @@ async fn reconciliation_key_429_does_not_stop_other_key_research() {
         INSERT INTO api_key_transient_backoffs (
             key_id, scope, cooldown_until, retry_after_secs, reason_code,
             source_request_log_id, created_at, updated_at
-        ) VALUES ($1, 'period_reconciliation', $2, 300, 'upstream429', NULL, $3, $4)
+        ) VALUES (?, 'period_reconciliation', ?, 300, 'upstream429', NULL, ?, ?)
         "#,
     )
     .bind(&hot_key_id)
     .bind(now + 600)
     .bind(now)
     .bind(now)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("cool the main candidate key");
     sqlx::query(
@@ -1982,12 +1982,12 @@ async fn reconciliation_key_429_does_not_stop_other_key_research() {
         INSERT INTO meta (key, value) VALUES
             ('upstream_reconciliation_pressure_streak_v1', '3'),
             ('upstream_reconciliation_backoff_level_v1', '1'),
-            ('upstream_reconciliation_backoff_until_v1', $1)
+            ('upstream_reconciliation_backoff_until_v1', ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value
         "#,
     )
     .bind(now + 600)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed legacy global gate");
 
@@ -2037,7 +2037,7 @@ async fn reconciliation_key_429_does_not_stop_other_key_research() {
     let terminal_at: Option<i64> = sqlx::query_scalar(
         "SELECT terminal_at FROM upstream_reconciliation_research WHERE request_id = 'global-gate-research-request'",
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read research terminal state");
     assert!(terminal_at.is_some());
@@ -2107,7 +2107,7 @@ async fn reconciliation_all_key_cooldowns_defer_to_earliest_retry() {
                 token_id, key_id, period_code, project_id, billing_subject,
                 period_start, period_end, request_count, first_used_at,
                 last_used_at, updated_at, settlement_mode
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
             "#,
         )
         .bind(format!("all-cooldown-token-{index}"))
@@ -2120,7 +2120,7 @@ async fn reconciliation_all_key_cooldowns_defer_to_earliest_retry() {
         .bind(now - 1_000)
         .bind(now - 900)
         .bind(now - 900)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert cooldown candidate");
     }
@@ -2130,14 +2130,14 @@ async fn reconciliation_all_key_cooldowns_defer_to_earliest_retry() {
             INSERT INTO api_key_transient_backoffs (
                 key_id, scope, cooldown_until, retry_after_secs, reason_code,
                 source_request_log_id, created_at, updated_at
-            ) VALUES ($1, 'period_reconciliation', $2, 300, 'upstream429', NULL, $3, $4)
+            ) VALUES (?, 'period_reconciliation', ?, 300, 'upstream429', NULL, ?, ?)
             "#,
         )
         .bind(key_id)
         .bind(cooldown_until)
         .bind(now)
         .bind(now)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("seed key cooldown");
     }
@@ -2173,7 +2173,7 @@ async fn reconciliation_all_key_cooldowns_defer_to_earliest_retry() {
     let work_counts: (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COALESCE(SUM(completed_generation), 0) FROM upstream_reconciliation_work WHERE token_id LIKE 'all-cooldown-token-%'",
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read unfinished cooldown work");
     assert_eq!(work_counts, (2, 0));
@@ -2199,7 +2199,7 @@ async fn reconciliation_all_key_cooldowns_defer_to_earliest_retry() {
     let representatives: (i64, Option<i64>) = sqlx::query_as(
         "SELECT COUNT(*), MIN(available_at) FROM scheduled_jobs WHERE job_type = 'upstream_reconciliation' AND status IN ('queued', 'running')",
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read unique cooldown representative");
     assert_eq!(representatives, (1, Some(now + 300)));
@@ -2264,9 +2264,9 @@ async fn reconciliation_fresh_429_mixed_key_allows_healthy_sibling() {
                 token_id, key_id, period_code, project_id, billing_subject,
                 period_start, period_end, request_count, first_used_at,
                 last_used_at, updated_at, settlement_mode
-            ) VALUES ('mixed-cooldown-token', $1, '2026-07-15/M1',
+            ) VALUES ('mixed-cooldown-token', ?, '2026-07-15/M1',
                        'mixed-cooldown-project', 'account:mixed-cooldown',
-                       $2, $3, 1, $4, $5, $6, 'shadow')
+                       ?, ?, 1, ?, ?, ?, 'shadow')
             "#,
         )
         .bind(key_id)
@@ -2275,7 +2275,7 @@ async fn reconciliation_fresh_429_mixed_key_allows_healthy_sibling() {
         .bind(now - 1_000)
         .bind(now - 900)
         .bind(now - 900)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert mixed-key candidate usage");
     }
@@ -2365,17 +2365,17 @@ async fn reconciliation_fresh_429_mixed_key_allows_healthy_sibling() {
     let work: (i64, i64, String) = sqlx::query_as(
         "SELECT work_generation, completed_generation, last_outcome FROM upstream_reconciliation_work WHERE token_id = 'mixed-cooldown-token'",
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read mixed-key work state");
     assert!(work.0 > 0, "mixed-key work has a durable generation");
     assert_eq!(work.1, 0, "cooling key keeps the candidate incomplete");
     assert_eq!(work.2, RECONCILIATION_OUTCOME_KEY_COOLDOWN.to_string());
     let observed_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM upstream_reconciliation_key_observations WHERE token_id = 'mixed-cooldown-token' AND key_id = $1",
+        "SELECT COUNT(*) FROM upstream_reconciliation_key_observations WHERE token_id = 'mixed-cooldown-token' AND key_id = ?",
     )
     .bind(&healthy_key_id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read healthy key observation");
     assert_eq!(observed_count, 1);
@@ -2504,7 +2504,7 @@ async fn local_reconciliation_pressure_is_separate_from_upstream_backoff() {
     let queued: (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), MAX(available_at) FROM scheduled_jobs WHERE job_type = 'upstream_reconciliation' AND status = 'queued' AND trigger_source = 'auto'",
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read atomic delayed representative");
     assert_eq!(queued, (1, local_until));
@@ -2536,7 +2536,7 @@ async fn local_reconciliation_pressure_is_separate_from_upstream_backoff() {
     let queued_after_recovery: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'upstream_reconciliation' AND status = 'queued' AND trigger_source = 'auto'",
     )
-    .fetch_one(restarted.key_store.pg().expect("pg pool"))
+    .fetch_one(restarted.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read recovered representative state");
     assert_eq!(queued_after_recovery, 0);
@@ -2596,14 +2596,14 @@ async fn claimed_reconciliation_backoff_requeues_the_same_generation_fenced_job(
     let active_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'upstream_reconciliation' AND status IN ('queued', 'running')",
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count active representatives");
     assert_eq!(active_count, 1);
     let available_at: i64 =
-        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = $1")
+        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = ?")
             .bind(queued.job_id)
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read representative availability");
     assert_eq!(available_at, until);
@@ -2655,7 +2655,7 @@ async fn run_upstream_reconciliation_once_prioritizes_recent_windows_over_old_ba
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
                 request_count, first_used_at, last_used_at, updated_at, settlement_mode
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
             "#,
         )
         .bind(format!("token-backlog-{index:02}"))
@@ -2668,7 +2668,7 @@ async fn run_upstream_reconciliation_once_prioritizes_recent_windows_over_old_ba
         .bind(local_ts(2026, 7, 13, 11, 15))
         .bind(local_ts(2026, 7, 13, 21, 45))
         .bind(local_ts(2026, 7, 13, 21, 45))
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert old backlog usage");
     }
@@ -2677,7 +2677,7 @@ async fn run_upstream_reconciliation_once_prioritizes_recent_windows_over_old_ba
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
         "#,
     )
     .bind("token-recent")
@@ -2690,7 +2690,7 @@ async fn run_upstream_reconciliation_once_prioritizes_recent_windows_over_old_ba
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert recent usage");
 
@@ -2751,7 +2751,7 @@ async fn run_upstream_reconciliation_once_prioritizes_recent_windows_over_old_ba
         WHERE token_id = 'token-recent'
         "#,
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read recent settlement");
     assert_eq!(recent_status, "shadow_settled");
@@ -2765,7 +2765,7 @@ async fn run_upstream_reconciliation_once_prioritizes_recent_windows_over_old_ba
           AND degraded_reason = 'upstream429'
         "#,
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count backlog settlements");
     assert_eq!(backlog_rate_limited, 1);
@@ -2808,7 +2808,7 @@ async fn next_upstream_reconciliation_candidates_keep_recent_refill_ahead_of_bac
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
                 request_count, first_used_at, last_used_at, updated_at, settlement_mode
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
             "#,
         )
         .bind(format!("token-recent-order-{index:02}"))
@@ -2821,7 +2821,7 @@ async fn next_upstream_reconciliation_candidates_keep_recent_refill_ahead_of_bac
         .bind(period_start)
         .bind(period_end)
         .bind(period_end)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert recent usage");
     }
@@ -2833,7 +2833,7 @@ async fn next_upstream_reconciliation_candidates_keep_recent_refill_ahead_of_bac
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
                 request_count, first_used_at, last_used_at, updated_at, settlement_mode
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
             "#,
         )
         .bind(format!("token-backlog-order-{index:02}"))
@@ -2846,7 +2846,7 @@ async fn next_upstream_reconciliation_candidates_keep_recent_refill_ahead_of_bac
         .bind(period_start)
         .bind(period_end)
         .bind(period_end)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert backlog usage");
     }
@@ -2904,7 +2904,7 @@ async fn next_upstream_reconciliation_candidates_treat_midnight_closing_s3_as_re
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
         "#,
     )
     .bind("token-recent-s3-boundary")
@@ -2917,7 +2917,7 @@ async fn next_upstream_reconciliation_candidates_treat_midnight_closing_s3_as_re
     .bind(local_ts(2026, 7, 13, 22, 5))
     .bind(local_ts(2026, 7, 14, 0, 0))
     .bind(local_ts(2026, 7, 14, 0, 0))
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert midnight-closing s3 usage");
     sqlx::query(
@@ -2925,7 +2925,7 @@ async fn next_upstream_reconciliation_candidates_treat_midnight_closing_s3_as_re
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
         "#,
     )
     .bind("token-backlog-older")
@@ -2938,7 +2938,7 @@ async fn next_upstream_reconciliation_candidates_treat_midnight_closing_s3_as_re
     .bind(local_ts(2026, 7, 12, 11, 5))
     .bind(local_ts(2026, 7, 12, 22, 0))
     .bind(local_ts(2026, 7, 12, 22, 0))
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert older backlog usage");
 
@@ -2985,7 +2985,7 @@ async fn next_upstream_reconciliation_candidates_skip_pending_recent_rows_before
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
                 request_count, first_used_at, last_used_at, updated_at, settlement_mode
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
             "#,
         )
         .bind(&token_id)
@@ -2998,14 +2998,14 @@ async fn next_upstream_reconciliation_candidates_skip_pending_recent_rows_before
         .bind(period_start)
         .bind(period_end)
         .bind(period_end)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert pending recent usage");
         sqlx::query(
             r#"
             INSERT INTO upstream_reconciliation_research (
                 request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, NULL, $6)
+            ) VALUES (?, ?, ?, ?, ?, NULL, ?)
             "#,
         )
         .bind(format!("research-pending-{index:02}"))
@@ -3014,7 +3014,7 @@ async fn next_upstream_reconciliation_candidates_skip_pending_recent_rows_before
         .bind(&period_code)
         .bind(period_end.saturating_sub(60))
         .bind(period_end)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert pending research");
     }
@@ -3026,7 +3026,7 @@ async fn next_upstream_reconciliation_candidates_skip_pending_recent_rows_before
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
         "#,
     )
     .bind("token-recent-eligible")
@@ -3039,7 +3039,7 @@ async fn next_upstream_reconciliation_candidates_skip_pending_recent_rows_before
     .bind(eligible_period_start)
     .bind(eligible_period_end)
     .bind(eligible_period_end)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert eligible recent usage");
 
@@ -3097,7 +3097,7 @@ async fn next_upstream_reconciliation_candidates_interleave_recent_keys_before_l
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
                 request_count, first_used_at, last_used_at, updated_at, settlement_mode
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
             "#,
         )
         .bind(format!("token-recent-interleave-hot-{index:02}"))
@@ -3110,7 +3110,7 @@ async fn next_upstream_reconciliation_candidates_interleave_recent_keys_before_l
         .bind(period_start)
         .bind(period_end)
         .bind(period_end)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert hot recent usage");
     }
@@ -3121,7 +3121,7 @@ async fn next_upstream_reconciliation_candidates_interleave_recent_keys_before_l
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
         "#,
     )
     .bind("token-recent-interleave-cool")
@@ -3134,7 +3134,7 @@ async fn next_upstream_reconciliation_candidates_interleave_recent_keys_before_l
     .bind(cool_period_start)
     .bind(cool_period_end)
     .bind(cool_period_end)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert cool recent usage");
 
@@ -3191,7 +3191,7 @@ async fn next_upstream_reconciliation_candidates_page_logical_windows_before_lim
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
                 request_count, first_used_at, last_used_at, updated_at, settlement_mode
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
             "#,
         )
         .bind("token-many-keys-one-window")
@@ -3204,7 +3204,7 @@ async fn next_upstream_reconciliation_candidates_page_logical_windows_before_lim
         .bind(hot_period_start)
         .bind(hot_period_end)
         .bind(hot_period_end)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert multi-key logical window");
     }
@@ -3215,7 +3215,7 @@ async fn next_upstream_reconciliation_candidates_page_logical_windows_before_lim
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
             request_count, first_used_at, last_used_at, updated_at, settlement_mode
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
         "#,
     )
     .bind("token-visible-after-window-page")
@@ -3228,7 +3228,7 @@ async fn next_upstream_reconciliation_candidates_page_logical_windows_before_lim
     .bind(cool_period_start)
     .bind(cool_period_end)
     .bind(cool_period_end)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert visible logical window");
 
@@ -3360,7 +3360,7 @@ async fn daily_reconciliation_progress_includes_actual_mode_windows() {
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
                 request_count, first_used_at, last_used_at, updated_at, settlement_mode
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'actual')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'actual')
             "#,
         )
         .bind(token_id)
@@ -3373,7 +3373,7 @@ async fn daily_reconciliation_progress_includes_actual_mode_windows() {
         .bind(now - 3_600)
         .bind(now - 900)
         .bind(now - 900)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert actual reconciliation usage");
 
@@ -3383,7 +3383,7 @@ async fn daily_reconciliation_progress_includes_actual_mode_windows() {
                 INSERT INTO upstream_reconciliation_settlements (
                     settlement_key, token_id, period_code, project_id, billing_subject,
                     period_start, period_end, status, attempt_count, created_at, updated_at, settled_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                 "#,
             )
             .bind(format!("v1:{token_id}:{period_code}"))
@@ -3397,7 +3397,7 @@ async fn daily_reconciliation_progress_includes_actual_mode_windows() {
             .bind(now - 900)
             .bind(now - 900)
             .bind(now - 900)
-            .execute(proxy.key_store.pg().expect("pg pool"))
+            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("insert actual reconciliation settlement");
         }
@@ -3416,7 +3416,7 @@ async fn daily_reconciliation_progress_includes_actual_mode_windows() {
             r#"
             INSERT INTO upstream_reconciliation_research (
                 request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(request_id)
@@ -3426,7 +3426,7 @@ async fn daily_reconciliation_progress_includes_actual_mode_windows() {
         .bind(now - 900)
         .bind(terminal_at)
         .bind(now - 800)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert actual reconciliation research");
     }

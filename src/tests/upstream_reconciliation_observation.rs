@@ -22,7 +22,7 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject,
             period_start, period_end, request_count, first_used_at, last_used_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
         "#,
     )
     .bind("token-queued")
@@ -35,7 +35,7 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert queued usage");
 
@@ -44,7 +44,7 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject,
             period_start, period_end, request_count, first_used_at, last_used_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
         "#,
     )
     .bind("token-research")
@@ -57,14 +57,14 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
     .bind(now - 1_000)
     .bind(now - 900)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert research usage");
     sqlx::query(
         r#"
         INSERT INTO upstream_reconciliation_research (
             request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, NULL, $6)
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?)
         "#,
     )
     .bind("research-1")
@@ -73,7 +73,7 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
     .bind("2026-07-15/S1")
     .bind(now - 950)
     .bind(now - 900)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert pending research");
 
@@ -96,7 +96,7 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
         INSERT INTO upstream_reconciliation_settlements (
             settlement_key, token_id, period_code, project_id, billing_subject,
             period_start, period_end, status, next_attempt_at, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'rate_limited', $8, $9, $10)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'rate_limited', ?, ?, ?)
         "#,
     )
     .bind("v1:token-queued:2026-07-15/S1")
@@ -109,7 +109,7 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
     .bind(now + 300)
     .bind(now)
     .bind(now)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("delay queued settlement");
     let delayed_observation = proxy
@@ -126,7 +126,7 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject,
                 period_start, period_end, request_count, first_used_at, last_used_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
             "#,
         )
         .bind(format!("token-{suffix}"))
@@ -139,7 +139,7 @@ async fn reconciliation_observation_reports_due_window_without_queue_count() {
         .bind(now - 1_000)
         .bind(now - 900)
         .bind(now - 900)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("insert additional queued usage");
     }

@@ -21,7 +21,7 @@ async fn wait_for_server_pressure_totals(
                 WHERE bucket_kind = 'five_minute'
                 "#,
             )
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read deferred pressure totals");
             if (success_count, failure_count) == (expected_success, expected_failure) {
@@ -51,7 +51,7 @@ async fn seed_pressure_attempt(
     upstream_operation: Option<&str>,
     request_kind: &TokenRequestKind,
 ) {
-    let request_log_id = sqlx::query_scalar::<_, i64>(
+    let insert = sqlx::query(
         r#"
         INSERT INTO observability.request_logs (
             method,
@@ -65,18 +65,17 @@ async fn seed_pressure_attempt(
             request_user_id,
             upstream_operation,
             created_at
-        ) VALUES ('POST', '/api/tavily/search', 200, 200, $1, 'api:search', 'API | search', 1, $2, $3, $4)
-        "
-        RETURNING id
+        ) VALUES ('POST', '/api/tavily/search', 200, 200, ?, 'api:search', 'API | search', 1, ?, ?, ?)
         "#,
     )
     .bind(result_status)
     .bind(user_id)
     .bind(upstream_operation)
     .bind(created_at)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert pressure request log");
+    let request_log_id = insert.last_insert_rowid();
 
     manual_clock.set_now_ts(now);
     proxy
@@ -165,7 +164,7 @@ async fn analysis_pressure_rebuild_source_slice_uses_the_time_cursor_index() {
         LIMIT 500
         "#,
     )
-    .fetch_all(proxy.key_store.pg().expect("pg pool"))
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("explain server pressure rebuild source slice");
     let details = plan
@@ -445,18 +444,18 @@ async fn analysis_pressure_snapshot_live_local_mcp_logs_update_server_buckets() 
         r#"
         SELECT COUNT(*)
         FROM observability.request_logs
-        WHERE id = $1
-          AND visibility = $2
+        WHERE id = ?
+          AND visibility = ?
           AND request_user_id IS NOT NULL
           AND counts_business_quota = 1
           AND upstream_operation IS NOT NULL
-          AND result_status != $3
+          AND result_status != ?
         "#,
     )
     .bind(request_log_id)
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind(OUTCOME_QUOTA_EXHAUSTED)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count canonical pressure request logs");
     assert_eq!(canonical_rows, 1);
@@ -468,7 +467,7 @@ async fn analysis_pressure_snapshot_live_local_mcp_logs_update_server_buckets() 
         WHERE bucket_kind = 'five_minute'
         "#,
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("sum live five-minute pressure");
     assert_eq!(five_minute_pressure, 1);
@@ -480,7 +479,7 @@ async fn analysis_pressure_snapshot_live_local_mcp_logs_update_server_buckets() 
         WHERE bucket_kind = 'hour'
         "#,
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("sum live hour pressure");
     assert_eq!(hour_pressure, 1);
@@ -518,7 +517,7 @@ async fn analysis_pressure_snapshot_live_local_mcp_logs_update_server_buckets() 
         WHERE bucket_kind = 'five_minute'
         "#,
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("sum rebuilt five-minute pressure");
     assert_eq!(five_minute_pressure_after_rebuild, 1);
@@ -530,7 +529,7 @@ async fn analysis_pressure_snapshot_live_local_mcp_logs_update_server_buckets() 
         WHERE bucket_kind = 'hour'
         "#,
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("sum rebuilt hour pressure");
     assert_eq!(hour_pressure_after_rebuild, 1);
@@ -583,10 +582,10 @@ async fn analysis_pressure_snapshot_background_rebuild_rehydrates_server_pressur
             upstream_operation,
             created_at
         ) VALUES
-            ('POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, $1, 'http_search', $2),
-            ('POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, $3, 'http_search', $4),
-            ('POST', '/api/tavily/search', 429, 429, 'quota_exhausted', 'api:search', 'API | search', 1, $5, 'http_search', $6),
-            ('POST', '/api/tavily/search', 429, 429, 'blocked', 'api:search', 'API | search', 1, $7, NULL, $8)
+            ('POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, ?, 'http_search', ?),
+            ('POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, ?, 'http_search', ?),
+            ('POST', '/api/tavily/search', 429, 429, 'quota_exhausted', 'api:search', 'API | search', 1, ?, 'http_search', ?),
+            ('POST', '/api/tavily/search', 429, 429, 'blocked', 'api:search', 'API | search', 1, ?, NULL, ?)
         "#,
     )
     .bind(&user.user_id)
@@ -597,7 +596,7 @@ async fn analysis_pressure_snapshot_background_rebuild_rehydrates_server_pressur
     .bind(now - 4 * 60)
     .bind(&user.user_id)
     .bind(now - 2 * 60)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed pressure request logs");
     drop(proxy);
@@ -649,7 +648,7 @@ async fn analysis_pressure_snapshot_background_rebuild_rehydrates_server_pressur
             let bucket_count: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM observability.server_pressure_buckets WHERE bucket_kind = 'five_minute'",
             )
-            .fetch_one(reopened.key_store.pg().expect("pg pool"))
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("count rebuilt server pressure buckets");
             if bucket_count >= 2 {
@@ -664,7 +663,7 @@ async fn analysis_pressure_snapshot_background_rebuild_rehydrates_server_pressur
     let bucket_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM observability.server_pressure_buckets WHERE bucket_kind = 'five_minute'",
     )
-    .fetch_one(reopened.key_store.pg().expect("pg pool"))
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count rebuilt server pressure buckets");
     assert!(
@@ -764,7 +763,7 @@ async fn analysis_pressure_background_rebuild_retries_after_transient_failure() 
     .expect("reopen proxy");
 
     let lock_handle = hold_sqlite_write_lock_for_test_for(
-        reopened.key_store.pg().expect("pg pool"),
+        reopened.key_store.sqlite_pool().expect("sqlite pool"),
         Duration::from_secs(6),
     )
     .await;
@@ -785,7 +784,7 @@ async fn analysis_pressure_background_rebuild_retries_after_transient_failure() 
             let bucket_count: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM observability.server_pressure_buckets WHERE bucket_kind = 'five_minute'",
             )
-            .fetch_one(reopened.key_store.pg().expect("pg pool"))
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("count rebuilt server pressure buckets after automatic retry");
             if bucket_count >= 1 {
@@ -835,11 +834,11 @@ async fn analysis_pressure_rebuild_does_not_hold_writer_during_source_aggregatio
             request_kind_key, request_kind_label, counts_business_quota,
             request_user_id, upstream_operation, created_at
         ) VALUES ('POST', '/api/tavily/search', 200, 200, 'success',
-                  'api:search', 'API | search', 1, 'pressure-reader', 'search', $1)
+                  'api:search', 'API | search', 1, 'pressure-reader', 'search', ?)
         "#,
     )
     .bind(now - 120)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed pressure request log");
 
@@ -868,7 +867,7 @@ async fn analysis_pressure_rebuild_does_not_hold_writer_during_source_aggregatio
     let foreground_write = tokio::time::timeout(
         Duration::from_millis(250),
         sqlx::query("UPDATE meta SET value = value WHERE key = 'schema_version'")
-            .execute(proxy.key_store.pg().expect("pg pool")),
+            .execute(proxy.key_store.sqlite_pool().expect("sqlite pool")),
     )
     .await;
     tokio::task::spawn_blocking(move || release_aggregation.wait())
@@ -907,11 +906,11 @@ async fn analysis_pressure_rebuild_never_deletes_the_live_generation() {
             request_kind_key, request_kind_label, counts_business_quota,
             request_user_id, upstream_operation, created_at
         ) VALUES ('POST', '/api/tavily/search', 200, 200, 'success',
-                  'api:search', 'API | search', 1, 'staged-generation', 'search', $1)
+                  'api:search', 'API | search', 1, 'staged-generation', 'search', ?)
         "#,
     )
     .bind(now - 120)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed pressure request log");
     proxy
@@ -925,23 +924,23 @@ async fn analysis_pressure_rebuild_never_deletes_the_live_generation() {
             INSERT INTO observability.server_pressure_buckets (
                 bucket_kind, bucket_start, bucket_secs, success_count,
                 failure_count, updated_at, generation
-            ) VALUES ('five_minute', $1, 300, 1, 0, $2, 0)
+            ) VALUES ('five_minute', ?, 300, 1, 0, ?, 0)
             "#,
         )
         .bind(bucket_start)
         .bind(now)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("seed old live generation");
     }
     sqlx::query(
         "CREATE TABLE observability.server_pressure_delete_counter (count INTEGER NOT NULL)",
     )
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("create delete counter");
     sqlx::query("INSERT INTO observability.server_pressure_delete_counter (count) VALUES (0)")
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("initialize delete counter");
     sqlx::query(
@@ -955,7 +954,7 @@ async fn analysis_pressure_rebuild_never_deletes_the_live_generation() {
         END
         "#,
     )
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("forbid destructive pressure publication");
 
@@ -973,7 +972,7 @@ async fn analysis_pressure_rebuild_never_deletes_the_live_generation() {
         )
         "#,
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read staged pressure generation");
     assert_eq!(total, 2, "both staged bucket resolutions are published");
@@ -1011,12 +1010,12 @@ async fn analysis_pressure_background_rebuild_cancels_and_can_be_rescheduled() {
             request_user_id,
             upstream_operation,
             created_at
-        ) VALUES ('POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, $1, 'search', $2)
+        ) VALUES ('POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, ?, 'search', ?)
         "#,
     )
     .bind("analysis-pressure-cancel-user")
     .bind(now - 120)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed pressure request log");
     drop(proxy);
@@ -1033,7 +1032,7 @@ async fn analysis_pressure_background_rebuild_cancels_and_can_be_rescheduled() {
     .expect("reopen proxy");
 
     let lock_handle = hold_sqlite_write_lock_for_test_for(
-        reopened.key_store.pg().expect("pg pool"),
+        reopened.key_store.sqlite_pool().expect("sqlite pool"),
         Duration::from_secs(6),
     )
     .await;
@@ -1051,7 +1050,7 @@ async fn analysis_pressure_background_rebuild_cancels_and_can_be_rescheduled() {
     let cancelled_bucket_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM observability.server_pressure_buckets WHERE bucket_kind = 'five_minute'",
     )
-    .fetch_one(reopened.key_store.pg().expect("pg pool"))
+    .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count buckets after cancelling rebuild");
     assert_eq!(
@@ -1074,7 +1073,7 @@ async fn analysis_pressure_background_rebuild_cancels_and_can_be_rescheduled() {
             let bucket_count: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM observability.server_pressure_buckets WHERE bucket_kind = 'five_minute'",
             )
-            .fetch_one(reopened.key_store.pg().expect("pg pool"))
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("count rebuilt buckets after reschedule");
             if bucket_count >= 1 {
@@ -1114,7 +1113,7 @@ async fn observability_deferred_writer_requeues_pressure_deltas_after_writer_con
     let lock_handle =
         // The writer intentionally debounces one second before its first
         // flush. Keep the lock across that boundary to exercise requeue.
-        hold_sqlite_write_lock_for_test_for(proxy.key_store.pg().expect("pg pool"), Duration::from_millis(1_500))
+        hold_sqlite_write_lock_for_test_for(proxy.key_store.sqlite_pool().expect("sqlite pool"), Duration::from_millis(1_500))
             .await;
 
     let received_at = std::time::Instant::now();
@@ -1164,22 +1163,21 @@ async fn observability_deferred_writer_source_fence_does_not_double_count_rebuil
     .await
     .expect("create proxy");
     let now = manual_clock.now_ts();
-    let request_log_id = sqlx::query_scalar::<_, i64>(
+    let insert = sqlx::query(
         r#"
         INSERT INTO observability.request_logs (
             method, path, status_code, tavily_status_code, result_status,
             request_kind_key, request_kind_label, counts_business_quota,
             request_user_id, upstream_operation, created_at
-        ) VALUES ('POST', '/mcp', 200, 200, $1, 'mcp:tool', 'MCP | tool', 1, 'source-fence-user', 'mcp', $2)
-        "
-        RETURNING id
+        ) VALUES ('POST', '/mcp', 200, 200, ?, 'mcp:tool', 'MCP | tool', 1, 'source-fence-user', 'mcp', ?)
         "#,
     )
     .bind(OUTCOME_SUCCESS)
     .bind(now)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed rebuild source row");
+    let request_log_id = insert.last_insert_rowid();
 
     let held = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -1234,7 +1232,7 @@ async fn observability_deferred_writer_source_fence_does_not_double_count_rebuil
                     WHERE bucket_kind = 'five_minute'
                     "#,
                 )
-                .fetch_one(proxy.key_store.pg().expect("pg pool"))
+                .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
                 .await
                 .expect("read rebuilt source-backed totals");
                 if (success_count, failure_count) == (1, 1) {
@@ -1281,10 +1279,10 @@ async fn rebalance_audit_writer_is_best_effort_and_payload_bounded() {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let written: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM observability.request_logs WHERE gateway_mode = $1",
+                "SELECT COUNT(*) FROM observability.request_logs WHERE gateway_mode = ?",
             )
             .bind(MCP_GATEWAY_MODE_REBALANCE)
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("count rebalance audit records");
             if written == 1 {
@@ -1298,10 +1296,10 @@ async fn rebalance_audit_writer_is_best_effort_and_payload_bounded() {
 
     let (request_kind_key, counts_business_quota): (Option<String>, Option<i64>) =
         sqlx::query_as(
-            "SELECT request_kind_key, counts_business_quota FROM observability.request_logs WHERE gateway_mode = $1 LIMIT 1",
+            "SELECT request_kind_key, counts_business_quota FROM observability.request_logs WHERE gateway_mode = ? LIMIT 1",
         )
         .bind(MCP_GATEWAY_MODE_REBALANCE)
-        .fetch_one(proxy.key_store.pg().expect("pg pool"))
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("read rebalance audit classification");
     assert!(
@@ -1321,7 +1319,7 @@ async fn rebalance_audit_writer_is_best_effort_and_payload_bounded() {
             let total: i64 = sqlx::query_scalar(
                 "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60",
             )
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read rebalance dashboard rollup");
             if total == 1 {
@@ -1489,7 +1487,7 @@ async fn analysis_pressure_background_rebuild_releases_latch_after_success() {
             let total_pressure: i64 = sqlx::query_scalar(
                 "SELECT COALESCE(SUM(success_count + failure_count), 0) FROM observability.server_pressure_buckets WHERE bucket_kind = 'five_minute'",
             )
-            .fetch_one(reopened.key_store.pg().expect("pg pool"))
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("sum rebuilt server pressure buckets after first success");
             if total_pressure >= 1 {
@@ -1534,7 +1532,7 @@ async fn analysis_pressure_background_rebuild_releases_latch_after_success() {
                 WHERE bucket_kind = 'five_minute'
                 "#,
             )
-            .fetch_one(reopened.key_store.pg().expect("pg pool"))
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read rebuilt server pressure outcomes after reschedule");
             if success_count >= 1 && failure_count >= 1 {
@@ -1640,7 +1638,7 @@ async fn analysis_pressure_cancel_requeues_buffered_events_for_next_generation()
             let total_pressure: i64 = sqlx::query_scalar(
                 "SELECT COALESCE(SUM(success_count + failure_count), 0) FROM observability.server_pressure_buckets WHERE bucket_kind = 'five_minute'",
             )
-            .fetch_one(reopened.key_store.pg().expect("pg pool"))
+            .fetch_one(reopened.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("sum rebuilt server pressure buckets after cancelled replay");
             if total_pressure >= 2 {
@@ -1738,7 +1736,7 @@ async fn analysis_pressure_rebuild_drains_events_arriving_during_tail_replay() {
                 WHERE bucket_kind = 'five_minute'
                 "#,
             )
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read rebuilt pressure totals");
             if counts.0 >= 250 && counts.1 >= 100 {

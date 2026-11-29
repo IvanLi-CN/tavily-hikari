@@ -28,7 +28,7 @@ async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
             binding_effect_summary,
             visibility,
             created_at
-        ) VALUES ($1, 'POST', '/api/tavily/search', 'success', $2, 'legacy bound', $3, 'already bound', 'visible', $4)
+        ) VALUES (?, 'POST', '/api/tavily/search', 'success', ?, 'legacy bound', ?, 'already bound', 'visible', ?)
         "#,
     )
     .bind(&token.id)
@@ -51,7 +51,7 @@ async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
             selection_effect_code,
             selection_effect_summary,
             created_at
-        ) VALUES ($1, 'POST', '/api/tavily/search', 'success', $2, 'legacy rebound', $3, 'already selected', $4)
+        ) VALUES (?, 'POST', '/api/tavily/search', 'success', ?, 'legacy rebound', ?, 'already selected', ?)
         "#,
     )
     .bind(&token.id)
@@ -61,7 +61,7 @@ async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
     .execute(&pool)
     .await
     .expect("insert partially migrated token log");
-    sqlx::query("DELETE FROM meta WHERE key = $1")
+    sqlx::query("DELETE FROM meta WHERE key = ?")
         .bind(META_KEY_REQUEST_LOG_EFFECT_BUCKET_MIGRATION_V1_DONE)
         .execute(&pool)
         .await
@@ -177,7 +177,7 @@ async fn effect_bucket_migration_precheck_ignores_main_request_logs_leftovers() 
             selection_effect_code,
             visibility,
             created_at
-        ) VALUES ('POST', '/api/tavily/search', 'success', 'none', $1, $2, 'visible', $3)
+        ) VALUES ('POST', '/api/tavily/search', 'success', 'none', ?, ?, 'visible', ?)
         "#,
     )
     .bind(KEY_EFFECT_HTTP_PROJECT_AFFINITY_BOUND)
@@ -199,7 +199,7 @@ async fn effect_bucket_migration_precheck_ignores_main_request_logs_leftovers() 
             selection_effect_code,
             visibility,
             created_at
-        ) VALUES ('POST', '/api/tavily/search', 'success', $1, 'legacy bound', 'none', 'none', 'visible', $2)
+        ) VALUES ('POST', '/api/tavily/search', 'success', ?, 'legacy bound', 'none', 'none', 'visible', ?)
         "#,
     )
     .bind(KEY_EFFECT_HTTP_PROJECT_AFFINITY_BOUND)
@@ -208,7 +208,7 @@ async fn effect_bucket_migration_precheck_ignores_main_request_logs_leftovers() 
     .await
     .expect("insert dirty observability request log");
 
-    sqlx::query("DELETE FROM meta WHERE key = $1")
+    sqlx::query("DELETE FROM meta WHERE key = ?")
         .bind(META_KEY_REQUEST_LOG_EFFECT_BUCKET_MIGRATION_V1_DONE)
         .execute(&pool)
         .await

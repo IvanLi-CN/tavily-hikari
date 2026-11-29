@@ -48,11 +48,11 @@ async fn dashboard_month_series_uses_full_natural_month_axis_and_previous_month_
     sqlx::query(
         r#"
         INSERT INTO api_keys (id, api_key, status, created_at) VALUES
-            ('month-series-current-day-1', 'tvly-month-series-current-day-1', 'active', $1),
-            ('month-series-current-day-2', 'tvly-month-series-current-day-2', 'active', $2),
-            ('month-series-current-day-3', 'tvly-month-series-current-day-3', 'active', $3),
-            ('month-series-previous-day-1', 'tvly-month-series-previous-day-1', 'active', $4),
-            ('month-series-previous-day-2', 'tvly-month-series-previous-day-2', 'active', $5)
+            ('month-series-current-day-1', 'tvly-month-series-current-day-1', 'active', ?),
+            ('month-series-current-day-2', 'tvly-month-series-current-day-2', 'active', ?),
+            ('month-series-current-day-3', 'tvly-month-series-current-day-3', 'active', ?),
+            ('month-series-previous-day-1', 'tvly-month-series-previous-day-1', 'active', ?),
+            ('month-series-previous-day-2', 'tvly-month-series-previous-day-2', 'active', ?)
         "#,
     )
     .bind(current_month_start + 30)
@@ -60,7 +60,7 @@ async fn dashboard_month_series_uses_full_natural_month_axis_and_previous_month_
     .bind(current_day_start + 30)
     .bind(previous_month_start + 30)
     .bind(previous_month_day_start + 30)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert lifecycle test api keys");
 
@@ -76,15 +76,15 @@ async fn dashboard_month_series_uses_full_natural_month_axis_and_previous_month_
             created_at,
             cleared_at
         ) VALUES
-            ('month-series-quarantine-current-1', 'month-series-current-day-1', 'system', 'quota_exhausted', 'quota exhausted', 'current month quarantine', $1, NULL),
-            ('month-series-quarantine-current-2', 'month-series-current-day-2', 'system', 'quota_exhausted', 'quota exhausted', 'current day quarantine', $2, NULL),
-            ('month-series-quarantine-previous-1', 'month-series-previous-day-1', 'system', 'quota_exhausted', 'quota exhausted', 'previous month quarantine', $3, NULL)
+            ('month-series-quarantine-current-1', 'month-series-current-day-1', 'system', 'quota_exhausted', 'quota exhausted', 'current month quarantine', ?, NULL),
+            ('month-series-quarantine-current-2', 'month-series-current-day-2', 'system', 'quota_exhausted', 'quota exhausted', 'current day quarantine', ?, NULL),
+            ('month-series-quarantine-previous-1', 'month-series-previous-day-1', 'system', 'quota_exhausted', 'quota exhausted', 'previous month quarantine', ?, NULL)
         "#,
     )
     .bind(current_month_start + 45)
     .bind(current_day_start + 45)
     .bind(previous_month_start + 45)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert lifecycle quarantines");
 
@@ -110,11 +110,11 @@ async fn dashboard_month_series_uses_full_natural_month_axis_and_previous_month_
             quarantine_after,
             created_at
         ) VALUES
-            ('month-series-maint-current-1', 'month-series-current-day-1', $1, $2, 'auto mark exhausted', $3, 'quota exhausted', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $4),
-            ('month-series-maint-current-1-repeat', 'month-series-current-day-1', $5, $6, 'auto mark exhausted', $7, 'quota exhausted', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $8),
-            ('month-series-maint-current-2', 'month-series-current-day-2', $9, $10, 'auto mark exhausted', $11, 'quota exhausted', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $12),
-            ('month-series-maint-previous-1', 'month-series-previous-day-1', $13, $14, 'auto mark exhausted', $15, 'quota exhausted', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $16),
-            ('month-series-maint-previous-2', 'month-series-previous-day-2', $17, $18, 'auto mark exhausted', $19, 'quota exhausted', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $20)
+            ('month-series-maint-current-1', 'month-series-current-day-1', ?, ?, 'auto mark exhausted', ?, 'quota exhausted', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?),
+            ('month-series-maint-current-1-repeat', 'month-series-current-day-1', ?, ?, 'auto mark exhausted', ?, 'quota exhausted', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?),
+            ('month-series-maint-current-2', 'month-series-current-day-2', ?, ?, 'auto mark exhausted', ?, 'quota exhausted', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?),
+            ('month-series-maint-previous-1', 'month-series-previous-day-1', ?, ?, 'auto mark exhausted', ?, 'quota exhausted', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?),
+            ('month-series-maint-previous-2', 'month-series-previous-day-2', ?, ?, 'auto mark exhausted', ?, 'quota exhausted', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?)
         "#,
     )
     .bind(MAINTENANCE_SOURCE_SYSTEM)
@@ -137,7 +137,7 @@ async fn dashboard_month_series_uses_full_natural_month_axis_and_previous_month_
     .bind(MAINTENANCE_OP_AUTO_MARK_EXHAUSTED)
     .bind(OUTCOME_QUOTA_EXHAUSTED)
     .bind(previous_month_day_start + 60)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert lifecycle maintenance records");
 

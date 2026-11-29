@@ -80,12 +80,12 @@ async fn seed_public_metrics_request_log_floor(proxy: &TavilyProxy, month_start:
             '[]',
             '[]',
             'visible',
-            $1
+            ?
         )
         "#,
     )
     .bind(month_start)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert public metrics request log floor");
 }
@@ -233,7 +233,7 @@ async fn public_request_stats_flush_uses_injected_time_for_persisted_rollups() {
 
     let persisted_updated_at: i64 =
         sqlx::query_scalar("SELECT MAX(updated_at) FROM dashboard_request_rollup_buckets")
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read persisted rollup timestamp");
     assert_eq!(persisted_updated_at, flushed_at);
@@ -1256,11 +1256,11 @@ async fn request_stats_chunked_flush_preserves_exact_deltas() {
         r#"
         SELECT COALESCE(SUM(total_requests), 0)
         FROM dashboard_request_rollup_buckets
-        WHERE bucket_secs = $1
+        WHERE bucket_secs = ?
         "#,
     )
     .bind(SECS_PER_MINUTE)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read chunked durable rollups");
     assert_eq!(
@@ -1308,10 +1308,10 @@ async fn request_stats_background_slice_bounds_work_and_requeues_the_tail() {
         .expect("bounded background admission flushes a finite transaction group");
 
     let durable_total: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = $1",
+        "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = ?",
     )
     .bind(SECS_PER_MINUTE)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read committed background slice");
     assert!(
@@ -1332,10 +1332,10 @@ async fn request_stats_background_slice_bounds_work_and_requeues_the_tail() {
         .await
         .expect("the explicit drain persists the returned tail");
     let final_total: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = $1",
+        "SELECT COALESCE(SUM(total_requests), 0) FROM dashboard_request_rollup_buckets WHERE bucket_secs = ?",
     )
     .bind(SECS_PER_MINUTE)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read fully drained rollups");
     assert_eq!(final_total, 501, "each logical delta persists exactly once");
@@ -1475,7 +1475,7 @@ async fn admin_user_rankings_snapshot_returns_promptly_when_flush_hits_write_loc
             client_ip_trusted,
             ip_headers
         ) VALUES (
-            'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'HTTP | search', NULL, $1, $2, $3, NULL, $4, 'cf-connecting-ip', 1, NULL
+            'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'HTTP | search', NULL, ?, ?, ?, NULL, ?, 'cf-connecting-ip', 1, NULL
         )
         "#,
     )
@@ -1483,7 +1483,7 @@ async fn admin_user_rankings_snapshot_returns_promptly_when_flush_hits_write_loc
     .bind(&user.user_id)
     .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
     .bind("198.51.100.24")
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert durable request log for rankings fallback");
 

@@ -14,7 +14,7 @@ async fn reconcile_key_health_reports_none_when_state_already_changed() {
 
     let (key_id, secret): (String, String) =
         sqlx::query_as("SELECT id, api_key FROM api_keys LIMIT 1")
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("fetch key");
     let lease = ApiKeyLease {
@@ -79,9 +79,9 @@ async fn reconcile_key_health_reports_none_when_state_already_changed() {
     assert_eq!(quarantine_effect.code, KEY_EFFECT_NONE);
 
     let maintenance_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM api_key_maintenance_records WHERE key_id = $1")
+        sqlx::query_scalar("SELECT COUNT(*) FROM api_key_maintenance_records WHERE key_id = ?")
             .bind(&key_id)
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("count maintenance records");
     assert_eq!(maintenance_count, 0);
@@ -103,7 +103,7 @@ async fn reconcile_key_health_does_not_restore_exhausted_key_on_error() {
 
     let (key_id, secret): (String, String) =
         sqlx::query_as("SELECT id, api_key FROM api_keys LIMIT 1")
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("fetch key");
     let lease = ApiKeyLease {
@@ -135,17 +135,17 @@ async fn reconcile_key_health_does_not_restore_exhausted_key_on_error() {
         .expect("error should not restore");
     assert_eq!(effect.code, KEY_EFFECT_NONE);
 
-    let status: String = sqlx::query_scalar("SELECT status FROM api_keys WHERE id = $1 LIMIT 1")
+    let status: String = sqlx::query_scalar("SELECT status FROM api_keys WHERE id = ? LIMIT 1")
         .bind(&key_id)
-        .fetch_one(proxy.key_store.pg().expect("pg pool"))
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("read key status");
     assert_eq!(status, STATUS_EXHAUSTED);
 
     let maintenance_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM api_key_maintenance_records WHERE key_id = $1")
+        sqlx::query_scalar("SELECT COUNT(*) FROM api_key_maintenance_records WHERE key_id = ?")
             .bind(&key_id)
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("count maintenance records");
     assert_eq!(maintenance_count, 0);
@@ -170,12 +170,12 @@ async fn low_quota_432_records_monthly_depletion_at_threshold() {
 
     let (key_id, secret): (String, String) =
         sqlx::query_as("SELECT id, api_key FROM api_keys LIMIT 1")
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("fetch key");
-    sqlx::query("UPDATE api_keys SET quota_limit = 1000, quota_remaining = 15 WHERE id = $1")
+    sqlx::query("UPDATE api_keys SET quota_limit = 1000, quota_remaining = 15 WHERE id = ?")
         .bind(&key_id)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("seed quota");
     let lease = ApiKeyLease {
@@ -202,10 +202,10 @@ async fn low_quota_432_records_monthly_depletion_at_threshold() {
     assert_eq!(effect.code, KEY_EFFECT_MARKED_EXHAUSTED);
 
     let row: (i64, i64) = sqlx::query_as(
-        "SELECT threshold, quota_remaining FROM api_key_low_quota_depletions WHERE key_id = $1",
+        "SELECT threshold, quota_remaining FROM api_key_low_quota_depletions WHERE key_id = ?",
     )
     .bind(&key_id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fetch depletion row");
     assert_eq!(row, (15, 15));
@@ -230,12 +230,12 @@ async fn low_quota_432_does_not_record_above_threshold() {
 
     let (key_id, secret): (String, String) =
         sqlx::query_as("SELECT id, api_key FROM api_keys LIMIT 1")
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("fetch key");
-    sqlx::query("UPDATE api_keys SET quota_limit = 1000, quota_remaining = 16 WHERE id = $1")
+    sqlx::query("UPDATE api_keys SET quota_limit = 1000, quota_remaining = 16 WHERE id = ?")
         .bind(&key_id)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("seed quota");
     let lease = ApiKeyLease {
@@ -261,9 +261,9 @@ async fn low_quota_432_does_not_record_above_threshold() {
         .expect("mark exhausted");
 
     let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM api_key_low_quota_depletions WHERE key_id = $1")
+        sqlx::query_scalar("SELECT COUNT(*) FROM api_key_low_quota_depletions WHERE key_id = ?")
             .bind(&key_id)
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("count depletion rows");
     assert_eq!(count, 0);
@@ -292,18 +292,18 @@ async fn low_quota_depleted_keys_are_final_fallback_only() {
 
     let active_id: String =
         sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = 'tvly-low-quota-active'")
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("active id");
     let regular_id: String = sqlx::query_scalar(
         "SELECT id FROM api_keys WHERE api_key = 'tvly-low-quota-regular-exhausted'",
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("regular id");
     let depleted_id: String =
         sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = 'tvly-low-quota-depleted'")
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("depleted id");
 
@@ -317,9 +317,9 @@ async fn low_quota_depleted_keys_are_final_fallback_only() {
         .mark_quota_exhausted("tvly-low-quota-depleted")
         .await
         .expect("depleted exhausted");
-    sqlx::query("UPDATE api_keys SET quota_limit = 1000, quota_remaining = 1 WHERE id = $1")
+    sqlx::query("UPDATE api_keys SET quota_limit = 1000, quota_remaining = 1 WHERE id = ?")
         .bind(&depleted_id)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("seed depleted quota");
     assert!(
@@ -398,12 +398,12 @@ async fn low_quota_depleted_key_success_does_not_auto_restore_until_next_month()
 
     let (key_id, secret): (String, String) =
         sqlx::query_as("SELECT id, api_key FROM api_keys LIMIT 1")
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("fetch key");
-    sqlx::query("UPDATE api_keys SET quota_limit = 1000, quota_remaining = 5 WHERE id = $1")
+    sqlx::query("UPDATE api_keys SET quota_limit = 1000, quota_remaining = 5 WHERE id = ?")
         .bind(&key_id)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("seed quota");
     let lease = ApiKeyLease {
@@ -446,18 +446,18 @@ async fn low_quota_depleted_key_success_does_not_auto_restore_until_next_month()
         .expect("suppressed restore");
     assert_eq!(restore_effect.code, KEY_EFFECT_NONE);
 
-    let status: String = sqlx::query_scalar("SELECT status FROM api_keys WHERE id = $1")
+    let status: String = sqlx::query_scalar("SELECT status FROM api_keys WHERE id = ?")
         .bind(&key_id)
-        .fetch_one(proxy.key_store.pg().expect("pg pool"))
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("fetch status");
     assert_eq!(status, STATUS_EXHAUSTED);
 
     let old_month_start = start_of_month(Utc::now()).timestamp() - 31 * 24 * 60 * 60;
-    sqlx::query("UPDATE api_key_low_quota_depletions SET month_start = $1 WHERE key_id = $2")
+    sqlx::query("UPDATE api_key_low_quota_depletions SET month_start = ? WHERE key_id = ?")
         .bind(old_month_start)
         .bind(&key_id)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("move depletion to previous month");
 
@@ -495,7 +495,7 @@ async fn usage_error_quarantine_appends_audit_record() {
     .expect("proxy created");
 
     let key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
-        .fetch_one(proxy.key_store.pg().expect("pg pool"))
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("fetch key id");
 
@@ -512,10 +512,10 @@ async fn usage_error_quarantine_appends_audit_record() {
         .expect("usage quarantine");
 
     let op_codes = sqlx::query_scalar::<_, String>(
-        "SELECT operation_code FROM api_key_maintenance_records WHERE key_id = $1",
+        "SELECT operation_code FROM api_key_maintenance_records WHERE key_id = ?",
     )
     .bind(&key_id)
-    .fetch_all(proxy.key_store.pg().expect("pg pool"))
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fetch maintenance operations");
     assert_eq!(op_codes, vec![MAINTENANCE_OP_AUTO_QUARANTINE.to_string()]);
@@ -523,7 +523,7 @@ async fn usage_error_quarantine_appends_audit_record() {
     let _ = std::fs::remove_file(db_path);
 }
 
-async fn fetch_all_api_key_ids(pool: &sqlx::PgPool) -> Vec<String> {
+async fn fetch_all_api_key_ids(pool: &SqlitePool) -> Vec<String> {
     sqlx::query_scalar("SELECT id FROM api_keys ORDER BY id ASC")
         .fetch_all(pool)
         .await
@@ -929,10 +929,10 @@ async fn http_project_affinity_separates_distinct_projects_for_same_owner() {
     assert_ne!(alpha.project_id_hash, beta.project_id_hash);
 
     let row_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM http_project_api_key_affinity WHERE owner_subject = $1",
+        "SELECT COUNT(*) FROM http_project_api_key_affinity WHERE owner_subject = ?",
     )
     .bind(format!("token:{}", token.id))
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count project bindings");
     assert_eq!(row_count, 2);
@@ -965,45 +965,45 @@ async fn http_project_affinity_same_project_isolated_by_different_users() {
     let now = Utc::now().timestamp();
 
     sqlx::query(
-        "INSERT INTO users (id, display_name, username, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO users (id, display_name, username, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
     )
     .bind("user-project-a")
     .bind("User Project A")
     .bind("user-project-a")
     .bind(now)
     .bind(now)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert first user");
     sqlx::query(
-        "INSERT INTO users (id, display_name, username, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO users (id, display_name, username, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
     )
     .bind("user-project-b")
     .bind("User Project B")
     .bind("user-project-b")
     .bind(now)
     .bind(now)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert second user");
     sqlx::query(
-        "INSERT INTO user_token_bindings (user_id, token_id, created_at, updated_at) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO user_token_bindings (user_id, token_id, created_at, updated_at) VALUES (?, ?, ?, ?)",
     )
     .bind("user-project-a")
     .bind(&first_token.id)
     .bind(now)
     .bind(now)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("bind first token");
     sqlx::query(
-        "INSERT INTO user_token_bindings (user_id, token_id, created_at, updated_at) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO user_token_bindings (user_id, token_id, created_at, updated_at) VALUES (?, ?, ?, ?)",
     )
     .bind("user-project-b")
     .bind(&second_token.id)
     .bind(now)
     .bind(now)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("bind second token");
     proxy
@@ -1029,11 +1029,11 @@ async fn http_project_affinity_same_project_isolated_by_different_users() {
     let rows = sqlx::query_as::<_, (String, String)>(
         r#"SELECT owner_subject, project_id_hash
            FROM http_project_api_key_affinity
-           WHERE project_id_hash = $1
+           WHERE project_id_hash = ?
            ORDER BY owner_subject ASC"#,
     )
     .bind(sha256_hex("shared-project"))
-    .fetch_all(proxy.key_store.pg().expect("pg pool"))
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("fetch project rows");
 
@@ -1081,7 +1081,7 @@ async fn http_project_affinity_rebinds_after_cooldown() {
     let subject = format!("token:{}:project:{}", token.id, project_hash);
     let ranked = rank_mcp_affinity_key_ids(
         &subject,
-        fetch_all_api_key_ids(proxy.key_store.pg().expect("pg pool")).await,
+        fetch_all_api_key_ids(proxy.key_store.sqlite_pool().expect("sqlite pool")).await,
         2,
     );
     let hotter_key_id = ranked[0].clone();
@@ -1164,14 +1164,14 @@ async fn api_rebalance_route_arms_backoff_on_429_and_avoids_hot_key_on_next_requ
     let subject = format!("token:{}:route:{}", token.id, project_hash);
     let ranked = rank_mcp_affinity_key_ids(
         &subject,
-        fetch_all_api_key_ids(proxy.key_store.pg().expect("pg pool")).await,
+        fetch_all_api_key_ids(proxy.key_store.sqlite_pool().expect("sqlite pool")).await,
         2,
     );
     let hotter_key_id = ranked[0].clone();
     let cooler_key_id = ranked[1].clone();
     let key_rows =
         sqlx::query_as::<_, (String, String)>("SELECT id, api_key FROM api_keys ORDER BY id ASC")
-            .fetch_all(proxy.key_store.pg().expect("pg pool"))
+            .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("fetch key rows");
     let hotter_secret = key_rows
@@ -1345,7 +1345,7 @@ async fn api_rebalance_without_routing_key_ignores_token_primary_and_uses_full_p
         .expect("create token");
     let ranked = rank_mcp_affinity_key_ids(
         &format!("token:{}:api", token.id),
-        fetch_all_api_key_ids(proxy.key_store.pg().expect("pg pool")).await,
+        fetch_all_api_key_ids(proxy.key_store.sqlite_pool().expect("sqlite pool")).await,
         2,
     );
     let selector_primary = ranked[0].clone();
@@ -1420,13 +1420,13 @@ async fn unknown_403_temporarily_cools_key_without_quarantine_and_success_clears
     let subject = format!("token:{}:route:{}", token.id, project_hash);
     let ranked = rank_mcp_affinity_key_ids(
         &subject,
-        fetch_all_api_key_ids(proxy.key_store.pg().expect("pg pool")).await,
+        fetch_all_api_key_ids(proxy.key_store.sqlite_pool().expect("sqlite pool")).await,
         2,
     );
     let hotter_key_id = ranked[0].clone();
     let key_rows =
         sqlx::query_as::<_, (String, String)>("SELECT id, api_key FROM api_keys ORDER BY id ASC")
-            .fetch_all(proxy.key_store.pg().expect("pg pool"))
+            .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("fetch key rows");
     let hotter_secret = key_rows
@@ -1523,10 +1523,10 @@ async fn unknown_403_temporarily_cools_key_without_quarantine_and_success_clears
     assert_eq!(first_resp.key_effect_code, KEY_EFFECT_TRANSIENT_BACKOFF_SET);
 
     let quarantine_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM api_key_quarantines WHERE key_id = $1 AND cleared_at IS NULL",
+        "SELECT COUNT(*) FROM api_key_quarantines WHERE key_id = ? AND cleared_at IS NULL",
     )
     .bind(&hotter_key_id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count quarantine rows");
     assert_eq!(quarantine_count, 0);
@@ -1565,11 +1565,11 @@ async fn unknown_403_temporarily_cools_key_without_quarantine_and_success_clears
     assert!(cleared.is_empty());
 
     let maintenance_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM api_key_maintenance_records WHERE key_id = $1 AND operation_code = $2",
+        "SELECT COUNT(*) FROM api_key_maintenance_records WHERE key_id = ? AND operation_code = ?",
     )
     .bind(&hotter_key_id)
     .bind(MAINTENANCE_OP_AUTO_CLEAR_TRANSIENT_BACKOFF)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count maintenance records");
     assert_eq!(maintenance_count, 1);
@@ -1651,11 +1651,11 @@ async fn unknown_403_temporarily_cools_key_without_quarantine_and_success_clears
         Some(90),
     );
     let retained_reason: String = sqlx::query_scalar(
-        "SELECT reason_code FROM api_key_transient_backoffs WHERE key_id = $1 AND scope = $2",
+        "SELECT reason_code FROM api_key_transient_backoffs WHERE key_id = ? AND scope = ?",
     )
     .bind(&hotter_key_id)
     .bind(API_REBALANCE_HTTP_BACKOFF_SCOPE)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("load retained reason");
     assert_eq!(retained_reason, FAILURE_KIND_UPSTREAM_RATE_LIMITED_429);
@@ -1688,7 +1688,7 @@ async fn unknown_403_api_rebalance_cools_key_and_next_request_avoids_it() {
         .expect("create token");
     let ranked = rank_mcp_affinity_key_ids(
         &format!("token:{}:api", token.id),
-        fetch_all_api_key_ids(proxy.key_store.pg().expect("pg pool")).await,
+        fetch_all_api_key_ids(proxy.key_store.sqlite_pool().expect("sqlite pool")).await,
         3,
     );
     let cooled_key_id = ranked[0].clone();
@@ -1696,7 +1696,7 @@ async fn unknown_403_api_rebalance_cools_key_and_next_request_avoids_it() {
     let healthy_key_id = ranked[2].clone();
     let key_rows =
         sqlx::query_as::<_, (String, String)>("SELECT id, api_key FROM api_keys ORDER BY id ASC")
-            .fetch_all(proxy.key_store.pg().expect("pg pool"))
+            .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("fetch key rows");
     let cooled_secret = key_rows
@@ -1877,7 +1877,7 @@ async fn successful_request_clear_links_transient_backoff_maintenance_to_request
         .await
         .expect("create token");
     let key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
-        .fetch_one(proxy.key_store.pg().expect("pg pool"))
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("fetch key id");
     let now = Utc::now().timestamp();
@@ -1937,11 +1937,11 @@ async fn successful_request_clear_links_transient_backoff_maintenance_to_request
     let request_log_id = resp.request_log_id.expect("request log id");
 
     let linked_request_log_id: Option<i64> = sqlx::query_scalar(
-        "SELECT request_log_id FROM api_key_maintenance_records WHERE key_id = $1 AND operation_code = $2",
+        "SELECT request_log_id FROM api_key_maintenance_records WHERE key_id = ? AND operation_code = ?",
     )
     .bind(&key_id)
     .bind(MAINTENANCE_OP_AUTO_CLEAR_TRANSIENT_BACKOFF)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("load maintenance request link");
     assert_eq!(linked_request_log_id, Some(request_log_id));
@@ -1962,7 +1962,7 @@ async fn mcp_session_init_backoff_store_extends_without_shortening_and_gc_cleans
     .expect("proxy created");
 
     let key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
-        .fetch_one(proxy.key_store.pg().expect("pg pool"))
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("fetch key id");
     let now = Utc::now().timestamp();
@@ -2049,7 +2049,7 @@ async fn mcp_session_init_backoff_store_extends_without_shortening_and_gc_cleans
     assert_eq!(deleted, 1);
 
     let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_key_transient_backoffs")
-        .fetch_one(proxy.key_store.pg().expect("pg pool"))
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("count cooldown rows");
     assert_eq!(remaining, 0);
@@ -2075,7 +2075,7 @@ async fn http_key_selection_ignores_mcp_session_init_backoff() {
         .create_access_token(Some("http-selection-ignore-mcp-backoff"))
         .await
         .expect("create token");
-    let key_ids = fetch_all_api_key_ids(proxy.key_store.pg().expect("pg pool")).await;
+    let key_ids = fetch_all_api_key_ids(proxy.key_store.sqlite_pool().expect("sqlite pool")).await;
     let primary_key_id = key_ids[0].clone();
     let now = Utc::now().timestamp();
 
@@ -2125,7 +2125,7 @@ async fn http_key_selection_avoids_global_backoff_on_token_primary() {
         .create_access_token(Some("http-selection-global-backoff"))
         .await
         .expect("create token");
-    let key_ids = fetch_all_api_key_ids(proxy.key_store.pg().expect("pg pool")).await;
+    let key_ids = fetch_all_api_key_ids(proxy.key_store.sqlite_pool().expect("sqlite pool")).await;
     let cooled_key_id = key_ids[0].clone();
     let fallback_key_id = key_ids[1].clone();
     let now = Utc::now().timestamp();
@@ -2289,7 +2289,7 @@ async fn research_result_get_429_still_arms_mcp_session_init_backoff() {
     let request_id = "req-result-backoff";
     let key_rows =
         sqlx::query_as::<_, (String, String)>("SELECT id, api_key FROM api_keys ORDER BY id ASC")
-            .fetch_all(proxy.key_store.pg().expect("pg pool"))
+            .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("fetch key rows");
     let affinity_key_id = key_rows[0].0.clone();
@@ -2360,11 +2360,11 @@ async fn research_result_get_429_still_arms_mcp_session_init_backoff() {
     let backoff_row = sqlx::query_as::<_, (Option<i64>,)>(
         r#"SELECT source_request_log_id
            FROM api_key_transient_backoffs
-           WHERE key_id = $1 AND scope = $2"#,
+           WHERE key_id = ? AND scope = ?"#,
     )
     .bind(&affinity_key_id)
     .bind(MCP_SESSION_INIT_BACKOFF_SCOPE)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("load research result backoff row");
     assert_eq!(backoff_row.0, resp.request_log_id);
@@ -2396,7 +2396,7 @@ async fn mcp_session_init_uses_least_bad_key_even_when_every_pool_candidate_is_c
         .await
         .expect("create token");
 
-    let key_ids = fetch_all_api_key_ids(proxy.key_store.pg().expect("pg pool")).await;
+    let key_ids = fetch_all_api_key_ids(proxy.key_store.sqlite_pool().expect("sqlite pool")).await;
     let ranked = rank_mcp_affinity_key_ids(&format!("token:{}", token.id), key_ids, 2);
     let hotter_key_id = ranked[0].clone();
     let less_hot_key_id = ranked[1].clone();

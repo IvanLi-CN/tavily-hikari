@@ -31,7 +31,7 @@ async fn reconciliation_key_observations_reject_stale_generation_and_claim() {
         r#"INSERT INTO upstream_reconciliation_work (
              token_id, period_code, project_id, billing_subject, settlement_mode,
              period_start, period_end, scheduling_key_id, updated_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'key-observation-fence-key', $8)
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'key-observation-fence-key', ?)
         "#,
     )
     .bind(&candidate.token_id)
@@ -42,7 +42,7 @@ async fn reconciliation_key_observations_reject_stale_generation_and_claim() {
     .bind(candidate.period_start)
     .bind(candidate.period_end)
     .bind(now)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert durable work");
     proxy
@@ -83,10 +83,10 @@ async fn reconciliation_key_observations_reject_stale_generation_and_claim() {
         ReconciliationKeyObservationPersistOutcome::StaleGeneration
     ));
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM upstream_reconciliation_key_observations WHERE token_id = $1",
+        "SELECT COUNT(*) FROM upstream_reconciliation_key_observations WHERE token_id = ?",
     )
     .bind(&candidate.token_id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read rejected generation observations");
     assert_eq!(
@@ -126,10 +126,10 @@ async fn reconciliation_key_observations_reject_stale_generation_and_claim() {
         ReconciliationKeyObservationPersistOutcome::StaleClaim
     ));
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM upstream_reconciliation_key_observations WHERE token_id = $1",
+        "SELECT COUNT(*) FROM upstream_reconciliation_key_observations WHERE token_id = ?",
     )
     .bind(&candidate.token_id)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read rejected stale-claim observations");
     assert_eq!(count, 1, "a stale claim must retain prior observations");
@@ -137,7 +137,7 @@ async fn reconciliation_key_observations_reject_stale_generation_and_claim() {
     sqlx::query(
         "UPDATE scheduled_jobs SET available_at = 0 WHERE job_type = 'upstream_reconciliation' AND status = 'queued'",
     )
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("make recovered representative due");
     let queued_generation_change = proxy
@@ -152,11 +152,11 @@ async fn reconciliation_key_observations_reject_stale_generation_and_claim() {
     sqlx::query(
         r#"UPDATE upstream_reconciliation_work
               SET work_generation = 2, completed_generation = 0
-            WHERE token_id = $1 AND period_code = $2"#,
+            WHERE token_id = ? AND period_code = ?"#,
     )
     .bind(&candidate.token_id)
     .bind(&candidate.period_code)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("advance work generation while claim remains current");
     let generation_changed = proxy
@@ -189,23 +189,23 @@ async fn reconciliation_key_observations_reject_stale_generation_and_claim() {
         .await
         .expect("generation change has a durable continuation");
     let generation_claim_status: String =
-        sqlx::query_scalar("SELECT status FROM scheduled_jobs WHERE id = $1")
+        sqlx::query_scalar("SELECT status FROM scheduled_jobs WHERE id = ?")
             .bind(generation_claim.id)
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read generation-change claim status");
     assert_eq!(generation_claim_status, "success");
     let active_representatives: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'upstream_reconciliation' AND status IN ('queued', 'running')",
     )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("count generation-change representatives");
     assert_eq!(active_representatives, 1);
     let continuation_at: i64 =
-        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = $1")
+        sqlx::query_scalar("SELECT available_at FROM scheduled_jobs WHERE id = ?")
             .bind(continuation.job_id)
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+            .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("read generation-change continuation");
     assert_eq!(continuation_at, now + 90);

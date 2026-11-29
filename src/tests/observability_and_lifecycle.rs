@@ -14,18 +14,18 @@ async fn heal_orphan_auth_tokens_from_logs_creates_soft_deleted_token() {
         r#"
         INSERT INTO auth_token_logs (
             token_id, method, path, query, http_status, mcp_status, result_status, error_message, created_at
-        ) VALUES ($1, 'GET', '/mcp', NULL, 200, NULL, 'success', NULL, 1234567890)
+        ) VALUES (?, 'GET', '/mcp', NULL, 200, NULL, 'success', NULL, 1234567890)
         "#,
     )
     .bind(orphan_token_id)
-    .execute(store.pg().expect("pg pool"))
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert orphan log");
 
     // Clear healer meta key so that we can invoke the healer path again for this test.
-    sqlx::query("DELETE FROM meta WHERE key = $1")
+    sqlx::query("DELETE FROM meta WHERE key = ?")
         .bind(META_KEY_HEAL_ORPHAN_TOKENS_V1)
-        .execute(store.pg().expect("pg pool"))
+        .execute(store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("delete meta gate");
 
@@ -37,9 +37,9 @@ async fn heal_orphan_auth_tokens_from_logs_creates_soft_deleted_token() {
 
     // Verify that a soft-deleted auth_tokens row was created for the orphan id.
     let (enabled, total_requests, deleted_at): (i64, i64, Option<i64>) =
-        sqlx::query_as("SELECT enabled, total_requests, deleted_at FROM auth_tokens WHERE id = $1")
+        sqlx::query_as("SELECT enabled, total_requests, deleted_at FROM auth_tokens WHERE id = ?")
             .bind(orphan_token_id)
-            .fetch_one(store.pg().expect("pg pool"))
+            .fetch_one(store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("restored token row");
 
@@ -234,8 +234,8 @@ async fn active_announcements_use_insert_order_for_same_second_ties() {
             id, content, display_kind, status,
             created_at, updated_at, published_at, archived_at
         ) VALUES
-            ('zzzzzzzz', '# Older modal\n\nOlder body', 'modal', 'published', $1, $2, $3, NULL),
-            ('22222222', '# Newer modal\n\nNewer body', 'modal', 'published', $4, $5, $6, NULL)
+            ('zzzzzzzz', '# Older modal\n\nOlder body', 'modal', 'published', ?, ?, ?, NULL),
+            ('22222222', '# Newer modal\n\nNewer body', 'modal', 'published', ?, ?, ?, NULL)
         "#,
     )
     .bind(same_second)
@@ -244,7 +244,7 @@ async fn active_announcements_use_insert_order_for_same_second_ties() {
     .bind(same_second)
     .bind(same_second)
     .bind(same_second)
-    .execute(store.pg().expect("pg pool"))
+    .execute(store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert same-second announcements");
 
@@ -350,7 +350,7 @@ async fn announcements_migrate_legacy_title_body_rows_into_content_only_markdown
 
     let columns: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('announcements')")
-            .fetch_all(store.pg().expect("pg pool"))
+            .fetch_all(store.sqlite_pool().expect("sqlite pool"))
             .await
             .expect("list announcement columns");
     assert!(columns.iter().any(|name| name == "content"));
@@ -520,13 +520,13 @@ async fn request_stats_coalescer_waits_for_window_before_background_flush() {
         r#"
         SELECT total_requests
         FROM api_key_usage_buckets
-        WHERE api_key_id = $1
+        WHERE api_key_id = ?
         ORDER BY bucket_start DESC
         LIMIT 1
         "#,
     )
     .bind(&key_id)
-    .fetch_optional(proxy.key_store.pg().expect("pg pool"))
+    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("query usage buckets before flush window");
     assert!(
@@ -540,13 +540,13 @@ async fn request_stats_coalescer_waits_for_window_before_background_flush() {
         r#"
         SELECT total_requests
         FROM api_key_usage_buckets
-        WHERE api_key_id = $1
+        WHERE api_key_id = ?
         ORDER BY bucket_start DESC
         LIMIT 1
         "#,
     )
     .bind(&key_id)
-    .fetch_optional(proxy.key_store.pg().expect("pg pool"))
+    .fetch_optional(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("query usage buckets after flush window");
     assert_eq!(stored_total, Some(1));

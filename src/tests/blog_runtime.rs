@@ -80,23 +80,23 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     .expect("proxy created with local-only upstream");
 
     sqlx::query(
-        "UPDATE api_keys SET created_at = $1, quota_limit = 100, quota_synced_at = $2 WHERE api_key = $3",
+        "UPDATE api_keys SET created_at = ?, quota_limit = 100, quota_synced_at = ? WHERE api_key = ?",
     )
     .bind(now - 86_400)
     .bind(now - 20_000)
     .bind("tvly-blog-runtime-test-seed")
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("set seed key quota history");
     sqlx::query(
         r#"
         INSERT INTO api_keys (id, api_key, status, created_at, quota_limit, quota_synced_at)
         VALUES
-            ('blog-runtime-active-a', 'tvly-blog-runtime-active-a', 'active', $1, 300, $2),
-            ('blog-runtime-active-b', 'tvly-blog-runtime-active-b', 'active', $3, 500, $4),
-            ('blog-runtime-quarantined', 'tvly-blog-runtime-quarantined', 'active', $5, 700, $6),
-            ('blog-runtime-deleted', 'tvly-blog-runtime-deleted', 'active', $7, 800, $8),
-            ('blog-runtime-reimported', 'tvly-blog-runtime-reimported', 'active', $9, 800, $10)
+            ('blog-runtime-active-a', 'tvly-blog-runtime-active-a', 'active', ?, 300, ?),
+            ('blog-runtime-active-b', 'tvly-blog-runtime-active-b', 'active', ?, 500, ?),
+            ('blog-runtime-quarantined', 'tvly-blog-runtime-quarantined', 'active', ?, 700, ?),
+            ('blog-runtime-deleted', 'tvly-blog-runtime-deleted', 'active', ?, 800, ?),
+            ('blog-runtime-reimported', 'tvly-blog-runtime-reimported', 'active', ?, 800, ?)
         "#,
     )
     .bind(now - 86_400)
@@ -109,33 +109,33 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     .bind(now - 20_000)
     .bind(now - 86_400)
     .bind(now - 20_000)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert lifecycle quota fixtures");
-    sqlx::query("UPDATE api_keys SET deleted_at = $1 WHERE id = 'blog-runtime-deleted'")
+    sqlx::query("UPDATE api_keys SET deleted_at = ? WHERE id = 'blog-runtime-deleted'")
         .bind(now - 3_600)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("delete historical key");
-    sqlx::query("UPDATE api_key_membership_history_state SET tracked_from = $1 WHERE singleton = 1")
+    sqlx::query("UPDATE api_key_membership_history_state SET tracked_from = ? WHERE singleton = 1")
         .bind(history_start)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("set deterministic lifecycle tracking start");
     sqlx::query("DELETE FROM api_key_membership_intervals")
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("clear initial lifecycle intervals");
     sqlx::query(
         r#"
         INSERT INTO api_key_membership_intervals (key_id, active_from, active_until)
-        SELECT id, $1, NULL FROM api_keys WHERE api_key = 'tvly-blog-runtime-test-seed'
-        UNION ALL SELECT id, $2, NULL FROM api_keys WHERE id = 'blog-runtime-active-a'
-        UNION ALL SELECT id, $3, NULL FROM api_keys WHERE id = 'blog-runtime-active-b'
-        UNION ALL SELECT id, $4, NULL FROM api_keys WHERE id = 'blog-runtime-quarantined'
-        UNION ALL SELECT id, $5, $6 FROM api_keys WHERE id = 'blog-runtime-deleted'
-        UNION ALL SELECT id, $7, $8 FROM api_keys WHERE id = 'blog-runtime-reimported'
-        UNION ALL SELECT id, $9, NULL FROM api_keys WHERE id = 'blog-runtime-reimported'
+        SELECT id, ?, NULL FROM api_keys WHERE api_key = 'tvly-blog-runtime-test-seed'
+        UNION ALL SELECT id, ?, NULL FROM api_keys WHERE id = 'blog-runtime-active-a'
+        UNION ALL SELECT id, ?, NULL FROM api_keys WHERE id = 'blog-runtime-active-b'
+        UNION ALL SELECT id, ?, NULL FROM api_keys WHERE id = 'blog-runtime-quarantined'
+        UNION ALL SELECT id, ?, ? FROM api_keys WHERE id = 'blog-runtime-deleted'
+        UNION ALL SELECT id, ?, ? FROM api_keys WHERE id = 'blog-runtime-reimported'
+        UNION ALL SELECT id, ?, NULL FROM api_keys WHERE id = 'blog-runtime-reimported'
         "#,
     )
     .bind(now - 86_400)
@@ -147,7 +147,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     .bind(now - 86_400)
     .bind(now - 3_600)
     .bind(now - 1_800)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("seed complete and interrupted lifecycle intervals");
     sqlx::query(
@@ -155,36 +155,36 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
         INSERT INTO api_key_quarantines (
             id, key_id, source, reason_code, reason_summary, reason_detail, created_at
         ) VALUES (
-            'blog-runtime-quarantine', 'blog-runtime-quarantined', 'test', 'test', 'test', 'test', $1
+            'blog-runtime-quarantine', 'blog-runtime-quarantined', 'test', 'test', 'test', 'test', ?
         )
         "#,
     )
     .bind(now - 36_000)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("quarantine key");
     sqlx::query(
         r#"
         INSERT INTO api_key_quota_sync_samples (key_id, quota_limit, quota_remaining, captured_at, source)
         VALUES
-            ('blog-runtime-active-b', 450, 100, $1, 'test'),
-            ('blog-runtime-active-b', 500, 120, $2, 'test'),
-            ('blog-runtime-reimported', 800, 200, $3, 'test'),
-            ('blog-runtime-reimported', 850, 100, $4, 'test')
+            ('blog-runtime-active-b', 450, 100, ?, 'test'),
+            ('blog-runtime-active-b', 500, 120, ?, 'test'),
+            ('blog-runtime-reimported', 800, 200, ?, 'test'),
+            ('blog-runtime-reimported', 850, 100, ?, 'test')
         "#,
     )
     .bind(now - 18_000)
     .bind(now - 3_600)
     .bind(now - 20_000)
     .bind(now - 600)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert historical quota samples");
     sqlx::query(
-        "UPDATE api_keys SET quota_limit = 850, quota_remaining = 100, quota_synced_at = $1 WHERE id = 'blog-runtime-reimported'",
+        "UPDATE api_keys SET quota_limit = 850, quota_remaining = 100, quota_synced_at = ? WHERE id = 'blog-runtime-reimported'",
     )
     .bind(now - 600)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("set reimported key quota snapshot");
 
@@ -196,9 +196,9 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
             bucket_start, bucket_secs, total_requests, success_count, error_count,
             quota_exhausted_count, local_estimated_credits, updated_at
         ) VALUES
-            ($1, 60, 3, 3, 0, 0, 8, $2),
-            ($3, 60, 4, 4, 0, 0, 5, $4),
-            ($5, 60, 2, 2, 0, 0, 7, $6)
+            (?, 60, 3, 3, 0, 0, 8, ?),
+            (?, 60, 4, 4, 0, 0, 5, ?),
+            (?, 60, 2, 2, 0, 0, 7, ?)
         "#,
     )
     .bind(first_minute)
@@ -207,7 +207,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     .bind(now)
     .bind(second_hour_minute)
     .bind(now)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert minute rollups");
     sqlx::query(
@@ -216,15 +216,15 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
             bucket_start, bucket_secs, total_requests, success_count, error_count,
             quota_exhausted_count, local_estimated_credits, updated_at
         ) VALUES
-            ($1, 60, 4, 4, 0, 0, 10, $2),
-            ($3, 60, 10, 10, 0, 0, 50, $4)
+            (?, 60, 4, 4, 0, 0, 10, ?),
+            (?, 60, 10, 10, 0, 0, 50, ?)
         "#,
     )
     .bind(history_start + 15 * 60)
     .bind(now)
     .bind(today_start - 86_400 + 15 * 60)
     .bind(now)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert minute rollups across UTC date boundaries");
     // Deliberately conflicting day rollups ensure this public read uses UTC minute buckets.
@@ -234,9 +234,9 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
             bucket_start, bucket_secs, total_requests, success_count, error_count,
             quota_exhausted_count, local_estimated_credits, updated_at
         ) VALUES
-            ($1, 86400, 400, 400, 0, 0, 1000, $2),
-            ($3, 86400, 1000, 1000, 0, 0, 5000, $4),
-            ($5, 86400, 900, 900, 0, 0, 2000, $6)
+            (?, 86400, 400, 400, 0, 0, 1000, ?),
+            (?, 86400, 1000, 1000, 0, 0, 5000, ?),
+            (?, 86400, 900, 900, 0, 0, 2000, ?)
         "#,
     )
     .bind(history_start)
@@ -245,7 +245,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     .bind(now)
     .bind(today_start)
     .bind(now)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("insert daily rollups");
 
@@ -310,7 +310,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     );
 
     sqlx::query("UPDATE api_keys SET quota_synced_at = NULL WHERE id = 'blog-runtime-active-a'")
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("mark one eligible quota snapshot unsynced");
     let partially_unknown = proxy
@@ -326,7 +326,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     assert_eq!(partially_unknown.total_quota_limit, None);
 
     sqlx::query("UPDATE api_keys SET quota_synced_at = 0 WHERE id = 'blog-runtime-active-a'")
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("mark a zero timestamp quota snapshot unsynced");
     let zero_timestamp = proxy
@@ -342,10 +342,10 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     assert_eq!(zero_timestamp.total_quota_limit, None);
 
     sqlx::query(
-        "UPDATE api_keys SET quota_limit = NULL, quota_synced_at = $1 WHERE id = 'blog-runtime-active-a'",
+        "UPDATE api_keys SET quota_limit = NULL, quota_synced_at = ? WHERE id = 'blog-runtime-active-a'",
     )
     .bind(now)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("mark a missing quota limit unknown");
     let missing_limit = proxy
@@ -371,7 +371,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
           )
         "#,
     )
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("mark every eligible quota unknown");
     let all_unknown = proxy
@@ -388,7 +388,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
 
     sqlx::query(
         r#"
-        UPDATE api_keys SET deleted_at = $1
+        UPDATE api_keys SET deleted_at = ?
         WHERE deleted_at IS NULL
           AND NOT EXISTS (
               SELECT 1 FROM api_key_quarantines aq
@@ -397,7 +397,7 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
         "#,
     )
     .bind(now)
-    .execute(proxy.key_store.pg().expect("pg pool"))
+    .execute(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("remove every eligible key");
     let empty_pool = proxy
@@ -432,9 +432,9 @@ async fn public_blog_runtime_tracks_key_reimport_membership_intervals() {
         .sync_keys(std::slice::from_ref(&key))
         .await
         .expect("reimport key");
-    let key_id = sqlx::query_scalar::<_, String>("SELECT id FROM api_keys WHERE api_key = $1")
+    let key_id = sqlx::query_scalar::<_, String>("SELECT id FROM api_keys WHERE api_key = ?")
         .bind(&key)
-        .fetch_one(proxy.key_store.pg().expect("pg pool"))
+        .fetch_one(proxy.key_store.sqlite_pool().expect("sqlite pool"))
         .await
         .expect("find key id");
     proxy
@@ -452,12 +452,12 @@ async fn public_blog_runtime_tracks_key_reimport_membership_intervals() {
         r#"
         SELECT active_from, active_until
         FROM api_key_membership_intervals
-        WHERE key_id = (SELECT id FROM api_keys WHERE api_key = $1)
+        WHERE key_id = (SELECT id FROM api_keys WHERE api_key = ?)
         ORDER BY active_from ASC, id ASC
         "#,
     )
     .bind(&key)
-    .fetch_all(proxy.key_store.pg().expect("pg pool"))
+    .fetch_all(proxy.key_store.sqlite_pool().expect("sqlite pool"))
     .await
     .expect("read key membership intervals");
 
