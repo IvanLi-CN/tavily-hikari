@@ -35,7 +35,7 @@ impl KeyStore {
 
     async fn process_dashboard_rollup_integrity_work_item_inner(
         &self,
-        mut item: DashboardRollupIntegrityWorkItem,
+        item: DashboardRollupIntegrityWorkItem,
         now: i64,
         deadline: Option<tokio::time::Instant>,
         recovery_target: bool,

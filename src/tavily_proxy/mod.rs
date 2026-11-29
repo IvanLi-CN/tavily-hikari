@@ -841,10 +841,6 @@ impl TavilyProxyOptions {
     }
 }
 
-/// Tests reach PostgreSQL through `TAVILY_TEST_PG_URL`: the suite builds stores from a
-/// throwaway database path everywhere, so the override keeps those call sites unchanged
-/// while the storage layer runs on the configured server. Production builds always return
-/// `None` and stay on whatever the caller configured.
 /// Set while a test builds a store that must stay on SQLite regardless of the environment.
 ///
 /// `tokio::task_local!` rather than `thread_local!`: constructing a store awaits, and the

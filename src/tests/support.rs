@@ -8,7 +8,7 @@ use axum::{
     routing::{any, post},
 };
 use nanoid::nanoid;
-use sqlx::{Connection, SqlitePool};
+use sqlx::Connection;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
