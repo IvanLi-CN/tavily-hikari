@@ -238,7 +238,10 @@ async fn open_proxy_with_options(
     let db_path = temp_db_path(prefix);
     let database_path = db_path.to_string_lossy().to_string();
     let (backend_time, _manual) = BackendTime::manual_from_ts(now);
-    let options = options(&database_path);
+    let mut options = options(&database_path);
+    // Without the URL the store opens SQLite-only and every converted write path reports a
+    // missing PostgreSQL pool.
+    options.database_url = super::support::pg_test_database_url();
     TavilyProxy::with_options_and_time(
         // An empty key set keeps `sync_keys` from soft-deleting rows other tests own in a
         // shared PostgreSQL database; every test seeds only the keys it needs.
