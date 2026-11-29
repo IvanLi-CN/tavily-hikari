@@ -667,7 +667,7 @@ impl KeyStore {
         end: Option<i64>,
     ) -> Result<(), ProxyError> {
         let now_ts = self.backend_time.now_ts();
-        let mut tx = self.sqlite_pool()?.begin().await?;
+        let mut tx = self.pg()?.begin().await?;
 
         match (start, end) {
             (Some(start), Some(end)) if start < end => {
@@ -682,8 +682,8 @@ impl KeyStore {
                 sqlx::query(
                     r#"
                     DELETE FROM dashboard_request_rollup_buckets
-                    WHERE (bucket_secs = 60 AND bucket_start >= ? AND bucket_start < ?)
-                       OR (bucket_secs = 86400 AND bucket_start >= ? AND bucket_start < ?)
+                    WHERE (bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2)
+                       OR (bucket_secs = 86400 AND bucket_start >= $3 AND bucket_start < $4)
                     "#,
                 )
                 .bind(minute_start)
@@ -694,14 +694,14 @@ impl KeyStore {
                 .await?;
 
                 {
-                    let mut read_conn = self.sqlite_pool()?.acquire().await?;
+                    let mut read_conn = self.pg()?.acquire().await?;
                     let mut rows = sqlx::query(
                         r#"
                         SELECT created_at, result_status, failure_kind, request_kind_key, request_body, path, business_credits, counts_business_quota
                         FROM request_logs
-                        WHERE visibility = ?
-                          AND created_at >= ?
-                          AND created_at < ?
+                        WHERE visibility = $1
+                          AND created_at >= $2
+                          AND created_at < $3
                         ORDER BY created_at ASC, id ASC
                         "#,
                     )
@@ -727,7 +727,7 @@ impl KeyStore {
 
                         if current_bucket_start != Some(bucket_start) {
                             if let Some(previous_bucket_start) = current_bucket_start {
-                                Self::upsert_dashboard_request_rollup_bucket(
+                                Self::upsert_dashboard_request_rollup_bucket_pg(
                                     &mut tx,
                                     previous_bucket_start,
                                     SECS_PER_MINUTE,
@@ -767,7 +767,7 @@ impl KeyStore {
                     }
 
                     if let Some(bucket_start) = current_bucket_start {
-                        Self::upsert_dashboard_request_rollup_bucket(
+                        Self::upsert_dashboard_request_rollup_bucket_pg(
                             &mut tx,
                             bucket_start,
                             SECS_PER_MINUTE,
@@ -779,14 +779,14 @@ impl KeyStore {
                 }
 
                 {
-                    let mut read_conn = self.sqlite_pool()?.acquire().await?;
+                    let mut read_conn = self.pg()?.acquire().await?;
                     let mut rows = sqlx::query(
                         r#"
                         SELECT created_at, result_status, failure_kind, request_kind_key, request_body, path, business_credits, counts_business_quota
                         FROM request_logs
-                        WHERE visibility = ?
-                          AND created_at >= ?
-                          AND created_at < ?
+                        WHERE visibility = $1
+                          AND created_at >= $2
+                          AND created_at < $3
                         ORDER BY created_at ASC, id ASC
                         "#,
                     )
@@ -812,7 +812,7 @@ impl KeyStore {
 
                         if current_bucket_start != Some(bucket_start) {
                             if let Some(previous_bucket_start) = current_bucket_start {
-                                Self::upsert_dashboard_request_rollup_bucket(
+                                Self::upsert_dashboard_request_rollup_bucket_pg(
                                     &mut tx,
                                     previous_bucket_start,
                                     SECS_PER_DAY,
@@ -852,7 +852,7 @@ impl KeyStore {
                     }
 
                     if let Some(bucket_start) = current_bucket_start {
-                        Self::upsert_dashboard_request_rollup_bucket(
+                        Self::upsert_dashboard_request_rollup_bucket_pg(
                             &mut tx,
                             bucket_start,
                             SECS_PER_DAY,
@@ -868,12 +868,12 @@ impl KeyStore {
                 sqlx::query("DELETE FROM dashboard_request_rollup_buckets")
                     .execute(&mut *tx)
                     .await?;
-                let mut read_conn = self.sqlite_pool()?.acquire().await?;
+                let mut read_conn = self.pg()?.acquire().await?;
                 let mut rows = sqlx::query(
                     r#"
                     SELECT created_at, result_status, failure_kind, request_kind_key, request_body, path, business_credits, counts_business_quota
                     FROM request_logs
-                    WHERE visibility = ?
+                    WHERE visibility = $1
                     ORDER BY created_at ASC, id ASC
                     "#,
                 )
@@ -902,7 +902,7 @@ impl KeyStore {
 
                     if current_minute_bucket_start != Some(minute_bucket_start) {
                         if let Some(bucket_start) = current_minute_bucket_start {
-                            Self::upsert_dashboard_request_rollup_bucket(
+                            Self::upsert_dashboard_request_rollup_bucket_pg(
                                 &mut tx,
                                 bucket_start,
                                 SECS_PER_MINUTE,
@@ -917,7 +917,7 @@ impl KeyStore {
 
                     if current_day_bucket_start != Some(day_bucket_start) {
                         if let Some(bucket_start) = current_day_bucket_start {
-                            Self::upsert_dashboard_request_rollup_bucket(
+                            Self::upsert_dashboard_request_rollup_bucket_pg(
                                 &mut tx,
                                 bucket_start,
                                 SECS_PER_DAY,
@@ -959,7 +959,7 @@ impl KeyStore {
                 }
 
                 if let Some(bucket_start) = current_minute_bucket_start {
-                    Self::upsert_dashboard_request_rollup_bucket(
+                    Self::upsert_dashboard_request_rollup_bucket_pg(
                         &mut tx,
                         bucket_start,
                         SECS_PER_MINUTE,
@@ -969,7 +969,7 @@ impl KeyStore {
                     .await?;
                 }
                 if let Some(bucket_start) = current_day_bucket_start {
-                    Self::upsert_dashboard_request_rollup_bucket(
+                    Self::upsert_dashboard_request_rollup_bucket_pg(
                         &mut tx,
                         bucket_start,
                         SECS_PER_DAY,
