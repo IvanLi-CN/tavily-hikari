@@ -157,7 +157,7 @@ impl KeyStore {
         let Some(row) = sqlx::query(
             "SELECT status, range_start, range_end, cursor FROM dashboard_rollup_rebalance_recovery WHERE id = 1",
         )
-        .fetch_optional(self.sqlite_pool()?)
+        .fetch_optional(self.pg()?)
         .await?
         else {
             return Ok(());
@@ -176,14 +176,14 @@ impl KeyStore {
         )
         .bind(range_start)
         .bind(range_end)
-        .fetch_one(self.sqlite_pool()?)
+        .fetch_one(self.pg()?)
         .await?;
         let pending_days: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM dashboard_rollup_integrity_day_reaudits WHERE status = 'pending' AND bucket_end > ? AND bucket_start < ?",
         )
         .bind(range_start)
         .bind(range_end)
-        .fetch_one(self.sqlite_pool()?)
+        .fetch_one(self.pg()?)
         .await?;
         if pending_work > 0 || pending_days > 0 {
             return Ok(());
@@ -193,7 +193,7 @@ impl KeyStore {
         )
         .bind(now)
         .bind(now)
-        .execute(self.sqlite_pool()?)
+        .execute(self.pg()?)
         .await?;
         tracing::info!(
             component = "dashboard_rollup_integrity",
@@ -315,7 +315,7 @@ impl KeyStore {
                 - DASHBOARD_ROLLUP_INTEGRITY_HOT_WINDOW_SECS,
         )
         .bind(DASHBOARD_ROLLUP_INTEGRITY_CONTINUED_HOT_PRIORITY)
-        .fetch_optional(self.sqlite_pool()?)
+        .fetch_optional(self.pg()?)
         .await?;
         row.map(|row| {
             let counts_json: String = row.try_get("counts_json")?;
@@ -483,7 +483,7 @@ impl KeyStore {
             "SELECT MIN(next_probe_at) FROM dashboard_rollup_integrity_blocked_ranges WHERE reason IN ('source_baseline', 'deleted_source_baseline_unavailable') AND next_probe_at > ?",
         )
         .bind(now)
-        .fetch_one(self.sqlite_pool()?)
+        .fetch_one(self.pg()?)
         .await?)
     }
 
@@ -518,7 +518,7 @@ impl KeyStore {
             "SELECT reason, next_probe_at FROM dashboard_rollup_integrity_blocked_ranges WHERE day_start = ?",
         )
         .bind(day_start)
-        .fetch_optional(self.sqlite_pool()?)
+        .fetch_optional(self.pg()?)
         .await?;
         let Some((reason, next_probe_at)) = blocked else {
             return Ok(None);
@@ -602,7 +602,7 @@ impl KeyStore {
                 "SELECT reason, next_probe_at, source_fence, source_revision FROM dashboard_rollup_integrity_blocked_ranges WHERE day_start = ?",
             )
             .bind(day_start)
-            .fetch_optional(self.sqlite_pool()?)
+            .fetch_optional(self.pg()?)
             .await?
         else {
             return Ok(false);
@@ -622,14 +622,14 @@ impl KeyStore {
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(day_start)
         .bind(day_end)
-        .fetch_one(self.sqlite_pool()?)
+        .fetch_one(self.pg()?)
         .await?;
         let current_source_revision: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(revision), 0) FROM dashboard_rollup_source_revisions WHERE bucket_start >= ? AND bucket_start < ?",
         )
         .bind(day_start)
         .bind(day_end)
-        .fetch_one(self.sqlite_pool()?)
+        .fetch_one(self.pg()?)
         .await?;
         if current_source_fence == stored_source_fence
             && current_source_revision == stored_source_revision
@@ -924,7 +924,7 @@ impl KeyStore {
             "SELECT EXISTS(SELECT 1 FROM dashboard_rollup_integrity_blocked_ranges WHERE day_start = ?)",
         )
         .bind(day_start)
-        .fetch_one(self.sqlite_pool()?)
+        .fetch_one(self.pg()?)
         .await?;
         if exists == 0 {
             return Ok(());
