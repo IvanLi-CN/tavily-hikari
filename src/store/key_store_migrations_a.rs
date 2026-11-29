@@ -1819,7 +1819,7 @@ impl KeyStore {
             key: &str,
         ) -> Result<Option<i64>, ProxyError> {
             let value =
-                sqlx::query_scalar::<_, String>("SELECT value FROM core.meta WHERE key = ? LIMIT 1")
+                sqlx::query_scalar::<_, String>("SELECT value FROM core.meta WHERE key = $1 LIMIT 1")
                     .bind(key)
                     .fetch_optional(&mut **tx)
                     .await?;
