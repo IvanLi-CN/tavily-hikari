@@ -14,33 +14,33 @@ async fn seed_bound_user_and_token(
     created_at: i64,
 ) {
     sqlx::query(
-        "INSERT INTO users (id, display_name, username, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO users (id, display_name, username, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(user_id)
     .bind(display_name)
     .bind(username)
     .bind(created_at)
     .bind(created_at)
-    .execute(store.sqlite_pool().expect("sqlite pool"))
+    .execute(store.pg().expect("pg pool"))
     .await
     .expect("insert user");
 
-    sqlx::query("INSERT INTO auth_tokens (id, secret, created_at) VALUES (?, ?, ?)")
+    sqlx::query("INSERT INTO auth_tokens (id, secret, created_at) VALUES ($1, $2, $3)")
         .bind(token_id)
         .bind(format!("secret-{token_id}"))
         .bind(created_at)
-        .execute(store.sqlite_pool().expect("sqlite pool"))
+        .execute(store.pg().expect("pg pool"))
         .await
         .expect("insert auth token");
 
     sqlx::query(
-        "INSERT INTO user_token_bindings (user_id, token_id, created_at, updated_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO user_token_bindings (user_id, token_id, created_at, updated_at) VALUES ($1, $2, $3, $4)",
     )
     .bind(user_id)
     .bind(token_id)
     .bind(created_at)
     .bind(created_at)
-    .execute(store.sqlite_pool().expect("sqlite pool"))
+    .execute(store.pg().expect("pg pool"))
     .await
     .expect("insert user token binding");
 }
@@ -66,14 +66,14 @@ async fn insert_request_log(
             request_kind_detail,
             counts_business_quota,
             created_at
-        ) VALUES (?, ?, 'POST', '/api/tavily/search', 'max_results=5', 432, 'quota_exhausted', 'tavily_search', 'Tavily Search', 'POST /api/tavily/search', 1, ?)
+        ) VALUES ($1, $2, 'POST', '/api/tavily/search', 'max_results=5', 432, 'quota_exhausted', 'tavily_search', 'Tavily Search', 'POST /api/tavily/search', 1, $3)
         RETURNING id
         "#,
     )
     .bind(key_id)
     .bind(token_id)
     .bind(created_at)
-    .fetch_one(store.sqlite_pool().expect("sqlite pool"))
+    .fetch_one(store.pg().expect("pg pool"))
     .await
     .expect("insert request log")
 }
@@ -102,7 +102,7 @@ async fn insert_request_rate_alert_with_error_message(
             selection_effect_code,
             counts_business_quota,
             created_at
-        ) VALUES (?, 'POST', '/mcp', ?, ?, ?, 'quota_exhausted', ?, 'none', 'none', 'none', 0, ?)
+        ) VALUES ($1, 'POST', '/mcp', $2, $3, $4, 'quota_exhausted', $5, 'none', 'none', 'none', 0, $6)
         "#,
     )
     .bind(token_id)
@@ -111,7 +111,7 @@ async fn insert_request_rate_alert_with_error_message(
     .bind(request_kind_label)
     .bind(error_message)
     .bind(created_at)
-    .execute(store.sqlite_pool().expect("sqlite pool"))
+    .execute(store.pg().expect("pg pool"))
     .await
     .expect("insert request-rate alert");
 }
@@ -161,14 +161,14 @@ async fn insert_upstream_usage_limit_alert(
             api_key_id,
             request_log_id,
             created_at
-        ) VALUES (?, 'POST', '/api/tavily/search', 'max_results=5', 432, 'tavily_search', 'Tavily Search', 'POST /api/tavily/search', 'quota_exhausted', 'This request exceeds your plan''s set usage limit.', 'none', 'none', 'none', 1, ?, ?, ?)
+        ) VALUES ($1, 'POST', '/api/tavily/search', 'max_results=5', 432, 'tavily_search', 'Tavily Search', 'POST /api/tavily/search', 'quota_exhausted', 'This request exceeds your plan''s set usage limit.', 'none', 'none', 'none', 1, $2, $3, $4)
         "#,
     )
     .bind(token_id)
     .bind(key_id)
     .bind(request_log_id)
     .bind(created_at)
-    .execute(store.sqlite_pool().expect("sqlite pool"))
+    .execute(store.pg().expect("pg pool"))
     .await
     .expect("insert upstream usage-limit alert");
 }
@@ -874,14 +874,14 @@ async fn alert_candidate_query_uses_partial_time_index() {
         r#"EXPLAIN QUERY PLAN
            SELECT id
            FROM auth_token_logs INDEXED BY idx_auth_token_logs_alert_time
-           WHERE created_at >= ?
+           WHERE created_at >= $1
              AND (failure_kind = 'upstream_rate_limited_429'
                   OR result_status = 'quota_exhausted')
            ORDER BY created_at DESC, id DESC
            LIMIT 100"#,
     )
     .bind(1_700_000_000_i64)
-    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(store.pg().expect("pg pool"))
     .await
     .expect("explain alert candidate query");
     let details = rows

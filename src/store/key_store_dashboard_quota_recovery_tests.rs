@@ -20,12 +20,12 @@ async fn dashboard_quota_recovery_store_with_time(
     sqlx::query(
         r#"
         INSERT INTO api_keys (id, api_key, status, created_at, status_changed_at)
-        VALUES (?, ?, 'active', 0, 0)
+        VALUES ($1, $2, 'active', 0, 0)
         "#,
     )
     .bind(DASHBOARD_QUOTA_RECOVERY_TEST_KEY_ID)
     .bind("tvly-dashboard-quota-recovery-key")
-    .execute(store.sqlite_pool().expect("sqlite pool"))
+    .execute(store.pg().expect("pg pool"))
     .await
     .expect("insert quota recovery key");
 
@@ -68,13 +68,13 @@ async fn insert_dashboard_quota_recovery_sample_for_key(
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, 1000, ?, ?, 'test')
+        ) VALUES ($1, 1000, $2, $3, 'test')
         "#,
     )
     .bind(key_id)
     .bind(quota_remaining)
     .bind(captured_at)
-    .execute(store.sqlite_pool().expect("sqlite pool"))
+    .execute(store.pg().expect("pg pool"))
     .await
     .expect("insert quota sample");
 }
@@ -83,12 +83,12 @@ async fn insert_dashboard_quota_recovery_key(store: &KeyStore, key_id: &str) {
     sqlx::query(
         r#"
         INSERT INTO api_keys (id, api_key, status, created_at, status_changed_at)
-        VALUES (?, ?, 'active', 0, 0)
+        VALUES ($1, $2, 'active', 0, 0)
         "#,
     )
     .bind(key_id)
     .bind(format!("tvly-{key_id}"))
-    .execute(store.sqlite_pool().expect("sqlite pool"))
+    .execute(store.pg().expect("pg pool"))
     .await
     .expect("insert quota recovery key");
 }
@@ -460,16 +460,16 @@ async fn explain_dashboard_quota_recovery_window_query(store: &KeyStore) -> Stri
         EXPLAIN QUERY PLAN
         SELECT id, key_id, quota_remaining, captured_at
         FROM api_key_quota_sync_samples INDEXED BY idx_api_key_quota_sync_samples_captured
-        WHERE captured_at >= ? AND captured_at < ? AND id <= ?
+        WHERE captured_at >= $1 AND captured_at < $2 AND id <= $3
         ORDER BY captured_at DESC, key_id ASC, id ASC
-        LIMIT ?
+        LIMIT $4
         "#,
     )
     .bind(500_i64)
     .bind(1_000_i64)
     .bind(2_i64)
     .bind(32_i64)
-    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(store.pg().expect("pg pool"))
     .await
     .expect("explain quota recovery window query")
     .iter()
@@ -484,18 +484,18 @@ async fn explain_dashboard_quota_recovery_window_cursor_query(store: &KeyStore) 
         EXPLAIN QUERY PLAN
         SELECT id, key_id, quota_remaining, captured_at
         FROM api_key_quota_sync_samples INDEXED BY idx_api_key_quota_sync_samples_captured
-        WHERE captured_at >= ?
-          AND captured_at < ?
-          AND id <= ?
+        WHERE captured_at >= $1
+          AND captured_at < $2
+          AND id <= $3
           AND (
-            captured_at < ?
+            captured_at < $4
             OR (
-                captured_at = ?
-                AND (key_id > ? OR (key_id = ? AND id > ?))
+                captured_at = $5
+                AND (key_id > $6 OR (key_id = $7 AND id > $8))
             )
           )
         ORDER BY captured_at DESC, key_id ASC, id ASC
-        LIMIT ?
+        LIMIT $9
         "#,
     )
     .bind(500_i64)
@@ -507,7 +507,7 @@ async fn explain_dashboard_quota_recovery_window_cursor_query(store: &KeyStore) 
     .bind(DASHBOARD_QUOTA_RECOVERY_TEST_KEY_ID)
     .bind(1_i64)
     .bind(32_i64)
-    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(store.pg().expect("pg pool"))
     .await
     .expect("explain quota recovery window cursor query")
     .iter()
@@ -522,16 +522,16 @@ async fn explain_dashboard_quota_recovery_baseline_timestamp_query(store: &KeySt
         EXPLAIN QUERY PLAN
         SELECT captured_at
         FROM api_key_quota_sync_samples INDEXED BY idx_api_key_quota_sync_samples_key_captured
-        WHERE key_id = ? AND captured_at < ? AND id <= ?
+        WHERE key_id = $1 AND captured_at < $2 AND id <= $3
         ORDER BY captured_at DESC
-        LIMIT ?
+        LIMIT $4
         "#,
     )
     .bind(DASHBOARD_QUOTA_RECOVERY_TEST_KEY_ID)
     .bind(500_i64)
     .bind(2_i64)
     .bind(1_i64)
-    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(store.pg().expect("pg pool"))
     .await
     .expect("explain quota recovery baseline timestamp query")
     .iter()
@@ -546,9 +546,9 @@ async fn explain_dashboard_quota_recovery_baseline_page_query(store: &KeyStore) 
         EXPLAIN QUERY PLAN
         SELECT id, key_id, quota_remaining, captured_at
         FROM api_key_quota_sync_samples INDEXED BY idx_api_key_quota_sync_samples_key_captured
-        WHERE key_id = ? AND captured_at = ? AND id > ? AND id <= ?
+        WHERE key_id = $1 AND captured_at = $2 AND id > $3 AND id <= $4
         ORDER BY id ASC
-        LIMIT ?
+        LIMIT $5
         "#,
     )
     .bind(DASHBOARD_QUOTA_RECOVERY_TEST_KEY_ID)
@@ -556,7 +556,7 @@ async fn explain_dashboard_quota_recovery_baseline_page_query(store: &KeyStore) 
     .bind(0_i64)
     .bind(1_i64)
     .bind(32_i64)
-    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(store.pg().expect("pg pool"))
     .await
     .expect("explain quota recovery baseline page query")
     .iter()
@@ -573,11 +573,11 @@ async fn explain_dashboard_quota_recovery_source_id_query(store: &KeyStore) -> S
         FROM api_key_quota_sync_samples
         WHERE id > 0
         ORDER BY id DESC
-        LIMIT ?
+        LIMIT $1
         "#,
     )
     .bind(32_i64)
-    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(store.pg().expect("pg pool"))
     .await
     .expect("explain quota recovery source id query")
     .iter()
@@ -592,14 +592,14 @@ async fn explain_dashboard_quota_recovery_source_timestamp_query(store: &KeyStor
         EXPLAIN QUERY PLAN
         SELECT captured_at
         FROM api_key_quota_sync_samples INDEXED BY idx_api_key_quota_sync_samples_captured
-        WHERE captured_at < ?
+        WHERE captured_at < $1
         ORDER BY captured_at DESC, key_id ASC, id ASC
-        LIMIT ?
+        LIMIT $2
         "#,
     )
     .bind(1_000_i64)
     .bind(1_i64)
-    .fetch_all(store.sqlite_pool().expect("sqlite pool"))
+    .fetch_all(store.pg().expect("pg pool"))
     .await
     .expect("explain quota recovery source timestamp query")
     .iter()
