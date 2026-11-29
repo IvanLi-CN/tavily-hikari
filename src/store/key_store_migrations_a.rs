@@ -698,7 +698,7 @@ impl KeyStore {
                     let mut rows = sqlx::query(
                         r#"
                         SELECT created_at, result_status, failure_kind, request_kind_key, request_body, path, business_credits, counts_business_quota
-                        FROM request_logs
+                        FROM observability.request_logs
                         WHERE visibility = $1
                           AND created_at >= $2
                           AND created_at < $3
