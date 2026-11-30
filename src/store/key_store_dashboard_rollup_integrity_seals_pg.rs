@@ -135,38 +135,7 @@ impl KeyStore {
             return Ok(false);
         }
         if cursor < day_end {
-            // A day whose seal already matches the current source state has nothing to re-derive;
-            // walking it slice by slice would leave a long-lived pending re-audit that blocks the
-            // retention GC and the next integrity slice for no reason.
-            let seal_matches: bool = sqlx::query_scalar(
-                r#"SELECT COALESCE((
-                       SELECT s.source_fence IS NOT DISTINCT FROM (
-                                  SELECT COALESCE(MAX(id), 0) FROM observability.request_logs
-                                   WHERE visibility = $3 AND created_at >= $1 AND created_at < $2)
-                          AND s.durable_source_version = (
-                                  SELECT COALESCE(SUM(revision), 0)::bigint
-                                    FROM observability.dashboard_rollup_source_revisions
-                                   WHERE bucket_start >= $1 AND bucket_start < $2)
-                         FROM observability.dashboard_rollup_daily_seals s
-                        WHERE s.bucket_start = $1
-                   ), false)"#,
-            )
-            .bind(day_start)
-            .bind(day_end)
-            .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-            .fetch_one(self.pg()?)
-            .await?;
-            if !seal_matches {
-                return Ok(false);
-            }
-            sqlx::query(
-                "UPDATE observability.dashboard_rollup_integrity_day_reaudits SET cursor = $1, updated_at = $2 WHERE bucket_start = $3 AND status = 'pending'",
-            )
-            .bind(day_end)
-            .bind(now)
-            .bind(day_start)
-            .execute(self.pg()?)
-            .await?;
+            return Ok(false);
         }
         // Legacy deployments have no scheduler tables; treat the missing work items as none.
         let work_items_present: bool = sqlx::query_scalar(
