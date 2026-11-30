@@ -51,7 +51,6 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
             upstream_operation,
             created_at
         ) VALUES ('key-live-success', 'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, $1, 'http_search', $2)
-        "
         RETURNING id
         "#,
     )
@@ -101,7 +100,6 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
             upstream_operation,
             created_at
         ) VALUES ('key-live-failure', 'POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, $1, 'http_search', $2)
-        "
         RETURNING id
         "#,
     )
@@ -151,7 +149,6 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
             upstream_operation,
             created_at
         ) VALUES (NULL, 'POST', '/api/tavily/search', 429, 429, 'quota_exhausted', 'api:search', 'API | search', 1, $1, 'http_search', $2)
-        "
         RETURNING id
         "#,
     )
@@ -201,7 +198,6 @@ async fn user_business_calls_1h_summary_and_series_track_real_upstream_requests_
             upstream_operation,
             created_at
         ) VALUES (NULL, 'POST', '/api/tavily/search', 429, 429, 'blocked', 'api:search', 'API | search', 1, $1, NULL, $2)
-        "
         RETURNING id
         "#,
     )
@@ -672,7 +668,6 @@ async fn user_business_calls_1h_backfill_preserves_live_events_after_snapshot_up
             upstream_operation,
             created_at
         ) VALUES ('POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, $1, 'http_search', $2)
-        "
         RETURNING id
         "#,
     )
@@ -722,7 +717,6 @@ async fn user_business_calls_1h_backfill_preserves_live_events_after_snapshot_up
             upstream_operation,
             created_at
         ) VALUES ('POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, $1, 'http_search', $2)
-        "
         RETURNING id
         "#,
     )
@@ -836,7 +830,6 @@ async fn user_business_calls_1h_backfill_dedupes_same_request_log_event() {
             upstream_operation,
             created_at
         ) VALUES ('POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, $1, 'http_search', $2)
-        "
         RETURNING id
         "#,
     )

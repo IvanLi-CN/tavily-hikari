@@ -369,7 +369,7 @@ impl KeyStore {
         let mut read_conn = self.pg()?.acquire().await?;
         let mut tx = self.pg()?.begin().await?;
 
-        sqlx::query("DELETE FROM api_key_usage_buckets")
+        sqlx::query("DELETE FROM observability.api_key_usage_buckets")
             .execute(&mut *tx)
             .await?;
 
@@ -410,7 +410,7 @@ impl KeyStore {
             }
             sqlx::query(
                 r#"
-                INSERT INTO core.api_key_usage_buckets (
+                INSERT INTO observability.api_key_usage_buckets (
                     api_key_id,
                     bucket_start,
                     bucket_secs,
