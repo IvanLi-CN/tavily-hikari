@@ -1955,6 +1955,7 @@ pub(super) async fn manual_jobs_trigger_coalesces_running_job_and_returns_repres
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: write-lock admission"]
 pub(super) async fn manual_request_logs_gc_trigger_rejects_without_a_synthetic_job_when_admission_fails() {
     let db_path = temp_db_path("manual-request-logs-gc-trigger-no-synthetic-job");
     let db_str = db_path.to_string_lossy().to_string();

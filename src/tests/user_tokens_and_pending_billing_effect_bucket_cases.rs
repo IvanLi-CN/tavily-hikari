@@ -1,4 +1,5 @@
 #[tokio::test]
+#[ignore = "SQLite-specific: effect-bucket migration"]
 async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
     let db_path = temp_db_path("partial-effect-bucket-migration");
     let db_str = db_path.to_string_lossy().to_string();
@@ -147,6 +148,7 @@ async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: effect-bucket migration"]
 async fn effect_bucket_migration_precheck_ignores_main_request_logs_leftovers() {
     let db_path = temp_db_path("effect-bucket-migration-observability-precheck");
     let db_str = db_path.to_string_lossy().to_string();

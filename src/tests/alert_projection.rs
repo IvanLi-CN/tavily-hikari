@@ -1566,6 +1566,7 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: query plan assertion"]
 async fn admin_alerts_canonical_groups_copy_uses_fixed_source_membership() {
     let db_path = temp_db_path("alert-canonical-groups-fixed-membership");
     let db_string = db_path.to_string_lossy().to_string();

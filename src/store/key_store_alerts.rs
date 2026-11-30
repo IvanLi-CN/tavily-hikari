@@ -784,19 +784,13 @@ impl KeyStore {
         Ok(())
     }
 
-    fn summarize_alert_type_count_rows(rows: Vec<sqlx::sqlite::SqliteRow>) -> Vec<AlertTypeCount> {
+    fn summarize_alert_type_count_rows(rows: Vec<(String, i64)>) -> Vec<AlertTypeCount> {
         let mut counts = default_alert_type_counts();
         let mut index_by_type = HashMap::new();
         for (index, item) in counts.iter().enumerate() {
             index_by_type.insert(item.alert_type.clone(), index);
         }
-        for row in rows {
-            let Ok(alert_type) = row.try_get::<String, _>("alert_type") else {
-                continue;
-            };
-            let Ok(count) = row.try_get::<i64, _>("count") else {
-                continue;
-            };
+        for (alert_type, count) in rows {
             if let Some(index) = index_by_type.get(&alert_type).copied() {
                 counts[index].count = count;
             }
@@ -2171,11 +2165,19 @@ impl KeyStore {
             key_id: None,
             request_kinds: &[],
         };
-        let mut total_query = QueryBuilder::new("");
-        Self::push_alert_events_cte(&mut total_query, filters);
+        let pool = self.pg()?;
+        let mut total_query = AlertSql::new(SqlDialect::Postgres);
+        Self::push_alert_events_cte_any(&mut total_query, filters);
         total_query.push(" SELECT COUNT(*) FROM alerts");
-        let total_events: i64 = total_query.build_query_scalar().fetch_one(self.sqlite_pool()?).await?;
-        let (top_groups, grouped_count) = self.fetch_alert_group_projection_page(filters, 1, 10).await?;
+        let total_events: i64 = total_query
+            .into_postgres()
+            .expect("postgres alert builder")
+            .build_query_scalar()
+            .fetch_one(pool)
+            .await?;
+        let (top_groups, grouped_count) = self
+            .fetch_alert_group_projection_page(filters, 1, 10)
+            .await?;
 
         let mut grouped_count_windows = Vec::with_capacity(3);
         for grouped_window_hours in [1_i64, 24_i64, 24_i64 * 7] {
@@ -2192,29 +2194,40 @@ impl KeyStore {
                 key_id: None,
                 request_kinds: &[],
             };
-            let mut grouped_count_query = QueryBuilder::new("");
-            Self::push_alert_groups_cte(&mut grouped_count_query, grouped_filters);
+            let mut grouped_count_query = AlertSql::new(SqlDialect::Postgres);
+            Self::push_alert_events_cte_any(&mut grouped_count_query, grouped_filters);
+            Self::push_alert_grouping_cte_tail(
+                &mut grouped_count_query,
+                grouped_filters,
+                SqlDialect::Postgres,
+            );
             grouped_count_query.push(" SELECT COUNT(*) FROM grouped_alerts");
             grouped_count_windows.push(RecentAlertsGroupedWindowCount {
                 window_hours: grouped_window_hours,
                 grouped_count: grouped_count_query
+                    .into_postgres()
+                    .expect("postgres alert builder")
                     .build_query_scalar()
-                    .fetch_one(self.sqlite_pool()?)
+                    .fetch_one(pool)
                     .await?,
             });
         }
 
-        let mut counts_query = QueryBuilder::new("");
-        Self::push_alert_events_cte(&mut counts_query, filters);
+        let mut counts_query = AlertSql::new(SqlDialect::Postgres);
+        Self::push_alert_events_cte_any(&mut counts_query, filters);
         counts_query.push(
             " SELECT alert_type, COUNT(*) AS count \
               FROM alerts \
               WHERE COALESCE(NULLIF(TRIM(alert_type), ''), '') <> '' \
               GROUP BY alert_type",
         );
-        let counts_by_type = Self::summarize_alert_type_count_rows(
-            counts_query.build().fetch_all(self.sqlite_pool()?).await?,
-        );
+        let count_rows = counts_query
+            .into_postgres()
+            .expect("postgres alert builder")
+            .build_query_as::<(String, i64)>()
+            .fetch_all(pool)
+            .await?;
+        let counts_by_type = Self::summarize_alert_type_count_rows(count_rows);
 
         Ok(RecentAlertsSummary {
             window_hours: clamped_window_hours,

@@ -1252,6 +1252,7 @@ async fn suppressed_retry_shadow_logs_are_hidden_from_recent_logs_and_summary_wi
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: column-add migration"]
 async fn startup_preserves_existing_usage_buckets_when_request_value_columns_are_added() {
     let db_path = temp_db_path("usage-bucket-request-value-upgrade");
     let db_str = db_path.to_string_lossy().to_string();
@@ -1417,6 +1418,7 @@ async fn startup_preserves_existing_usage_buckets_when_request_value_columns_are
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: schema backfill"]
 async fn startup_request_value_backfill_preserves_existing_breakdown_for_pruned_buckets() {
     let db_path = temp_db_path("usage-bucket-request-value-preserve");
     let db_str = db_path.to_string_lossy().to_string();

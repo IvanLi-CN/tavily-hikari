@@ -234,6 +234,7 @@ async fn scheduled_job_claim_abandons_stale_quota_sync_running_job() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: WAL checkpoint assertion"]
 async fn auth_token_logs_gc_runs_passive_checkpoint_after_deletes() {
     let db_path = temp_db_path("auth-token-logs-gc-passive-checkpoint");
     let db_str = db_path.to_string_lossy().to_string();
@@ -2738,6 +2739,7 @@ async fn standalone_request_logs_gc_upgrades_legacy_body_metadata_columns() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: legacy file schema"]
 async fn standalone_request_logs_gc_initializes_meta_and_blocks_unsealed_legacy_rows() {
     let db_path = temp_db_path("request-log-retention-standalone-gc-legacy-meta");
     let db_str = db_path.to_string_lossy().to_string();

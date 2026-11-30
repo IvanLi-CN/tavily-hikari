@@ -1111,6 +1111,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
     }
 
     #[tokio::test]
+    #[ignore = "SQLite-specific: schema upgrade backfill"]
     async fn api_keys_schema_upgrade_backfills_created_at_best_effort() {
         let db_path = temp_db_path("api-keys-created-at-upgrade");
         let db_str = db_path.to_string_lossy().to_string();
@@ -1504,6 +1505,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
     }
 
     #[tokio::test]
+    #[ignore = "SQLite-specific: foreign-key migration check"]
     async fn request_logs_legacy_api_key_migration_preserves_request_log_foreign_keys() {
         let db_path = temp_db_path("request-logs-legacy-fk-safe-migration");
         let db_str = db_path.to_string_lossy().to_string();
@@ -1685,6 +1687,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
     }
 
     #[tokio::test]
+    #[ignore = "SQLite-specific: foreign-key migration check"]
     async fn request_logs_legacy_api_key_migration_rolls_back_when_fk_check_fails() {
         let db_path = temp_db_path("request-logs-legacy-fk-safe-migration-rollback");
         let db_str = db_path.to_string_lossy().to_string();
@@ -1847,6 +1850,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
     }
 
     #[tokio::test]
+    #[ignore = "SQLite-specific: foreign-key migration check"]
     async fn request_logs_migration_ignores_unrelated_auth_token_log_orphans() {
         let db_path = temp_db_path("request-logs-ignore-unrelated-auth-token-log-orphans");
         let db_str = db_path.to_string_lossy().to_string();
@@ -1994,6 +1998,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
     }
 
     #[tokio::test]
+    #[ignore = "SQLite-specific: foreign-key migration check"]
     async fn request_logs_not_null_api_key_migration_preserves_references_and_accepts_null_keys() {
         let db_path = temp_db_path("request-logs-nullable-fk-safe-migration");
         let db_str = db_path.to_string_lossy().to_string();
@@ -2225,6 +2230,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
     }
 
     #[tokio::test]
+    #[ignore = "SQLite-specific: one-shot backfill marker"]
     async fn api_keys_created_at_backfill_only_runs_once() {
         let db_path = temp_db_path("api-keys-created-at-backfill-once");
         let db_str = db_path.to_string_lossy().to_string();

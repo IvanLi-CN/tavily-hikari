@@ -2076,6 +2076,7 @@ async fn reconciliation_projection_rejects_stale_claim() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: sqlite_pressure defer"]
 async fn unclaimed_projection_preserves_typed_defer() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();

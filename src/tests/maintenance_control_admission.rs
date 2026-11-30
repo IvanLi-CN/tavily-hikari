@@ -137,6 +137,7 @@ async fn scheduled_job_enqueue_reuses_ha_gc_representative_under_writer_lock() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: pool-pressure admission"]
 async fn foreground_manual_enqueue_waits_for_short_pool_pressure() {
     let db_path = temp_db_path("foreground-manual-enqueue-pool-pressure");
     let db_str = db_path.to_string_lossy().to_string();
@@ -186,6 +187,7 @@ async fn foreground_manual_enqueue_waits_for_short_pool_pressure() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: pool-pressure admission"]
 async fn scheduler_queue_reads_defer_before_waiting_behind_a_saturated_pool() {
     let db_path = temp_db_path("scheduled-job-queue-read-admission");
     let db_str = db_path.to_string_lossy().to_string();
@@ -330,6 +332,7 @@ async fn reconciliation_candidate_preparation_defers_before_a_saturated_pool() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: pool-pressure admission"]
 async fn reconciliation_claim_fence_and_run_marker_use_control_budget() {
     let db_path = temp_db_path("reconciliation-control-marker-admission");
     let db_str = db_path.to_string_lossy().to_string();

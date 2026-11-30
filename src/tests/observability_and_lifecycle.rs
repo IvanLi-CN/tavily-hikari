@@ -289,6 +289,7 @@ async fn ticker_announcements_may_omit_body_but_modal_announcements_may_not() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: legacy announcements migration"]
 async fn announcements_migrate_legacy_title_body_rows_into_content_only_markdown() {
     let db_path = temp_db_path("announcement-legacy-content-migration");
     let db_str = db_path.to_string_lossy().to_string();

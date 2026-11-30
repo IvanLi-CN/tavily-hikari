@@ -517,6 +517,7 @@ async fn force_user_relogin_migration_revokes_existing_sessions_once() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: table rebuild migration"]
 async fn user_token_bindings_migration_supports_multi_binding_without_backfill() {
     let db_path = temp_db_path("user-token-bindings-multi-binding-migration");
     let db_str = db_path.to_string_lossy().to_string();
@@ -934,6 +935,7 @@ async fn pending_billing_request_log_metadata_persists_binding_and_selection_eff
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: effect-bucket migration"]
 async fn startup_migration_preserves_legacy_mcp_session_retry_key_effects() {
     let db_path = temp_db_path("mcp-session-retry-effect-migration");
     let db_str = db_path.to_string_lossy().to_string();

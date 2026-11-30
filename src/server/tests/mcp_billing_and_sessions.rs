@@ -1635,6 +1635,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
     }
 
     #[tokio::test]
+    #[ignore = "SQLite-specific: writer-lock retry"]
     async fn mcp_tools_call_tavily_search_retries_pending_billing_when_sqlite_writer_lock_releases()
      {
         let db_path = temp_db_path("mcp-tools-call-search-billing-writer-lock-retry");

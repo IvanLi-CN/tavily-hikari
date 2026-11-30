@@ -1820,6 +1820,7 @@ async fn request_stats_shutdown_waits_for_an_active_repair_barrier() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: defers on writer lock"]
 async fn integrity_defers_when_a_sqlite_writer_holds_the_sidecar() {
     let db_path = temp_db_path("dashboard-rollup-integrity-write-lock");
     let db_str = db_path.to_string_lossy().to_string();

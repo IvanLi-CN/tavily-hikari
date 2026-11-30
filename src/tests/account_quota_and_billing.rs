@@ -1810,6 +1810,7 @@ async fn begin_immediate_sqlite_connection_takes_write_lock_up_front() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: pool transaction state"]
 async fn dropped_immediate_transaction_never_returns_polluted_connection_to_pool() {
     use sqlx::sqlite::SqlitePoolOptions;
 

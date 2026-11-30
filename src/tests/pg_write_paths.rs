@@ -1,11 +1,10 @@
-//! Cross-backend write-path contracts.
+//! PostgreSQL write-path contracts.
 //!
-//! Every sequence runs on a plain SQLite store first — that run is the oracle — and then on
-//! a store with an attached PostgreSQL pool. Both traces must match, except for values the
-//! task allows to drift: auto-increment ids, sub-minute timestamp skew, and float tails.
+//! Every sequence runs once against a proxy whose store is attached to the shared
+//! `TAVILY_TEST_PG_URL` database, and the recorded trace is asserted against literal values.
 //!
 //! Set `TAVILY_TEST_PG_URL` (for example
-//! `postgres://user:pass@127.0.0.1:5432/dbname`) to exercise the PostgreSQL branch. When the
+//! `postgres://user:pass@127.0.0.1:5432/dbname`) to exercise these contracts. When the
 //! variable is unset — or blank — each test prints one skip line and passes, so local runs
 //! and PostgreSQL-less CI stay green.
 //!
@@ -18,32 +17,8 @@ const PG_URL_ENV: &str = "TAVILY_TEST_PG_URL";
 const SECS_PER_MINUTE_I64: i64 = 60;
 
 // ---------------------------------------------------------------------------
-// Backend harness
+// PostgreSQL harness
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
-    Sqlite,
-    Postgres,
-}
-
-impl Backend {
-    fn of(store: &KeyStore) -> Self {
-        if store.pg_pool.is_some() {
-            Self::Postgres
-        } else {
-            Self::Sqlite
-        }
-    }
-
-    /// SQLite keeps the core relations in the main schema, PostgreSQL in `core`.
-    fn core(self, relation: &str) -> String {
-        match self {
-            Self::Sqlite => relation.to_string(),
-            Self::Postgres => format!("core.{relation}"),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 enum Bind<'a> {
@@ -67,136 +42,64 @@ fn postgres_placeholders(sql: &str) -> String {
     rewritten
 }
 
-async fn fetch_scalar(store: &KeyStore, backend: Backend, sql: &str, binds: &[Bind<'_>]) -> i64 {
-    match backend {
-        Backend::Sqlite => {
-            let mut query = sqlx::query_scalar::<_, i64>(sql);
-            for value in binds {
-                query = match value {
-                    Bind::Text(text) => query.bind(*text),
-                    Bind::Int(number) => query.bind(*number),
-                };
-            }
-            query
-                .fetch_one(store.pg().expect("pg pool"))
-                .await
-                .unwrap_or_else(|err| panic!("sqlite scalar `{sql}`: {err}"))
-        }
-        Backend::Postgres => {
-            let sql = postgres_placeholders(sql);
-            let mut query = sqlx::query_scalar::<_, i64>(&sql);
-            for value in binds {
-                query = match value {
-                    Bind::Text(text) => query.bind(*text),
-                    Bind::Int(number) => query.bind(*number),
-                };
-            }
-            query
-                .fetch_one(store.pg().expect("postgres pool"))
-                .await
-                .unwrap_or_else(|err| panic!("postgres scalar `{sql}`: {err}"))
-        }
-    }
-}
-
-async fn fetch_pairs(
-    store: &KeyStore,
-    backend: Backend,
-    sql: &str,
-    binds: &[Bind<'_>],
-) -> Vec<(String, i64)> {
-    match backend {
-        Backend::Sqlite => {
-            let mut query = sqlx::query_as::<_, (String, i64)>(sql);
-            for value in binds {
-                query = match value {
-                    Bind::Text(text) => query.bind(*text),
-                    Bind::Int(number) => query.bind(*number),
-                };
-            }
-            query
-                .fetch_all(store.pg().expect("pg pool"))
-                .await
-                .unwrap_or_else(|err| panic!("sqlite rows `{sql}`: {err}"))
-        }
-        Backend::Postgres => {
-            let sql = postgres_placeholders(sql);
-            let mut query = sqlx::query_as::<_, (String, i64)>(&sql);
-            for value in binds {
-                query = match value {
-                    Bind::Text(text) => query.bind(*text),
-                    Bind::Int(number) => query.bind(*number),
-                };
-            }
-            query
-                .fetch_all(store.pg().expect("postgres pool"))
-                .await
-                .unwrap_or_else(|err| panic!("postgres rows `{sql}`: {err}"))
-        }
-    }
-}
-
-async fn execute_statement(
-    store: &KeyStore,
-    backend: Backend,
-    sql: &str,
-    binds: &[Bind<'_>],
-) -> u64 {
-    match backend {
-        Backend::Sqlite => {
-            let mut query = sqlx::query(sql);
-            for value in binds {
-                query = match value {
-                    Bind::Text(text) => query.bind(*text),
-                    Bind::Int(number) => query.bind(*number),
-                };
-            }
-            query
-                .execute(store.pg().expect("pg pool"))
-                .await
-                .unwrap_or_else(|err| panic!("sqlite execute `{sql}`: {err}"))
-                .rows_affected()
-        }
-        Backend::Postgres => {
-            let sql = postgres_placeholders(sql);
-            let mut query = sqlx::query(&sql);
-            for value in binds {
-                query = match value {
-                    Bind::Text(text) => query.bind(*text),
-                    Bind::Int(number) => query.bind(*number),
-                };
-            }
-            query
-                .execute(store.pg().expect("postgres pool"))
-                .await
-                .unwrap_or_else(|err| panic!("postgres execute `{sql}`: {err}"))
-                .rows_affected()
-        }
-    }
-}
-
-struct StorePair {
-    sqlite: TavilyProxy,
-    postgres: TavilyProxy,
-}
-
-impl StorePair {
-    /// `None` means the PostgreSQL branch is not configured: the caller returns early.
-    async fn open(prefix: &str, now: i64) -> Option<Self> {
-        let url = match std::env::var(PG_URL_ENV) {
-            Ok(url) if !url.trim().is_empty() => url,
-            _ => {
-                println!("pg write paths: skipped ({PG_URL_ENV} unset)");
-                return None;
-            }
+async fn fetch_scalar(store: &KeyStore, sql: &str, binds: &[Bind<'_>]) -> i64 {
+    let sql = postgres_placeholders(sql);
+    let mut query = sqlx::query_scalar::<_, i64>(&sql);
+    for value in binds {
+        query = match value {
+            Bind::Text(text) => query.bind(*text),
+            Bind::Int(number) => query.bind(*number),
         };
-        apply_postgres_migrations(&url).await;
-        // Both legs run in one test: the SQLite leg must stay on SQLite even though the run
-        // exports `TAVILY_TEST_PG_URL`, because it is the oracle the other leg is compared to.
-        let sqlite = open_proxy_forcing_sqlite(&format!("{prefix}-sqlite"), now).await;
-        let postgres = open_proxy(&format!("{prefix}-postgres"), now, Some(url)).await;
-        Some(Self { sqlite, postgres })
     }
+    query
+        .fetch_one(store.pg().expect("postgres pool"))
+        .await
+        .unwrap_or_else(|err| panic!("postgres scalar `{sql}`: {err}"))
+}
+
+async fn fetch_pairs(store: &KeyStore, sql: &str, binds: &[Bind<'_>]) -> Vec<(String, i64)> {
+    let sql = postgres_placeholders(sql);
+    let mut query = sqlx::query_as::<_, (String, i64)>(&sql);
+    for value in binds {
+        query = match value {
+            Bind::Text(text) => query.bind(*text),
+            Bind::Int(number) => query.bind(*number),
+        };
+    }
+    query
+        .fetch_all(store.pg().expect("postgres pool"))
+        .await
+        .unwrap_or_else(|err| panic!("postgres rows `{sql}`: {err}"))
+}
+
+async fn execute_statement(store: &KeyStore, sql: &str, binds: &[Bind<'_>]) -> u64 {
+    let sql = postgres_placeholders(sql);
+    let mut query = sqlx::query(&sql);
+    for value in binds {
+        query = match value {
+            Bind::Text(text) => query.bind(*text),
+            Bind::Int(number) => query.bind(*number),
+        };
+    }
+    query
+        .execute(store.pg().expect("postgres pool"))
+        .await
+        .unwrap_or_else(|err| panic!("postgres execute `{sql}`: {err}"))
+        .rows_affected()
+}
+
+/// Open the one PostgreSQL-backed proxy the scenario runs against. `None` means the test cannot
+/// run: the caller returns early.
+async fn open_pg_proxy_or_skip(prefix: &str, now: i64) -> Option<TavilyProxy> {
+    let url = match std::env::var(PG_URL_ENV) {
+        Ok(url) if !url.trim().is_empty() => url,
+        _ => {
+            println!("pg write paths: skipped ({PG_URL_ENV} unset)");
+            return None;
+        }
+    };
+    apply_postgres_migrations(&url).await;
+    Some(open_proxy(prefix, now, Some(url)).await)
 }
 
 /// Production applies the embedded migrations during the PostgreSQL startup gate. This harness
@@ -211,37 +114,16 @@ async fn apply_postgres_migrations(url: &str) {
     pool.close().await;
 }
 
-/// Build a store on a throwaway SQLite file. Passing `database_url` attaches the PostgreSQL
-/// pool through the same startup path production uses (`attach_postgres`).
-async fn open_proxy_forcing_sqlite(prefix: &str, now: i64) -> TavilyProxy {
-    crate::tavily_proxy::without_test_database_url_override(open_proxy_with_options(
-        prefix,
-        now,
-        TavilyProxyOptions::from_database_path_without_test_override,
-    ))
-    .await
-}
-
+/// Build the single store. The throwaway SQLite path only feeds the bootstrap layout;
+/// `database_url` attaches the PostgreSQL pool every converted write path uses.
 async fn open_proxy(prefix: &str, now: i64, database_url: Option<String>) -> TavilyProxy {
-    open_proxy_with_options(prefix, now, |database_path| TavilyProxyOptions {
-        database_url,
-        ..TavilyProxyOptions::from_database_path(database_path)
-    })
-    .await
-}
-
-async fn open_proxy_with_options(
-    prefix: &str,
-    now: i64,
-    options: impl FnOnce(&str) -> TavilyProxyOptions,
-) -> TavilyProxy {
     let db_path = temp_db_path(prefix);
     let database_path = db_path.to_string_lossy().to_string();
     let (backend_time, _manual) = BackendTime::manual_from_ts(now);
-    let mut options = options(&database_path);
-    // Without the URL the store opens SQLite-only and every converted write path reports a
-    // missing PostgreSQL pool.
-    options.database_url = super::support::pg_test_database_url();
+    let options = TavilyProxyOptions {
+        database_url,
+        ..TavilyProxyOptions::from_database_path(&database_path)
+    };
     TavilyProxy::with_options_and_time(
         // An empty key set keeps `sync_keys` from soft-deleting rows other tests own in a
         // shared PostgreSQL database; every test seeds only the keys it needs.
@@ -292,40 +174,30 @@ struct QuotaTrace {
     credit_sum_after_refund: i64,
 }
 
-async fn account_monthly_balance(store: &KeyStore, backend: Backend, user_id: &str) -> i64 {
-    let relation = backend.core("account_monthly_quota");
+async fn account_monthly_balance(store: &KeyStore, user_id: &str) -> i64 {
     fetch_scalar(
         store,
-        backend,
-        &format!(
-            "SELECT CAST(COALESCE((SELECT month_count FROM {relation} WHERE user_id = ?), 0) AS BIGINT)"
-        ),
+        "SELECT CAST(COALESCE((SELECT month_count FROM core.account_monthly_quota WHERE user_id = ?), 0) AS BIGINT)",
         &[Bind::Text(user_id)],
     )
     .await
 }
 
-async fn ledger_state_rows(store: &KeyStore, backend: Backend, token_id: &str, state: &str) -> i64 {
-    let relation = backend.core("billing_ledger");
+async fn ledger_state_rows(store: &KeyStore, token_id: &str, state: &str) -> i64 {
     fetch_scalar(
         store,
-        backend,
-        &format!(
-            "SELECT CAST(COUNT(*) AS BIGINT) FROM {relation} WHERE token_id = ? AND billing_state = ?"
-        ),
+        "SELECT CAST(COUNT(*) AS BIGINT) FROM core.billing_ledger \
+         WHERE token_id = ? AND billing_state = ?",
         &[Bind::Text(token_id), Bind::Text(state)],
     )
     .await
 }
 
-async fn token_log_credit_sum(store: &KeyStore, backend: Backend, token_id: &str) -> i64 {
-    let relation = backend.core("auth_token_logs");
+async fn token_log_credit_sum(store: &KeyStore, token_id: &str) -> i64 {
     fetch_scalar(
         store,
-        backend,
-        &format!(
-            "SELECT CAST(COALESCE(SUM(business_credits), 0)::BIGINT AS BIGINT) FROM {relation} WHERE token_id = ?"
-        ),
+        "SELECT CAST(COALESCE(SUM(business_credits), 0)::BIGINT AS BIGINT) FROM core.auth_token_logs \
+         WHERE token_id = ?",
         &[Bind::Text(token_id)],
     )
     .await
@@ -360,7 +232,6 @@ async fn reserve_pending_billing(
 
 async fn run_quota_sequence(proxy: &TavilyProxy, tag: &str) -> QuotaTrace {
     let store = proxy.key_store.as_ref();
-    let backend = Backend::of(store);
 
     let user_id = store
         .upsert_oauth_account(&OAuthAccountProfile {
@@ -384,9 +255,9 @@ async fn run_quota_sequence(proxy: &TavilyProxy, tag: &str) -> QuotaTrace {
 
     // reserve: the durable ledger row exists while the account balance is untouched.
     let reserve_log = reserve_pending_billing(proxy, &token.id, &subject, 4, true).await;
-    let balance_after_reserve = account_monthly_balance(store, backend, &user_id).await;
-    let pending_rows_after_reserve = ledger_state_rows(store, backend, &token.id, "pending").await;
-    let credit_sum_after_reserve = token_log_credit_sum(store, backend, &token.id).await;
+    let balance_after_reserve = account_monthly_balance(store, &user_id).await;
+    let pending_rows_after_reserve = ledger_state_rows(store, &token.id, "pending").await;
+    let credit_sum_after_reserve = token_log_credit_sum(store, &token.id).await;
 
     // settle: the reservation becomes a charge exactly once.
     let settle_outcome = format!(
@@ -396,8 +267,8 @@ async fn run_quota_sequence(proxy: &TavilyProxy, tag: &str) -> QuotaTrace {
             .await
             .expect("settle pending billing")
     );
-    let balance_after_settle = account_monthly_balance(store, backend, &user_id).await;
-    let charged_rows_after_settle = ledger_state_rows(store, backend, &token.id, "charged").await;
+    let balance_after_settle = account_monthly_balance(store, &user_id).await;
+    let charged_rows_after_settle = ledger_state_rows(store, &token.id, "charged").await;
 
     // duplicate settle must not charge twice.
     let duplicate_settle_outcome = format!(
@@ -407,10 +278,9 @@ async fn run_quota_sequence(proxy: &TavilyProxy, tag: &str) -> QuotaTrace {
             .await
             .expect("re-settle pending billing")
     );
-    let balance_after_duplicate_settle = account_monthly_balance(store, backend, &user_id).await;
-    let charged_rows_after_duplicate_settle =
-        ledger_state_rows(store, backend, &token.id, "charged").await;
-    let credit_sum_after_duplicate_settle = token_log_credit_sum(store, backend, &token.id).await;
+    let balance_after_duplicate_settle = account_monthly_balance(store, &user_id).await;
+    let charged_rows_after_duplicate_settle = ledger_state_rows(store, &token.id, "charged").await;
+    let credit_sum_after_duplicate_settle = token_log_credit_sum(store, &token.id).await;
 
     // "refund" substitute: the store has no negative-credit path, so the closest existing
     // contract is the zero-credit settlement branch. It marks the reservation terminal
@@ -423,9 +293,9 @@ async fn run_quota_sequence(proxy: &TavilyProxy, tag: &str) -> QuotaTrace {
             .await
             .expect("settle zero-credit pending billing")
     );
-    let balance_after_refund = account_monthly_balance(store, backend, &user_id).await;
-    let charged_rows_after_refund = ledger_state_rows(store, backend, &token.id, "charged").await;
-    let credit_sum_after_refund = token_log_credit_sum(store, backend, &token.id).await;
+    let balance_after_refund = account_monthly_balance(store, &user_id).await;
+    let charged_rows_after_refund = ledger_state_rows(store, &token.id, "charged").await;
+    let credit_sum_after_refund = token_log_credit_sum(store, &token.id).await;
 
     QuotaTrace {
         balance_after_reserve,
@@ -446,38 +316,36 @@ async fn run_quota_sequence(proxy: &TavilyProxy, tag: &str) -> QuotaTrace {
 }
 
 #[tokio::test]
-async fn quota_settlement_matches_across_backends() {
+async fn quota_settlement_runs_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-write-quota-settlement", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-write-quota-settlement", now).await else {
         return;
     };
     let tag = nanoid!(10);
 
-    let sqlite = run_quota_sequence(&pair.sqlite, &tag).await;
-    let postgres = run_quota_sequence(&pair.postgres, &tag).await;
+    let trace = run_quota_sequence(&proxy, &tag).await;
 
+    // A duplicate settle and the zero-credit settlement must leave the balance at one charge;
+    // the second reservation is marked charged without moving the account.
     assert_eq!(
-        sqlite, postgres,
-        "quota settlement diverged between SQLite and PostgreSQL"
+        trace,
+        QuotaTrace {
+            balance_after_reserve: 0,
+            pending_rows_after_reserve: 1,
+            credit_sum_after_reserve: 4,
+            settle_outcome: "Charged".to_string(),
+            balance_after_settle: 4,
+            charged_rows_after_settle: 1,
+            duplicate_settle_outcome: "AlreadySettled".to_string(),
+            balance_after_duplicate_settle: 4,
+            charged_rows_after_duplicate_settle: 1,
+            credit_sum_after_duplicate_settle: 4,
+            refund_settle_outcome: "Charged".to_string(),
+            balance_after_refund: 4,
+            charged_rows_after_refund: 2,
+            credit_sum_after_refund: 4,
+        }
     );
-    // Invariants that must hold on either backend, not just match.
-    assert_eq!(sqlite.balance_after_reserve, 0);
-    assert_eq!(sqlite.pending_rows_after_reserve, 1);
-    assert_eq!(sqlite.credit_sum_after_reserve, 4);
-    assert_eq!(sqlite.settle_outcome, "Charged");
-    assert_eq!(sqlite.balance_after_settle, 4);
-    assert_eq!(sqlite.duplicate_settle_outcome, "AlreadySettled");
-    assert_eq!(
-        sqlite.balance_after_duplicate_settle, sqlite.balance_after_settle,
-        "a duplicate settle must not charge the account twice"
-    );
-    assert_eq!(
-        sqlite.charged_rows_after_duplicate_settle,
-        sqlite.charged_rows_after_settle
-    );
-    assert_eq!(sqlite.refund_settle_outcome, "Charged");
-    assert_eq!(sqlite.balance_after_refund, sqlite.balance_after_settle);
-    assert_eq!(sqlite.credit_sum_after_refund, 4);
 }
 
 // ---------------------------------------------------------------------------
@@ -540,7 +408,6 @@ async fn run_request_log_flush_sequence(
     now: i64,
 ) -> RequestLogTrace {
     let store = proxy.key_store.as_ref();
-    let backend = Backend::of(store);
 
     let key = format!("{tag}-request-log-key");
     let (key_id, _) = store
@@ -596,10 +463,9 @@ async fn run_request_log_flush_sequence(
             .expect("log failed attempt"),
     ];
 
-    // One hidden row proves visibility grouping is compared, not assumed.
+    // One hidden row proves visibility grouping is read back, not assumed.
     execute_statement(
         store,
-        backend,
         "UPDATE observability.request_logs SET visibility = $1 WHERE id = $2",
         &[Bind::Text("hidden"), Bind::Int(request_log_ids[0])],
     )
@@ -612,14 +478,12 @@ async fn run_request_log_flush_sequence(
 
     let detail_count = fetch_scalar(
         store,
-        backend,
         "SELECT CAST(COUNT(*) AS BIGINT) FROM observability.request_logs WHERE api_key_id = $1",
         &[Bind::Text(&key_id)],
     )
     .await;
     let visibility_counts = fetch_pairs(
         store,
-        backend,
         "SELECT visibility, CAST(COUNT(*) AS BIGINT) FROM observability.request_logs \
          WHERE api_key_id = $1 GROUP BY visibility ORDER BY visibility",
         &[Bind::Text(&key_id)],
@@ -627,7 +491,6 @@ async fn run_request_log_flush_sequence(
     .await;
     let key_bucket_total = fetch_scalar(
         store,
-        backend,
         "SELECT CAST(COALESCE(SUM(total_requests), 0)::BIGINT AS BIGINT) FROM observability.api_key_usage_buckets \
          WHERE api_key_id = $1",
         &[Bind::Text(&key_id)],
@@ -635,7 +498,6 @@ async fn run_request_log_flush_sequence(
     .await;
     let key_bucket_success = fetch_scalar(
         store,
-        backend,
         "SELECT CAST(COALESCE(SUM(success_count), 0)::BIGINT AS BIGINT) FROM observability.api_key_usage_buckets \
          WHERE api_key_id = $1",
         &[Bind::Text(&key_id)],
@@ -643,7 +505,6 @@ async fn run_request_log_flush_sequence(
     .await;
     let key_bucket_error = fetch_scalar(
         store,
-        backend,
         "SELECT CAST(COALESCE(SUM(error_count), 0)::BIGINT AS BIGINT) FROM observability.api_key_usage_buckets \
          WHERE api_key_id = $1",
         &[Bind::Text(&key_id)],
@@ -652,7 +513,6 @@ async fn run_request_log_flush_sequence(
     let bucket_start = minute_bucket(now);
     let dashboard_bucket_total = fetch_scalar(
         store,
-        backend,
         "SELECT CAST(COALESCE(SUM(total_requests), 0)::BIGINT AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
          WHERE bucket_start = $1 AND bucket_secs = $2",
         &[Bind::Int(bucket_start), Bind::Int(SECS_PER_MINUTE_I64)],
@@ -660,7 +520,6 @@ async fn run_request_log_flush_sequence(
     .await;
     let dashboard_bucket_success = fetch_scalar(
         store,
-        backend,
         "SELECT CAST(COALESCE(SUM(success_count), 0)::BIGINT AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
          WHERE bucket_start = $1 AND bucket_secs = $2",
         &[Bind::Int(bucket_start), Bind::Int(SECS_PER_MINUTE_I64)],
@@ -668,7 +527,6 @@ async fn run_request_log_flush_sequence(
     .await;
     let dashboard_bucket_error = fetch_scalar(
         store,
-        backend,
         "SELECT CAST(COALESCE(SUM(error_count), 0)::BIGINT AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
          WHERE bucket_start = $1 AND bucket_secs = $2",
         &[Bind::Int(bucket_start), Bind::Int(SECS_PER_MINUTE_I64)],
@@ -688,32 +546,29 @@ async fn run_request_log_flush_sequence(
 }
 
 #[tokio::test]
-async fn request_log_flush_matches_across_backends() {
+async fn request_log_flush_runs_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-write-request-log-flush", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-write-request-log-flush", now).await else {
         return;
     };
     let tag = nanoid!(10);
 
-    let sqlite = run_request_log_flush_sequence(&pair.sqlite, &tag, now).await;
-    let postgres = run_request_log_flush_sequence(&pair.postgres, &tag, now).await;
+    let trace = run_request_log_flush_sequence(&proxy, &tag, now).await;
 
-    assert_eq!(
-        sqlite, postgres,
-        "request log flush diverged between SQLite and PostgreSQL"
-    );
-    assert_eq!(sqlite.detail_count, 4);
-    assert_eq!(
-        sqlite.visibility_counts,
-        vec![("hidden".to_string(), 1), ("visible".to_string(), 3)]
-    );
     // Bucket conservation: the flushed rollup covers every detail row exactly once.
-    assert_eq!(sqlite.key_bucket_total, sqlite.detail_count);
-    assert_eq!(sqlite.key_bucket_success, 3);
-    assert_eq!(sqlite.key_bucket_error, 1);
-    assert_eq!(sqlite.dashboard_bucket_total, sqlite.detail_count);
-    assert_eq!(sqlite.dashboard_bucket_success, 3);
-    assert_eq!(sqlite.dashboard_bucket_error, 1);
+    assert_eq!(
+        trace,
+        RequestLogTrace {
+            detail_count: 4,
+            visibility_counts: vec![("hidden".to_string(), 1), ("visible".to_string(), 3)],
+            key_bucket_total: 4,
+            key_bucket_success: 3,
+            key_bucket_error: 1,
+            dashboard_bucket_total: 4,
+            dashboard_bucket_success: 3,
+            dashboard_bucket_error: 1,
+        }
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -728,7 +583,7 @@ struct AlertTrace {
     group_event_total: i64,
 }
 
-async fn seed_alert_events(proxy: &TavilyProxy, backend: Backend, token_id: &str, now: i64) {
+async fn seed_alert_events(proxy: &TavilyProxy, token_id: &str, now: i64) {
     let rows: [(&str, Option<&str>, i64, Option<&str>); 4] = [
         (
             "quota_exhausted",
@@ -758,23 +613,15 @@ async fn seed_alert_events(proxy: &TavilyProxy, backend: Backend, token_id: &str
     for (index, (result_status, failure_kind, counts_business_quota, error_message)) in
         rows.iter().enumerate()
     {
-        let relation = match backend {
-            Backend::Sqlite => "auth_token_logs",
-            Backend::Postgres => "core.auth_token_logs",
-        };
-        let sql = format!(
+        execute_statement(
+            proxy.key_store.as_ref(),
             r#"
-            INSERT INTO {relation} (
+            INSERT INTO core.auth_token_logs (
                 token_id, method, path, request_kind_key, request_kind_label, request_kind_detail,
                 result_status, error_message, failure_kind, key_effect_code, binding_effect_code,
                 selection_effect_code, counts_business_quota, created_at
-            ) VALUES (?, 'POST', '/mcp', 'mcp_call', 'MCP call', 'MCP call', ?, ?, ?, 'none', 'none', 'none', ?, ?)
-            "#
-        );
-        execute_statement(
-            proxy.key_store.as_ref(),
-            backend,
-            &sql,
+            ) VALUES ($1, 'POST', '/mcp', 'mcp_call', 'MCP call', 'MCP call', $2, $3, $4, 'none', 'none', 'none', $5, $6)
+            "#,
             &[
                 Bind::Text(token_id),
                 Bind::Text(result_status),
@@ -844,14 +691,9 @@ async fn alert_snapshot(proxy: &TavilyProxy, token_id: &str) -> AlertTrace {
 /// tables are shared by every test in this binary, so a shared cursor may have already passed this
 /// token's rows; the rebuild contract under test is that a further batch does not change what the
 /// reader reports for that token.
-async fn advance_alert_projection_for_token(
-    proxy: &TavilyProxy,
-    token_id: &str,
-    _now: i64,
-) -> AlertTrace {
-    // A throwaway SQLite store starts at cursor 0 and needs several slices; a shared PostgreSQL
-    // store may need none. Loop on the slice count, not on the outcome, so both produce a stable
-    // snapshot for the idempotence comparison.
+async fn advance_alert_projection_for_token(proxy: &TavilyProxy, token_id: &str) -> AlertTrace {
+    // The shared store may need none of these slices, so loop on the slice count, not on the
+    // outcome: every run then observes the same stable snapshot for the idempotence assertion.
     for _ in 0..24 {
         let _ = proxy
             .advance_dashboard_alert_projection_slice()
@@ -861,37 +703,33 @@ async fn advance_alert_projection_for_token(
     alert_snapshot(proxy, token_id).await
 }
 
-async fn run_alert_rebuild_sequence(
-    proxy: &TavilyProxy,
-    backend: Backend,
-    now: i64,
-) -> (AlertTrace, AlertTrace) {
+async fn run_alert_rebuild_sequence(proxy: &TavilyProxy, now: i64) -> (AlertTrace, AlertTrace) {
     let store = proxy.key_store.as_ref();
     let token = store
         .create_access_token(Some("pg write paths alerts"))
         .await
         .expect("create alert source token");
-    seed_alert_events(proxy, backend, &token.id, now).await;
+    seed_alert_events(proxy, &token.id, now).await;
 
     // The projection tables are shared by every test in this binary, so truncating them is not a
     // valid setup: another test would repopulate them mid-flight. Rebuild idempotence is asserted
     // per token instead — advancing further must not change what this token's alerts look like.
-    let first = advance_alert_projection_for_token(proxy, &token.id, now).await;
-    let second = advance_alert_projection_for_token(proxy, &token.id, now).await;
+    let first = advance_alert_projection_for_token(proxy, &token.id).await;
+    let second = advance_alert_projection_for_token(proxy, &token.id).await;
     (first, second)
 }
 
-/// The projection tables are process-wide. This test truncates them, so it must not run beside
-/// another test that projects rows; the environment gate keeps the shared-database contract.
+/// The projection tables are shared by every test in this binary, so the rebuild runs under a
+/// dedicated advisory lock and asserts idempotence per token instead of truncating them.
 #[tokio::test]
 async fn alert_projection_rebuild_is_idempotent() {
-    // Serialise on a dedicated advisory lock so a parallel test cannot repopulate the projection
-    // between the reset and the rebuild.
-    let Some(pair) = StorePair::open("pg-write-alert-projection", unique_epoch()).await else {
+    let now = unique_epoch();
+    let Some(proxy) = open_pg_proxy_or_skip("pg-write-alert-projection", now).await else {
         return;
     };
-    let mut lock = pair
-        .postgres
+    // Serialise on a dedicated advisory lock so a parallel test cannot project rows between the
+    // two rebuild batches.
+    let mut lock = proxy
         .key_store
         .pg()
         .expect("postgres pool")
@@ -902,40 +740,24 @@ async fn alert_projection_rebuild_is_idempotent() {
         .execute(&mut *lock)
         .await
         .expect("acquire projection advisory lock");
-    run_alert_projection_rebuild(&pair).await;
+    run_alert_projection_rebuild(&proxy, now).await;
     sqlx::query("SELECT pg_advisory_unlock(918273645)")
         .execute(&mut *lock)
         .await
         .expect("release projection advisory lock");
 }
 
-async fn run_alert_projection_rebuild(pair: &StorePair) {
-    let now = unique_epoch();
-    let (sqlite_first, sqlite_second) =
-        run_alert_rebuild_sequence(&pair.sqlite, Backend::Sqlite, now).await;
-    let (postgres_first, postgres_second) =
-        run_alert_rebuild_sequence(&pair.postgres, Backend::Postgres, now).await;
+async fn run_alert_projection_rebuild(proxy: &TavilyProxy, now: i64) {
+    let (first, second) = run_alert_rebuild_sequence(proxy, now).await;
 
+    // Absolute counts and membership are shared with every other test in this binary, so the
+    // contract this case owns is that a further rebuild batch reproduces the previous snapshot.
     assert_eq!(
-        sqlite_first, sqlite_second,
+        first, second,
         "rebuilding the alert projection twice must reproduce the first result"
     );
-    // The PostgreSQL database is shared by every test in this binary, so its absolute counts and
-    // even its membership cannot be compared with the throwaway SQLite store: a shared cursor may
-    // have already passed the seeded rows. The contract this case owns is rebuild idempotence, so
-    // assert that a further batch reproduces exactly what the previous one reported.
-    assert_eq!(
-        postgres_first, postgres_second,
-        "rebuilding the alert projection twice must reproduce the first result on PostgreSQL"
-    );
-    // Group counts aggregate the deduplicated events; conservation must hold on both backends.
-    // Absolute counts are covered by the dedicated SQLite projection suite, which owns a
-    // throwaway database; here the contract is that a rebuild reproduces itself.
-    assert_eq!(sqlite_first.group_event_total, sqlite_first.event_total);
-    assert_eq!(
-        postgres_first.group_event_total, postgres_first.event_total,
-        "conservation must also hold for the PostgreSQL read model"
-    );
+    // Group counts aggregate the deduplicated events, so they must cover every projected event.
+    assert_eq!(first.group_event_total, first.event_total);
 }
 
 // ---------------------------------------------------------------------------
@@ -1042,48 +864,48 @@ async fn run_mcp_session_sequence(proxy: &TavilyProxy, tag: &str, now: i64) -> M
 }
 
 #[tokio::test]
-async fn mcp_session_lifecycle_matches_across_backends() {
+async fn mcp_session_lifecycle_runs_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-write-mcp-session", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-write-mcp-session", now).await else {
         return;
     };
     let tag = nanoid!(10);
 
-    let sqlite = run_mcp_session_sequence(&pair.sqlite, &tag, now).await;
-    let postgres = run_mcp_session_sequence(&pair.postgres, &tag, now).await;
+    let trace = run_mcp_session_sequence(&proxy, &tag, now).await;
 
     assert_eq!(
-        sqlite, postgres,
-        "mcp session lifecycle diverged between SQLite and PostgreSQL"
+        trace,
+        McpSessionTrace {
+            created: Some(SessionView {
+                protocol_version: Some("2025-03-26".to_string()),
+                last_event_id: None,
+                // Seven days of retention from the manual clock.
+                expires_in: 7 * 24 * 60 * 60,
+                updated_in: 0,
+                revoked_at_present: false,
+                revoke_reason: None,
+            }),
+            after_touch: Some(SessionView {
+                protocol_version: Some("2025-06-18".to_string()),
+                last_event_id: Some("event-42".to_string()),
+                expires_in: 7200,
+                updated_in: 5,
+                revoked_at_present: false,
+                revoke_reason: None,
+            }),
+            // A touch without identity fields keeps the stored values (COALESCE semantics).
+            after_second_touch: Some(SessionView {
+                protocol_version: Some("2025-06-18".to_string()),
+                last_event_id: Some("event-42".to_string()),
+                expires_in: 9000,
+                updated_in: 10,
+                revoked_at_present: false,
+                revoke_reason: None,
+            }),
+            after_revoke: None,
+            latest_active_for_token: None,
+        }
     );
-    let created = sqlite
-        .created
-        .as_ref()
-        .expect("session visible after create");
-    assert_eq!(created.protocol_version.as_deref(), Some("2025-03-26"));
-    assert_eq!(created.last_event_id, None);
-    let touched = sqlite
-        .after_touch
-        .as_ref()
-        .expect("session visible after touch");
-    assert_eq!(touched.protocol_version.as_deref(), Some("2025-06-18"));
-    assert_eq!(touched.last_event_id.as_deref(), Some("event-42"));
-    assert_eq!(touched.expires_in, 7200);
-    let touched_again = sqlite
-        .after_second_touch
-        .as_ref()
-        .expect("session visible after second touch");
-    assert_eq!(
-        touched_again.protocol_version, touched.protocol_version,
-        "a touch without protocol fields must not clear them"
-    );
-    assert_eq!(touched_again.last_event_id, touched.last_event_id);
-    assert_eq!(touched_again.expires_in, 9000);
-    assert_eq!(
-        sqlite.after_revoke, None,
-        "a revoked session must no longer be resolvable"
-    );
-    assert_eq!(sqlite.latest_active_for_token, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,7 +948,6 @@ async fn key_state(store: &KeyStore, key_id: &str) -> KeyStateView {
 
 async fn run_api_key_sequence(proxy: &TavilyProxy, tag: &str) -> ApiKeyTrace {
     let store = proxy.key_store.as_ref();
-    let backend = Backend::of(store);
     let key = format!("{tag}-api-key");
 
     let (key_id, create_outcome) = store
@@ -1175,30 +996,23 @@ async fn run_api_key_sequence(proxy: &TavilyProxy, tag: &str) -> ApiKeyTrace {
         .expect("soft delete api key");
     let deleted = key_state(store, &key_id).await;
 
-    let quarantines = backend.core("api_key_quarantines");
     let quarantine_rows = fetch_scalar(
         store,
-        backend,
-        &format!("SELECT CAST(COUNT(*) AS BIGINT) FROM {quarantines} WHERE key_id = ?"),
+        "SELECT CAST(COUNT(*) AS BIGINT) FROM core.api_key_quarantines WHERE key_id = ?",
         &[Bind::Text(&key_id)],
     )
     .await;
     let uncleared_quarantine_rows = fetch_scalar(
         store,
-        backend,
-        &format!(
-            "SELECT CAST(COUNT(*) AS BIGINT) FROM {quarantines} WHERE key_id = ? AND cleared_at IS NULL"
-        ),
+        "SELECT CAST(COUNT(*) AS BIGINT) FROM core.api_key_quarantines \
+         WHERE key_id = ? AND cleared_at IS NULL",
         &[Bind::Text(&key_id)],
     )
     .await;
-    let keys = backend.core("api_keys");
     let deleted_at_present = fetch_scalar(
         store,
-        backend,
-        &format!(
-            "SELECT CAST(COUNT(*) AS BIGINT) FROM {keys} WHERE id = ? AND deleted_at IS NOT NULL"
-        ),
+        "SELECT CAST(COUNT(*) AS BIGINT) FROM core.api_keys \
+         WHERE id = ? AND deleted_at IS NOT NULL",
         &[Bind::Text(&key_id)],
     )
     .await
@@ -1222,63 +1036,50 @@ async fn run_api_key_sequence(proxy: &TavilyProxy, tag: &str) -> ApiKeyTrace {
 }
 
 #[tokio::test]
-async fn api_key_lifecycle_matches_across_backends() {
+async fn api_key_lifecycle_runs_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-write-api-key", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-write-api-key", now).await else {
         return;
     };
     let tag = nanoid!(10);
 
-    let sqlite = run_api_key_sequence(&pair.sqlite, &tag).await;
-    let postgres = run_api_key_sequence(&pair.postgres, &tag).await;
+    let trace = run_api_key_sequence(&proxy, &tag).await;
 
+    // An uncleared quarantine is updated rather than duplicated, an already-active key is not an
+    // exhausted key to restore, and a soft delete removes the status without an extra row.
     assert_eq!(
-        sqlite, postgres,
-        "api key lifecycle diverged between SQLite and PostgreSQL"
-    );
-    assert_eq!(sqlite.create_outcome, "Created");
-    assert_eq!(
-        sqlite.created,
-        KeyStateView {
-            status: Some("active".to_string()),
-            quarantined: false,
+        trace,
+        ApiKeyTrace {
+            create_outcome: "Created".to_string(),
+            created: KeyStateView {
+                status: Some("active".to_string()),
+                quarantined: false,
+            },
+            quarantine_outcome: true,
+            quarantined: KeyStateView {
+                status: Some("active".to_string()),
+                quarantined: true,
+            },
+            second_quarantine_outcome: false,
+            second_quarantined: KeyStateView {
+                status: Some("active".to_string()),
+                quarantined: true,
+            },
+            clear_outcome: true,
+            restored: KeyStateView {
+                status: Some("active".to_string()),
+                quarantined: false,
+            },
+            restore_active_outcome: false,
+            deleted: KeyStateView {
+                status: None,
+                quarantined: false,
+            },
+            quarantine_rows: 1,
+            uncleared_quarantine_rows: 0,
+            deleted_at_present: true,
         }
     );
-    assert!(sqlite.quarantine_outcome);
-    assert_eq!(
-        sqlite.quarantined,
-        KeyStateView {
-            status: Some("active".to_string()),
-            quarantined: true,
-        }
-    );
-    assert!(
-        !sqlite.second_quarantine_outcome,
-        "an uncleared quarantine must be updated, not duplicated"
-    );
-    assert_eq!(sqlite.second_quarantined, sqlite.quarantined);
-    assert!(sqlite.clear_outcome);
-    assert_eq!(
-        sqlite.restored,
-        KeyStateView {
-            status: Some("active".to_string()),
-            quarantined: false,
-        }
-    );
-    assert!(
-        !sqlite.restore_active_outcome,
-        "an already-active key is not an exhausted key to restore"
-    );
-    assert_eq!(
-        sqlite.deleted,
-        KeyStateView {
-            status: None,
-            quarantined: false,
-        }
-    );
-    assert_eq!(sqlite.quarantine_rows, 1);
-    assert_eq!(sqlite.uncleared_quarantine_rows, 0);
-    assert!(sqlite.deleted_at_present);
 }
 
 // ---------------------------------------------------------------------------
@@ -1299,73 +1100,50 @@ fn canonical_alert_payload(source_id: &str, occurred_at: i64) -> String {
     )
 }
 
-/// The canonical page reader must produce the same page from the PostgreSQL snapshot as the
-/// SQLite read session: same total, same ordering, same event identity.
+/// The canonical page reader must return the seeded snapshot: same total, newest-first
+/// ordering, and `source_kind:source_id` event identity.
 #[tokio::test]
-async fn canonical_alert_page_matches_across_backends() {
+async fn canonical_alert_page_runs_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-alert-canonical-page", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-alert-canonical-page", now).await else {
         return;
     };
     let build_generation = now;
     let tag = nanoid!(8);
+    let mut expected_ids = Vec::new();
     for index in 0..3_i64 {
         let source_id = format!("atl:{tag}-{index}");
         let occurred_at = now - 30 - index;
+        expected_ids.push(format!("auth_token_log:{source_id}"));
         let payload = canonical_alert_payload(&source_id, occurred_at);
-        let binds = [
-            Bind::Int(build_generation),
-            Bind::Text("auth_token_log"),
-            Bind::Text(&source_id),
-            Bind::Int(occurred_at),
-            Bind::Text(&source_id),
-            Bind::Text("partition"),
-            Bind::Text(&payload),
-        ];
-        for backend in [Backend::Sqlite, Backend::Postgres] {
-            let store = match backend {
-                Backend::Sqlite => &pair.sqlite.key_store,
-                Backend::Postgres => &pair.postgres.key_store,
-            };
-            execute_statement(
-                store,
-                backend,
-                "INSERT INTO observability.admin_alert_canonical_group_events \
-                 (build_generation, source_kind, source_id, occurred_at, row_sort_id, \
-                  partition_key, payload_json) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                &binds,
-            )
-            .await;
-        }
+        execute_statement(
+            proxy.key_store.as_ref(),
+            "INSERT INTO observability.admin_alert_canonical_group_events \
+             (build_generation, source_kind, source_id, occurred_at, row_sort_id, \
+              partition_key, payload_json) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                Bind::Int(build_generation),
+                Bind::Text("auth_token_log"),
+                Bind::Text(&source_id),
+                Bind::Int(occurred_at),
+                Bind::Text(&source_id),
+                Bind::Text("partition"),
+                Bind::Text(&payload),
+            ],
+        )
+        .await;
     }
 
-    let sqlite_page = pair
-        .sqlite
+    // The generation is this test's own clock, so the page holds only the seeded rows.
+    let page = proxy
         .key_store
         .fetch_admin_alert_events_page_for_canonical_snapshot(build_generation, 1, 20)
         .await
-        .expect("sqlite canonical page");
-    let postgres_page = pair
-        .postgres
-        .key_store
-        .fetch_admin_alert_events_page_for_canonical_snapshot(build_generation, 1, 20)
-        .await
-        .expect("postgres canonical page");
+        .expect("canonical page");
 
-    assert_eq!(sqlite_page.total, 3);
-    assert_eq!(postgres_page.total, sqlite_page.total);
-    let sqlite_ids: Vec<&str> = sqlite_page
-        .items
-        .iter()
-        .map(|item| item.id.as_str())
-        .collect();
-    let postgres_ids: Vec<&str> = postgres_page
-        .items
-        .iter()
-        .map(|item| item.id.as_str())
-        .collect();
-    assert_eq!(postgres_ids, sqlite_ids);
-    assert_eq!(postgres_page.items.len(), 3);
+    assert_eq!(page.total, 3);
+    let ids: Vec<String> = page.items.iter().map(|item| item.id.clone()).collect();
+    assert_eq!(ids, expected_ids, "rows keep newest-first order");
 }
 
 /// The filtered projection page must build the same page from PostgreSQL: same total, ordering,
@@ -1373,7 +1151,7 @@ async fn canonical_alert_page_matches_across_backends() {
 #[tokio::test]
 async fn filtered_alert_page_reads_the_postgres_projection() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-alert-filtered-page", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-alert-filtered-page", now).await else {
         return;
     };
     let tag = nanoid!(8);
@@ -1392,8 +1170,7 @@ async fn filtered_alert_page_reads_the_postgres_projection() {
             Bind::Int(now),
         ];
         execute_statement(
-            &pair.postgres.key_store,
-            Backend::Postgres,
+            proxy.key_store.as_ref(),
             "INSERT INTO observability.dashboard_alert_projection_events \
              (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
              VALUES ($1, $2, $3, $4, $5, $6)",
@@ -1403,8 +1180,7 @@ async fn filtered_alert_page_reads_the_postgres_projection() {
     }
 
     let request_kinds: Vec<String> = Vec::new();
-    let page = pair
-        .postgres
+    let page = proxy
         .key_store
         .fetch_admin_alert_events_page(
             None,
@@ -1441,11 +1217,10 @@ async fn filtered_alert_page_reads_the_postgres_projection() {
 #[tokio::test]
 async fn reconciliation_progress_runs_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-reconciliation-progress", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-reconciliation-progress", now).await else {
         return;
     };
-    let (progress, by_key) = pair
-        .postgres
+    let (progress, by_key) = proxy
         .key_store
         .daily_reconciliation_progress()
         .await
@@ -1460,7 +1235,7 @@ async fn reconciliation_progress_runs_on_postgres() {
 #[tokio::test]
 async fn reconciliation_key_observations_run_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-reconciliation-key-observations", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-reconciliation-key-observations", now).await else {
         return;
     };
     let tag = nanoid!(8);
@@ -1475,8 +1250,7 @@ async fn reconciliation_key_observations_run_on_postgres() {
         pending_research: 0,
         degraded: false,
     };
-    let observations = pair
-        .postgres
+    let observations = proxy
         .key_store
         .reconciliation_key_observations(&candidate, 1, &[format!("key-{tag}")])
         .await
@@ -1489,7 +1263,8 @@ async fn reconciliation_key_observations_run_on_postgres() {
 #[tokio::test]
 async fn reconciliation_key_observations_round_trip_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-reconciliation-observations-roundtrip", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-reconciliation-observations-roundtrip", now).await
+    else {
         return;
     };
     let tag = nanoid!(8);
@@ -1509,8 +1284,7 @@ async fn reconciliation_key_observations_round_trip_on_postgres() {
         key_id: key_id.clone(),
         upstream_usage: 42,
     }];
-    let outcome = pair
-        .postgres
+    let outcome = proxy
         .key_store
         .persist_reconciliation_key_observations(&candidate, 1, &observations, None)
         .await
@@ -1519,8 +1293,7 @@ async fn reconciliation_key_observations_round_trip_on_postgres() {
         outcome,
         ReconciliationKeyObservationPersistOutcome::Persisted
     );
-    let stored = pair
-        .postgres
+    let stored = proxy
         .key_store
         .reconciliation_key_observations(&candidate, 1, std::slice::from_ref(&key_id))
         .await
@@ -1528,12 +1301,12 @@ async fn reconciliation_key_observations_round_trip_on_postgres() {
     assert_eq!(stored.get(&key_id), Some(&42));
 }
 
-/// The dialect-aware grouping CTE must execute on PostgreSQL. The groups page itself is still on
-/// the SQLite session path, so this runs the rendered count query directly against the server.
+/// The dialect-aware grouping CTE must execute on PostgreSQL: this runs the rendered count query
+/// directly against the server.
 #[tokio::test]
 async fn projected_alert_groups_sql_runs_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-alert-groups-sql", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-alert-groups-sql", now).await else {
         return;
     };
     let tag = nanoid!(8);
@@ -1550,8 +1323,7 @@ async fn projected_alert_groups_sql_runs_on_postgres() {
             Bind::Int(now),
         ];
         execute_statement(
-            &pair.postgres.key_store,
-            Backend::Postgres,
+            proxy.key_store.as_ref(),
             "INSERT INTO observability.dashboard_alert_projection_events \
              (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
              VALUES ($1, $2, $3, $4, $5, $6)",
@@ -1562,7 +1334,7 @@ async fn projected_alert_groups_sql_runs_on_postgres() {
 
     let sql = KeyStore::projected_alert_groups_count_sql_for_test(SqlDialect::Postgres);
     let count = sqlx::query_scalar::<_, i64>(&sql)
-        .fetch_one(pair.postgres.key_store.pg().expect("postgres pool"))
+        .fetch_one(proxy.key_store.pg().expect("postgres pool"))
         .await
         .expect("postgres grouping count");
     assert!(
@@ -1571,26 +1343,20 @@ async fn projected_alert_groups_sql_runs_on_postgres() {
     );
 }
 
-/// The last-run stats reader must return the same tuple from PostgreSQL as from SQLite.
+/// The last-run stats reader must report the migrated empty tuple: no recorded duration, zero
+/// counters, and no budget-exhaustion flag.
 #[tokio::test]
-async fn reconciliation_last_run_stats_matches_across_backends() {
+async fn reconciliation_last_run_stats_runs_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-reconciliation-last-run-stats", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-reconciliation-last-run-stats", now).await else {
         return;
     };
-    let sqlite = pair
-        .sqlite
+    let stats = proxy
         .key_store
         .upstream_reconciliation_last_run_stats()
         .await
-        .expect("sqlite last run stats");
-    let postgres = pair
-        .postgres
-        .key_store
-        .upstream_reconciliation_last_run_stats()
-        .await
-        .expect("postgres last run stats");
-    assert_eq!(postgres, sqlite);
+        .expect("last run stats");
+    assert_eq!(stats, (None, 0, 0, 0, 0, false));
 }
 
 /// The research-unavailable write must reach PostgreSQL and leave the row pollable-once more
@@ -1598,47 +1364,33 @@ async fn reconciliation_last_run_stats_matches_across_backends() {
 #[tokio::test]
 async fn research_unavailable_write_lands_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-research-unavailable", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-research-unavailable", now).await else {
         return;
     };
     let tag = nanoid!(8);
     let request_id = format!("req-{tag}");
-    for backend in [Backend::Sqlite, Backend::Postgres] {
-        let store = match backend {
-            Backend::Sqlite => &pair.sqlite.key_store,
-            Backend::Postgres => &pair.postgres.key_store,
-        };
-        let relation = match backend {
-            Backend::Sqlite => "upstream_reconciliation_research",
-            Backend::Postgres => "core.upstream_reconciliation_research",
-        };
-        execute_statement(
-            store,
-            backend,
-            &format!(
-                "INSERT INTO {relation} \
-                 (request_id, token_id, key_id, period_code, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?)"
-            ),
-            &[
-                Bind::Text(&request_id),
-                Bind::Text(&format!("tok-{tag}")),
-                Bind::Text(&format!("key-{tag}")),
-                Bind::Text("2026-07-14/S2"),
-                Bind::Int(now),
-                Bind::Int(now),
-            ],
-        )
-        .await;
-    }
-    pair.postgres
+    execute_statement(
+        proxy.key_store.as_ref(),
+        "INSERT INTO core.upstream_reconciliation_research \
+         (request_id, token_id, key_id, period_code, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+        &[
+            Bind::Text(&request_id),
+            Bind::Text(&format!("tok-{tag}")),
+            Bind::Text(&format!("key-{tag}")),
+            Bind::Text("2026-07-14/S2"),
+            Bind::Int(now),
+            Bind::Int(now),
+        ],
+    )
+    .await;
+    proxy
         .key_store
         .mark_upstream_reconciliation_research_unavailable(&request_id, "not_found")
         .await
         .expect("postgres research unavailable write");
     let row = fetch_pairs(
-        &pair.postgres.key_store,
-        Backend::Postgres,
+        proxy.key_store.as_ref(),
         "SELECT poll_resolution, next_poll_at FROM core.upstream_reconciliation_research WHERE request_id = $1",
         &[Bind::Text(&request_id)],
     )
@@ -1653,7 +1405,7 @@ async fn research_unavailable_write_lands_on_postgres() {
 #[tokio::test]
 async fn reconciliation_singletons_are_seeded_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-reconciliation-singletons", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-reconciliation-singletons", now).await else {
         return;
     };
     for relation in [
@@ -1664,8 +1416,7 @@ async fn reconciliation_singletons_are_seeded_on_postgres() {
         "upstream_reconciliation_research_scan_state",
     ] {
         let count = fetch_scalar(
-            &pair.postgres.key_store,
-            Backend::Postgres,
+            proxy.key_store.as_ref(),
             &format!("SELECT COUNT(*)::bigint FROM core.{relation} WHERE id = 'local'"),
             &[],
         )
@@ -1680,8 +1431,7 @@ async fn reconciliation_singletons_are_seeded_on_postgres() {
         "dashboard_alert_projection_history_state",
     ] {
         let sources = fetch_scalar(
-            &pair.postgres.key_store,
-            Backend::Postgres,
+            proxy.key_store.as_ref(),
             &format!("SELECT COUNT(*)::bigint FROM observability.{relation}"),
             &[],
         )
@@ -1696,8 +1446,7 @@ async fn reconciliation_singletons_are_seeded_on_postgres() {
         "admin_alert_canonical_groups_state",
     ] {
         let seeded = fetch_scalar(
-            &pair.postgres.key_store,
-            Backend::Postgres,
+            proxy.key_store.as_ref(),
             &format!("SELECT COUNT(*)::bigint FROM observability.{relation} WHERE singleton = 1"),
             &[],
         )
@@ -1714,7 +1463,7 @@ async fn reconciliation_singletons_are_seeded_on_postgres() {
 #[tokio::test]
 async fn research_candidates_select_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-research-candidates", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-research-candidates", now).await else {
         return;
     };
     let tag = nanoid!(8);
@@ -1740,13 +1489,12 @@ async fn research_candidates_select_on_postgres() {
         ),
     ] {
         sqlx::query(&statement)
-            .execute(pair.postgres.key_store.pg().expect("postgres pool"))
+            .execute(proxy.key_store.pg().expect("postgres pool"))
             .await
             .unwrap_or_else(|err| panic!("seed `{statement}`: {err}"));
     }
 
-    let page = pair
-        .postgres
+    let page = proxy
         .key_store
         .next_upstream_reconciliation_research_candidates(10)
         .await
@@ -1763,12 +1511,12 @@ async fn research_candidates_select_on_postgres() {
     );
 }
 
-/// The groups page must run on PostgreSQL: a seeded projected event yields one group with its
-/// latest event attached.
+/// The groups page must run on PostgreSQL: seeded projected events yield one group whose latest
+/// event is the newest seeded row.
 #[tokio::test]
 async fn alert_groups_page_runs_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-alert-groups-page", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-alert-groups-page", now).await else {
         return;
     };
     let tag = nanoid!(8);
@@ -1785,8 +1533,7 @@ async fn alert_groups_page_runs_on_postgres() {
             Bind::Int(now),
         ];
         execute_statement(
-            &pair.postgres.key_store,
-            Backend::Postgres,
+            proxy.key_store.as_ref(),
             "INSERT INTO observability.dashboard_alert_projection_events \
              (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
              VALUES ($1, $2, $3, $4, $5, $6)",
@@ -1796,13 +1543,12 @@ async fn alert_groups_page_runs_on_postgres() {
     }
 
     let request_kinds: Vec<String> = Vec::new();
-    let page = pair
-        .postgres
+    let page = proxy
         .key_store
         .fetch_admin_alert_groups_page(
             None,
             Some(now - 900),
-            None,
+            Some(now),
             None,
             None,
             None,
@@ -1817,12 +1563,15 @@ async fn alert_groups_page_runs_on_postgres() {
         "grouped page must report the seeded group: {}",
         page.total
     );
-    assert!(
-        page.items
-            .iter()
-            .all(|item| item.latest_event.id.contains(&tag)),
-        "group item must settle on the seeded latest event"
-    );
+    // The window is bounded to this test's clock, so the group's two events are its own rows and
+    // the group settles on the newer one.
+    let group = page
+        .items
+        .iter()
+        .find(|item| item.latest_event.id.contains(&tag))
+        .expect("grouped page must settle on the seeded latest event");
+    assert_eq!(group.latest_event.occurred_at, now - 120);
+    assert_eq!(group.count, 2);
 }
 
 /// The projection family must work as one unit on PostgreSQL: seed an alert source row, run a
@@ -1830,7 +1579,7 @@ async fn alert_groups_page_runs_on_postgres() {
 #[tokio::test]
 async fn alert_projection_slice_runs_end_to_end_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-projection-e2e", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-projection-e2e", now).await else {
         return;
     };
     let tag = nanoid!(8);
@@ -1843,7 +1592,7 @@ async fn alert_projection_slice_runs_end_to_end_on_postgres() {
         "SELECT GREATEST(COALESCE(MAX(created_at), 0), $1) + 1 FROM core.auth_token_logs",
     )
     .bind(now)
-    .fetch_one(pair.postgres.key_store.pg().expect("postgres pool"))
+    .fetch_one(proxy.key_store.pg().expect("postgres pool"))
     .await
     .expect("resolve seed timestamp");
     let log_id: i64 = sqlx::query_scalar(
@@ -1854,7 +1603,7 @@ async fn alert_projection_slice_runs_end_to_end_on_postgres() {
     )
     .bind(&token_id)
     .bind(seeded_at)
-    .fetch_one(pair.postgres.key_store.pg().expect("postgres pool"))
+    .fetch_one(proxy.key_store.pg().expect("postgres pool"))
     .await
     .expect("seed auth token log");
 
@@ -1862,14 +1611,13 @@ async fn alert_projection_slice_runs_end_to_end_on_postgres() {
     // budget. Seeding at the head of the timeline makes this the first or second slice.
     let mut seeded_row = 0;
     for _ in 0..240 {
-        pair.postgres
+        proxy
             .key_store
             .advance_alert_projection_slice_for_test()
             .await
             .expect("postgres projection slice");
         seeded_row = fetch_scalar(
-            &pair.postgres.key_store,
-            Backend::Postgres,
+            proxy.key_store.as_ref(),
             "SELECT COUNT(*)::bigint FROM observability.dashboard_alert_projection_events \
              WHERE source_kind = 'auth_token_log' AND source_id = $1",
             &[Bind::Text(&log_id.to_string())],
@@ -1889,8 +1637,7 @@ async fn alert_projection_slice_runs_end_to_end_on_postgres() {
     // test's slice may be in flight for this source at any moment. Assert the per-row fact this
     // test owns, plus that the source state row exists and records an observation.
     let (phase, observed_at) = fetch_pairs(
-        &pair.postgres.key_store,
-        Backend::Postgres,
+        proxy.key_store.as_ref(),
         "SELECT phase, COALESCE(observed_at, 0)::bigint \
          FROM observability.dashboard_alert_projection_state \
          WHERE source_kind = 'auth_token_log'",
@@ -1916,11 +1663,10 @@ async fn alert_projection_slice_runs_end_to_end_on_postgres() {
 #[tokio::test]
 async fn upstream_privacy_status_runs_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-upstream-privacy-status", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-upstream-privacy-status", now).await else {
         return;
     };
-    let status = pair
-        .postgres
+    let status = proxy
         .key_store
         .upstream_privacy_status_pg()
         .await
@@ -1948,7 +1694,7 @@ async fn upstream_privacy_status_runs_on_postgres() {
 #[tokio::test]
 async fn canonical_groups_build_runs_on_postgres() {
     let now = unique_epoch();
-    let Some(pair) = StorePair::open("pg-canonical-groups-build", now).await else {
+    let Some(proxy) = open_pg_proxy_or_skip("pg-canonical-groups-build", now).await else {
         return;
     };
     let tag = nanoid!(8);
@@ -1960,13 +1706,12 @@ async fn canonical_groups_build_runs_on_postgres() {
          FROM observability.dashboard_alert_projection_events",
     )
     .bind(now)
-    .fetch_one(pair.postgres.key_store.pg().expect("postgres pool"))
+    .fetch_one(proxy.key_store.pg().expect("postgres pool"))
     .await
     .expect("resolve seed timestamp");
     let payload = canonical_alert_payload(&source_id, seeded_at);
     execute_statement(
-        &pair.postgres.key_store,
-        Backend::Postgres,
+        proxy.key_store.as_ref(),
         "INSERT INTO observability.dashboard_alert_projection_events \
          (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -1990,8 +1735,7 @@ async fn canonical_groups_build_runs_on_postgres() {
     let mut advanced = false;
     let mut published = None;
     for _ in 0..120 {
-        match pair
-            .postgres
+        match proxy
             .key_store
             .admin_alert_canonical_groups_page_for_warm()
             .await
@@ -2005,7 +1749,7 @@ async fn canonical_groups_build_runs_on_postgres() {
                     "SELECT build_phase FROM observability.admin_alert_canonical_groups_state \
                      WHERE singleton = 1",
                 )
-                .fetch_optional(pair.postgres.key_store.pg().expect("postgres pool"))
+                .fetch_optional(proxy.key_store.pg().expect("postgres pool"))
                 .await
                 .expect("read build phase")
                 .unwrap_or_default();

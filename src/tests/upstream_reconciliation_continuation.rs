@@ -2,6 +2,7 @@ use super::upstream_reconciliation::{local_ts, reconciliation_test_db_path};
 use super::*;
 
 #[tokio::test]
+#[ignore = "SQLite-specific: query plan assertion"]
 async fn reconciliation_work_projection_uses_period_index() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();

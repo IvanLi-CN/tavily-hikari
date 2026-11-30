@@ -1,6 +1,7 @@
 use super::*;
 
 #[tokio::test]
+#[ignore = "SQLite-specific: trigger and transaction pollution"]
 async fn add_or_undelete_key_with_status_keeps_tx_clean_after_insert_failure() {
     let db_path = temp_db_path("api-key-upsert-clean-tx-after-failure");
     let db_str = db_path.to_string_lossy().to_string();

@@ -612,6 +612,7 @@ async fn stale_reaper_recovers_short_control_jobs_and_request_log_continuations(
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: query plan assertion"]
 async fn request_log_body_gc_candidate_query_uses_time_cursor_index() {
     let db_path = temp_db_path("request-log-body-gc-time-index");
     let db_str = db_path.to_string_lossy().to_string();

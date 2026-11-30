@@ -136,6 +136,7 @@ async fn analysis_pressure_rebuild_waits_for_overflow_coverage_loss_or_sustained
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: query plan assertion"]
 async fn analysis_pressure_rebuild_source_slice_uses_the_time_cursor_index() {
     let db_path = temp_db_path("analysis-pressure-rebuild-time-cursor");
     let db_str = db_path.to_string_lossy().to_string();

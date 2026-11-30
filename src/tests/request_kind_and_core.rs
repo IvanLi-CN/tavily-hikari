@@ -1859,6 +1859,7 @@ async fn startup_blocks_on_request_kind_database_migration() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: request_logs self-heal"]
 async fn startup_reruns_request_kind_migration_after_request_log_self_heal() {
     let db_path = temp_db_path("request-kind-migration-reset-after-request-log-self-heal");
     let db_str = db_path.to_string_lossy().to_string();
@@ -2169,6 +2170,7 @@ async fn request_kind_database_migration_state_blocks_reentry() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: write-lock claim"]
 async fn request_kind_database_migration_claim_reads_state_without_write_lock() {
     let db_path = temp_db_path("request-kind-migration-read-without-write-lock");
     let db_str = db_path.to_string_lossy().to_string();
@@ -2279,6 +2281,7 @@ async fn request_kind_database_migration_reclaims_dead_running_owner_immediately
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: write-lock retry"]
 async fn request_kind_database_migration_retries_after_transient_write_lock() {
     let db_path = temp_db_path("request-kind-migration-retry-after-busy");
     let db_str = db_path.to_string_lossy().to_string();

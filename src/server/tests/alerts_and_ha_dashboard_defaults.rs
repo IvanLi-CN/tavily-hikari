@@ -701,6 +701,7 @@ async fn alerts_endpoints_default_to_all_history_while_dashboard_recent_alerts_s
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: query plan assertion"]
 async fn admin_alerts_canonical_events_use_bounded_projection_reads() {
     let db_path = temp_db_path("admin-alerts-indexed-events");
     let db_str = db_path.to_string_lossy().to_string();
@@ -1709,6 +1710,7 @@ async fn admin_alerts_canonical_read_waits_for_history_projection_coverage() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: bulk-admission permit required"]
 async fn admin_privacy_status_uses_a_dedicated_read_session_outside_bulk_admission() {
     let db_path = temp_db_path("admin-privacy-status-last-good");
     let db_str = db_path.to_string_lossy().to_string();

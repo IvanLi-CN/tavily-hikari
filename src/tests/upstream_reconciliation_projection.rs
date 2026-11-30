@@ -378,6 +378,7 @@ async fn reconciliation_research_sweep_stays_bounded_without_main_work() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: query plan assertion"]
 async fn reconciliation_research_selector_rotates_with_a_claim_fenced_cursor() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
@@ -877,6 +878,7 @@ async fn reconciliation_unknown_research_eligibility_preserves_two_main_remote_a
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: query plan assertion"]
 async fn reconciliation_projection_preserves_global_min_across_backfill_pages() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();

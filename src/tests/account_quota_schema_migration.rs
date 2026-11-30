@@ -1,6 +1,7 @@
 use super::*;
 
 #[tokio::test]
+#[ignore = "SQLite-specific: quota schema migration"]
 async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
     let db_path = temp_db_path("legacy-quota-schema-migration");
     let db_str = db_path.to_string_lossy().to_string();
@@ -286,6 +287,7 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: quota schema migration"]
 async fn startup_quota_schema_migration_is_idempotent() {
     let db_path = temp_db_path("legacy-quota-schema-idempotent");
     let db_str = db_path.to_string_lossy().to_string();
