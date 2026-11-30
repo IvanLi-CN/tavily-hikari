@@ -101,6 +101,7 @@ async fn seed_dashboard_quota_recovery_samples(store: &KeyStore, sample_count: i
 }
 
 #[tokio::test]
+#[ignore = "drives the SQLite cooperative read-deadline hook, which no longer exists after the PostgreSQL cutover"]
 async fn dashboard_quota_recovery_resumes_a_private_draft_after_native_deadline() {
     let (_temp_dir, store, bounds) = dashboard_quota_recovery_store().await;
     seed_dashboard_quota_recovery_samples(&store, 65).await;

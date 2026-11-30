@@ -1801,12 +1801,12 @@ impl KeyStore {
     ) -> Result<i64, ProxyError> {
         let result = sqlx::query(
             r#"
-            DELETE FROM auth_token_logs
-            WHERE created_at < ?
+            DELETE FROM core.auth_token_logs
+            WHERE created_at < $1
             "#,
         )
         .bind(threshold)
-        .execute(self.sqlite_pool()?)
+        .execute(self.pg()?)
         .await?;
 
         self.invalidate_request_logs_catalog_cache().await;

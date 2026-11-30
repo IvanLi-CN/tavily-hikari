@@ -124,9 +124,9 @@ async fn reconciliation_projection_micro_slices_resume() {
              period_start, period_end, request_count, first_used_at,
              last_used_at, updated_at, settlement_mode
            )
-           SELECT printf('slice-token-%03d', n), printf('slice-key-%03d', n),
-                  '2026-07-15/S1', printf('slice-project-%03d', n),
-                  printf('token:slice-%03d', n), $1, $2, 1, $3, $4, $5, 'shadow'
+           SELECT ('slice-token-' || lpad(CAST(n AS text), 3, '0')), ('slice-key-' || lpad(CAST(n AS text), 3, '0')),
+                  '2026-07-15/S1', ('slice-project-' || lpad(CAST(n AS text), 3, '0')),
+                  ('token:slice-' || lpad(CAST(n AS text), 3, '0')), $1, $2, 1, $3, $4, $5, 'shadow'
            FROM rows"#,
     )
     .bind(now - 4_000)
@@ -930,7 +930,7 @@ async fn reconciliation_projection_preserves_global_min_across_backfill_pages() 
              period_start, period_end, request_count, first_used_at,
              last_used_at, updated_at, settlement_mode
            )
-           SELECT 'projection-token', printf('key-%03d', n), '2026-07-15/S1',
+           SELECT 'projection-token', ('key-' || lpad(CAST(n AS text), 3, '0')), '2026-07-15/S1',
                   CASE WHEN n = 501 THEN 'project-a' ELSE 'project-z' END,
                   CASE WHEN n = 501 THEN 'account:a' ELSE 'account:z' END,
                   $1, $2, 1, $3, $4, $5,
@@ -1047,8 +1047,8 @@ async fn reconciliation_projection_continues_after_a_settled_backfill_page() {
              period_start, period_end, request_count, first_used_at,
              last_used_at, updated_at, settlement_mode
            )
-           SELECT printf('projection-page-%03d', n), printf('key-%03d', n),
-                  '2026-07-15/S1', printf('project-%03d', n), printf('account:%03d', n),
+           SELECT ('projection-page-' || lpad(CAST(n AS text), 3, '0')), ('key-' || lpad(CAST(n AS text), 3, '0')),
+                  '2026-07-15/S1', ('project-' || lpad(CAST(n AS text), 3, '0')), ('account:' || lpad(CAST(n AS text), 3, '0')),
                   $1, $2, 1, $3, $4, $5, 'shadow'
            FROM rows"#,
     )

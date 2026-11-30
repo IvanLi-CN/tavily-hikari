@@ -1,6 +1,7 @@
 use super::*;
 
 #[tokio::test]
+#[ignore = "SQLite-specific: the orphan-token healer runs from the SQLite-only startup path and reads the file store"]
 async fn heal_orphan_auth_tokens_from_logs_creates_soft_deleted_token() {
     let db_path = temp_db_path("heal-orphan");
     let db_str = db_path.to_string_lossy().to_string();

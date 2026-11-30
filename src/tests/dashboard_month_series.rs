@@ -407,15 +407,15 @@ async fn dashboard_rollup_bucket_metrics_can_use_non_86400_second_day_bounds() {
 
     let mut tx = proxy
         .key_store
-        .sqlite_pool()
-        .expect("sqlite pool")
+        .pg()
+        .expect("pg pool")
         .begin()
         .await
         .expect("begin tx");
 
     sqlx::query(
         r#"
-        INSERT INTO dashboard_request_rollup_buckets (
+        INSERT INTO observability.dashboard_request_rollup_buckets (
             bucket_start,
             bucket_secs,
             total_requests,
@@ -443,7 +443,7 @@ async fn dashboard_rollup_bucket_metrics_can_use_non_86400_second_day_bounds() {
     .await
     .expect("insert rollup buckets");
 
-    let exact = KeyStore::fetch_dashboard_rollup_bucket_metrics_in_range_tx(
+    let exact = KeyStore::fetch_dashboard_rollup_bucket_metrics_in_range_tx_pg(
         &mut tx,
         SECS_PER_DAY,
         1000,
@@ -451,7 +451,7 @@ async fn dashboard_rollup_bucket_metrics_can_use_non_86400_second_day_bounds() {
     )
     .await
     .expect("fetch variable-width bucket");
-    let widened = KeyStore::fetch_dashboard_rollup_bucket_metrics_in_range_tx(
+    let widened = KeyStore::fetch_dashboard_rollup_bucket_metrics_in_range_tx_pg(
         &mut tx,
         SECS_PER_DAY,
         1000,
