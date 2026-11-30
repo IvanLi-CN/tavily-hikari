@@ -110,9 +110,10 @@ async fn warm_canonical_alert_groups_until_published(proxy: &TavilyProxy) -> Pag
             // The controller owns the multi-slice build; a caller retries every
             // `admin_alerts_cache_warm` defer (`in progress`, a replaced staged
             // generation, or a moved source fence) until it publishes.
-            Err(ProxyError::Deferred { operation, .. })
-                if operation == "admin_alerts_cache_warm" =>
-            {
+            Err(ProxyError::Deferred {
+                operation: "admin_alerts_cache_warm",
+                ..
+            }) => {
                 tokio::task::yield_now().await;
             }
             Err(error) => panic!("canonical Groups build failed: {error}"),
