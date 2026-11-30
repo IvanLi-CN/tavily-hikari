@@ -2760,6 +2760,18 @@ async fn integrity_new_gc_blocker_preempts_ordinary_page_without_resetting_it() 
         )
         .await
         .expect("create proxy");
+        // Every case shares one PostgreSQL database, so the second pass of this loop would
+        // otherwise inherit the first pass's cursors and work items.
+        for statement in [
+            "DELETE FROM observability.dashboard_rollup_integrity_day_reaudits",
+            "DELETE FROM observability.dashboard_rollup_integrity_work_items",
+            "DELETE FROM observability.dashboard_rollup_integrity_blocked_ranges",
+        ] {
+            sqlx::query(statement)
+                .execute(proxy.key_store.pg().expect("pg pool"))
+                .await
+                .expect("reset integrity state between passes");
+        }
         let now = proxy.backend_time().now_ts();
         let closed = now - now.rem_euclid(SECS_PER_FIVE_MINUTES);
         let gc_day = local_day_bucket_start_utc_ts(now - 50 * SECS_PER_DAY);
