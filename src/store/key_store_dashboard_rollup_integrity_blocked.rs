@@ -1138,7 +1138,7 @@ impl KeyStore {
             });
         }
         let reaudit_pending: i64 = sqlx::query_scalar(
-            "SELECT CAST(EXISTS(SELECT 1 FROM observability.dashboard_rollup_integrity_day_reaudits WHERE bucket_start = $1 AND status = 'pending') AS bigint)",
+            "SELECT (EXISTS(SELECT 1 FROM observability.dashboard_rollup_integrity_day_reaudits WHERE bucket_start = $1 AND status = 'pending'))::int::bigint",
         )
         .bind(day_start)
         .fetch_one(self.pg()?)
