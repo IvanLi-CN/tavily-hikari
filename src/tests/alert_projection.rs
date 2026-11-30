@@ -88,6 +88,39 @@ async fn advance_alert_projection_until(proxy: &TavilyProxy, projected_events: i
     );
 }
 
+async fn warm_canonical_alert_groups_for_token_until_published(
+    proxy: &TavilyProxy,
+    token_id: &str,
+) -> PaginatedAlertGroups {
+    for _ in 0..160 {
+        match proxy
+            .key_store
+            .fetch_admin_alert_groups_page_for_operation(
+                None,
+                None,
+                None,
+                None,
+                Some(token_id),
+                None,
+                &[],
+                1,
+                20,
+                SqliteOperation::AdminAlertsCacheWarm,
+            )
+            .await
+        {
+            Ok(groups) => return groups,
+            Err(ProxyError::Deferred { operation, .. })
+                if operation == "admin_alerts_cache_warm" =>
+            {
+                tokio::task::yield_now().await;
+            }
+            Err(error) => panic!("canonical Groups build failed: {error}"),
+        }
+    }
+    panic!("canonical Groups build did not publish within its bounded slices");
+}
+
 async fn warm_canonical_alert_groups_until_published(proxy: &TavilyProxy) -> PaginatedAlertGroups {
     for _ in 0..160 {
         match proxy
@@ -906,10 +939,15 @@ async fn admin_alerts_canonical_groups_preserve_event_id_tie_breaking() {
     .await
     .expect("read a valid projected event payload");
 
-    sqlx::query("DELETE FROM observability.dashboard_alert_projection_events")
-        .execute(proxy.key_store.pg().expect("pg pool"))
-        .await
-        .expect("clear the template projection event");
+    // Scope the cleanup to this case's own token: the projection tables are shared with every
+    // other test in this binary, and a global delete erased their fixtures.
+    sqlx::query(
+        "DELETE FROM observability.dashboard_alert_projection_events          WHERE (payload_json::jsonb) ->> 'token_id' = $1",
+    )
+    .bind("canonical-groups-tie-break-token")
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("clear the template projection event");
     for (source_id, row_sort_id) in [
         ("2", "auth_token_log:00000000000000000002"),
         ("10", "auth_token_log:00000000000000000010"),
@@ -936,7 +974,11 @@ async fn admin_alerts_canonical_groups_preserve_event_id_tie_breaking() {
     .await
     .expect("fence a new canonical Groups generation");
 
-    let groups = warm_canonical_alert_groups_until_published(&proxy).await;
+    let groups = warm_canonical_alert_groups_for_token_until_published(
+        &proxy,
+        "canonical-groups-tie-break-token",
+    )
+    .await;
     assert_eq!(groups.total, 1);
     let group = groups.items.first().expect("read the canonical group");
     assert_eq!(
