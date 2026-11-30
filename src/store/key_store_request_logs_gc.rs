@@ -113,22 +113,19 @@ impl KeyStore {
     pub(crate) fn try_admit_request_logs_gc(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime_or_defer()?
-            .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
+        self.admit_maintenance_bulk_for_backend(SqliteOperation::RequestLogsGc)
     }
 
     pub(crate) fn try_admit_request_logs_gc_recovery(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime_or_defer()?
-            .try_admit_bounded_recovery_bulk(SqliteOperation::RequestLogsGc)
+        self.admit_bounded_recovery_bulk_for_backend(SqliteOperation::RequestLogsGc)
     }
 
     pub(crate) fn try_admit_request_logs_gc_exclusive_recovery(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime_or_defer()?
-            .try_admit_exclusive_recovery_bulk(SqliteOperation::RequestLogsGc)
+        self.admit_exclusive_recovery_bulk_for_backend(SqliteOperation::RequestLogsGc)
     }
 
     pub(crate) fn request_logs_gc_continue_defer_reason(

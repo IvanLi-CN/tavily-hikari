@@ -77,8 +77,7 @@ impl KeyStore {
     pub(crate) fn try_admit_alert_projection(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime_or_defer()?
-            .try_admit_maintenance_bulk(SqliteOperation::AlertProjection)
+        self.admit_maintenance_bulk_for_backend(SqliteOperation::AlertProjection)
     }
 
     async fn alert_projection_source_state(

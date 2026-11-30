@@ -215,6 +215,19 @@ pub(crate) struct SqliteMaintenancePermitEvidence {
     recording_enabled: bool,
 }
 
+impl SqliteMaintenancePermitEvidence {
+    /// Evidence that records nothing: a process without the SQLite runtime has no maintenance
+    /// windows to attribute a permit hold to.
+    pub(crate) fn disabled() -> Self {
+        Self {
+            metrics: Arc::new(SqliteMaintenanceMetrics::default()),
+            class: SqliteMaintenanceClass::ObservabilityWrite,
+            started_at: Instant::now(),
+            recording_enabled: false,
+        }
+    }
+}
+
 impl Drop for SqliteMaintenancePermitEvidence {
     fn drop(&mut self) {
         if !self.recording_enabled {

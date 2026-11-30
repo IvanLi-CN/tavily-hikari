@@ -19,15 +19,13 @@ impl KeyStore {
     pub(crate) fn try_admit_server_pressure_rebuild(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime_or_defer()?
-            .try_admit_maintenance_bulk(SqliteOperation::ServerPressureRebuild)
+        self.admit_maintenance_bulk_for_backend(SqliteOperation::ServerPressureRebuild)
     }
 
     pub(crate) fn try_admit_observability_deferred_write(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime_or_defer()?
-            .try_admit_maintenance_bulk(SqliteOperation::ObservabilityDeferredWrite)
+        self.admit_maintenance_bulk_for_backend(SqliteOperation::ObservabilityDeferredWrite)
     }
 
     pub(crate) async fn upsert_server_pressure_bucket_deltas(

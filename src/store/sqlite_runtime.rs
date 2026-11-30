@@ -250,18 +250,40 @@ struct SqliteMaintenanceCoordinator {
 
 #[derive(Debug)]
 struct SqliteMaintenanceAdmissionLease {
-    coordinator: Arc<SqliteMaintenanceCoordinator>,
+    coordinator: Option<Arc<SqliteMaintenanceCoordinator>>,
     class: SqliteMaintenanceClass,
+}
+
+impl SqliteMaintenanceAdmissionLease {
+    fn postgres_unrestricted() -> Self {
+        Self {
+            coordinator: None,
+            class: SqliteMaintenanceClass::ObservabilityWrite,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct SqliteMaintenanceBulkPermit {
     _lease: SqliteMaintenanceAdmissionLease,
-    _permit: OwnedSemaphorePermit,
+    _permit: Option<OwnedSemaphorePermit>,
     _evidence: SqliteMaintenancePermitEvidence,
 }
 
 impl SqliteMaintenanceBulkPermit {
+    /// Permit for a process that runs without the SQLite runtime.
+    ///
+    /// PostgreSQL has no `BEGIN IMMEDIATE` writer lock and no single-connection pool, so the
+    /// pressure heuristics this coordinator implements do not describe it. The maintenance
+    /// slices must still run, so admission is granted unconditionally.
+    pub(crate) fn postgres_unrestricted() -> Self {
+        Self {
+            _lease: SqliteMaintenanceAdmissionLease::postgres_unrestricted(),
+            _permit: None,
+            _evidence: SqliteMaintenancePermitEvidence::disabled(),
+        }
+    }
+
     pub(crate) fn retain_progress_continuation(&self) {
         self._lease.retain_progress_continuation();
     }
@@ -297,8 +319,10 @@ impl Drop for SqliteMaintenancePreflightLease {
 
 impl Drop for SqliteMaintenanceAdmissionLease {
     fn drop(&mut self) {
-        let mut state = self
-            .coordinator
+        let Some(coordinator) = self.coordinator.as_ref() else {
+            return;
+        };
+        let mut state = coordinator
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -313,7 +337,9 @@ impl Drop for SqliteMaintenanceAdmissionLease {
 
 impl SqliteMaintenanceAdmissionLease {
     fn retain_progress_continuation(&self) {
-        self.coordinator.register_continuation(self.class);
+        if let Some(coordinator) = self.coordinator.as_ref() {
+            coordinator.register_continuation(self.class);
+        }
     }
 }
 
@@ -480,7 +506,7 @@ impl SqliteMaintenanceCoordinator {
             "SQLite maintenance slice admitted"
         );
         Some(SqliteMaintenanceAdmissionLease {
-            coordinator: coordinator.clone(),
+            coordinator: Some(coordinator.clone()),
             class,
         })
     }
@@ -1453,7 +1479,7 @@ impl SqliteRuntime {
             return Err(SqliteAdmissionDeferReason::BulkBusy);
         };
         Ok(SqliteMaintenanceBulkPermit {
-            _permit: permit,
+            _permit: Some(permit),
             _lease: lease,
             _evidence: evidence,
         })
@@ -1623,7 +1649,7 @@ impl SqliteRuntime {
             return Err(SqliteAdmissionDeferReason::BulkBusy);
         };
         Ok(SqliteMaintenanceBulkPermit {
-            _permit: permit,
+            _permit: Some(permit),
             _lease: lease,
             _evidence: evidence,
         })

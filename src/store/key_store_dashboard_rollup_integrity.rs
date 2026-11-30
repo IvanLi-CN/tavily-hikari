@@ -148,22 +148,19 @@ impl KeyStore {
     pub(crate) fn try_admit_dashboard_rollup_integrity(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime_or_defer()?
-            .try_admit_maintenance_bulk(SqliteOperation::DashboardIntegrityWrite)
+        self.admit_maintenance_bulk_for_backend(SqliteOperation::DashboardIntegrityWrite)
     }
 
     pub(crate) fn try_admit_dashboard_rollup_integrity_recovery(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime_or_defer()?
-            .try_admit_bounded_recovery_bulk(SqliteOperation::DashboardIntegrityWrite)
+        self.admit_bounded_recovery_bulk_for_backend(SqliteOperation::DashboardIntegrityWrite)
     }
 
     pub(crate) fn try_admit_dashboard_rollup_integrity_exclusive_recovery(
         &self,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime_or_defer()?
-            .try_admit_exclusive_recovery_bulk(SqliteOperation::DashboardIntegrityWrite)
+        self.admit_exclusive_recovery_bulk_for_backend(SqliteOperation::DashboardIntegrityWrite)
     }
 
     pub(crate) async fn reset_dashboard_rollup_integrity_pending_work_on_startup(

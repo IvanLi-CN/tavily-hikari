@@ -33,6 +33,50 @@ impl KeyStore {
             .ok_or(SqliteAdmissionDeferReason::Other)
     }
 
+    /// Admission for a maintenance slice on the active backend.
+    ///
+    /// The SQLite runtime implements the fairness the single-file writer needs. A
+    /// PostgreSQL-only process has that runtime absent, and its concurrent writers do not
+    /// contend for one `BEGIN IMMEDIATE` lock, so the slice is admitted without a permit
+    /// hold. Deferring here would disable the maintenance path outright.
+    pub(crate) fn admit_maintenance_bulk_for_backend(
+        &self,
+        operation: SqliteOperation,
+    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
+        match self.sqlite_runtime.as_ref() {
+            Some(runtime) => runtime.try_admit_maintenance_bulk(operation),
+            None => Ok(SqliteMaintenanceBulkPermit::postgres_unrestricted()),
+        }
+    }
+
+    /// Bounded recovery admission for a maintenance slice.
+    ///
+    /// Same rationale as [`Self::admit_maintenance_bulk_for_backend`]: without the SQLite
+    /// runtime there is no recovery reserve to probe, so recovery proceeds.
+    pub(crate) fn admit_bounded_recovery_bulk_for_backend(
+        &self,
+        operation: SqliteOperation,
+    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
+        match self.sqlite_runtime.as_ref() {
+            Some(runtime) => runtime.try_admit_bounded_recovery_bulk(operation),
+            None => Ok(SqliteMaintenanceBulkPermit::postgres_unrestricted()),
+        }
+    }
+
+    /// Exclusive recovery admission for a maintenance slice.
+    ///
+    /// The exclusive recovery lock is a SQLite writer concern. A PostgreSQL-only process
+    /// holds no such lock, so the slice is admitted.
+    pub(crate) fn admit_exclusive_recovery_bulk_for_backend(
+        &self,
+        operation: SqliteOperation,
+    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
+        match self.sqlite_runtime.as_ref() {
+            Some(runtime) => runtime.try_admit_exclusive_recovery_bulk(operation),
+            None => Ok(SqliteMaintenanceBulkPermit::postgres_unrestricted()),
+        }
+    }
+
     /// PostgreSQL pool for the storage modules that have already been ported from the
     /// SQLite dialect. Absent when the process runs without a PostgreSQL target.
     #[allow(dead_code)] // consumed by the modules converted in this wave
