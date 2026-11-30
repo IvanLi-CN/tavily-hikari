@@ -186,6 +186,45 @@ impl KeyStore {
         self.sync_linuxdo_system_tag_default_deltas_with_env().await?;
         self.backfill_linuxdo_user_tag_bindings().await?;
         self.sync_account_quota_limits_with_defaults().await?;
+        // The one-time account quota and entitlement backfills that the SQLite startup runs
+        // also apply here; each is guarded by its own meta key and only the PostgreSQL-capable
+        // variants are listed. `backfill_account_quota_v1` and `force_user_relogin_v1` still
+        // read the file store, so the SQLite-only startup keeps owning those.
+        if self
+            .get_meta_i64(META_KEY_ACCOUNT_QUOTA_INHERITS_DEFAULTS_BACKFILL_V1)
+            .await?
+            .is_none()
+        {
+            self.backfill_account_quota_inherits_defaults_v1().await?;
+            self.set_meta_i64(
+                META_KEY_ACCOUNT_QUOTA_INHERITS_DEFAULTS_BACKFILL_V1,
+                self.backend_time.now_ts(),
+            )
+            .await?;
+        }
+        if self
+            .get_meta_i64(META_KEY_ACCOUNT_BASE_ENTITLEMENT_BACKFILL_V1)
+            .await?
+            .is_none()
+        {
+            self.backfill_account_base_entitlements_from_custom_limits_v1()
+                .await?;
+            self.set_meta_i64(
+                META_KEY_ACCOUNT_BASE_ENTITLEMENT_BACKFILL_V1,
+                self.backend_time.now_ts(),
+            )
+            .await?;
+        }
+        let account_usage_rollup_v1_done = self
+            .get_meta_i64(META_KEY_ACCOUNT_USAGE_ROLLUP_V1_DONE)
+            .await?
+            .unwrap_or_default();
+        if account_usage_rollup_v1_done <= 0
+            || self.account_usage_rollup_request_day_rebuild_needed().await?
+        {
+            self.rebuild_account_usage_rollup_buckets_v1().await?;
+        }
+        self.backfill_account_limit_snapshot_history_v1().await?;
         match maybe_rebase_current_month_business_quota_with_pool(
             self.pg()?,
             || self.backend_time.now_utc(),
