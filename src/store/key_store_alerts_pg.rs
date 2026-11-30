@@ -486,27 +486,13 @@ impl KeyStore {
             .collect();
 
         let users = self
-            .alert_catalog_facet_options_pg(&mut session, filters, &source, r#" SELECT user_id AS value, \
-                COALESCE(NULLIF(TRIM(user_display_name), ''), NULLIF(TRIM(user_username), ''), user_id) AS label, \
-                COUNT(*) AS count \
-              FROM alerts \
-              WHERE user_id IS NOT NULL \
-              GROUP BY user_id, label \
-              ORDER BY count DESC, label ASC, value ASC"#)
+            .alert_catalog_facet_options_pg(&mut session, filters, &source, r#" SELECT user_id AS value, COALESCE(NULLIF(TRIM(user_display_name), ''), NULLIF(TRIM(user_username), ''), user_id) AS label, COUNT(*) AS count FROM alerts WHERE user_id IS NOT NULL GROUP BY user_id, label ORDER BY count DESC, label ASC, value ASC"#)
             .await?;
         let tokens = self
-            .alert_catalog_facet_options_pg(&mut session, filters, &source, r#" SELECT token_id AS value, token_id AS label, COUNT(*) AS count \
-              FROM alerts \
-              WHERE token_id IS NOT NULL \
-              GROUP BY token_id \
-              ORDER BY count DESC, label ASC, value ASC"#)
+            .alert_catalog_facet_options_pg(&mut session, filters, &source, r#" SELECT token_id AS value, token_id AS label, COUNT(*) AS count FROM alerts WHERE token_id IS NOT NULL GROUP BY token_id ORDER BY count DESC, label ASC, value ASC"#)
             .await?;
         let keys = self
-            .alert_catalog_facet_options_pg(&mut session, filters, &source, r#" SELECT key_id AS value, key_id AS label, COUNT(*) AS count \
-              FROM alerts \
-              WHERE key_id IS NOT NULL \
-              GROUP BY key_id \
-              ORDER BY count DESC, label ASC, value ASC"#)
+            .alert_catalog_facet_options_pg(&mut session, filters, &source, r#" SELECT key_id AS value, key_id AS label, COUNT(*) AS count FROM alerts WHERE key_id IS NOT NULL GROUP BY key_id ORDER BY count DESC, label ASC, value ASC"#)
             .await?;
 
         let mut types_query = AlertSql::new(SqlDialect::Postgres);
