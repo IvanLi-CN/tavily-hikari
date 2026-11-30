@@ -826,8 +826,8 @@ impl KeyStore {
         let result = match session.postgres_connection() {
             Some(connection) => sqlx::query_as::<_, (i64, i64, i64, Option<String>)>(
                 r#"SELECT COUNT(*)::bigint,
-                          COALESCE(SUM(CASE WHEN phase = 'idle' THEN 1 ELSE 0 END), 0)::BIGINT::bigint,
-                          COALESCE(SUM(CASE WHEN observed_at IS NOT NULL AND observed_at >= $1 THEN 1 ELSE 0 END), 0)::BIGINT::bigint,
+                          COALESCE(SUM(CASE WHEN phase = 'idle' THEN 1 ELSE 0 END), 0)::bigint,
+                          COALESCE(SUM(CASE WHEN observed_at IS NOT NULL AND observed_at >= $1 THEN 1 ELSE 0 END), 0)::bigint,
                           MAX(stale_reason)
                      FROM observability.dashboard_alert_projection_state"#,
             )
@@ -860,7 +860,7 @@ impl KeyStore {
             let history_result = match session.postgres_connection() {
                 Some(connection) => sqlx::query_as::<_, (i64, i64)>(
                     r#"SELECT COUNT(*)::bigint,
-                              COALESCE(SUM(CASE WHEN phase = 'idle' THEN 1 ELSE 0 END), 0)::BIGINT::bigint
+                              COALESCE(SUM(CASE WHEN phase = 'idle' THEN 1 ELSE 0 END), 0)::bigint
                          FROM observability.dashboard_alert_projection_history_state"#,
                 )
                 .fetch_one(connection)
@@ -915,9 +915,9 @@ impl KeyStore {
             let query_result = match session.postgres_connection() {
                 Some(connection) => sqlx::query_as::<_, (i64, i64)>(
                     r#"SELECT
-                           (SELECT COALESCE(SUM(generation), 0)::BIGINT::bigint
+                           (SELECT COALESCE(SUM(generation), 0)::bigint
                               FROM observability.dashboard_alert_projection_state),
-                           (SELECT COALESCE(SUM(generation), 0)::BIGINT::bigint
+                           (SELECT COALESCE(SUM(generation), 0)::bigint
                               FROM observability.dashboard_alert_projection_history_state)"#,
                 )
                 .fetch_one(connection)

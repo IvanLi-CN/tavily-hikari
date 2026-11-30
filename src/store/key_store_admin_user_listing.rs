@@ -86,7 +86,7 @@ impl KeyStore {
         match sort {
             AdminUserListSortField::DailyCreditsUsed => {
                 builder.push(
-                    "SELECT user_id, COALESCE(SUM(total), 0)::BIGINT::bigint, 0, 0, 0 FROM (\
+                    "SELECT user_id, COALESCE(SUM(total), 0)::bigint, 0, 0, 0 FROM (\
                      SELECT aub.user_id, SUM(aub.count) AS total \
                      FROM core.account_usage_buckets aub \
                      JOIN filtered_users fu ON fu.id = aub.user_id \

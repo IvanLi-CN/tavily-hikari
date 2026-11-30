@@ -15,12 +15,12 @@ impl KeyStore {
             UPDATE observability.dashboard_rollup_integrity_work_items
             SET source_fence = $1,
                 durable_source_version = (
-                    SELECT COALESCE(SUM(revision), 0)::BIGINT::bigint
+                    SELECT COALESCE(SUM(revision), 0)::bigint
                     FROM observability.dashboard_rollup_source_revisions
                     WHERE bucket_start >= range_start AND bucket_start < range_end
                 ),
                 source_version = (
-                    SELECT COALESCE(SUM(revision), 0)::BIGINT::bigint
+                    SELECT COALESCE(SUM(revision), 0)::bigint
                     FROM observability.dashboard_rollup_source_revisions
                     WHERE bucket_start >= range_start AND bucket_start < range_end
                 ),
@@ -298,7 +298,7 @@ impl KeyStore {
     ) -> Result<i64, ProxyError> {
         sqlx::query_scalar(
             r#"
-            SELECT COALESCE(SUM(revision), 0)::BIGINT::bigint
+            SELECT COALESCE(SUM(revision), 0)::bigint
             FROM observability.dashboard_rollup_source_revisions
             WHERE bucket_start >= $1 AND bucket_start < $2
             "#,

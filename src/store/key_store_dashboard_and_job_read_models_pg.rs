@@ -9,10 +9,10 @@ impl KeyStore {
         let totals_row = sqlx::query(
             r#"
             SELECT
-                COALESCE(SUM(total_requests), 0)::BIGINT::bigint AS total_requests,
-                COALESCE(SUM(success_count), 0)::BIGINT::bigint AS success_count,
-                COALESCE(SUM(error_count), 0)::BIGINT::bigint AS error_count,
-                COALESCE(SUM(quota_exhausted_count), 0)::BIGINT::bigint AS quota_exhausted_count
+                COALESCE(SUM(total_requests), 0)::bigint AS total_requests,
+                COALESCE(SUM(success_count), 0)::bigint AS success_count,
+                COALESCE(SUM(error_count), 0)::bigint AS error_count,
+                COALESCE(SUM(quota_exhausted_count), 0)::bigint AS quota_exhausted_count
             FROM observability.api_key_usage_buckets
             WHERE bucket_secs = 86400
             "#,
@@ -23,10 +23,10 @@ impl KeyStore {
         let key_counts_row = sqlx::query(
             r#"
             SELECT
-                COALESCE(SUM(CASE WHEN ak.status = $1 AND aq.key_id IS NULL AND tb.key_id IS NULL THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS active_keys,
-                COALESCE(SUM(CASE WHEN ak.status = $2 AND aq.key_id IS NULL THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS exhausted_keys,
-                COALESCE(SUM(CASE WHEN aq.key_id IS NOT NULL THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS quarantined_keys,
-                COALESCE(SUM(CASE WHEN ak.status = $3 AND aq.key_id IS NULL AND tb.key_id IS NOT NULL THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS temporary_isolated_keys
+                COALESCE(SUM(CASE WHEN ak.status = $1 AND aq.key_id IS NULL AND tb.key_id IS NULL THEN 1 ELSE 0 END), 0)::bigint AS active_keys,
+                COALESCE(SUM(CASE WHEN ak.status = $2 AND aq.key_id IS NULL THEN 1 ELSE 0 END), 0)::bigint AS exhausted_keys,
+                COALESCE(SUM(CASE WHEN aq.key_id IS NOT NULL THEN 1 ELSE 0 END), 0)::bigint AS quarantined_keys,
+                COALESCE(SUM(CASE WHEN ak.status = $3 AND aq.key_id IS NULL AND tb.key_id IS NOT NULL THEN 1 ELSE 0 END), 0)::bigint AS temporary_isolated_keys
             FROM core.api_keys ak
             LEFT JOIN core.api_key_quarantines aq
               ON aq.key_id = ak.id AND aq.cleared_at IS NULL
@@ -57,8 +57,8 @@ impl KeyStore {
         // Aggregate quotas for overview
         let quotas_row = sqlx::query(
             r#"
-            SELECT COALESCE(SUM(quota_limit), 0)::BIGINT::bigint AS total_quota_limit,
-                   COALESCE(SUM(quota_remaining), 0)::BIGINT::bigint AS total_quota_remaining
+            SELECT COALESCE(SUM(quota_limit), 0)::bigint AS total_quota_limit,
+                   COALESCE(SUM(quota_remaining), 0)::bigint AS total_quota_remaining
             FROM core.api_keys ak
             LEFT JOIN core.api_key_quarantines aq
               ON aq.key_id = ak.id AND aq.cleared_at IS NULL

@@ -43,10 +43,10 @@ impl KeyStore {
         let totals_row = sqlx::query(
             r#"
             SELECT
-              COALESCE(SUM(total_requests), 0)::BIGINT::bigint AS total_requests,
-              COALESCE(SUM(success_count), 0)::BIGINT::bigint AS success_count,
-              COALESCE(SUM(error_count), 0)::BIGINT::bigint AS error_count,
-              COALESCE(SUM(quota_exhausted_count), 0)::BIGINT::bigint AS quota_exhausted_count
+              COALESCE(SUM(total_requests), 0)::bigint AS total_requests,
+              COALESCE(SUM(success_count), 0)::bigint AS success_count,
+              COALESCE(SUM(error_count), 0)::bigint AS error_count,
+              COALESCE(SUM(quota_exhausted_count), 0)::bigint AS quota_exhausted_count
             FROM observability.api_key_usage_buckets
             WHERE api_key_id = $1 AND bucket_secs = 86400 AND bucket_start >= $2
             "#,

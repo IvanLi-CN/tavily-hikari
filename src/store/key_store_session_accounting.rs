@@ -274,24 +274,24 @@ impl KeyStore {
         builder.push_bind(day_start);
         builder.push(" AND l.created_at < ");
         builder.push_bind(day_end);
-        builder.push(" THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS daily_success, ");
+        builder.push(" THEN 1 ELSE 0 END), 0)::bigint AS daily_success, ");
         builder.push("COALESCE(SUM(CASE WHEN l.result_status = ");
         builder.push_bind(OUTCOME_ERROR);
         builder.push(" AND l.created_at >= ");
         builder.push_bind(day_start);
         builder.push(" AND l.created_at < ");
         builder.push_bind(day_end);
-        builder.push(" THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS daily_failure, ");
+        builder.push(" THEN 1 ELSE 0 END), 0)::bigint AS daily_failure, ");
         builder.push("COALESCE(SUM(CASE WHEN l.result_status = ");
         builder.push_bind(OUTCOME_SUCCESS);
         builder.push(" AND l.created_at >= ");
         builder.push_bind(month_start);
-        builder.push(" THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS monthly_success, ");
+        builder.push(" THEN 1 ELSE 0 END), 0)::bigint AS monthly_success, ");
         builder.push("COALESCE(SUM(CASE WHEN l.result_status = ");
         builder.push_bind(OUTCOME_ERROR);
         builder.push(" AND l.created_at >= ");
         builder.push_bind(month_start);
-        builder.push(" THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS monthly_failure, ");
+        builder.push(" THEN 1 ELSE 0 END), 0)::bigint AS monthly_failure, ");
         builder.push(
             r#"MAX(l.created_at) AS last_activity
             FROM core.user_token_bindings b
@@ -359,24 +359,24 @@ impl KeyStore {
         builder.push_bind(day_start);
         builder.push(" AND l.created_at < ");
         builder.push_bind(day_end);
-        builder.push(" THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS daily_success, ");
+        builder.push(" THEN 1 ELSE 0 END), 0)::bigint AS daily_success, ");
         builder.push("COALESCE(SUM(CASE WHEN l.result_status = ");
         builder.push_bind(OUTCOME_ERROR);
         builder.push(" AND l.created_at >= ");
         builder.push_bind(day_start);
         builder.push(" AND l.created_at < ");
         builder.push_bind(day_end);
-        builder.push(" THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS daily_failure, ");
+        builder.push(" THEN 1 ELSE 0 END), 0)::bigint AS daily_failure, ");
         builder.push("COALESCE(SUM(CASE WHEN l.result_status = ");
         builder.push_bind(OUTCOME_SUCCESS);
         builder.push(" AND l.created_at >= ");
         builder.push_bind(month_start);
-        builder.push(" THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS monthly_success, ");
+        builder.push(" THEN 1 ELSE 0 END), 0)::bigint AS monthly_success, ");
         builder.push("COALESCE(SUM(CASE WHEN l.result_status = ");
         builder.push_bind(OUTCOME_ERROR);
         builder.push(" AND l.created_at >= ");
         builder.push_bind(month_start);
-        builder.push(" THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS monthly_failure, ");
+        builder.push(" THEN 1 ELSE 0 END), 0)::bigint AS monthly_failure, ");
         builder.push(
             r#"MAX(l.created_at) AS last_activity
             FROM core.auth_token_logs l

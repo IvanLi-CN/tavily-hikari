@@ -2203,10 +2203,10 @@ impl KeyStore {
             LEFT JOIN (
                 SELECT
                     api_key_id,
-                    COALESCE(SUM(total_requests), 0)::BIGINT::bigint AS total_requests,
-                    COALESCE(SUM(success_count), 0)::BIGINT::bigint AS success_count,
-                    COALESCE(SUM(error_count), 0)::BIGINT::bigint AS error_count,
-                    COALESCE(SUM(quota_exhausted_count), 0)::BIGINT::bigint AS quota_exhausted_count
+                    COALESCE(SUM(total_requests), 0)::bigint AS total_requests,
+                    COALESCE(SUM(success_count), 0)::bigint AS success_count,
+                    COALESCE(SUM(error_count), 0)::bigint AS error_count,
+                    COALESCE(SUM(quota_exhausted_count), 0)::bigint AS quota_exhausted_count
                 FROM observability.api_key_usage_buckets
                 WHERE bucket_secs = 86400
                 GROUP BY api_key_id

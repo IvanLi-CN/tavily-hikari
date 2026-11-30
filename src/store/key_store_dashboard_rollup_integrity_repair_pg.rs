@@ -791,7 +791,7 @@ impl KeyStore {
             .fetch_one(&mut *snapshot)
             .await?;
             let deleted_source_rows = sqlx::query_scalar::<_, i64>(
-                "SELECT COALESCE(SUM((counts_json::jsonb ->> 'total_requests')::bigint), 0)::BIGINT::bigint FROM observability.dashboard_rollup_gc_deleted_source_contributions WHERE bucket_start >= $1 AND bucket_start < $2",
+                "SELECT COALESCE(SUM((counts_json::jsonb ->> 'total_requests')::bigint), 0)::bigint FROM observability.dashboard_rollup_gc_deleted_source_contributions WHERE bucket_start >= $1 AND bucket_start < $2",
             )
             .bind(day_start)
             .bind(day_end)

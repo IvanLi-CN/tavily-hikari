@@ -204,7 +204,7 @@ impl KeyStore {
             .fetch_one(&mut *tx)
             .await?;
             let current_durable_source_version: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(revision), 0)::BIGINT::bigint FROM observability.dashboard_rollup_source_revisions WHERE bucket_start >= $1 AND bucket_start < $2",
+                "SELECT COALESCE(SUM(revision), 0)::bigint FROM observability.dashboard_rollup_source_revisions WHERE bucket_start >= $1 AND bucket_start < $2",
             )
             .bind(guard.day_start)
             .bind(guard.day_end)

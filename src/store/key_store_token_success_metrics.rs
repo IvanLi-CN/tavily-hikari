@@ -22,9 +22,9 @@ impl KeyStore {
         let row = sqlx::query(
             r#"
             SELECT
-              COALESCE(SUM(CASE WHEN result_status = $1 AND created_at >= $2 THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS monthly_success,
-              COALESCE(SUM(CASE WHEN result_status = $3 AND created_at >= $4 AND created_at < $5 THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS daily_success,
-              COALESCE(SUM(CASE WHEN result_status = $6 AND created_at >= $7 AND created_at < $8 THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS daily_failure
+              COALESCE(SUM(CASE WHEN result_status = $1 AND created_at >= $2 THEN 1 ELSE 0 END), 0)::bigint AS monthly_success,
+              COALESCE(SUM(CASE WHEN result_status = $3 AND created_at >= $4 AND created_at < $5 THEN 1 ELSE 0 END), 0)::bigint AS daily_success,
+              COALESCE(SUM(CASE WHEN result_status = $6 AND created_at >= $7 AND created_at < $8 THEN 1 ELSE 0 END), 0)::bigint AS daily_failure
             FROM core.auth_token_logs
             WHERE token_id = $9
               AND created_at >= $10

@@ -225,7 +225,7 @@ impl KeyStore {
 
         let rows = sqlx::query_as::<_, (String, i64)>(
             r#"
-            SELECT user_id, COALESCE(SUM(value), 0)::BIGINT::bigint AS total
+            SELECT user_id, COALESCE(SUM(value), 0)::bigint AS total
             FROM core.account_usage_rollup_buckets
             WHERE metric_kind = $1
               AND bucket_kind = $2

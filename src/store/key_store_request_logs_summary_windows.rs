@@ -115,7 +115,7 @@ impl KeyStore {
             SELECT
                 COALESCE(COUNT(*), 0) AS key_count,
                 COALESCE(MAX(created_at), 0) AS max_created_at,
-                COALESCE(SUM(created_at), 0)::BIGINT::bigint AS created_at_sum
+                COALESCE(SUM(created_at), 0)::bigint AS created_at_sum
             FROM core.api_keys
             WHERE created_at >= $1
             "#,
@@ -146,7 +146,7 @@ impl KeyStore {
             SELECT
                 COALESCE(COUNT(*), 0) AS quarantine_count,
                 COALESCE(MAX(created_at), 0) AS max_created_at,
-                COALESCE(SUM(created_at), 0)::BIGINT::bigint AS created_at_sum
+                COALESCE(SUM(created_at), 0)::bigint AS created_at_sum
             FROM core.api_key_quarantines
             WHERE created_at >= $1
             "#,
@@ -179,7 +179,7 @@ impl KeyStore {
             SELECT
                 COALESCE(COUNT(*), 0) AS exhausted_count,
                 COALESCE(MAX(created_at), 0) AS max_created_at,
-                COALESCE(SUM(created_at), 0)::BIGINT::bigint AS created_at_sum
+                COALESCE(SUM(created_at), 0)::bigint AS created_at_sum
             FROM core.api_key_maintenance_records
             WHERE source = $1
               AND operation_code = $2
@@ -252,8 +252,8 @@ impl KeyStore {
             SELECT
                 COALESCE(COUNT(*), 0) AS sample_count,
                 COALESCE(MAX(captured_at), 0) AS max_captured_at,
-                COALESCE(SUM(captured_at), 0)::BIGINT::bigint AS captured_at_sum,
-                COALESCE(SUM(quota_remaining), 0)::BIGINT::bigint AS remaining_sum
+                COALESCE(SUM(captured_at), 0)::bigint AS captured_at_sum,
+                COALESCE(SUM(quota_remaining), 0)::bigint AS remaining_sum
             FROM signature_rows
             "#,
         )
@@ -834,8 +834,8 @@ impl KeyStore {
         let row = sqlx::query(
             r#"
             SELECT
-              COALESCE(SUM(CASE WHEN created_at >= $1 AND result_status = $2 THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS monthly_success,
-              COALESCE(SUM(CASE WHEN created_at >= $3 AND created_at < $4 AND result_status = $5 THEN 1 ELSE 0 END), 0)::BIGINT::bigint AS daily_success
+              COALESCE(SUM(CASE WHEN created_at >= $1 AND result_status = $2 THEN 1 ELSE 0 END), 0)::bigint AS monthly_success,
+              COALESCE(SUM(CASE WHEN created_at >= $3 AND created_at < $4 AND result_status = $5 THEN 1 ELSE 0 END), 0)::bigint AS daily_success
             FROM observability.request_logs
             WHERE visibility = $6
               AND created_at >= $7

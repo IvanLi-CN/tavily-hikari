@@ -406,7 +406,7 @@ impl KeyStore {
         if let Some(bucket_start_before) = bucket_start_before {
             sqlx::query_scalar::<_, i64>(
                 r#"
-                SELECT COALESCE(SUM(success_count), 0)::BIGINT::bigint
+                SELECT COALESCE(SUM(success_count), 0)::bigint
                 FROM observability.api_key_usage_buckets
                 WHERE bucket_secs = 86400
                   AND bucket_start >= $1
@@ -421,7 +421,7 @@ impl KeyStore {
         } else {
             sqlx::query_scalar::<_, i64>(
                 r#"
-                SELECT COALESCE(SUM(success_count), 0)::BIGINT::bigint
+                SELECT COALESCE(SUM(success_count), 0)::bigint
                 FROM observability.api_key_usage_buckets
                 WHERE bucket_secs = 86400
                   AND bucket_start >= $1
