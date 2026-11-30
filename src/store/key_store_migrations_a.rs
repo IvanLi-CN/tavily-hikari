@@ -366,8 +366,8 @@ impl KeyStore {
         // Rebuild buckets from request_logs to preserve cumulative statistics after retention.
         // This is safe to rerun because we clear and recompute deterministically.
         let now_ts = self.backend_time.now_ts();
-        let mut read_conn = self.sqlite_pool()?.acquire().await?;
-        let mut tx = self.sqlite_pool()?.begin().await?;
+        let mut read_conn = self.pg()?.acquire().await?;
+        let mut tx = self.pg()?.begin().await?;
 
         sqlx::query("DELETE FROM api_key_usage_buckets")
             .execute(&mut *tx)
@@ -376,8 +376,8 @@ impl KeyStore {
         let mut rows = sqlx::query(
             r#"
             SELECT api_key_id, created_at, result_status, request_kind_key, request_body, path, counts_business_quota
-            FROM request_logs
-            WHERE visibility = ?
+            FROM observability.request_logs
+            WHERE visibility = $1
               AND api_key_id IS NOT NULL
             ORDER BY api_key_id ASC, created_at ASC, id ASC
             "#,
@@ -399,7 +399,7 @@ impl KeyStore {
         }
 
         async fn flush_bucket(
-            tx: &mut Transaction<'_, Sqlite>,
+            tx: &mut Transaction<'_, sqlx::Postgres>,
             now_ts: i64,
             key: &str,
             bucket_start: i64,
@@ -410,7 +410,7 @@ impl KeyStore {
             }
             sqlx::query(
                 r#"
-                INSERT INTO api_key_usage_buckets (
+                INSERT INTO core.api_key_usage_buckets (
                     api_key_id,
                     bucket_start,
                     bucket_secs,
@@ -424,7 +424,7 @@ impl KeyStore {
                     other_failure_count,
                     unknown_count,
                     updated_at
-                ) VALUES (?, ?, 86400, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES ($1, $2, 86400, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                 "#,
             )
             .bind(key)
@@ -612,7 +612,7 @@ impl KeyStore {
                 api_billable,
                 local_estimated_credits,
                 updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
             ON CONFLICT(bucket_start, bucket_secs)
             DO UPDATE SET
                 total_requests = dashboard_request_rollup_buckets.total_requests + excluded.total_requests,
