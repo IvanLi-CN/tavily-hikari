@@ -110,9 +110,10 @@ async fn warm_canonical_alert_groups_for_token_until_published(
             .await
         {
             Ok(groups) => return groups,
-            Err(ProxyError::Deferred { operation, .. })
-                if operation == "admin_alerts_cache_warm" =>
-            {
+            Err(ProxyError::Deferred {
+                operation: "admin_alerts_cache_warm",
+                ..
+            }) => {
                 tokio::task::yield_now().await;
             }
             Err(error) => panic!("canonical Groups build failed: {error}"),
