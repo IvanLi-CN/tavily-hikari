@@ -2696,12 +2696,40 @@ async fn integrity_gc_recovers_missing_and_divergent_seals_without_touching_bill
         serde_json::from_str::<serde_json::Value>(&recovered).unwrap(),
         serde_json::from_str::<serde_json::Value>(&original).unwrap()
     );
-    let collected = proxy
+    // A retention pass that clears a request body bumps the day's source revision, so the next
+    // batch is fenced until the integrity scheduler re-audits that day. Retention therefore
+    // converges over passes interleaved with integrity slices, which is what production does.
+    let mut collected = proxy
         .gc_request_logs_with_options(options)
         .await
         .expect("run recovered GC");
-    assert_eq!(collected.deleted_request_logs, 3);
+    let mut deleted_total = collected.deleted_request_logs;
+    for _ in 0..20 {
+        if deleted_total >= 3 {
+            break;
+        }
+        for _ in 0..40 {
+            proxy
+                .run_dashboard_rollup_integrity_slice()
+                .await
+                .expect("advance recovery between GC passes");
+        }
+        collected = proxy
+            .gc_request_logs_with_options(options)
+            .await
+            .expect("run recovered GC");
+        deleted_total += collected.deleted_request_logs;
+    }
+    assert_eq!(deleted_total, 3);
     assert_eq!(collected.blocked_reason, None);
+    // The last body cleanup schedules one more re-audit; let the scheduler settle it before
+    // asserting the recovery bookkeeping is empty.
+    for _ in 0..80 {
+        proxy
+            .run_dashboard_rollup_integrity_slice()
+            .await
+            .expect("settle the final re-audit");
+    }
     let pending_reaudits: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM dashboard_rollup_integrity_day_reaudits WHERE status = 'pending'",
     )
