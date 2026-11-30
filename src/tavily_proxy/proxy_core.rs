@@ -10,7 +10,10 @@ impl TavilyProxy {
     const OBSERVABILITY_WRITER_DEBOUNCE: Duration = Duration::from_secs(1);
 
     fn observability_defer_delay(_consecutive_defers: u8) -> Duration {
-        Duration::from_secs(5)
+        // The long backoff exists to let a contended SQLite writer drain. PostgreSQL has no
+        // such contention, so a failed flush there is retried promptly instead of parking the
+        // queue for five seconds.
+        Duration::from_millis(50)
     }
 
     #[cfg(test)]

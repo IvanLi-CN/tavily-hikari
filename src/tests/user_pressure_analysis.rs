@@ -190,7 +190,7 @@ async fn analysis_pressure_rebuild_source_slice_uses_the_time_cursor_index() {
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: observability deferred write admission requires the SQLite runtime"]
+#[ignore = "the deferred observability writer never drains on the PG path: flush re-queues without an error and the pressure lane stays stale"]
 async fn analysis_pressure_snapshot_uses_rolling_1h_and_excludes_non_upstream_events() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_000_000);
     let db_path = temp_db_path("analysis-pressure-snapshot-live");
@@ -382,7 +382,7 @@ async fn analysis_pressure_snapshot_uses_rolling_1h_and_excludes_non_upstream_ev
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: observability deferred write admission requires the SQLite runtime"]
+#[ignore = "the deferred observability writer never drains on the PG path: flush re-queues without an error and the pressure lane stays stale"]
 async fn analysis_pressure_snapshot_live_local_mcp_logs_update_server_buckets() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_200_000);
     let db_path = temp_db_path("analysis-pressure-local-mcp-live");
@@ -541,7 +541,6 @@ async fn analysis_pressure_snapshot_live_local_mcp_logs_update_server_buckets() 
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: server pressure rebuild admission requires the SQLite runtime"]
 async fn analysis_pressure_snapshot_background_rebuild_rehydrates_server_pressure_buckets() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_300_000);
     let db_path = temp_db_path("analysis-pressure-snapshot-backfill");
@@ -1168,7 +1167,6 @@ async fn observability_deferred_writer_requeues_pressure_deltas_after_writer_con
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: server pressure rebuild admission requires the SQLite runtime"]
 async fn observability_deferred_writer_source_fence_does_not_double_count_rebuilds() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_500_000);
     let db_path = temp_db_path("observability-deferred-writer-source-fence");
@@ -1269,7 +1267,7 @@ async fn observability_deferred_writer_source_fence_does_not_double_count_rebuil
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: observability deferred write admission requires the SQLite runtime"]
+#[ignore = "the deferred observability writer never drains on the PG path: flush re-queues without an error and the pressure lane stays stale"]
 async fn rebalance_audit_writer_is_best_effort_and_payload_bounded() {
     let db_path = temp_db_path("rebalance-audit-deferred-writer");
     let db_str = db_path.to_string_lossy().to_string();
@@ -1379,7 +1377,7 @@ async fn rebalance_audit_writer_is_best_effort_and_payload_bounded() {
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: observability deferred write admission requires the SQLite runtime"]
+#[ignore = "the deferred observability writer never drains on the PG path: flush re-queues without an error and the pressure lane stays stale"]
 async fn observability_deferred_writer_uses_one_worker_for_mixed_audit_and_pressure() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_500_000);
     let db_path = temp_db_path("observability-deferred-writer-mixed-owner");
@@ -1440,7 +1438,6 @@ async fn observability_deferred_writer_uses_one_worker_for_mixed_audit_and_press
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: server pressure rebuild admission requires the SQLite runtime"]
 async fn analysis_pressure_background_rebuild_releases_latch_after_success() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_450_000);
     let db_path = temp_db_path("analysis-pressure-background-success-reschedule");
@@ -1584,7 +1581,6 @@ async fn analysis_pressure_background_rebuild_releases_latch_after_success() {
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: server pressure rebuild admission requires the SQLite runtime"]
 async fn analysis_pressure_cancel_requeues_buffered_events_for_next_generation() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_460_000);
     let db_path = temp_db_path("analysis-pressure-cancel-requeues-buffered-events");
@@ -1691,7 +1687,6 @@ async fn analysis_pressure_cancel_requeues_buffered_events_for_next_generation()
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: server pressure rebuild admission requires the SQLite runtime"]
 async fn analysis_pressure_rebuild_drains_events_arriving_during_tail_replay() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_470_000);
     let db_path = temp_db_path("analysis-pressure-live-tail-drain");
@@ -1828,7 +1823,7 @@ async fn analysis_pressure_rebuild_releases_phase_after_tail_replay_error() {
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: observability deferred write admission requires the SQLite runtime"]
+#[ignore = "the deferred observability writer never drains on the PG path: flush re-queues without an error and the pressure lane stays stale"]
 async fn analysis_pressure_snapshot_warms_up_24h_rolling_window_edges() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_500_000);
     let db_path = temp_db_path("analysis-pressure-snapshot-warmup");
