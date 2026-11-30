@@ -124,20 +124,20 @@ async fn public_blog_runtime_reads_rollups_and_historical_eligible_quotas() {
     .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("set deterministic lifecycle tracking start");
-    sqlx::query("DELETE FROM api_key_membership_intervals")
+    sqlx::query("DELETE FROM core.api_key_membership_intervals")
         .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear initial lifecycle intervals");
     sqlx::query(
         r#"
-        INSERT INTO api_key_membership_intervals (key_id, active_from, active_until)
-        SELECT id, $1, NULL FROM api_keys WHERE api_key = 'tvly-blog-runtime-test-seed'
-        UNION ALL SELECT id, $2, NULL FROM api_keys WHERE id = 'blog-runtime-active-a'
-        UNION ALL SELECT id, $3, NULL FROM api_keys WHERE id = 'blog-runtime-active-b'
-        UNION ALL SELECT id, $4, NULL FROM api_keys WHERE id = 'blog-runtime-quarantined'
-        UNION ALL SELECT id, $5, $6 FROM api_keys WHERE id = 'blog-runtime-deleted'
-        UNION ALL SELECT id, $7, $8 FROM api_keys WHERE id = 'blog-runtime-reimported'
-        UNION ALL SELECT id, $9, NULL FROM api_keys WHERE id = 'blog-runtime-reimported'
+        INSERT INTO core.api_key_membership_intervals (key_id, active_from, active_until)
+        SELECT id, $1, CAST(NULL AS bigint) FROM core.api_keys WHERE api_key = 'tvly-blog-runtime-test-seed'
+        UNION ALL SELECT id, $2, CAST(NULL AS bigint) FROM core.api_keys WHERE id = 'blog-runtime-active-a'
+        UNION ALL SELECT id, $3, CAST(NULL AS bigint) FROM core.api_keys WHERE id = 'blog-runtime-active-b'
+        UNION ALL SELECT id, $4, CAST(NULL AS bigint) FROM core.api_keys WHERE id = 'blog-runtime-quarantined'
+        UNION ALL SELECT id, $5, $6 FROM core.api_keys WHERE id = 'blog-runtime-deleted'
+        UNION ALL SELECT id, $7, $8 FROM core.api_keys WHERE id = 'blog-runtime-reimported'
+        UNION ALL SELECT id, $9, CAST(NULL AS bigint) FROM core.api_keys WHERE id = 'blog-runtime-reimported'
         "#,
     )
     .bind(now - 86_400)
