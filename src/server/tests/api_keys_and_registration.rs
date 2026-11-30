@@ -218,7 +218,7 @@ use super::upstream_support_and_manual_jobs::*;
               FROM api_keys
               LEFT JOIN forward_proxy_key_affinity
                 ON forward_proxy_key_affinity.key_id = api_keys.id
-             WHERE api_keys.api_key = ?
+             WHERE api_keys.api_key = $1
             "#,
         )
         .bind("tvly-assigned-proxy-hint")
@@ -786,7 +786,7 @@ colo=LAX
               FROM api_keys
               LEFT JOIN forward_proxy_key_affinity
                 ON forward_proxy_key_affinity.key_id = api_keys.id
-             WHERE api_keys.api_key = ?
+             WHERE api_keys.api_key = $1
             "#,
         )
         .bind("tvly-stale-assigned-proxy-hint")
@@ -859,7 +859,7 @@ colo=LAX
               FROM api_keys
               LEFT JOIN forward_proxy_key_affinity
                 ON forward_proxy_key_affinity.key_id = api_keys.id
-             WHERE api_keys.api_key = ?
+             WHERE api_keys.api_key = $1
             "#,
         )
         .bind("tvly-direct-assigned-proxy-hint")
@@ -1410,7 +1410,7 @@ colo=LAX
                     request_kind_label,
                     counts_business_quota,
                     created_at
-                ) VALUES (?, 'POST', ?, NULL, 200, 200, ?, ?, 'success', NULL, ?, ?, ?, ?)
+                ) VALUES ($1, 'POST', $2, NULL, 200, 200, $3, $4, 'success', NULL, $5, $6, $7, $8)
                 "#,
             )
             .bind(&bound_token.id)
@@ -2276,7 +2276,7 @@ colo=LAX
                 result_status,
                 error_message,
                 created_at
-            ) VALUES (?, 'POST', '/mcp', 'q=health', 200, 200, 7, 'charged', 'success', NULL, ?)
+            ) VALUES ($1, 'POST', '/mcp', 'q=health', 200, 200, 7, 'charged', 'success', NULL, $2)
             "#,
         )
         .bind(&bound_token.id)
@@ -2363,7 +2363,7 @@ colo=LAX
                 result_status,
                 error_message,
                 created_at
-            ) VALUES (?, 'POST', '/api/tavily/search', 'q=live', 200, 200, 3, 'charged', 'success', NULL, ?)
+            ) VALUES ($1, 'POST', '/api/tavily/search', 'q=live', 200, 200, 3, 'charged', 'success', NULL, $2)
             "#,
         )
         .bind(&bound_token.id)

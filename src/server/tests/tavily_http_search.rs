@@ -606,7 +606,7 @@ use tower::ServiceExt;
             r#"
             SELECT result_status, error_message, business_credits, billing_state
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -656,7 +656,7 @@ use tower::ServiceExt;
             r#"
             SELECT billing_state
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -751,7 +751,7 @@ use tower::ServiceExt;
             r#"
             SELECT result_status, error_message, business_credits, billing_state
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -788,7 +788,7 @@ use tower::ServiceExt;
             r#"
             SELECT billing_state
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -1174,7 +1174,7 @@ use tower::ServiceExt;
             r#"
             SELECT http_status, counts_business_quota
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -1775,7 +1775,7 @@ use tower::ServiceExt;
             INSERT INTO token_primary_api_key_affinity (
                 token_id, user_id, api_key_id, created_at, updated_at
             )
-            VALUES (?, NULL, ?, ?, ?)
+            VALUES ($1, NULL, $2, $3, $4)
             ON CONFLICT(token_id) DO UPDATE SET
                 api_key_id = excluded.api_key_id,
                 updated_at = excluded.updated_at
@@ -3131,7 +3131,7 @@ use tower::ServiceExt;
         sqlx::query(
             r#"
             INSERT INTO research_requests (request_id, key_id, token_id, expires_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(request_id)
@@ -3201,7 +3201,7 @@ use tower::ServiceExt;
         sqlx::query(
             r#"
             INSERT INTO research_requests (request_id, key_id, token_id, expires_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(request_id)

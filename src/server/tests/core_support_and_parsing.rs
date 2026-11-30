@@ -254,7 +254,7 @@
         column: &str,
     ) -> Option<i64> {
         let sql = format!(
-            r#"SELECT "notnull" FROM {} WHERE name = ? LIMIT 1"#,
+            r#"SELECT "notnull" FROM {} WHERE name = $1 LIMIT 1"#,
             sqlite_test_table_info_source(table)
         );
         sqlx::query_scalar::<_, i64>(&sql)
@@ -526,7 +526,7 @@
                 result_status,
                 request_log_id,
                 created_at
-            ) VALUES (?, 'POST', '/mcp', 'error', ?, ?)
+            ) VALUES ($1, 'POST', '/mcp', 'error', $2, $3)
             RETURNING id
             "#,
         )
@@ -548,7 +548,7 @@
                 request_log_id,
                 auth_token_log_id,
                 created_at
-            ) VALUES (?, ?, 'system', 'mark_exhausted', 'Mark Exhausted', ?, ?, ?)
+            ) VALUES ($1, $2, 'system', 'mark_exhausted', 'Mark Exhausted', $3, $4, $5)
             "#,
         )
         .bind("maint-ref")

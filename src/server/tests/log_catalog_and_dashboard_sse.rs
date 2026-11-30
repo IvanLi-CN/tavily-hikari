@@ -361,9 +361,9 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 request_log_id,
                 created_at
             ) VALUES
-                (?, 'POST', '/mcp', 'seed=a', 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 1, 'charged', ?, NULL, ?),
-                (?, 'POST', '/mcp', 'seed=b', 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 1, 'charged', ?, NULL, ?),
-                (?, 'POST', '/mcp', 'seed=c', 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 1, 'charged', ?, NULL, ?)
+                ($1, 'POST', '/mcp', 'seed=a', 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 1, 'charged', $2, NULL, $3),
+                ($4, 'POST', '/mcp', 'seed=b', 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 1, 'charged', $5, NULL, $6),
+                ($7, 'POST', '/mcp', 'seed=c', 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 1, 'charged', $8, NULL, $9)
             "#,
         )
         .bind(&token.id)
@@ -542,7 +542,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 dropped_headers,
                 visibility,
                 created_at
-            ) VALUES (?, ?, 'POST', '/api/tavily/search', 'q=compound', 200, 200, NULL, 'success', 'api:search', 'API | search', 'none', ?, ?, X'7B7D', X'5B5D', '[]', '[]', 'visible', ?)
+            ) VALUES ($1, $2, 'POST', '/api/tavily/search', 'q=compound', 200, 200, NULL, 'success', 'api:search', 'API | search', 'none', $3, $4, X'7B7D', X'5B5D', '[]', '[]', 'visible', $5)
             RETURNING id
             "#,
         )
@@ -573,7 +573,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 api_key_id,
                 request_log_id,
                 created_at
-            ) VALUES (?, 'POST', '/api/tavily/search', 'q=compound', 200, 200, 'api:search', 'API | search', 'success', 'none', ?, ?, ?, ?, ?)
+            ) VALUES ($1, 'POST', '/api/tavily/search', 'q=compound', 200, 200, 'api:search', 'API | search', 'success', 'none', $2, $3, $4, $5, $6)
             "#,
         )
         .bind(&token.id)
@@ -761,7 +761,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 dropped_headers,
                 visibility,
                 created_at
-            ) VALUES (?, 'tok-admin-key-detail', 'POST', '/api/tavily/search', NULL, 200, 200, NULL, 'success', 'api:search', 'API | search', NULL, 2, NULL, 'none', NULL, ?, ?, '["x-request-id"]', '["authorization"]', 'visible', ?)
+            ) VALUES ($1, 'tok-admin-key-detail', 'POST', '/api/tavily/search', NULL, 200, 200, NULL, 'success', 'api:search', 'API | search', NULL, 2, NULL, 'none', NULL, $2, $3, '["x-request-id"]', '["authorization"]', 'visible', $4)
             RETURNING id
             "#,
         )
@@ -990,8 +990,8 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 dropped_headers,
                 created_at
             ) VALUES
-                (?, 'token-backfilled-billable', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, 'mcp:search', 'MCP | search', X'6E6F742D6A736F6E', X'5B5D', '[]', '[]', ?),
-                (?, 'token-backfilled-neutral', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, 'mcp:notifications/initialized', 'MCP | notifications/initialized', X'6E6F742D6A736F6E', X'5B5D', '[]', '[]', ?)
+                ($1, 'token-backfilled-billable', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, 'mcp:search', 'MCP | search', X'6E6F742D6A736F6E', X'5B5D', '[]', '[]', $2),
+                ($3, 'token-backfilled-neutral', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, 'mcp:notifications/initialized', 'MCP | notifications/initialized', X'6E6F742D6A736F6E', X'5B5D', '[]', '[]', $4)
             "#,
         )
         .bind(&key_id)
@@ -1154,7 +1154,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             r#"
             INSERT INTO api_keys (
                 id, api_key, status, status_changed_at, last_used_at, quota_limit, quota_remaining, quota_synced_at, deleted_at
-            ) VALUES (?, ?, 'active', ?, ?, NULL, NULL, ?, NULL)
+            ) VALUES ($1, $2, 'active', $3, $4, NULL, NULL, $5, NULL)
             "#,
         )
         .bind("k123")
@@ -1197,7 +1197,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
                 error_message, result_status, request_body, response_body, forwarded_headers,
                 dropped_headers, created_at
-            ) VALUES (?, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
+            ) VALUES ($1, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', $2)
             "#,
         )
         .bind("k123")
@@ -1263,7 +1263,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 api_billable,
                 local_estimated_credits,
                 updated_at
-            ) VALUES (?, 86400, ?, ?, ?, 0, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, 0, ?)
+            ) VALUES ($1, 86400, $2, $3, $4, 0, $5, $6, 0, 0, 0, 0, 0, 0, 0, $7, 0, $8)
             "#,
         )
         .bind(summary_windows.previous_month_start)
@@ -1547,7 +1547,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             r#"
             INSERT INTO api_keys (
                 id, api_key, status, status_changed_at, last_used_at, quota_limit, quota_remaining, quota_synced_at, deleted_at
-            ) VALUES (?, ?, 'active', NULL, ?, NULL, NULL, NULL, NULL)
+            ) VALUES ($1, $2, 'active', NULL, $3, NULL, NULL, NULL, NULL)
             "#,
         )
         .bind("k-legacy")
@@ -1581,7 +1581,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             r#"
             INSERT INTO request_logs (
                 api_key, method, path, query, status_code, error_message, request_body, response_body, created_at
-            ) VALUES (?, 'POST', '/search', NULL, 200, NULL, NULL, NULL, ?)
+            ) VALUES ($1, 'POST', '/search', NULL, 200, NULL, NULL, NULL, $2)
             RETURNING id
             "#,
         )
@@ -1729,7 +1729,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             r#"
             INSERT INTO api_keys (
                 id, api_key, status, status_changed_at, last_used_at, quota_limit, quota_remaining, quota_synced_at, deleted_at
-            ) VALUES (?, ?, 'active', NULL, ?, NULL, NULL, NULL, NULL)
+            ) VALUES ($1, $2, 'active', NULL, $3, NULL, NULL, NULL, NULL)
             "#,
         )
         .bind("k-rollback")
@@ -1763,7 +1763,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             r#"
             INSERT INTO request_logs (
                 api_key, method, path, query, status_code, error_message, request_body, response_body, created_at
-            ) VALUES (?, 'POST', '/search', NULL, 200, NULL, NULL, NULL, ?)
+            ) VALUES ($1, 'POST', '/search', NULL, 200, NULL, NULL, NULL, $2)
             RETURNING id
             "#,
         )
@@ -1788,7 +1788,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 result_status,
                 request_log_id,
                 created_at
-            ) VALUES ('tok-ref', 'POST', '/mcp', 'error', ?, ?)
+            ) VALUES ('tok-ref', 'POST', '/mcp', 'error', $1, $2)
             "#,
         )
         .bind(request_log_id + 999)
@@ -1892,7 +1892,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             r#"
             INSERT INTO api_keys (
                 id, api_key, status, status_changed_at, last_used_at, quota_limit, quota_remaining, quota_synced_at, deleted_at
-            ) VALUES (?, ?, 'active', NULL, ?, NULL, NULL, NULL, NULL)
+            ) VALUES ($1, $2, 'active', NULL, $3, NULL, NULL, NULL, NULL)
             "#,
         )
         .bind("k-unrelated")
@@ -1926,7 +1926,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             r#"
             INSERT INTO request_logs (
                 api_key, method, path, query, status_code, error_message, request_body, response_body, created_at
-            ) VALUES (?, 'POST', '/search', NULL, 200, NULL, NULL, NULL, ?)
+            ) VALUES ($1, 'POST', '/search', NULL, 200, NULL, NULL, NULL, $2)
             RETURNING id
             "#,
         )
@@ -2040,7 +2040,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             r#"
             INSERT INTO api_keys (
                 id, api_key, status, status_changed_at, last_used_at, quota_limit, quota_remaining, quota_synced_at, deleted_at
-            ) VALUES (?, ?, 'active', NULL, ?, NULL, NULL, NULL, NULL)
+            ) VALUES ($1, $2, 'active', NULL, $3, NULL, NULL, NULL, NULL)
             "#,
         )
         .bind("k-modern")
@@ -2092,9 +2092,9 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 business_credits, failure_kind, key_effect_code, key_effect_summary, request_body,
                 response_body, forwarded_headers, dropped_headers, visibility, created_at
             ) VALUES (
-                ?, ?, 'POST', '/mcp', NULL, 404, 404,
+                $1, $2, 'POST', '/mcp', NULL, 404, 404,
                 'legacy error', 'error', 'mcp:raw:/mcp/search', 'MCP | /mcp/search', NULL,
-                NULL, 'mcp_path_404', 'none', NULL, X'7B7D', X'4E6F7420466F756E64', '[]', '[]', 'visible', ?
+                NULL, 'mcp_path_404', 'none', NULL, X'7B7D', X'4E6F7420466F756E64', '[]', '[]', 'visible', $3
             )
             RETURNING id
             "#,
@@ -2208,7 +2208,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 '[]',
                 '[]',
                 'visible',
-                ?
+                $1
             )
             "#,
         )
@@ -2274,7 +2274,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             r#"
             INSERT INTO api_keys (
                 id, api_key, status, status_changed_at, last_used_at, quota_limit, quota_remaining, quota_synced_at, deleted_at
-            ) VALUES (?, ?, 'active', NULL, 0, NULL, NULL, NULL, NULL)
+            ) VALUES ($1, $2, 'active', NULL, 0, NULL, NULL, NULL, NULL)
             "#,
         )
         .bind("k-once")
@@ -2300,7 +2300,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
                 error_message, result_status, request_body, response_body, forwarded_headers,
                 dropped_headers, created_at
-            ) VALUES (?, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
+            ) VALUES ($1, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', $2)
             "#,
         )
         .bind("k-once")
@@ -2384,7 +2384,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
                (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
+               VALUES ($1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&key_id)
         .bind("/api/tavily/search")

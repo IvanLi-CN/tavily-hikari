@@ -36,7 +36,7 @@ pub(super) async fn wait_for_rebalance_audit_with_fallback(
                 SELECT status_code, failure_kind, fallback_reason
                 FROM observability.request_logs
                 WHERE path = '/mcp'
-                  AND fallback_reason = ?
+                  AND fallback_reason = $1
                 ORDER BY id DESC
                 LIMIT 1
                 "#,

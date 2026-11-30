@@ -70,7 +70,7 @@ async fn tavily_http_search_returns_429_when_quota_exhausted_and_logs_token_atte
         r#"
         SELECT http_status, mcp_status, result_status
         FROM auth_token_logs
-        WHERE token_id = ?
+        WHERE token_id = $1
         ORDER BY id DESC
         LIMIT 1
         "#,

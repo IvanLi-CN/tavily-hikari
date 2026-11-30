@@ -393,7 +393,7 @@ async fn dashboard_overview_snapshot_serves_last_good_while_quota_recovery_runs(
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -418,7 +418,7 @@ async fn dashboard_overview_snapshot_serves_last_good_while_quota_recovery_runs(
             r#"
             INSERT INTO api_key_quota_sync_samples (
                 key_id, quota_limit, quota_remaining, captured_at, source
-            ) VALUES (?, ?, ?, ?, ?)
+            ) VALUES ($1, $2, $3, $4, $5)
             "#,
         )
         .bind(&key_id)
@@ -549,7 +549,7 @@ async fn dashboard_overview_releases_loading_after_quota_recovery_restart_budget
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -568,7 +568,7 @@ async fn dashboard_overview_releases_loading_after_quota_recovery_restart_budget
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -619,7 +619,7 @@ async fn dashboard_overview_releases_loading_after_quota_recovery_restart_budget
             r#"
             INSERT INTO api_key_quota_sync_samples (
                 key_id, quota_limit, quota_remaining, captured_at, source
-            ) VALUES (?, ?, ?, ?, ?)
+            ) VALUES ($1, $2, $3, $4, $5)
             "#,
         )
         .bind(&key_id)
@@ -1222,7 +1222,7 @@ async fn dashboard_snapshot_event_emits_latest_log_cursor_from_rebuilt_snapshot(
             api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
             error_message, result_status, request_body, response_body, forwarded_headers,
             dropped_headers, created_at
-        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
+        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', $1)
         "#,
     )
     .bind(new_created_at)
@@ -1323,7 +1323,7 @@ async fn dashboard_overview_snapshot_ignores_retained_out_request_logs_in_freshn
             api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
             error_message, result_status, request_body, response_body, forwarded_headers,
             dropped_headers, created_at
-        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
+        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', $1)
         "#,
     )
     .bind(retained_out_created_at)
@@ -1408,7 +1408,7 @@ async fn dashboard_overview_freshness_notices_same_second_rollup_updates() {
             api_billable,
             local_estimated_credits,
             updated_at
-        ) VALUES (?, 86400, 2, 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, ?)
+        ) VALUES ($1, 86400, 2, 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, $2)
         ON CONFLICT(bucket_start, bucket_secs) DO UPDATE SET
             total_requests = excluded.total_requests,
             success_count = excluded.success_count,
@@ -1453,8 +1453,8 @@ async fn dashboard_overview_freshness_notices_same_second_rollup_updates() {
             other_success_count = 2,
             api_billable = 0,
             api_non_billable = 2,
-            updated_at = ?
-        WHERE bucket_start = ?
+            updated_at = $1
+        WHERE bucket_start = $2
           AND bucket_secs = 86400
         "#,
     )
@@ -1590,7 +1590,7 @@ async fn dashboard_overview_snapshot_rebuilds_when_displayed_log_signature_chang
             api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
             error_message, result_status, request_body, response_body, forwarded_headers,
             dropped_headers, created_at
-        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
+        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', $1)
         "#,
     )
     .bind(newest_created_at)
@@ -1625,7 +1625,7 @@ async fn dashboard_overview_snapshot_rebuilds_when_displayed_log_signature_chang
             api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
             error_message, result_status, request_body, response_body, forwarded_headers,
             dropped_headers, created_at
-        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
+        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', $1)
         "#,
     )
     .bind(newest_created_at - 3600)
@@ -1702,7 +1702,7 @@ async fn dashboard_overview_snapshot_rebuilds_when_trend_only_log_window_changes
                 api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
                 error_message, result_status, request_body, response_body, forwarded_headers,
                 dropped_headers, created_at
-            ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
+            ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', $1)
             "#,
         )
         .bind(base_created_at - offset as i64)
@@ -1732,7 +1732,7 @@ async fn dashboard_overview_snapshot_rebuilds_when_trend_only_log_window_changes
             api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
             error_message, result_status, request_body, response_body, forwarded_headers,
             dropped_headers, created_at
-        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 500, 500, NULL, 'error', NULL, NULL, '', '', ?)
+        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 500, 500, NULL, 'error', NULL, NULL, '', '', $1)
         "#,
     )
     .bind(extra_created_at)
@@ -1899,7 +1899,7 @@ async fn dashboard_overview_snapshot_rebuilds_when_previous_month_lifecycle_chan
             reason_summary,
             reason_detail,
             created_at
-        ) VALUES (?, ?, 'system', 'test_previous_month_refresh', 'test previous month refresh', 'test previous month refresh detail', ?)
+        ) VALUES ($1, $2, 'system', 'test_previous_month_refresh', 'test previous month refresh', 'test previous month refresh detail', $3)
         "#,
     )
     .bind("quarantine-previous-month-refresh")
@@ -2001,7 +2001,7 @@ async fn dashboard_overview_snapshot_patches_contiguous_quota_samples() {
             quota_remaining,
             captured_at,
             source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -2168,7 +2168,7 @@ async fn dashboard_future_quota_sample_patches_when_it_enters_the_window() {
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -2189,7 +2189,7 @@ async fn dashboard_future_quota_sample_patches_when_it_enters_the_window() {
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -2306,7 +2306,7 @@ async fn dashboard_quota_backfill_recovers_in_background_from_last_good() {
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -2327,7 +2327,7 @@ async fn dashboard_quota_backfill_recovers_in_background_from_last_good() {
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -2424,7 +2424,7 @@ async fn dashboard_quota_baseline_backfill_recovers_from_source_revision() {
             quota_remaining,
             captured_at,
             source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -2463,7 +2463,7 @@ async fn dashboard_quota_baseline_backfill_recovers_from_source_revision() {
             quota_remaining,
             captured_at,
             source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)

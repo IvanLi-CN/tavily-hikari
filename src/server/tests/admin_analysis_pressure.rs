@@ -65,7 +65,7 @@ async fn analysis_pressure_snapshot_requires_admin_auth_and_exposes_expected_sha
             upstream_operation,
             visibility,
             created_at
-        ) VALUES (?, NULL, ?, 'POST', '/api/tavily/search', 200, 200, ?, 1, ?, 'visible', ?)
+        ) VALUES ($1, NULL, $2, 'POST', '/api/tavily/search', 200, 200, $3, 1, $4, 'visible', $5)
         "#,
     )
     .bind(&alice_token.id)
@@ -91,7 +91,7 @@ async fn analysis_pressure_snapshot_requires_admin_auth_and_exposes_expected_sha
             upstream_operation,
             visibility,
             created_at
-        ) VALUES (?, NULL, ?, 'POST', '/api/tavily/search', 500, 500, ?, 1, ?, 'visible', ?)
+        ) VALUES ($1, NULL, $2, 'POST', '/api/tavily/search', 500, 500, $3, 1, $4, 'visible', $5)
         "#,
     )
     .bind(&alice_token.id)
@@ -117,7 +117,7 @@ async fn analysis_pressure_snapshot_requires_admin_auth_and_exposes_expected_sha
             upstream_operation,
             visibility,
             created_at
-        ) VALUES (?, NULL, ?, 'POST', '/api/tavily/search', 200, 200, ?, 1, ?, 'visible', ?)
+        ) VALUES ($1, NULL, $2, 'POST', '/api/tavily/search', 200, 200, $3, 1, $4, 'visible', $5)
         "#,
     )
     .bind(&bob_token.id)
@@ -143,7 +143,7 @@ async fn analysis_pressure_snapshot_requires_admin_auth_and_exposes_expected_sha
             upstream_operation,
             visibility,
             created_at
-        ) VALUES (?, NULL, ?, 'POST', '/api/tavily/search', 429, 429, 'quota_exhausted', 1, 'search', 'visible', ?)
+        ) VALUES ($1, NULL, $2, 'POST', '/api/tavily/search', 429, 429, 'quota_exhausted', 1, 'search', 'visible', $3)
         "#,
     )
     .bind(&bob_token.id)
@@ -167,7 +167,7 @@ async fn analysis_pressure_snapshot_requires_admin_auth_and_exposes_expected_sha
             upstream_operation,
             visibility,
             created_at
-        ) VALUES (?, NULL, ?, 'POST', '/api/tavily/search', 403, 403, 'error', 1, NULL, 'visible', ?)
+        ) VALUES ($1, NULL, $2, 'POST', '/api/tavily/search', 403, 403, 'error', 1, NULL, 'visible', $3)
         "#,
     )
     .bind(&bob_token.id)

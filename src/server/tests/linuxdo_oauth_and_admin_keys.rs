@@ -37,7 +37,7 @@ use tavily_hikari::UpstreamProjectIdMode;
                     last_profile_sync_success_at,
                     last_profile_sync_error
                FROM oauth_accounts
-               WHERE provider = 'linuxdo' AND provider_user_id = ?
+               WHERE provider = 'linuxdo' AND provider_user_id = $1
                LIMIT 1"#,
         )
         .bind(provider_user_id)
@@ -63,7 +63,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             r#"SELECT ut.system_key
                FROM user_tag_bindings ub
                JOIN user_tags ut ON ut.id = ub.tag_id
-               WHERE ub.user_id = ?
+               WHERE ub.user_id = $1
                  AND ut.system_key LIKE 'linuxdo_l%'
                ORDER BY ut.system_key ASC"#,
         )
@@ -1131,7 +1131,7 @@ use tavily_hikari::UpstreamProjectIdMode;
                 created_at,
                 updated_at
             )
-            VALUES (?, NULL, ?, ?, ?)
+            VALUES ($1, NULL, $2, $3, $4)
             ON CONFLICT(token_id) DO UPDATE SET
                 user_id = excluded.user_id,
                 api_key_id = excluded.api_key_id,
@@ -1154,7 +1154,7 @@ use tavily_hikari::UpstreamProjectIdMode;
                 created_at,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT(owner_subject, project_id_hash) DO UPDATE SET
                 api_key_id = excluded.api_key_id,
                 updated_at = excluded.updated_at
@@ -1591,7 +1591,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
                (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
+               VALUES ($1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&quarantined_id)
         .bind("/api/tavily/search")
@@ -1731,7 +1731,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
                (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
+               VALUES ($1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&quarantined_id)
         .bind("/api/tavily/usage")
@@ -1851,7 +1851,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
                (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
+               VALUES ($1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&quarantined_id)
         .bind("/api/tavily/usage")

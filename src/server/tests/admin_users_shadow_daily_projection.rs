@@ -237,7 +237,7 @@ async fn list_users_reports_shadow_daily_usage_as_confirmed_or_projected() {
             INSERT INTO upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject, settlement_mode,
                 period_start, period_end, request_count, first_used_at, last_used_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'shadow', ?, ?, 1, ?, ?, ?)
+            ) VALUES ($1, $2, $3, $4, $5, 'shadow', $6, $7, 1, $8, $9, $10)
             "#,
         )
         .bind(token_id)
@@ -259,7 +259,7 @@ async fn list_users_reports_shadow_daily_usage_as_confirmed_or_projected() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, settlement_mode,
             period_start, period_end, request_count, first_used_at, last_used_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'actual', ?, ?, 1, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, 'actual', $6, $7, 1, $8, $9, $10)
         "#,
     )
     .bind(&frank_token.id)
@@ -280,7 +280,7 @@ async fn list_users_reports_shadow_daily_usage_as_confirmed_or_projected() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, settlement_mode,
             period_start, period_end, request_count, first_used_at, last_used_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'actual', ?, ?, 1, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, 'actual', $6, $7, 1, $8, $9, $10)
         "#,
     )
     .bind(&grace_token.id)
@@ -302,7 +302,7 @@ async fn list_users_reports_shadow_daily_usage_as_confirmed_or_projected() {
         INSERT INTO billing_reconciliation_shadow_adjustments (
             settlement_key, token_id, billing_subject, period_code, delta_credits,
             attributed_at, degraded_reason, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)
         "#,
     )
     .bind(format!("v1:{}:{}", alice_token.id, period_codes[0]))
@@ -321,7 +321,7 @@ async fn list_users_reports_shadow_daily_usage_as_confirmed_or_projected() {
         INSERT INTO billing_reconciliation_shadow_adjustments (
             settlement_key, token_id, billing_subject, period_code, delta_credits,
             attributed_at, degraded_reason, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)
         "#,
     )
     .bind(format!("v1:{}:{}", bob_token.id, period_codes[0]))
@@ -340,7 +340,7 @@ async fn list_users_reports_shadow_daily_usage_as_confirmed_or_projected() {
         INSERT INTO billing_reconciliation_shadow_adjustments (
             settlement_key, token_id, billing_subject, period_code, delta_credits,
             attributed_at, degraded_reason, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)
         "#,
     )
     .bind(format!("v1:{}:{}", dana_token.id, period_codes[0]))
@@ -440,7 +440,7 @@ async fn list_users_reports_shadow_daily_usage_as_confirmed_or_projected() {
                 period_start, period_end, status, upstream_usage, local_billed_credits,
                 delta_credits, degraded_reason, next_attempt_at, attempt_count,
                 created_at, updated_at, settled_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 1, ?, ?, ?)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 0, $9, $10, $11, 1, $12, $13, $14)
             "#,
         )
         .bind(settlement_key)
@@ -683,7 +683,7 @@ async fn list_users_hides_actual_only_projection_until_compare_ready() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, settlement_mode,
             period_start, period_end, request_count, first_used_at, last_used_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'actual', ?, ?, 1, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, 'actual', $6, $7, 1, $8, $9, $10)
         "#,
     )
     .bind(&token.id)
@@ -803,7 +803,7 @@ async fn list_users_keeps_shadow_projection_during_precise_cutover_pending() {
             expires_at,
             revoked_at,
             revoke_reason
-        ) VALUES (?, ?, NULL, ?, NULL, '2025-03-26', NULL, ?, 'control', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL)
+        ) VALUES ($1, $2, NULL, $3, NULL, '2025-03-26', NULL, $4, 'control', NULL, NULL, NULL, NULL, NULL, NULL, $5, $6, $7, NULL, NULL)
         "#,
     )
     .bind("sess-admin-users-shadow-cutover-pending")
@@ -1009,7 +1009,7 @@ async fn list_users_keeps_shadow_projection_after_precise_cutover_until_shadow_s
     sqlx::query(
         r#"
         INSERT INTO meta (key, value)
-        VALUES ('upstream_reconciliation_ready_after_v1', ?)
+        VALUES ('upstream_reconciliation_ready_after_v1', $1)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value
         "#,
     )
@@ -1108,7 +1108,7 @@ async fn list_users_keeps_persisted_shadow_projection_after_gates_turn_off() {
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, settlement_mode,
             period_start, period_end, request_count, first_used_at, last_used_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'shadow', ?, ?, 1, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, 'shadow', $6, $7, 1, $8, $9, $10)
         "#,
     )
     .bind(&token.id)
@@ -1129,7 +1129,7 @@ async fn list_users_keeps_persisted_shadow_projection_after_gates_turn_off() {
         INSERT INTO billing_reconciliation_shadow_adjustments (
             settlement_key, token_id, billing_subject, period_code, delta_credits,
             attributed_at, degraded_reason, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)
         "#,
     )
     .bind(format!("v1:{}:{}", token.id, current_period.code))
@@ -1150,7 +1150,7 @@ async fn list_users_keeps_persisted_shadow_projection_after_gates_turn_off() {
             period_start, period_end, status, upstream_usage, local_billed_credits,
             delta_credits, degraded_reason, next_attempt_at, attempt_count,
             created_at, updated_at, settled_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'shadow_settled', ?, ?, ?, NULL, NULL, 1, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'shadow_settled', $8, $9, $10, NULL, NULL, 1, $11, $12, $13)
         "#,
     )
     .bind(format!("v1:{}:{}", token.id, current_period.code))
@@ -1282,7 +1282,7 @@ async fn list_users_keeps_persisted_shadow_projection_confirmed_when_actual_only
         INSERT INTO billing_reconciliation_shadow_adjustments (
             settlement_key, token_id, billing_subject, period_code, delta_credits,
             attributed_at, degraded_reason, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)
         "#,
     )
     .bind(format!("v1:{}:{}", token.id, shadow_period.code))
@@ -1303,7 +1303,7 @@ async fn list_users_keeps_persisted_shadow_projection_confirmed_when_actual_only
             period_start, period_end, status, upstream_usage, local_billed_credits,
             delta_credits, degraded_reason, next_attempt_at, attempt_count,
             created_at, updated_at, settled_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'shadow_settled', ?, ?, ?, NULL, NULL, 1, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'shadow_settled', $8, $9, $10, NULL, NULL, 1, $11, $12, $13)
         "#,
     )
     .bind(format!("v1:{}:{}", token.id, shadow_period.code))
@@ -1331,7 +1331,7 @@ async fn list_users_keeps_persisted_shadow_projection_confirmed_when_actual_only
         INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, settlement_mode,
             period_start, period_end, request_count, first_used_at, last_used_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'actual', ?, ?, 1, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, 'actual', $6, $7, 1, $8, $9, $10)
         "#,
     )
     .bind(&token.id)
@@ -1350,7 +1350,7 @@ async fn list_users_keeps_persisted_shadow_projection_confirmed_when_actual_only
     sqlx::query(
         r#"
         INSERT INTO meta (key, value)
-        VALUES ('upstream_reconciliation_ready_after_v1', ?)
+        VALUES ('upstream_reconciliation_ready_after_v1', $1)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value
         "#,
     )

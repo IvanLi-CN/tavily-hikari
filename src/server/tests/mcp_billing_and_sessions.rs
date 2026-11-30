@@ -1429,7 +1429,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             r#"
             SELECT result_status, error_message, business_credits, billing_state
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -1482,7 +1482,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             r#"
             SELECT billing_state
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -1734,7 +1734,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             r#"
             SELECT result_status, error_message, business_credits, billing_state
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -2464,7 +2464,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             r#"
             SELECT gateway_mode, experiment_variant, proxy_session_id, upstream_operation
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id ASC
             "#,
         )
@@ -2643,7 +2643,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         let key_id: String = sqlx::query_scalar(
             r#"SELECT upstream_key_id
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&proxy_session_id)
@@ -2680,7 +2680,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         let revoke_reason: Option<String> = sqlx::query_scalar(
             r#"SELECT revoke_reason
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&proxy_session_id)
@@ -2787,7 +2787,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         let revoke_reason: Option<String> = sqlx::query_scalar(
             r#"SELECT revoke_reason
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&proxy_session_id)
@@ -2873,7 +2873,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         let old_key_id: String = sqlx::query_scalar(
             r#"SELECT upstream_key_id
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&old_proxy_session_id)
@@ -2914,7 +2914,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         let new_key_id: String = sqlx::query_scalar(
             r#"SELECT upstream_key_id
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&new_proxy_session_id)

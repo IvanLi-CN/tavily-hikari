@@ -591,7 +591,7 @@ use super::upstream_support_and_manual_jobs::*;
             sqlx::query(
                 r#"
                 UPDATE forward_proxy_settings
-                SET subscription_urls_json = ?1,
+                SET subscription_urls_json = $11,
                     insert_direct = 0,
                     updated_at = strftime('%s', 'now')
                 WHERE id = 1
@@ -2611,7 +2611,7 @@ use super::upstream_support_and_manual_jobs::*;
                 expires_at,
                 revoked_at,
                 revoke_reason
-            ) VALUES (?, ?, NULL, ?, NULL, '2025-03-26', NULL, ?, 'control', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL)
+            ) VALUES ($1, $2, NULL, $3, NULL, '2025-03-26', NULL, $4, 'control', NULL, NULL, NULL, NULL, NULL, NULL, $5, $6, $7, NULL, NULL)
             "#,
         )
         .bind("sess-status-upstream-active")
@@ -2763,7 +2763,7 @@ use super::upstream_support_and_manual_jobs::*;
                     expires_at,
                     revoked_at,
                     revoke_reason
-                ) VALUES (?, ?, NULL, ?, NULL, '2025-03-26', NULL, ?, 'control', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)
+                ) VALUES ($1, $2, NULL, $3, NULL, '2025-03-26', NULL, $4, 'control', NULL, NULL, NULL, NULL, NULL, NULL, $5, $6, $7, $8, $9)
                 "#,
             )
             .bind(proxy_session_id)

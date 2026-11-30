@@ -33,7 +33,7 @@ use super::upstream_support_and_manual_jobs::*;
         sqlx::query(
             r#"
             INSERT INTO research_requests (request_id, key_id, token_id, expires_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(request_id)
@@ -121,7 +121,7 @@ use super::upstream_support_and_manual_jobs::*;
         sqlx::query(
             r#"
             INSERT INTO research_requests (request_id, key_id, token_id, expires_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(request_id)
@@ -200,7 +200,7 @@ use super::upstream_support_and_manual_jobs::*;
         sqlx::query(
             r#"
             INSERT INTO research_requests (request_id, key_id, token_id, expires_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(request_id)
@@ -414,7 +414,7 @@ use super::upstream_support_and_manual_jobs::*;
                 created_at,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT(owner_subject, project_id_hash) DO UPDATE SET
                 api_key_id = excluded.api_key_id,
                 updated_at = excluded.updated_at
@@ -692,7 +692,7 @@ use super::upstream_support_and_manual_jobs::*;
             r#"
             SELECT http_status, counts_business_quota, result_status
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -752,7 +752,7 @@ use super::upstream_support_and_manual_jobs::*;
                 request_id, key_id, token_id,
                 expires_at, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(request_id)
@@ -786,7 +786,7 @@ use super::upstream_support_and_manual_jobs::*;
             r#"
             SELECT counts_business_quota, result_status
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -1121,7 +1121,7 @@ use super::upstream_support_and_manual_jobs::*;
             r#"
             SELECT api_key_id, counts_business_quota, business_credits, request_log_id
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -1460,7 +1460,7 @@ use super::upstream_support_and_manual_jobs::*;
             r#"
             SELECT counts_business_quota
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -1581,7 +1581,7 @@ use super::upstream_support_and_manual_jobs::*;
                 business_credits,
                 failure_kind
             FROM request_logs
-            WHERE auth_token_id = ?
+            WHERE auth_token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -1682,7 +1682,7 @@ use super::upstream_support_and_manual_jobs::*;
             r#"
             SELECT request_kind_key, business_credits
             FROM request_logs
-            WHERE auth_token_id = ?
+            WHERE auth_token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -1794,7 +1794,7 @@ use super::upstream_support_and_manual_jobs::*;
             r#"
             SELECT counts_business_quota
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 2
             "#,
@@ -1891,7 +1891,7 @@ use super::upstream_support_and_manual_jobs::*;
             r#"
             SELECT counts_business_quota
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -1983,7 +1983,7 @@ use super::upstream_support_and_manual_jobs::*;
             r#"
             SELECT counts_business_quota
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,

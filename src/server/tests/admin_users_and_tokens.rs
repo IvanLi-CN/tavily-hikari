@@ -131,7 +131,7 @@ use super::upstream_support_and_manual_jobs::*;
                 selection_effect_code,
                 counts_business_quota,
                 created_at
-            ) VALUES ('alerts-bound', 'POST', '/mcp', NULL, 429, -1, 'mcp_search', 'MCP Search', 'POST /mcp', 'quota_exhausted', 'hourly any-request limit exceeded', 'none', 'none', 'none', 0, ?)
+            ) VALUES ('alerts-bound', 'POST', '/mcp', NULL, 429, -1, 'mcp_search', 'MCP Search', 'POST /mcp', 'quota_exhausted', 'hourly any-request limit exceeded', 'none', 'none', 'none', 0, $1)
             "#,
         )
             .bind(Utc::now().timestamp())
@@ -459,10 +459,10 @@ use super::upstream_support_and_manual_jobs::*;
                 billing_state,
                 created_at
             ) VALUES
-                (?, 'POST', '/mcp', NULL, 200, 200, 'mcp:search', 'MCP | search', 'success', 'none', 'none', 'none', 1, 'none', ?),
-                (?, 'POST', '/mcp', NULL, 200, 200, 'mcp:search', 'MCP | search', 'success', 'none', 'none', 'none', 1, 'none', ?),
-                (?, 'POST', '/mcp', NULL, 200, 200, 'mcp:search', 'MCP | search', 'success', 'none', 'none', 'none', 1, 'none', ?),
-                (?, 'POST', '/mcp', NULL, 500, -32001, 'mcp:search', 'MCP | search', 'error', 'none', 'none', 'none', 1, 'none', ?)
+                ($1, 'POST', '/mcp', NULL, 200, 200, 'mcp:search', 'MCP | search', 'success', 'none', 'none', 'none', 1, 'none', $2),
+                ($3, 'POST', '/mcp', NULL, 200, 200, 'mcp:search', 'MCP | search', 'success', 'none', 'none', 'none', 1, 'none', $4),
+                ($5, 'POST', '/mcp', NULL, 200, 200, 'mcp:search', 'MCP | search', 'success', 'none', 'none', 'none', 1, 'none', $6),
+                ($7, 'POST', '/mcp', NULL, 500, -32001, 'mcp:search', 'MCP | search', 'error', 'none', 'none', 'none', 1, 'none', $8)
             "#,
         )
         .bind(&charlie_token.id)
@@ -496,7 +496,7 @@ use super::upstream_support_and_manual_jobs::*;
                         counts_business_quota,
                         billing_state,
                         created_at
-                    ) VALUES (?, 'POST', '/mcp', NULL, 500, -32001, 'mcp:search', 'MCP | search', 'error', 'none', 'none', 'none', 1, 'none', ?)
+                    ) VALUES ($1, 'POST', '/mcp', NULL, 500, -32001, 'mcp:search', 'MCP | search', 'error', 'none', 'none', 'none', 1, 'none', $2)
                     "#,
                 )
                 .bind(token_id)
@@ -549,7 +549,7 @@ use super::upstream_support_and_manual_jobs::*;
                 request_user_id,
                 upstream_operation,
                 created_at
-            ) VALUES ('key-admin-users-alice-success', 'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, ?, 'http_search', ?)
+            ) VALUES ('key-admin-users-alice-success', 'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'API | search', 1, $1, 'http_search', $2)
             RETURNING id
             "#,
         )
@@ -597,7 +597,7 @@ use super::upstream_support_and_manual_jobs::*;
                 request_user_id,
                 upstream_operation,
                 created_at
-            ) VALUES ('key-admin-users-alice-failure', 'POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, ?, 'http_search', ?)
+            ) VALUES ('key-admin-users-alice-failure', 'POST', '/api/tavily/search', 500, 500, 'error', 'api:search', 'API | search', 1, $1, 'http_search', $2)
             RETURNING id
             "#,
         )
@@ -664,7 +664,7 @@ use super::upstream_support_and_manual_jobs::*;
                     client_ip_trusted,
                     visibility,
                     created_at
-                ) VALUES (?, ?, 'POST', '/mcp', 200, 200, 'success', 'mcp:search', 'MCP | search', ?, 'x-forwarded-for', 1, ?, ?)
+                ) VALUES ($1, $2, 'POST', '/mcp', 200, 200, 'success', 'mcp:search', 'MCP | search', $3, 'x-forwarded-for', 1, $4, $5)
                 "#,
             )
             .bind(&alice_token.id)
@@ -695,7 +695,7 @@ use super::upstream_support_and_manual_jobs::*;
                     client_ip_trusted,
                     visibility,
                     created_at
-                ) VALUES (?, ?, 'POST', '/mcp', 200, 200, 'success', 'mcp:search', 'MCP | search', ?, 'x-forwarded-for', 1, 'visible', ?)
+                ) VALUES ($1, $2, 'POST', '/mcp', 200, 200, 'success', 'mcp:search', 'MCP | search', $3, 'x-forwarded-for', 1, 'visible', $4)
                 "#,
             )
             .bind(&bob_token.id)
@@ -712,9 +712,9 @@ use super::upstream_support_and_manual_jobs::*;
             EXPLAIN QUERY PLAN
             SELECT request_user_id, COUNT(DISTINCT client_ip) AS ip_count
             FROM request_logs INDEXED BY idx_request_logs_user_ip_time
-            WHERE visibility = ?
-              AND request_user_id IN (?, ?)
-              AND created_at >= ?
+            WHERE visibility = $1
+              AND request_user_id IN ($2, $3)
+              AND created_at >= $4
               AND client_ip IS NOT NULL
               AND TRIM(client_ip) != ''
             GROUP BY request_user_id
@@ -1064,7 +1064,7 @@ use super::upstream_support_and_manual_jobs::*;
             sqlx::query(
                 r#"
                 INSERT INTO account_monthly_quota (user_id, month_start, month_count)
-                VALUES (?, ?, ?)
+                VALUES ($1, $2, $3)
                 ON CONFLICT(user_id) DO UPDATE SET
                     month_start = excluded.month_start,
                     month_count = excluded.month_count
@@ -2054,7 +2054,7 @@ use super::upstream_support_and_manual_jobs::*;
         let pool = connect_sqlite_test_pool(&db_str).await;
         sqlx::query(
             r#"INSERT INTO token_api_key_bindings (token_id, api_key_id, created_at, updated_at, last_success_at)
-               VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)"#,
+               VALUES ($1, $2, $3, $4, $5), ($6, $7, $8, $9, $10), ($11, $12, $13, $14, $15)"#,
         )
         .bind(&unbound_primary.id)
         .bind(&breakage_key_a_id)
@@ -2085,8 +2085,8 @@ use super::upstream_support_and_manual_jobs::*;
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
                (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, 'system', 'account_deactivated', 'Upstream account deactivated', 'blocked-key test fixture', ?, NULL),
-                      (?, ?, 'system', 'account_deactivated', 'Upstream account deactivated', 'blocked-key test fixture', ?, NULL)"#,
+               VALUES ($1, $2, 'system', 'account_deactivated', 'Upstream account deactivated', 'blocked-key test fixture', $3, NULL),
+                      ($4, $5, 'system', 'account_deactivated', 'Upstream account deactivated', 'blocked-key test fixture', $6, NULL)"#,
         )
         .bind("unbound-breakage-sort-quarantine-a")
         .bind(&breakage_key_a_id)
@@ -2103,9 +2103,9 @@ use super::upstream_support_and_manual_jobs::*;
                    reason_code = 'account_deactivated',
                    reason_summary = 'Upstream account deactivated',
                    source = 'auto',
-                   updated_at = ?,
-                   latest_break_at = ?
-               WHERE key_id IN (?, ?)"#,
+                   updated_at = $1,
+                   latest_break_at = $2
+               WHERE key_id IN ($3, $4)"#,
         )
         .bind(now)
         .bind(now)
@@ -2534,7 +2534,7 @@ use super::upstream_support_and_manual_jobs::*;
             UPDATE auth_token_logs
             SET request_kind_key = 'mcp:raw:/mcp',
                 request_kind_label = 'MCP | /mcp'
-            WHERE token_id = ?
+            WHERE token_id = $1
               AND path = '/mcp/sse'
             "#,
         )
@@ -2577,7 +2577,7 @@ use super::upstream_support_and_manual_jobs::*;
                 created_at,
                 counts_business_quota,
                 billing_state
-            ) VALUES (?, 'POST', '/mcp', NULL, 202, NULL, 'mcp:notifications/initialized', 'MCP | notifications/initialized', NULL, 'unknown', NULL, NULL, 'none', NULL, ?, 0, 'none')
+            ) VALUES ($1, 'POST', '/mcp', NULL, 202, NULL, 'mcp:notifications/initialized', 'MCP | notifications/initialized', NULL, 'unknown', NULL, NULL, 'none', NULL, $2, 0, 'none')
             "#,
         )
         .bind(&token.id)
@@ -2605,7 +2605,7 @@ use super::upstream_support_and_manual_jobs::*;
                 created_at,
                 counts_business_quota,
                 billing_state
-            ) VALUES (?, 'DELETE', '/mcp', NULL, 405, 405, 'mcp:session-delete-unsupported', 'MCP | session delete unsupported', NULL, 'error', 'Method Not Allowed: Session termination not supported', 'mcp_method_405', 'none', NULL, ?, 0, 'none')
+            ) VALUES ($1, 'DELETE', '/mcp', NULL, 405, 405, 'mcp:session-delete-unsupported', 'MCP | session delete unsupported', NULL, 'error', 'Method Not Allowed: Session termination not supported', 'mcp_method_405', 'none', NULL, $2, 0, 'none')
             "#,
         )
         .bind(&token.id)
@@ -3221,8 +3221,8 @@ use super::upstream_support_and_manual_jobs::*;
                     business_credits,
                     request_user_id
                 ) VALUES
-                    (?, 'POST', '/api/tavily/search', NULL, 200, NULL, 'api:search', 'API | search', NULL, 'success', NULL, NULL, 'none', NULL, 'none', NULL, 'none', NULL, ?, 1, ?, 'charged', ?, ?),
-                    (?, 'POST', '/api/tavily/search', NULL, 200, NULL, 'api:search', 'API | search', NULL, 'success', NULL, NULL, 'none', NULL, 'none', NULL, 'none', NULL, ?, 1, ?, 'charged', ?, ?)
+                    ($1, 'POST', '/api/tavily/search', NULL, 200, NULL, 'api:search', 'API | search', NULL, 'success', NULL, NULL, 'none', NULL, 'none', NULL, 'none', NULL, $2, 1, $3, 'charged', $4, $5),
+                    ($6, 'POST', '/api/tavily/search', NULL, 200, NULL, 'api:search', 'API | search', NULL, 'success', NULL, NULL, 'none', NULL, 'none', NULL, 'none', NULL, $7, 1, $8, 'charged', $9, $10)
                 "#,
             )
             .bind(&alice_token.id)
@@ -3268,7 +3268,7 @@ use super::upstream_support_and_manual_jobs::*;
                     client_ip_trusted,
                     ip_headers
                 ) VALUES (
-                    'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'HTTP | search', NULL, ?, ?, ?, NULL, ?, 'cf-connecting-ip', 1, NULL
+                    'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'HTTP | search', NULL, $1, $2, $3, NULL, $4, 'cf-connecting-ip', 1, NULL
                 )
                 "#,
             )
@@ -3473,7 +3473,7 @@ use super::upstream_support_and_manual_jobs::*;
                 client_ip_trusted,
                 ip_headers
             ) VALUES (
-                'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'HTTP | search', NULL, ?, ?, ?, NULL, ?, 'cf-connecting-ip', 1, NULL
+                'POST', '/api/tavily/search', 200, 200, 'success', 'api:search', 'HTTP | search', NULL, $1, $2, $3, NULL, $4, 'cf-connecting-ip', 1, NULL
             )
             "#,
         )

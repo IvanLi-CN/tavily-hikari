@@ -48,7 +48,7 @@ async fn admin_system_status_reports_reconciliation_diagnostic_timestamps() {
         sqlx::query(
             r#"
             INSERT INTO meta (key, value)
-            VALUES (?, ?)
+            VALUES ($1, $2)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             "#,
         )
@@ -70,7 +70,7 @@ async fn admin_system_status_reports_reconciliation_diagnostic_timestamps() {
                 token_id, key_id, period_code, project_id, billing_subject,
                 period_start, period_end, request_count, first_used_at, last_used_at, updated_at,
                 settlement_mode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'shadow')
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
             "#,
         )
         .bind(token_id)
@@ -127,7 +127,7 @@ async fn admin_system_status_reports_reconciliation_diagnostic_timestamps() {
                 settlement_key, token_id, period_code, project_id, billing_subject,
                 period_start, period_end, status, degraded_reason, next_attempt_at,
                 attempt_count, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'rate_limited', ?, ?, 1, ?, ?)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'rate_limited', $8, $9, 1, $10, $11)
             "#,
         )
         .bind(settlement_key)

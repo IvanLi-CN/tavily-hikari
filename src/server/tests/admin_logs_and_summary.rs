@@ -214,7 +214,7 @@ use super::upstream_support_and_manual_jobs::*;
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
                (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
+               VALUES ($1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&key_id)
         .bind("/api/tavily/search")
@@ -365,8 +365,8 @@ use super::upstream_support_and_manual_jobs::*;
         ] {
             sqlx::query(
                 r#"UPDATE api_keys
-                   SET last_used_at = ?, status_changed_at = ?
-                   WHERE id = ?"#,
+                   SET last_used_at = $1, status_changed_at = $2
+                   WHERE id = $3"#,
             )
             .bind(last_used_at)
             .bind(last_used_at)
@@ -389,8 +389,8 @@ use super::upstream_support_and_manual_jobs::*;
         ] {
             sqlx::query(
                 r#"UPDATE api_keys
-                   SET registration_ip = ?, registration_region = ?
-                   WHERE id = ?"#,
+                   SET registration_ip = $1, registration_region = $2
+                   WHERE id = $3"#,
             )
             .bind(registration_ip)
             .bind(registration_region)
@@ -403,7 +403,7 @@ use super::upstream_support_and_manual_jobs::*;
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
                (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
+               VALUES ($1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&alpha_quarantined_id)
         .bind("/api/tavily/search")
@@ -760,7 +760,7 @@ use super::upstream_support_and_manual_jobs::*;
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
                (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
+               VALUES ($1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&quarantined_key_id)
         .bind("/api/tavily/search")
@@ -775,7 +775,7 @@ use super::upstream_support_and_manual_jobs::*;
         sqlx::query(
             r#"INSERT INTO api_key_transient_backoffs
                (key_id, scope, cooldown_until, retry_after_secs, reason_code, source_request_log_id, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, NULL, ?, ?)"#,
+               VALUES ($1, $2, $3, $4, $5, NULL, $6, $7)"#,
         )
         .bind(&temporary_isolated_key_id)
         .bind("http_global")
@@ -976,7 +976,7 @@ use super::upstream_support_and_manual_jobs::*;
                 api_billable,
                 local_estimated_credits,
                 updated_at
-            ) VALUES (?, 86400, ?, ?, ?, 0, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, 0, ?)
+            ) VALUES ($1, 86400, $2, $3, $4, 0, $5, $6, 0, 0, 0, 0, 0, 0, 0, $7, 0, $8)
             "#,
         )
         .bind(summary_windows.previous_month_start)
@@ -1028,7 +1028,7 @@ use super::upstream_support_and_manual_jobs::*;
                     forwarded_headers,
                     dropped_headers,
                     created_at
-                ) VALUES (?, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, ?, NULL, NULL, '[]', '[]', ?)
+                ) VALUES ($1, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, $2, NULL, NULL, '[]', '[]', $3)
                 "#,
             )
             .bind(&key_id)
@@ -1335,7 +1335,7 @@ use super::upstream_support_and_manual_jobs::*;
                 created_at,
                 status_changed_at,
                 deleted_at
-            ) VALUES (?, ?, 'disabled', ?, ?, ?)
+            ) VALUES ($1, $2, 'disabled', $3, $4, $5)
             "#,
         )
         .bind("summary-window-deleted")
@@ -1354,7 +1354,7 @@ use super::upstream_support_and_manual_jobs::*;
                 api_key,
                 status,
                 created_at
-            ) VALUES (?, ?, 'active', ?)
+            ) VALUES ($1, $2, 'active', $3)
             "#,
         )
         .bind("summary-window-extra")
@@ -1376,8 +1376,8 @@ use super::upstream_support_and_manual_jobs::*;
                 quota_exhausted_count,
                 updated_at
             ) VALUES
-                (?, ?, 86400, 10, 8, 1, 1, ?),
-                (?, ?, 86400, 4, 3, 1, 0, ?)
+                ($1, $2, 86400, 10, 8, 1, 1, $3),
+                ($4, $5, 86400, 4, 3, 1, 0, $6)
             "#,
         )
         .bind(&key_id)
@@ -1408,7 +1408,7 @@ use super::upstream_support_and_manual_jobs::*;
                     forwarded_headers,
                     dropped_headers,
                     created_at
-                ) VALUES (?, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', ?)
+                ) VALUES ($1, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', $2)
                 "#,
             )
             .bind(&key_id)
@@ -1435,12 +1435,12 @@ use super::upstream_support_and_manual_jobs::*;
                 dropped_headers,
                 created_at
             ) VALUES
-                (?, NULL, 'GET', '/api/tavily/search', NULL, 500, 500, 'boom', 'error', NULL, NULL, '[]', '[]', ?),
-                (?, NULL, 'GET', '/api/tavily/search', NULL, 429, 429, 'quota', 'quota_exhausted', NULL, NULL, '[]', '[]', ?),
-                (?, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', ?),
-                (?, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', ?),
-                (?, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', ?),
-                (?, NULL, 'GET', '/api/tavily/search', NULL, 500, 500, 'boom', 'error', NULL, NULL, '[]', '[]', ?)
+                ($1, NULL, 'GET', '/api/tavily/search', NULL, 500, 500, 'boom', 'error', NULL, NULL, '[]', '[]', $2),
+                ($3, NULL, 'GET', '/api/tavily/search', NULL, 429, 429, 'quota', 'quota_exhausted', NULL, NULL, '[]', '[]', $4),
+                ($5, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', $6),
+                ($7, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', $8),
+                ($9, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', $10),
+                ($11, NULL, 'GET', '/api/tavily/search', NULL, 500, 500, 'boom', 'error', NULL, NULL, '[]', '[]', $12)
             "#,
         )
         .bind(&key_id)
@@ -1483,9 +1483,9 @@ use super::upstream_support_and_manual_jobs::*;
                 local_estimated_credits,
                 updated_at
             ) VALUES
-                (?, 60, 10, 8, 1, 1, 8, 2, 0, 0, 0, 0, 0, 0, 0, 10, 0, ?),
-                (?, 60, 4, 3, 1, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, ?),
-                (?, 86400, 4, 3, 1, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, ?)
+                ($1, 60, 10, 8, 1, 1, 8, 2, 0, 0, 0, 0, 0, 0, 0, 10, 0, $2),
+                ($3, 60, 4, 3, 1, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, $4),
+                ($5, 86400, 4, 3, 1, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, $6)
             "#,
         )
         .bind(today_minute_bucket)
@@ -1502,7 +1502,7 @@ use super::upstream_support_and_manual_jobs::*;
             r#"
             INSERT INTO api_key_quarantines (
                 id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at
-            ) VALUES (?, ?, 'usage', 'quota_exhausted', 'quota exhausted', 'month quarantine', ?, NULL)
+            ) VALUES ($1, $2, 'usage', 'quota_exhausted', 'quota exhausted', 'month quarantine', $3, NULL)
             "#,
         )
         .bind("summary-window-quarantine")
@@ -1540,11 +1540,11 @@ use super::upstream_support_and_manual_jobs::*;
                 quarantine_after,
                 created_at
             ) VALUES
-                (?, ?, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?),
-                (?, ?, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?),
-                (?, ?, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?),
-                (?, ?, 'admin', 'manual_mark_exhausted', '管理员手动标记 exhausted', 'manual_mark_exhausted', '确认该 Key 额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?),
-                (?, ?, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?)
+                ($1, $2, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $3),
+                ($4, $5, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $6),
+                ($7, $8, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $9),
+                ($10, $11, 'admin', 'manual_mark_exhausted', '管理员手动标记 exhausted', 'manual_mark_exhausted', '确认该 Key 额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $12),
+                ($13, $14, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $15)
             "#,
         )
         .bind("summary-window-maint-today-a")
@@ -1736,10 +1736,10 @@ use super::upstream_support_and_manual_jobs::*;
                 dropped_headers,
                 created_at
             ) VALUES
-                (?, 'token-success', 'POST', '/search', 'q=koha', 200, 200, NULL, 'success', NULL, 'none', NULL, X'7B7D', X'5B5D', '[]', '[]', ?),
-                (?, 'token-error', 'POST', '/search', 'q=bug', 401, 401, 'account deactivated', 'error', 'upstream_account_deactivated_401', 'quarantined', 'The system automatically quarantined this key', X'7B7D', X'5B5D', '[\"x-forwarded-for\"]', '[\"authorization\"]', ?),
-                (?, 'token-search-initialize', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, ?, X'5B5D', '[]', '[]', ?),
-                (?, 'token-batch-mixed', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, ?, X'5B5D', '[]', '[]', ?)
+                ($1, 'token-success', 'POST', '/search', 'q=koha', 200, 200, NULL, 'success', NULL, 'none', NULL, X'7B7D', X'5B5D', '[]', '[]', $2),
+                ($3, 'token-error', 'POST', '/search', 'q=bug', 401, 401, 'account deactivated', 'error', 'upstream_account_deactivated_401', 'quarantined', 'The system automatically quarantined this key', X'7B7D', X'5B5D', '[\"x-forwarded-for\"]', '[\"authorization\"]', $4),
+                ($5, 'token-search-initialize', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, $6, X'5B5D', '[]', '[]', $7),
+                ($8, 'token-batch-mixed', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, $9, X'5B5D', '[]', '[]', $10)
             "#,
         )
         .bind(&key_id)
@@ -1775,7 +1775,7 @@ use super::upstream_support_and_manual_jobs::*;
                 forwarded_headers,
                 dropped_headers,
                 created_at
-            ) VALUES (?, 'token-neutral', 'POST', '/mcp', NULL, 202, NULL, NULL, 'unknown', NULL, 'none', NULL, ?, X'5B5D', '[]', '[]', ?)
+            ) VALUES ($1, 'token-neutral', 'POST', '/mcp', NULL, 202, NULL, NULL, 'unknown', NULL, 'none', NULL, $2, X'5B5D', '[]', '[]', $3)
             "#,
         )
         .bind(&key_id)
@@ -1808,7 +1808,7 @@ use super::upstream_support_and_manual_jobs::*;
                 forwarded_headers,
                 dropped_headers,
                 created_at
-            ) VALUES (?, 'token-session-delete', 'DELETE', '/mcp', NULL, 405, 405, 'Method Not Allowed: Session termination not supported', 'error', 'mcp:session-delete-unsupported', 'MCP | session delete unsupported', NULL, NULL, 'mcp_method_405', 'none', NULL, X'7B7D', ?, '[]', '[]', ?)
+            ) VALUES ($1, 'token-session-delete', 'DELETE', '/mcp', NULL, 405, 405, 'Method Not Allowed: Session termination not supported', 'error', 'mcp:session-delete-unsupported', 'MCP | session delete unsupported', NULL, NULL, 'mcp_method_405', 'none', NULL, X'7B7D', $2, '[]', '[]', $3)
             "#,
         )
         .bind(&key_id)
@@ -2217,9 +2217,9 @@ use super::upstream_support_and_manual_jobs::*;
                 visibility,
                 created_at
             ) VALUES
-                (?, 'token-a', 'POST', '/api/tavily/search', 'q=a', 200, 200, NULL, 'success', 'api:search', 'API | search', NULL, 2, NULL, 'none', NULL, X'7B7D', X'5B5D', '[]', '[]', 'visible', ?),
-                (?, 'token-b', 'POST', '/api/tavily/search', 'q=b', 500, 500, 'boom', 'error', 'api:search', 'API | search', NULL, NULL, 'upstream_500', 'quarantined', 'The system automatically quarantined this key', X'7B7D', X'5B5D', '[]', '[]', 'visible', ?),
-                (?, 'token-c', 'POST', '/api/tavily/extract', 'q=c', 200, 200, NULL, 'success', 'api:extract', 'API | extract', NULL, 3, NULL, 'none', NULL, X'7B7D', X'5B5D', '[]', '[]', 'visible', ?)
+                ($1, 'token-a', 'POST', '/api/tavily/search', 'q=a', 200, 200, NULL, 'success', 'api:search', 'API | search', NULL, 2, NULL, 'none', NULL, X'7B7D', X'5B5D', '[]', '[]', 'visible', $2),
+                ($3, 'token-b', 'POST', '/api/tavily/search', 'q=b', 500, 500, 'boom', 'error', 'api:search', 'API | search', NULL, NULL, 'upstream_500', 'quarantined', 'The system automatically quarantined this key', X'7B7D', X'5B5D', '[]', '[]', 'visible', $4),
+                ($5, 'token-c', 'POST', '/api/tavily/extract', 'q=c', 200, 200, NULL, 'success', 'api:extract', 'API | extract', NULL, 3, NULL, 'none', NULL, X'7B7D', X'5B5D', '[]', '[]', 'visible', $6)
             "#,
         )
         .bind(&key_id)

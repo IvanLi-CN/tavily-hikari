@@ -61,7 +61,7 @@ async fn alerts_endpoints_default_to_all_history_while_dashboard_recent_alerts_s
                 forwarded_headers,
                 dropped_headers,
                 created_at
-            ) VALUES (?, ?, 'POST', '/api/tavily/search', 'max_results=5', 429, 429, 'HTTP 429', 'error', '{"query":"quota"}', '{"status":429}', '[]', '[]', ?)
+            ) VALUES ($1, $2, 'POST', '/api/tavily/search', 'max_results=5', 429, 429, 'HTTP 429', 'error', '{"query":"quota"}', '{"status":429}', '[]', '[]', $3)
             RETURNING id
             "#,
         )
@@ -94,7 +94,7 @@ async fn alerts_endpoints_default_to_all_history_while_dashboard_recent_alerts_s
                 api_key_id,
                 request_log_id,
                 created_at
-            ) VALUES (?, 'POST', '/api/tavily/search', 'max_results=5', 429, NULL, 'tavily_search', 'Tavily Search', 'POST /api/tavily/search', 'error', 'HTTP 429', 'upstream_rate_limited_429', 'none', 'none', 'none', 1, ?, ?, ?)
+            ) VALUES ($1, 'POST', '/api/tavily/search', 'max_results=5', 429, NULL, 'tavily_search', 'Tavily Search', 'POST /api/tavily/search', 'error', 'HTTP 429', 'upstream_rate_limited_429', 'none', 'none', 'none', 1, $2, $3, $4)
             RETURNING id
             "#,
         )
@@ -123,7 +123,7 @@ async fn alerts_endpoints_default_to_all_history_while_dashboard_recent_alerts_s
                 forwarded_headers,
                 dropped_headers,
                 created_at
-            ) VALUES (?, ?, 'POST', '/api/tavily/search', NULL, 432, 432, 'usage limit', 'quota_exhausted', ?, ?, '[]', '[]', ?)
+            ) VALUES ($1, $2, 'POST', '/api/tavily/search', NULL, 432, 432, 'usage limit', 'quota_exhausted', $3, $4, '[]', '[]', $5)
             RETURNING id
             "#,
         )
@@ -156,7 +156,7 @@ async fn alerts_endpoints_default_to_all_history_while_dashboard_recent_alerts_s
                 counts_business_quota,
                 request_log_id,
                 created_at
-            ) VALUES (?, 'POST', '/api/tavily/search', NULL, 432, NULL, 'tavily_search', 'Tavily Search', 'POST /api/tavily/search', 'quota_exhausted', ?, 'none', 'none', 'none', 1, ?, ?)
+            ) VALUES ($1, 'POST', '/api/tavily/search', NULL, 432, NULL, 'tavily_search', 'Tavily Search', 'POST /api/tavily/search', 'quota_exhausted', $2, 'none', 'none', 'none', 1, $3, $4)
             "#,
         )
         .bind(&token.id)
@@ -187,7 +187,7 @@ async fn alerts_endpoints_default_to_all_history_while_dashboard_recent_alerts_s
                 counts_business_quota,
                 api_key_id,
                 created_at
-            ) VALUES (?, 'POST', '/mcp', NULL, 429, -1, 'mcp_search', 'MCP Search', 'POST /mcp', 'quota_exhausted', 'hourly any-request limit exceeded', 'none', 'none', 'none', 0, NULL, ?)
+            ) VALUES ($1, 'POST', '/mcp', NULL, 429, -1, 'mcp_search', 'MCP Search', 'POST /mcp', 'quota_exhausted', 'hourly any-request limit exceeded', 'none', 'none', 'none', 0, NULL, $2)
             "#,
         )
         .bind(&token.id)
@@ -216,7 +216,7 @@ async fn alerts_endpoints_default_to_all_history_while_dashboard_recent_alerts_s
                 counts_business_quota,
                 api_key_id,
                 created_at
-            ) VALUES (?, 'POST', '/api/tavily/search', NULL, 429, NULL, 'tavily_search', 'Tavily Search', 'POST /api/tavily/search', 'quota_exhausted', 'quota exhausted', 'none', 'none', 'none', 1, ?, ?)
+            ) VALUES ($1, 'POST', '/api/tavily/search', NULL, 429, NULL, 'tavily_search', 'Tavily Search', 'POST /api/tavily/search', 'quota_exhausted', 'quota exhausted', 'none', 'none', 'none', 1, $2, $3)
             "#,
         )
         .bind(&token.id)
@@ -246,7 +246,7 @@ async fn alerts_endpoints_default_to_all_history_while_dashboard_recent_alerts_s
                 counts_business_quota,
                 api_key_id,
                 created_at
-            ) VALUES (?, 'POST', '/api/tavily/search', NULL, 429, NULL, 'tavily_search', 'Tavily Search', 'POST /api/tavily/search', 'quota_exhausted', 'old quota exhausted', 'none', 'none', 'none', 1, ?, ?)
+            ) VALUES ($1, 'POST', '/api/tavily/search', NULL, 429, NULL, 'tavily_search', 'Tavily Search', 'POST /api/tavily/search', 'quota_exhausted', 'old quota exhausted', 'none', 'none', 'none', 1, $2, $3)
             "#,
         )
         .bind(&token.id)
@@ -271,7 +271,7 @@ async fn alerts_endpoints_default_to_all_history_while_dashboard_recent_alerts_s
                 auth_token_log_id,
                 auth_token_id,
                 created_at
-            ) VALUES (?, ?, 'system', 'quarantine', 'Quarantine key', 'account_deactivated', 'Upstream account deactivated', 'The upstream disabled this key.', ?, ?, ?, ?)
+            ) VALUES ($1, $2, 'system', 'quarantine', 'Quarantine key', 'account_deactivated', 'Upstream account deactivated', 'The upstream disabled this key.', $3, $4, $5, $6)
             "#,
         )
         .bind("maint-alert-1")
@@ -754,7 +754,7 @@ async fn admin_alerts_canonical_events_use_bounded_projection_reads() {
     sqlx::query(
         r#"INSERT INTO observability.dashboard_alert_projection_events
                (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at)
-           VALUES ('auth_token_log', 'alert-source-1', ?, 'alert-sort-1', ?, ?)"#,
+           VALUES ('auth_token_log', 'alert-source-1', $1, 'alert-sort-1', $2, $3)"#,
     )
     .bind(occurred_at)
     .bind(&payload)
@@ -805,9 +805,9 @@ async fn admin_alerts_canonical_events_use_bounded_projection_reads() {
              SELECT current.rowid
                FROM observability.dashboard_alert_projection_events AS current
                     INDEXED BY idx_dashboard_alert_projection_events_time
-              WHERE current.rowid <= ?
-                AND current.occurred_at >= ?
-                AND (current.occurred_at, current.row_sort_id) < (?, ?)
+              WHERE current.rowid <= $1
+                AND current.occurred_at >= $2
+                AND (current.occurred_at, current.row_sort_id) < ($3, $4)
               ORDER BY current.occurred_at DESC, current.row_sort_id DESC
               LIMIT 50"#,
     )
@@ -844,7 +844,7 @@ async fn admin_alerts_canonical_events_use_bounded_projection_reads() {
     sqlx::query(
         r#"INSERT INTO observability.admin_alert_canonical_group_events
                (build_generation, source_kind, source_id, occurred_at, row_sort_id, partition_key, payload_json)
-           VALUES (17, 'auth_token_log', 'alert-source-1', ?, 'alert-sort-1', 'key:key-1', ?)"#,
+           VALUES (17, 'auth_token_log', 'alert-source-1', $1, 'alert-sort-1', 'key:key-1', $2)"#,
     )
     .bind(occurred_at)
     .bind(&payload)
@@ -933,7 +933,7 @@ async fn admin_alerts_canonical_events_use_bounded_projection_reads() {
             r#"INSERT INTO observability.admin_alert_canonical_group_events
                    (build_generation, source_kind, source_id, occurred_at, row_sort_id,
                     partition_key, payload_json)
-               VALUES (18, 'auth_token_log', ?, ?, ?, 'key:key-1', ?)"#,
+               VALUES (18, 'auth_token_log', $1, $2, $3, 'key:key-1', $4)"#,
         )
         .bind(format!("catalog-source-{index}"))
         .bind(occurred_at + 100 + index)
@@ -1006,7 +1006,7 @@ async fn admin_alerts_canonical_events_use_bounded_projection_reads() {
         sqlx::query(
             r#"INSERT INTO observability.admin_alert_canonical_catalog_facets
                    (build_generation, facet_kind, facet_identity, facet_value, facet_label, item_count)
-               VALUES (19, 'token', ?, ?, ?, 1)"#,
+               VALUES (19, 'token', $1, $2, $3, 1)"#,
         )
         .bind(&value)
         .bind(&value)
@@ -1094,7 +1094,7 @@ async fn admin_alerts_canonical_events_use_bounded_projection_reads() {
         sqlx::query(
             r#"INSERT INTO observability.admin_alert_canonical_catalog_facets
                    (build_generation, facet_kind, facet_identity, facet_value, facet_label, item_count)
-               VALUES (20, 'token', ?, ?, ?, 1)"#,
+               VALUES (20, 'token', $1, $2, $3, 1)"#,
         )
         .bind(&value)
         .bind(&value)
@@ -1162,7 +1162,7 @@ async fn admin_alerts_canonical_events_use_bounded_projection_reads() {
         sqlx::query(
             r#"INSERT INTO observability.admin_alert_canonical_catalog_facets
                    (build_generation, facet_kind, facet_identity, facet_value, facet_label, item_count)
-               VALUES (21, 'user', ?, 'user-1', ?, 1)"#,
+               VALUES (21, 'user', $1, 'user-1', $2, 1)"#,
         )
         .bind(identity)
         .bind(label)
@@ -2085,7 +2085,7 @@ async fn alerts_and_dashboard_recent_alerts_include_api_key_exhausted_and_job_fa
             quarantine_after,
             created_at
         ) VALUES (
-            ?, ?, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?
+            $1, $2, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $3
         )
         "#,
     )
@@ -2100,7 +2100,7 @@ async fn alerts_and_dashboard_recent_alerts_include_api_key_exhausted_and_job_fa
         r#"
         INSERT INTO scheduled_jobs (
             job_type, trigger_source, key_id, status, attempt, message, queued_at, started_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         "#,
     )
     .bind("quota_sync")

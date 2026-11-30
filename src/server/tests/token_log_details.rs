@@ -54,7 +54,7 @@ use super::upstream_support_and_manual_jobs::*;
                 dropped_headers,
                 visibility,
                 created_at
-            ) VALUES (?, ?, 'POST', '/mcp', NULL, 200, 200, NULL, 'success', 'mcp:search', 'MCP | search', NULL, 2, NULL, 'none', NULL, ?, ?, '["x-request-id"]', '[]', 'visible', ?)
+            ) VALUES ($1, $2, 'POST', '/mcp', NULL, 200, 200, NULL, 'success', 'mcp:search', 'MCP | search', NULL, 2, NULL, 'none', NULL, $3, $4, '["x-request-id"]', '[]', 'visible', $5)
             RETURNING id
             "#,
         )
@@ -91,7 +91,7 @@ use super::upstream_support_and_manual_jobs::*;
                 api_key_id,
                 request_log_id,
                 created_at
-            ) VALUES (?, 'POST', '/mcp', NULL, 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 2, 'charged', ?, ?, ?)
+            ) VALUES ($1, 'POST', '/mcp', NULL, 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 2, 'charged', $2, $3, $4)
             RETURNING id
             "#,
         )
@@ -226,7 +226,7 @@ use super::upstream_support_and_manual_jobs::*;
                 api_key_id,
                 request_log_id,
                 created_at
-            ) VALUES (?, 'POST', '/mcp', NULL, 200, 202, 'mcp:notifications/initialized', 'MCP | notifications/initialized', NULL, 'success', NULL, NULL, 'none', NULL, 0, NULL, 'none', ?, NULL, ?)
+            ) VALUES ($1, 'POST', '/mcp', NULL, 200, 202, 'mcp:notifications/initialized', 'MCP | notifications/initialized', NULL, 'success', NULL, NULL, 'none', NULL, 0, NULL, 'none', $2, NULL, $3)
             RETURNING id
             "#,
         )
