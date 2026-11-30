@@ -1616,8 +1616,8 @@ impl KeyStore {
         if token_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut builder = QueryBuilder::new(
-            "SELECT token_id, SUM(count) as total FROM token_usage_buckets WHERE granularity = ",
+        let mut builder = QueryBuilder::<sqlx::Postgres>::new(
+            "SELECT token_id, SUM(count)::bigint AS total FROM core.token_usage_buckets WHERE granularity = ",
         );
         builder.push_bind(granularity);
         builder.push(" AND bucket_start >= ");
@@ -1632,7 +1632,7 @@ impl KeyStore {
         builder.push(") GROUP BY token_id");
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(self.sqlite_pool()?)
+            .fetch_all(self.pg()?)
             .await?;
         let mut map = HashMap::new();
         for (token_id, total) in rows {
@@ -1651,8 +1651,8 @@ impl KeyStore {
         if token_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut builder = QueryBuilder::new(
-            "SELECT token_id, SUM(count) as total FROM token_usage_buckets WHERE granularity = ",
+        let mut builder = QueryBuilder::<sqlx::Postgres>::new(
+            "SELECT token_id, SUM(count)::bigint AS total FROM core.token_usage_buckets WHERE granularity = ",
         );
         builder.push_bind(granularity);
         builder.push(" AND bucket_start >= ");
@@ -1669,7 +1669,7 @@ impl KeyStore {
         builder.push(") GROUP BY token_id");
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(self.sqlite_pool()?)
+            .fetch_all(self.pg()?)
             .await?;
         let mut map = HashMap::new();
         for (token_id, total) in rows {
