@@ -1687,8 +1687,8 @@ impl KeyStore {
         if token_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut builder = QueryBuilder::new(
-            "SELECT token_id, MIN(bucket_start) as earliest FROM token_usage_buckets WHERE granularity = ",
+        let mut builder = QueryBuilder::<sqlx::Postgres>::new(
+            "SELECT token_id, MIN(bucket_start)::bigint AS earliest FROM core.token_usage_buckets WHERE granularity = ",
         );
         builder.push_bind(granularity);
         builder.push(" AND bucket_start >= ");
@@ -1704,7 +1704,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(self.sqlite_pool()?)
+            .fetch_all(self.pg()?)
             .await?;
         let mut map = HashMap::new();
         for (token_id, bucket_start) in rows {
@@ -1722,8 +1722,8 @@ impl KeyStore {
         if user_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut builder = QueryBuilder::new(
-            "SELECT user_id, MIN(bucket_start) as earliest FROM account_usage_buckets WHERE granularity = ",
+        let mut builder = QueryBuilder::<sqlx::Postgres>::new(
+            "SELECT user_id, MIN(bucket_start)::bigint AS earliest FROM core.account_usage_buckets WHERE granularity = ",
         );
         builder.push_bind(granularity);
         builder.push(" AND bucket_start >= ");
@@ -1739,7 +1739,7 @@ impl KeyStore {
 
         let rows = builder
             .build_query_as::<(String, i64)>()
-            .fetch_all(self.sqlite_pool()?)
+            .fetch_all(self.pg()?)
             .await?;
         let mut map = HashMap::new();
         for (user_id, bucket_start) in rows {
