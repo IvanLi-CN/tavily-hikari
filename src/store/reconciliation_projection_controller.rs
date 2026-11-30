@@ -521,7 +521,7 @@ impl<'a> ReconciliationProjectionController<'a> {
                  WHERE id = 'local' AND cursor_token_id = $1 AND cursor_key_id = $2
                    AND cursor_period_code = $3 AND completed = 0
                    AND identity_repair_generation = $4
-               ) THEN 1 ELSE 0 END"#,
+               ) THEN 1 ELSE 0 END::bigint"#,
         )
         .bind(&state.cursor_token_id)
         .bind(&state.cursor_key_id)

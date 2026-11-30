@@ -119,7 +119,7 @@ impl KeyStore {
         let cursor_matches: i64 = sqlx::query_scalar(
             "SELECT CASE WHEN EXISTS(SELECT 1 FROM core.upstream_reconciliation_research_scan_state \
              WHERE id = 'local' AND cursor_next_poll_at = $1 AND cursor_key_id = $2 \
-             AND cursor_request_id = $3) THEN 1 ELSE 0 END",
+             AND cursor_request_id = $3) THEN 1 ELSE 0 END::bigint",
         )
         .bind(commit.expected_cursor.next_poll_at)
         .bind(&commit.expected_cursor.key_id)

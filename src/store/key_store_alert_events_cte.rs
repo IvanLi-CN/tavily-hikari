@@ -16,11 +16,11 @@ enum AlertSql<'a> {
 fn postgres_alert_sql(sql: &str) -> String {
     sql.replace(
         "json_extract(payload_json, '$.alert_type')",
-        "payload_json ->> 'alert_type'",
+        "(payload_json::jsonb) ->> 'alert_type'",
     )
     .replace(
         "json_extract(payload_json, '$.occurred_at')",
-        "(payload_json ->> 'occurred_at')::bigint",
+        "((payload_json::jsonb) ->> 'occurred_at')::bigint",
     )
     .replace("NULL AS job_attempt", "CAST(NULL AS bigint) AS job_attempt")
     .replace("NULL AS job_queued_at", "CAST(NULL AS bigint) AS job_queued_at")
@@ -96,9 +96,9 @@ fn rewrite_json_members(sql: &str) -> String {
         let member = &after[..end];
         let consumed = start + "json_extract(payload_json, '$.".len() + end + 1;
         if INT_MEMBERS.contains(&member) {
-            out.push_str(&format!("(payload_json ->> '{member}')::bigint"));
+            out.push_str(&format!("((payload_json::jsonb) ->> '{member}')::bigint"));
         } else {
-            out.push_str(&format!("(payload_json ->> '{member}')"));
+            out.push_str(&format!("((payload_json::jsonb) ->> '{member}')"));
         }
         rest = &rest[consumed..];
     }
