@@ -158,15 +158,19 @@ impl KeyStore {
     /// SQLite schema stack. It is not schema creation, so it stays.
     #[cfg(not(test))]
     async fn run_warm_schema_semantic_maintenance(&self) -> Result<(), ProxyError> {
-        let suppression_present = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(SELECT 1 FROM ha_outbox_suppression WHERE id = 'local')",
-        )
-        .fetch_one(self.sqlite_pool()?)
-        .await?;
-        if suppression_present != 0 {
-            sqlx::query("DELETE FROM ha_outbox_suppression WHERE id = 'local'")
-                .execute(self.sqlite_pool()?)
-                .await?;
+        // The suppression row is a SQLite-only artifact; a PostgreSQL process has no file
+        // store to read it from.
+        if let Ok(pool) = self.sqlite_pool() {
+            let suppression_present = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS(SELECT 1 FROM ha_outbox_suppression WHERE id = 'local')",
+            )
+            .fetch_one(pool)
+            .await?;
+            if suppression_present != 0 {
+                sqlx::query("DELETE FROM ha_outbox_suppression WHERE id = 'local'")
+                    .execute(pool)
+                    .await?;
+            }
         }
         // The semantic maintenance below is PostgreSQL work; a SQLite-only store
         // has no pool to run it against.
@@ -423,7 +427,12 @@ impl KeyStore {
         };
         store.pg_pool = Some(pg_store.pool().clone());
         crate::forward_proxy::ensure_forward_proxy_schema(store.pg()?).await?;
+        // The warm-start maintenance carries the one-time backfills: account quota, base
+        // entitlements, limit snapshot history and the forced relogin. Running only the
+        // lighter variant would leave every upgraded deployment without them.
         store.run_postgres_semantic_maintenance().await?;
+        #[cfg(not(test))]
+        store.run_warm_schema_semantic_maintenance().await?;
         Ok(store)
     }
 
