@@ -1313,6 +1313,13 @@ impl KeyStore {
                 conn.commit().await?;
                 Ok(job_id)
             }
+            // Two claimers can pass the unlocked lookup together; the unique active-identity
+            // index then rejects the loser. That is a lost race, not a failure: the winner owns
+            // the job.
+            Err(err) if Self::is_scheduled_job_active_identity_conflict(&err) => {
+                conn.rollback().await?;
+                Ok(None)
+            }
             Err(err) => {
                 conn.rollback().await?;
                 Err(err)
