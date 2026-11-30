@@ -78,6 +78,11 @@ pub struct PgStore {
     config: PgConfig,
 }
 
+/// IANA name of the zone the rollup triggers must use for local-day boundaries.
+fn local_timezone_guc_value() -> String {
+    iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string())
+}
+
 impl PgStore {
     /// Connects with conservative defaults.
     pub async fn connect(database_url: &str) -> Result<Self, PgConnectError> {
@@ -109,9 +114,23 @@ impl PgStore {
         .map_err(PgConnectError::Probe)?;
         connection.close().await.ok();
 
+        // The derived-state triggers read `app.local_timezone` to compute local-day
+        // boundaries, and an unset setting aborts the write loudly. Set it once per pooled
+        // connection from the same zone the Rust thresholds use.
+        let local_timezone = local_timezone_guc_value();
         let pool = PgPoolOptions::new()
             .max_connections(config.max_connections())
             .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
+            .after_connect(move |connection, _meta| {
+                let zone = local_timezone.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('app.local_timezone', $1, false)")
+                        .bind(zone)
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            })
             .connect_lazy_with(options);
         let store = Self { pool, config };
 
