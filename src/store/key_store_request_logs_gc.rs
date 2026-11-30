@@ -645,7 +645,7 @@ impl KeyStore {
         let exists = match target_day {
             Some((day_start, day_end)) => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM observability.request_logs WHERE created_at >= $1 AND created_at < $2 AND created_at < $3 LIMIT 1",
+                    "SELECT 1::bigint FROM observability.request_logs WHERE created_at >= $1 AND created_at < $2 AND created_at < $3 LIMIT 1",
                 )
                 .bind(day_start)
                 .bind(day_end)
@@ -655,7 +655,7 @@ impl KeyStore {
             }
             None => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM observability.request_logs WHERE created_at < $1 LIMIT 1",
+                    "SELECT 1::bigint FROM observability.request_logs WHERE created_at < $1 LIMIT 1",
                 )
                 .bind(threshold)
                 .fetch_optional(self.pg()?)
@@ -681,7 +681,7 @@ impl KeyStore {
         let exists = match target_day {
             Some((day_start, day_end)) => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM observability.request_log_catalog_rollups WHERE bucket_start >= $1 AND bucket_start < $2 AND bucket_start < $3 LIMIT 1",
+                    "SELECT 1::bigint FROM observability.request_log_catalog_rollups WHERE bucket_start >= $1 AND bucket_start < $2 AND bucket_start < $3 LIMIT 1",
                 )
                 .bind(day_start)
                 .bind(day_end)
@@ -691,7 +691,7 @@ impl KeyStore {
             }
             None => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM observability.request_log_catalog_rollups WHERE bucket_start < $1 LIMIT 1",
+                    "SELECT 1::bigint FROM observability.request_log_catalog_rollups WHERE bucket_start < $1 LIMIT 1",
                 )
                 .bind(threshold)
                 .fetch_optional(self.pg()?)
