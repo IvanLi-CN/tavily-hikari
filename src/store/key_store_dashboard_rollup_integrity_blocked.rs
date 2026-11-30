@@ -1340,10 +1340,12 @@ impl KeyStore {
         }
         let source_recovery_pending: i64 = sqlx::query_scalar(
             r#"SELECT (
-                   EXISTS(SELECT 1 FROM observability.dashboard_rollup_integrity_work_items
-                          WHERE status = 'pending' AND range_start < $1 AND range_end > $2)
-                   OR EXISTS(SELECT 1 FROM observability.dashboard_rollup_rebalance_recovery
-                             WHERE status = 'pending' AND cursor < $1 AND range_end > $2)
+                   (to_regclass('observability.dashboard_rollup_integrity_work_items') IS NOT NULL
+                    AND EXISTS(SELECT 1 FROM observability.dashboard_rollup_integrity_work_items
+                               WHERE status = 'pending' AND range_start < $1 AND range_end > $2))
+                   OR (to_regclass('observability.dashboard_rollup_rebalance_recovery') IS NOT NULL
+                       AND EXISTS(SELECT 1 FROM observability.dashboard_rollup_rebalance_recovery
+                                  WHERE status = 'pending' AND cursor < $1 AND range_end > $2))
                )::int::bigint"#,
         )
         .bind(day_end)
