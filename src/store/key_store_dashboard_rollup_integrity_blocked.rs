@@ -122,13 +122,24 @@ impl KeyStore {
             if status == "complete" || cursor < range_end {
                 return Ok(());
             }
-            let pending_work: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM observability.dashboard_rollup_integrity_work_items WHERE status = 'pending' AND range_start >= $1 AND range_start < $2",
+            // A pre-integrity deployment has no scheduler tables; its missing work items must
+            // count as none instead of failing the probe.
+            let work_items_present: bool = sqlx::query_scalar(
+                "SELECT to_regclass('observability.dashboard_rollup_integrity_work_items') IS NOT NULL",
             )
-            .bind(range_start)
-            .bind(range_end)
             .fetch_one(self.pg()?)
             .await?;
+            let pending_work: i64 = if work_items_present {
+                sqlx::query_scalar(
+                    "SELECT COUNT(*)::bigint FROM observability.dashboard_rollup_integrity_work_items WHERE status = 'pending' AND range_start >= $1 AND range_start < $2",
+                )
+                .bind(range_start)
+                .bind(range_end)
+                .fetch_one(self.pg()?)
+                .await?
+            } else {
+                0
+            };
             let pending_days: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM observability.dashboard_rollup_integrity_day_reaudits WHERE status = 'pending' AND bucket_end > $1 AND bucket_start < $2",
             )

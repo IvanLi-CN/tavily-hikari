@@ -137,16 +137,26 @@ impl KeyStore {
         if cursor < day_end {
             return Ok(false);
         }
-        let pending_slices: i64 = sqlx::query_scalar(
-            r#"
-            SELECT COUNT(*) FROM observability.dashboard_rollup_integrity_work_items
-            WHERE status = 'pending' AND range_start >= $1 AND range_start < $2
-            "#,
+        // Legacy deployments have no scheduler tables; treat the missing work items as none.
+        let work_items_present: bool = sqlx::query_scalar(
+            "SELECT to_regclass('observability.dashboard_rollup_integrity_work_items') IS NOT NULL",
         )
-        .bind(day_start)
-        .bind(day_end)
         .fetch_one(self.pg()?)
         .await?;
+        let pending_slices: i64 = if work_items_present {
+            sqlx::query_scalar(
+                r#"
+                SELECT COUNT(*)::bigint FROM observability.dashboard_rollup_integrity_work_items
+                WHERE status = 'pending' AND range_start >= $1 AND range_start < $2
+                "#,
+            )
+            .bind(day_start)
+            .bind(day_end)
+            .fetch_one(self.pg()?)
+            .await?
+        } else {
+            0
+        };
         if pending_slices > 0 {
             return Ok(false);
         }
