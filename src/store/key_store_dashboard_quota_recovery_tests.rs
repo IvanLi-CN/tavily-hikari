@@ -403,6 +403,7 @@ async fn dashboard_quota_recovery_cancellation_leaves_no_partial_stage_to_reuse(
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: asserts SQLite EXPLAIN QUERY PLAN output, which PostgreSQL does not produce"]
 async fn dashboard_quota_recovery_queries_use_existing_indexes() {
     let (_temp_dir, store, _bounds) = dashboard_quota_recovery_store().await;
     seed_dashboard_quota_recovery_samples(&store, 1).await;

@@ -81,7 +81,12 @@ fn rewrite_json_members(sql: &str) -> String {
         let after = &rest[start + "json_extract(payload_json, '$.".len()..];
         let end = after.find('\'').expect("json member is quoted");
         let member = &after[..end];
-        let consumed = start + "json_extract(payload_json, '$.".len() + end + 1;
+        let mut consumed = start + "json_extract(payload_json, '$.".len() + end + 1;
+        // The replacement carries its own parentheses, so the call's closing `)` is consumed
+        // here; leaving it would close the enclosing filter early.
+        if rest[consumed..].starts_with(')') {
+            consumed += 1;
+        }
         if INT_MEMBERS.contains(&member) {
             out.push_str(&format!("(payload_json::jsonb ->> '{member}')::bigint"));
         } else {
