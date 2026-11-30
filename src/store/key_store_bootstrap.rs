@@ -182,6 +182,16 @@ impl KeyStore {
 
     /// The PostgreSQL half of the warm-start maintenance, shared by both constructors.
     async fn run_postgres_semantic_maintenance(&self) -> Result<(), ProxyError> {
+        // The SQLite startup creates and seeds this singleton; the PostgreSQL baseline only
+        // creates the table, so the lifecycle reader would get no row without it.
+        sqlx::query(
+            r#"INSERT INTO core.api_key_membership_history_state (singleton, tracked_from)
+               VALUES (1, $1)
+               ON CONFLICT (singleton) DO NOTHING"#,
+        )
+        .bind(self.backend_time.now_ts())
+        .execute(self.pg()?)
+        .await?;
         self.seed_linuxdo_system_tags().await?;
         self.sync_linuxdo_system_tag_default_deltas_with_env().await?;
         self.backfill_linuxdo_user_tag_bindings().await?;
