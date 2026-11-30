@@ -548,7 +548,7 @@ impl TavilyProxy {
         api_key_id: &str,
     ) -> Result<(Option<String>, Option<String>), ProxyError> {
         let row = sqlx::query_as::<_, (Option<String>, Option<String>)>(
-            "SELECT registration_ip, registration_region FROM api_keys WHERE id = ? LIMIT 1",
+            "SELECT registration_ip, registration_region FROM core.api_keys WHERE id = $1 LIMIT 1",
         )
         .bind(api_key_id)
         .fetch_optional(self.key_store.pg()?)
