@@ -28,19 +28,6 @@ fn postgres_alert_sql(sql: &str) -> String {
     .replace("NULL AS job_finished_at", "CAST(NULL AS bigint) AS job_finished_at")
     .replace("NULL AS request_log_id", "CAST(NULL AS bigint) AS request_log_id")
     .replace("NULL AS counts_business_quota", "CAST(NULL AS bigint) AS counts_business_quota")
-    .replace(
-        "printf('atl:%020lld', atl.id)",
-        "('atl:' || lpad(CAST(atl.id AS text), 20, '0'))",
-    )
-    .replace(
-        "printf('job:%020lld', j.id)",
-        "('job:' || lpad(CAST(j.id AS text), 20, '0'))",
-    )
-    .replace("printf('maint:%s', m.id)", "('maint:' || CAST(m.id AS text))")
-    .replace(
-        "printf('maint:%s', atl.api_key_id)",
-        "('maint:' || CAST(atl.api_key_id AS text))",
-    )
     .replace("CAST(atl.id AS TEXT)", "CAST(atl.id AS text)")
     .replace("CAST(m.id AS TEXT)", "CAST(m.id AS text)")
     .replace("CAST(j.id AS TEXT)", "CAST(j.id AS text)")
@@ -449,7 +436,7 @@ impl KeyStore {
         query.push(format!(
             r#" AS source_kind,
                 CAST(atl.id AS TEXT) AS source_id,
-                printf('atl:%020lld', atl.id) AS row_sort_id,
+                ('atl:' || lpad(CAST(atl.id AS text), 20, '0')) AS row_sort_id,
                 CASE
                     WHEN atl.failure_kind = 'upstream_rate_limited_429' THEN 'upstream_rate_limited_429'
                     WHEN atl.result_status = 'quota_exhausted' AND COALESCE(atl.http_status, rl.tavily_status_code) = 432 THEN 'upstream_usage_limit_432'
@@ -531,7 +518,7 @@ impl KeyStore {
         query.push(format!(
             r#" AS source_kind,
                 CAST(m.id AS TEXT) AS source_id,
-                printf('maint:%s', m.id) AS row_sort_id,
+                ('maint:' || CAST(m.id AS text)) AS row_sort_id,
                 'upstream_key_blocked' AS alert_type,
                 m.created_at AS occurred_at,
                 COALESCE(m.auth_token_id, atl.token_id) AS token_id,
@@ -600,7 +587,7 @@ impl KeyStore {
         query.push(format!(
             r#" AS source_kind,
                 CAST(m.id AS TEXT) AS source_id,
-                printf('maint:%s', m.id) AS row_sort_id,
+                ('maint:' || CAST(m.id AS text)) AS row_sort_id,
                 'api_key_exhausted' AS alert_type,
                 m.created_at AS occurred_at,
                 COALESCE(m.auth_token_id, atl.token_id) AS token_id,
@@ -671,7 +658,7 @@ impl KeyStore {
         query.push(
             r#" AS source_kind,
                 CAST(j.id AS TEXT) AS source_id,
-                printf('job:%020lld', j.id) AS row_sort_id,
+                ('job:' || lpad(CAST(j.id AS text), 20, '0')) AS row_sort_id,
                 'job_failed' AS alert_type,
                 COALESCE(j.finished_at, j.started_at, j.queued_at) AS occurred_at,
                 NULL AS token_id,
@@ -1041,7 +1028,7 @@ impl KeyStore {
         query.push(format!(
             r#" AS source_kind,
                 CAST(atl.id AS TEXT) AS source_id,
-                printf('atl:%020lld', atl.id) AS row_sort_id,
+                ('atl:' || lpad(CAST(atl.id AS text), 20, '0')) AS row_sort_id,
                 CASE
                     WHEN atl.failure_kind = 'upstream_rate_limited_429' THEN 'upstream_rate_limited_429'
                     WHEN atl.result_status = 'quota_exhausted' AND COALESCE(atl.http_status, rl.tavily_status_code) = 432 THEN 'upstream_usage_limit_432'
@@ -1119,7 +1106,7 @@ impl KeyStore {
         query.push(format!(
             r#" AS source_kind,
                 CAST(m.id AS TEXT) AS source_id,
-                printf('maint:%s', m.id) AS row_sort_id,
+                ('maint:' || CAST(m.id AS text)) AS row_sort_id,
                 'upstream_key_blocked' AS alert_type,
                 m.created_at AS occurred_at,
                 COALESCE(m.auth_token_id, atl.token_id) AS token_id,
@@ -1188,7 +1175,7 @@ impl KeyStore {
         query.push(format!(
             r#" AS source_kind,
                 CAST(m.id AS TEXT) AS source_id,
-                printf('maint:%s', m.id) AS row_sort_id,
+                ('maint:' || CAST(m.id AS text)) AS row_sort_id,
                 'api_key_exhausted' AS alert_type,
                 m.created_at AS occurred_at,
                 COALESCE(m.auth_token_id, atl.token_id) AS token_id,
@@ -1259,7 +1246,7 @@ impl KeyStore {
         query.push(
             r#" AS source_kind,
                 CAST(j.id AS TEXT) AS source_id,
-                printf('job:%020lld', j.id) AS row_sort_id,
+                ('job:' || lpad(CAST(j.id AS text), 20, '0')) AS row_sort_id,
                 'job_failed' AS alert_type,
                 COALESCE(j.finished_at, j.started_at, j.queued_at) AS occurred_at,
                 NULL AS token_id,
