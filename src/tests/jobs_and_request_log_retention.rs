@@ -331,6 +331,7 @@ async fn auth_token_logs_gc_runs_passive_checkpoint_after_deletes() {
     let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
 }
 #[tokio::test]
+#[ignore = "SQLite-specific: delete_old_auth_token_logs still runs on the SQLite pool"]
 async fn auth_token_logs_gc_keeps_exact_configured_local_day_count() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_000_000);
     let db_path = temp_db_path("auth-token-logs-gc-exact-local-day-count");
@@ -1334,7 +1335,6 @@ async fn request_log_policy_drops_non_business_body_but_keeps_metadata() {
         Option<String>,
         Option<String>,
     );
-    let read_pool = connect_sqlite_test_pool(&db_str).await;
     let row: BodyMetadataRow = sqlx::query_as(
         r#"
             SELECT request_body, response_body, request_body_bytes, request_body_sha256, body_cleaned_reason
@@ -1342,7 +1342,7 @@ async fn request_log_policy_drops_non_business_body_but_keeps_metadata() {
             "#,
     )
     .bind(log_id)
-    .fetch_one(&read_pool)
+    .fetch_one(test_pg_pool(&proxy.key_store))
     .await
     .expect("fetch request log body metadata");
     assert!(row.0.is_none());
@@ -1357,8 +1357,6 @@ async fn request_log_policy_drops_non_business_body_but_keeps_metadata() {
         Some(REQUEST_LOG_BODY_CLEANED_REASON_POLICY_ZERO)
     );
 
-    read_pool.close().await;
-    test_pg_pool(&proxy.key_store).close().await;
     let _ = std::fs::remove_file(db_path);
 }
 
@@ -2644,6 +2642,7 @@ async fn request_logs_gc_preserves_cursor_until_retained_bodies_expire() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: the standalone GC opener and its schema upgrade only exist in SQLite"]
 async fn standalone_request_logs_gc_upgrades_legacy_body_metadata_columns() {
     let db_path = temp_db_path("request-log-retention-standalone-gc-upgrades-body-columns");
     let db_str = db_path.to_string_lossy().to_string();

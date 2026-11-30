@@ -9,13 +9,11 @@ async fn request_logs_gc_scans_bodies_without_online_schema_work() {
     let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
         .await
         .expect("proxy created");
-    let index_before: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM observability.sqlite_master WHERE type = 'index' AND name = $1",
-    )
-    .bind("idx_request_logs_body_gc_cursor")
-    .fetch_optional(proxy.key_store.pg().expect("pg pool"))
-    .await
-    .expect("read optional body index before online GC");
+    let index_before: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+        .bind("observability.idx_request_logs_body_gc_cursor")
+        .fetch_optional(proxy.key_store.pg().expect("pg pool"))
+        .await
+        .expect("read optional body index before online GC");
     assert!(index_before.is_none());
     sqlx::query(
         r#"
@@ -42,13 +40,11 @@ async fn request_logs_gc_scans_bodies_without_online_schema_work() {
         .expect("online body GC must use its bounded time-index scan");
 
     assert!(report.scanned_body_candidates >= 1);
-    let index_after: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM observability.sqlite_master WHERE type = 'index' AND name = $1",
-    )
-    .bind("idx_request_logs_body_gc_cursor")
-    .fetch_optional(proxy.key_store.pg().expect("pg pool"))
-    .await
-    .expect("read optional body index after online GC");
+    let index_after: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+        .bind("observability.idx_request_logs_body_gc_cursor")
+        .fetch_optional(proxy.key_store.pg().expect("pg pool"))
+        .await
+        .expect("read optional body index after online GC");
     assert!(
         index_after.is_none(),
         "online GC must not build schema indexes"
@@ -372,7 +368,7 @@ async fn blocked_integrity_range_does_not_advance_pending_work_before_probe() {
     sqlx::query("INSERT INTO dashboard_rollup_integrity_day_reaudits (bucket_start, bucket_end, cursor, status, updated_at, gc_blocking) VALUES ($1, $2, $3, 'pending', $4, 1)")
         .bind(day_start).bind(day_end).bind(day_start).bind(now).execute(proxy.key_store.pg().expect("pg pool")).await
         .expect("seed blocked day reaudit");
-    sqlx::query("INSERT INTO dashboard_rollup_integrity_work_items (range_start, range_end, source_fence, source_version, counts_json, status, priority, updated_at) VALUES (?, ?, 1, 0, '{}', 'pending', 3, ?)")
+    sqlx::query("INSERT INTO dashboard_rollup_integrity_work_items (range_start, range_end, source_fence, source_version, counts_json, status, priority, updated_at) VALUES ($1, $2, 1, 0, '{}', 'pending', 3, $3)")
         .bind(day_start).bind(day_start + SECS_PER_FIVE_MINUTES).bind(now).execute(proxy.key_store.pg().expect("pg pool")).await
         .expect("seed blocked pending work");
 
@@ -494,7 +490,7 @@ async fn integrity_selects_recovery_work_inside_a_closed_fence() {
     .await
     .expect("pin caught-up integrity state");
     sqlx::query(
-        "INSERT INTO dashboard_rollup_integrity_work_items (range_start, range_end, source_fence, source_version, counts_json, status, priority, recovery, updated_at) VALUES (?, ?, 0, 0, '{}', 'pending', 3, 1, ?)",
+        "INSERT INTO dashboard_rollup_integrity_work_items (range_start, range_end, source_fence, source_version, counts_json, status, priority, recovery, updated_at) VALUES ($1, $2, 0, 0, '{}', 'pending', 3, 1, $3)",
     )
     .bind(range_start)
     .bind(range_start + SECS_PER_FIVE_MINUTES)
