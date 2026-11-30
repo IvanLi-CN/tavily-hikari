@@ -2162,8 +2162,8 @@ impl KeyStore {
         }
         let (_month_start, month_count): (i64, i64) = sqlx::query_as(
             r#"
-            INSERT INTO auth_token_quota (token_id, month_start, month_count)
-            VALUES (?, ?, ?)
+            INSERT INTO core.auth_token_quota (token_id, month_start, month_count)
+            VALUES ($1, $2, $3)
             ON CONFLICT(token_id) DO UPDATE SET
                 month_start = CASE
                     WHEN excluded.month_start > auth_token_quota.month_start THEN excluded.month_start
@@ -2180,7 +2180,7 @@ impl KeyStore {
         .bind(token_id)
         .bind(current_month_start)
         .bind(delta)
-        .fetch_one(self.sqlite_pool()?)
+        .fetch_one(self.pg()?)
         .await?;
 
         Ok(month_count)
@@ -2209,8 +2209,8 @@ impl KeyStore {
         }
         let (_month_start, month_count): (i64, i64) = sqlx::query_as(
             r#"
-            INSERT INTO account_monthly_quota (user_id, month_start, month_count)
-            VALUES (?, ?, ?)
+            INSERT INTO core.account_monthly_quota (user_id, month_start, month_count)
+            VALUES ($1, $2, $3)
             ON CONFLICT(user_id) DO UPDATE SET
                 month_start = CASE
                     WHEN excluded.month_start > account_monthly_quota.month_start THEN excluded.month_start
@@ -2227,7 +2227,7 @@ impl KeyStore {
         .bind(user_id)
         .bind(current_month_start)
         .bind(delta)
-        .fetch_one(self.sqlite_pool()?)
+        .fetch_one(self.pg()?)
         .await?;
         Ok(month_count)
     }

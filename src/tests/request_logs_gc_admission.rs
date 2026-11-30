@@ -9,7 +9,7 @@ async fn request_logs_gc_scans_bodies_without_online_schema_work() {
     let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
         .await
         .expect("proxy created");
-    let index_before: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+    let index_before: Option<String> = sqlx::query_scalar("SELECT to_regclass($1::text)::text")
         .bind("observability.idx_request_logs_body_gc_cursor")
         .fetch_optional(proxy.key_store.pg().expect("pg pool"))
         .await
@@ -40,7 +40,7 @@ async fn request_logs_gc_scans_bodies_without_online_schema_work() {
         .expect("online body GC must use its bounded time-index scan");
 
     assert!(report.scanned_body_candidates >= 1);
-    let index_after: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+    let index_after: Option<String> = sqlx::query_scalar("SELECT to_regclass($1::text)::text")
         .bind("observability.idx_request_logs_body_gc_cursor")
         .fetch_optional(proxy.key_store.pg().expect("pg pool"))
         .await
