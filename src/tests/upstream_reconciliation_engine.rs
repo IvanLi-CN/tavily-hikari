@@ -769,7 +769,7 @@ async fn reconciliation_projection_is_cancellation_safe() {
         .await
         .expect("create proxy"),
     );
-    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
+    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert ON core.upstream_reconciliation_usage")
         .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("disable live projection");
@@ -849,7 +849,7 @@ async fn reconciliation_projection_read_deadline_interrupts_without_discarding_c
     )
     .await
     .expect("create proxy");
-    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
+    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert ON core.upstream_reconciliation_usage")
         .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("disable live projection");
@@ -1078,7 +1078,7 @@ async fn reconciliation_research_read_deadline_defers_only_the_drain() {
         .set_system_settings(&settings)
         .await
         .expect("enable compare reconciliation");
-    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
+    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert ON core.upstream_reconciliation_usage")
         .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("keep the source row out of main reconciliation work");
@@ -1783,7 +1783,7 @@ async fn claimed_engine_run_reaches_a_safe_boundary_after_the_caller_is_cancelle
         .await
         .expect("create proxy"),
     );
-    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
+    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert ON core.upstream_reconciliation_usage")
         .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("disable live projection");
@@ -1884,7 +1884,7 @@ async fn reconciliation_projection_rolls_back_sql_errors_without_discarding_conn
     )
     .await
     .expect("create proxy");
-    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
+    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert ON core.upstream_reconciliation_usage")
         .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("disable live projection");
@@ -2142,7 +2142,7 @@ async fn projection_pressure_defer_persists_state_when_the_write_window_recovers
     )
     .await
     .expect("create proxy");
-    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
+    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert ON core.upstream_reconciliation_usage")
         .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("disable live projection");

@@ -97,7 +97,7 @@ async fn reconciliation_projection_micro_slices_resume() {
     )
     .await
     .expect("create proxy");
-    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
+    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert ON core.upstream_reconciliation_usage")
         .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("disable live projection for backfill fixture");
@@ -903,7 +903,7 @@ async fn reconciliation_projection_preserves_global_min_across_backfill_pages() 
         .set_system_settings(&settings)
         .await
         .expect("enable reconciliation shadow gate");
-    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
+    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert ON core.upstream_reconciliation_usage")
         .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("disable live projection for backfill fixture");
@@ -1020,7 +1020,7 @@ async fn reconciliation_projection_continues_after_a_settled_backfill_page() {
         .set_system_settings(&settings)
         .await
         .expect("enable reconciliation shadow gate");
-    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
+    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert ON core.upstream_reconciliation_usage")
         .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("disable live projection for backfill fixture");
@@ -1496,7 +1496,7 @@ async fn projection_defer_skips_research_candidates_in_the_same_turn() {
         .set_system_settings(&settings)
         .await
         .expect("enable compare reconciliation");
-    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert")
+    sqlx::query("DROP TRIGGER trg_upstream_reconciliation_usage_work_insert ON core.upstream_reconciliation_usage")
         .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("disable live projection trigger");

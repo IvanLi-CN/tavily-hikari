@@ -93,8 +93,10 @@ async fn reconciliation_continuation_waits_for_pending_research_poll() {
     .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert pending reconciliation work");
+    // PostgreSQL has no `rowid`; the retired engine's max row id was the count of appended
+    // projection units, which is the same monotone tail here.
     let usage_tail: i64 = sqlx::query_scalar(
-        "SELECT MAX(rowid) FROM upstream_reconciliation_usage WHERE token_id = 'research-continuation-token'",
+        "SELECT COUNT(*)::bigint FROM core.upstream_reconciliation_usage WHERE token_id = 'research-continuation-token'",
     )
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await

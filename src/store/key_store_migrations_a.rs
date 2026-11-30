@@ -1180,8 +1180,8 @@ impl KeyStore {
         }
         sqlx::query(
             r#"
-            INSERT INTO token_usage_buckets (token_id, bucket_start, granularity, count)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO core.token_usage_buckets (token_id, bucket_start, granularity, count)
+            VALUES ($1, $2, $3, $4)
             ON CONFLICT(token_id, bucket_start, granularity)
             DO UPDATE SET count = token_usage_buckets.count + excluded.count
             "#,
@@ -1190,7 +1190,7 @@ impl KeyStore {
         .bind(bucket_start)
         .bind(granularity)
         .bind(delta)
-        .execute(self.sqlite_pool()?)
+        .execute(self.pg()?)
         .await?;
         Ok(())
     }
@@ -1217,8 +1217,8 @@ impl KeyStore {
         }
         sqlx::query(
             r#"
-            INSERT INTO account_usage_buckets (user_id, bucket_start, granularity, count)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO core.account_usage_buckets (user_id, bucket_start, granularity, count)
+            VALUES ($1, $2, $3, $4)
             ON CONFLICT(user_id, bucket_start, granularity)
             DO UPDATE SET count = account_usage_buckets.count + excluded.count
             "#,
@@ -1227,7 +1227,7 @@ impl KeyStore {
         .bind(bucket_start)
         .bind(granularity)
         .bind(delta)
-        .execute(self.sqlite_pool()?)
+        .execute(self.pg()?)
         .await?;
         Ok(())
     }
@@ -1763,13 +1763,13 @@ impl KeyStore {
     ) -> Result<(), ProxyError> {
         sqlx::query(
             r#"
-            DELETE FROM token_usage_buckets
-            WHERE granularity = ? AND bucket_start < ?
+            DELETE FROM core.token_usage_buckets
+            WHERE granularity = $1 AND bucket_start < $2
             "#,
         )
         .bind(granularity)
         .bind(threshold)
-        .execute(self.sqlite_pool()?)
+        .execute(self.pg()?)
         .await?;
         Ok(())
     }
@@ -1781,13 +1781,13 @@ impl KeyStore {
     ) -> Result<(), ProxyError> {
         sqlx::query(
             r#"
-            DELETE FROM account_usage_buckets
-            WHERE granularity = ? AND bucket_start < ?
+            DELETE FROM core.account_usage_buckets
+            WHERE granularity = $1 AND bucket_start < $2
             "#,
         )
         .bind(granularity)
         .bind(threshold)
-        .execute(self.sqlite_pool()?)
+        .execute(self.pg()?)
         .await?;
         Ok(())
     }
