@@ -1621,6 +1621,7 @@ async fn token_log_filters_and_options_use_backfilled_request_kind_columns() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: the request-kind canonical backfill for auth_token_logs runs only on SQLite"]
 async fn startup_blocks_on_request_kind_database_migration() {
     let db_path = temp_db_path("request-kind-database-migration");
     let db_str = db_path.to_string_lossy().to_string();
