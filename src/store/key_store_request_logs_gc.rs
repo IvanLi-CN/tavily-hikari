@@ -357,7 +357,13 @@ impl KeyStore {
                     .bind(guard.day_end)
                     .bind(batch_size)
                     .execute(&mut *tx)
-                    .await?;
+                    .await
+                    .map_err(|err| {
+                        ProxyError::Other(format!(
+                            "gc statement failed: {err}; sql: {}",
+                            sql.split_whitespace().collect::<Vec<_>>().join(" ")
+                        ))
+                    })?;
             }
             let deleted = sqlx::query(
                 r#"
@@ -723,10 +729,10 @@ impl KeyStore {
                 r#"
                 SELECT id, created_at
                 FROM observability.request_logs
-                WHERE created_at >= ?
-                  AND (created_at > ? OR (created_at = ? AND id > ?))
+                WHERE created_at >= $1
+                  AND (created_at > $2 OR (created_at = $3 AND id > $4))
                 ORDER BY created_at ASC, id ASC
-                LIMIT ?
+                LIMIT $5
                 "#,
             )
             .bind(row_retention_threshold)
@@ -741,9 +747,9 @@ impl KeyStore {
                 r#"
                 SELECT id, created_at
                 FROM observability.request_logs
-                WHERE created_at >= ?
+                WHERE created_at >= $1
                 ORDER BY created_at ASC, id ASC
-                LIMIT ?
+                LIMIT $2
                 "#,
             )
             .bind(row_retention_threshold)
@@ -765,9 +771,9 @@ impl KeyStore {
                 SELECT id, created_at, request_user_id, result_status, request_kind_key,
                        request_kind_label, request_kind_detail, path, request_body, response_body
                 FROM observability.request_logs
-                WHERE created_at >= ?
-                  AND (created_at > ? OR (created_at = ? AND id > ?))
-                  AND (created_at < ? OR (created_at = ? AND id <= ?))
+                WHERE created_at >= $1
+                  AND (created_at > $2 OR (created_at = $3 AND id > $4))
+                  AND (created_at < $5 OR (created_at = $6 AND id <= $7))
                   AND (request_body IS NOT NULL OR response_body IS NOT NULL)
                 ORDER BY created_at ASC, id ASC
                 "#,
@@ -787,8 +793,8 @@ impl KeyStore {
                 SELECT id, created_at, request_user_id, result_status, request_kind_key,
                        request_kind_label, request_kind_detail, path, request_body, response_body
                 FROM observability.request_logs
-                WHERE created_at >= ?
-                  AND (created_at < ? OR (created_at = ? AND id <= ?))
+                WHERE created_at >= $1
+                  AND (created_at < $2 OR (created_at = $3 AND id <= $4))
                   AND (request_body IS NOT NULL OR response_body IS NOT NULL)
                 ORDER BY created_at ASC, id ASC
                 "#,

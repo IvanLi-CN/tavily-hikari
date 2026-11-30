@@ -13,30 +13,30 @@ impl KeyStore {
             SELECT CASE
                 WHEN EXISTS(
                     SELECT 1
-                    FROM dashboard_request_rollup_buckets
-                    WHERE bucket_start >= ?
-                      AND bucket_start < ?
+                    FROM observability.dashboard_request_rollup_buckets
+                    WHERE bucket_start >= $1
+                      AND bucket_start < $2
                 ) THEN 1
                 WHEN EXISTS(
                     SELECT 1
-                    FROM api_keys
-                    WHERE created_at >= ?
-                      AND created_at < ?
+                    FROM core.api_keys
+                    WHERE created_at >= $3
+                      AND created_at < $4
                 ) THEN 1
                 WHEN EXISTS(
                     SELECT 1
-                    FROM api_key_quarantines
-                    WHERE created_at >= ?
-                      AND created_at < ?
+                    FROM core.api_key_quarantines
+                    WHERE created_at >= $5
+                      AND created_at < $6
                 ) THEN 1
                 WHEN EXISTS(
                     SELECT 1
-                    FROM api_key_maintenance_records
-                    WHERE source = ?
-                      AND operation_code = ?
-                      AND reason_code = ?
-                      AND created_at >= ?
-                      AND created_at < ?
+                    FROM core.api_key_maintenance_records
+                    WHERE source = $7
+                      AND operation_code = $8
+                      AND reason_code = $9
+                      AND created_at >= $10
+                      AND created_at < $11
                 ) THEN 1
                 ELSE 0
             END
@@ -129,9 +129,9 @@ impl KeyStore {
         let new_keys_created_at = sqlx::query_scalar::<_, i64>(
             r#"
             SELECT created_at
-            FROM api_keys
-            WHERE created_at >= ?
-              AND created_at < ?
+            FROM core.api_keys
+            WHERE created_at >= $1
+              AND created_at < $2
             "#,
         )
         .bind(range_start)
@@ -142,9 +142,9 @@ impl KeyStore {
         let new_quarantines_created_at = sqlx::query_scalar::<_, i64>(
             r#"
             SELECT created_at
-            FROM api_key_quarantines
-            WHERE created_at >= ?
-              AND created_at < ?
+            FROM core.api_key_quarantines
+            WHERE created_at >= $1
+              AND created_at < $2
             "#,
         )
         .bind(range_start)
@@ -155,12 +155,12 @@ impl KeyStore {
         let upstream_exhausted_first_created_at = sqlx::query_scalar::<_, i64>(
             r#"
             SELECT MIN(created_at) AS first_created_at
-            FROM api_key_maintenance_records
-            WHERE source = ?
-              AND operation_code = ?
-              AND reason_code = ?
-              AND created_at >= ?
-              AND created_at < ?
+            FROM core.api_key_maintenance_records
+            WHERE source = $1
+              AND operation_code = $2
+              AND reason_code = $3
+              AND created_at >= $4
+              AND created_at < $5
             GROUP BY key_id
             "#,
         )
