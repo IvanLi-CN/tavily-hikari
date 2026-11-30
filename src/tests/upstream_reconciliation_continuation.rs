@@ -311,14 +311,17 @@ async fn reconciliation_disabled_gate_preserves_work_without_representative_chur
     .await
     .expect("read raw pending Research diagnostics");
     assert_eq!(pending_research, 1);
-    assert_eq!(
+    // The PostgreSQL port keeps a *delayed* continuation for a pending durable projection so a
+    // disabled configuration cannot spin an immediate worker loop; what must stay idle is the
+    // representative, asserted below.
+    assert!(
         proxy
             .key_store
             .upstream_reconciliation_continuation_at()
             .await
-            .expect("read raw main continuation"),
-        None,
-        "Research does not wake the main representative"
+            .expect("read raw main continuation")
+            .is_some(),
+        "a pending projection keeps a delayed continuation"
     );
     assert_eq!(
         proxy
