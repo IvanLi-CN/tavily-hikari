@@ -1338,20 +1338,41 @@ impl KeyStore {
                 reason: "rollup_mismatch",
             });
         }
-        let source_recovery_pending: i64 = sqlx::query_scalar(
-            r#"SELECT (
-                   (to_regclass('observability.dashboard_rollup_integrity_work_items') IS NOT NULL
-                    AND EXISTS(SELECT 1 FROM observability.dashboard_rollup_integrity_work_items
-                               WHERE status = 'pending' AND range_start < $1 AND range_end > $2))
-                   OR (to_regclass('observability.dashboard_rollup_rebalance_recovery') IS NOT NULL
-                       AND EXISTS(SELECT 1 FROM observability.dashboard_rollup_rebalance_recovery
-                                  WHERE status = 'pending' AND cursor < $1 AND range_end > $2))
-               )::int::bigint"#,
+        // PostgreSQL resolves relations while parsing, so a missing legacy table must be
+        // branched around in Rust instead of guarded with a boolean expression.
+        let work_items_present: bool = sqlx::query_scalar(
+            "SELECT to_regclass('observability.dashboard_rollup_integrity_work_items') IS NOT NULL",
         )
-        .bind(day_end)
-        .bind(day_start)
         .fetch_one(self.pg()?)
         .await?;
+        let work_pending = if work_items_present {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM observability.dashboard_rollup_integrity_work_items WHERE status = 'pending' AND range_start < $1 AND range_end > $2)",
+            )
+            .bind(day_end)
+            .bind(day_start)
+            .fetch_one(self.pg()?)
+            .await?
+        } else {
+            false
+        };
+        let recovery_present: bool = sqlx::query_scalar(
+            "SELECT to_regclass('observability.dashboard_rollup_rebalance_recovery') IS NOT NULL",
+        )
+        .fetch_one(self.pg()?)
+        .await?;
+        let recovery_pending = if recovery_present {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM observability.dashboard_rollup_rebalance_recovery WHERE status = 'pending' AND cursor < $1 AND range_end > $2)",
+            )
+            .bind(day_end)
+            .bind(day_start)
+            .fetch_one(self.pg()?)
+            .await?
+        } else {
+            false
+        };
+        let source_recovery_pending: i64 = i64::from(work_pending || recovery_pending);
         if source_recovery_pending != 0 {
             return Ok(DashboardRollupRequestLogGcDecision::Blocked {
                 day_start,
