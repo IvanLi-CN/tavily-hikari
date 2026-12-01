@@ -48,6 +48,16 @@ impl KeyStore {
         // the pressure-lane advisory lock serializes them against rebuild publish.
         let mut tx = self.pg()?.begin().await?;
         Self::lock_server_pressure_lane_pg(&mut tx).await?;
+        // The state row is created by the schema ensure, which a fresh deployment may not have
+        // run yet; a flush must not fail just because no rebuild ever started.
+        sqlx::query(
+            r#"INSERT INTO observability.server_pressure_rebuild_state (
+                   singleton, active_generation, last_allocated_generation
+               ) VALUES (1, 0, 0)
+               ON CONFLICT (singleton) DO NOTHING"#,
+        )
+        .execute(&mut *tx)
+        .await?;
         let generation = sqlx::query_scalar::<_, i64>(
             "SELECT active_generation FROM observability.server_pressure_rebuild_state WHERE singleton = 1",
         )

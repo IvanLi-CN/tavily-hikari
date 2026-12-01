@@ -593,7 +593,7 @@ impl KeyStore {
                     proxy_session_id, routing_subject_hash, upstream_operation,
                     fallback_reason, request_body, response_body, request_body_bytes,
                     response_body_bytes, forwarded_headers, dropped_headers, created_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, 'mcp', $22, $23, $24, $25, $26, '[]', '[]', $27)
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, 'mcp', $22, $23, $24, $25, '[]', '[]', $26)
                         RETURNING id
                 "#,
             )

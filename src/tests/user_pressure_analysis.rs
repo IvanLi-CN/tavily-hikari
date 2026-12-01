@@ -190,7 +190,6 @@ async fn analysis_pressure_rebuild_source_slice_uses_the_time_cursor_index() {
 }
 
 #[tokio::test]
-#[ignore = "the deferred observability writer never drains on the PG path: flush re-queues without an error and the pressure lane stays stale"]
 async fn analysis_pressure_snapshot_uses_rolling_1h_and_excludes_non_upstream_events() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_000_000);
     let db_path = temp_db_path("analysis-pressure-snapshot-live");
@@ -382,7 +381,6 @@ async fn analysis_pressure_snapshot_uses_rolling_1h_and_excludes_non_upstream_ev
 }
 
 #[tokio::test]
-#[ignore = "the deferred observability writer never drains on the PG path: flush re-queues without an error and the pressure lane stays stale"]
 async fn analysis_pressure_snapshot_live_local_mcp_logs_update_server_buckets() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_200_000);
     let db_path = temp_db_path("analysis-pressure-local-mcp-live");
@@ -1267,7 +1265,6 @@ async fn observability_deferred_writer_source_fence_does_not_double_count_rebuil
 }
 
 #[tokio::test]
-#[ignore = "the deferred observability writer never drains on the PG path: flush re-queues without an error and the pressure lane stays stale"]
 async fn rebalance_audit_writer_is_best_effort_and_payload_bounded() {
     let db_path = temp_db_path("rebalance-audit-deferred-writer");
     let db_str = db_path.to_string_lossy().to_string();
@@ -1377,7 +1374,6 @@ async fn rebalance_audit_writer_is_best_effort_and_payload_bounded() {
 }
 
 #[tokio::test]
-#[ignore = "the deferred observability writer never drains on the PG path: flush re-queues without an error and the pressure lane stays stale"]
 async fn observability_deferred_writer_uses_one_worker_for_mixed_audit_and_pressure() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_500_000);
     let db_path = temp_db_path("observability-deferred-writer-mixed-owner");
@@ -1823,7 +1819,6 @@ async fn analysis_pressure_rebuild_releases_phase_after_tail_replay_error() {
 }
 
 #[tokio::test]
-#[ignore = "the deferred observability writer never drains on the PG path: flush re-queues without an error and the pressure lane stays stale"]
 async fn analysis_pressure_snapshot_warms_up_24h_rolling_window_edges() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_500_000);
     let db_path = temp_db_path("analysis-pressure-snapshot-warmup");
