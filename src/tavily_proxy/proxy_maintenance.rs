@@ -192,26 +192,26 @@ impl TavilyProxy {
         })
     }
 
-    pub fn admit_dashboard_rollup_integrity(&self) -> SqliteAdmissionOutcome {
+    pub fn admit_dashboard_rollup_integrity(&self) -> AdmissionOutcome {
         match self.key_store.try_admit_dashboard_rollup_integrity() {
-            Ok(permit) => SqliteAdmissionOutcome::Admitted(SqliteMaintenanceAdmission {
-                _kind: SqliteMaintenanceAdmissionKind::Bulk { _permit: permit },
+            Ok(permit) => AdmissionOutcome::Admitted(MaintenanceAdmission {
+                _kind: MaintenanceAdmissionKind::Bulk { _permit: permit },
             }),
-            Err(reason) => SqliteAdmissionOutcome::Deferred {
+            Err(reason) => AdmissionOutcome::Deferred {
                 reason: reason.as_str(),
             },
         }
     }
 
-    pub fn admit_dashboard_rollup_integrity_recovery(&self) -> SqliteAdmissionOutcome {
+    pub fn admit_dashboard_rollup_integrity_recovery(&self) -> AdmissionOutcome {
         match self
             .key_store
             .try_admit_dashboard_rollup_integrity_recovery()
         {
-            Ok(permit) => SqliteAdmissionOutcome::Admitted(SqliteMaintenanceAdmission {
-                _kind: SqliteMaintenanceAdmissionKind::Bulk { _permit: permit },
+            Ok(permit) => AdmissionOutcome::Admitted(MaintenanceAdmission {
+                _kind: MaintenanceAdmissionKind::Bulk { _permit: permit },
             }),
-            Err(reason) => SqliteAdmissionOutcome::Deferred {
+            Err(reason) => AdmissionOutcome::Deferred {
                 reason: reason.as_str(),
             },
         }
@@ -220,7 +220,7 @@ impl TavilyProxy {
     pub fn dashboard_overview_refresh_defer_reason(&self) -> Option<&'static str> {
         self.key_store
             .dashboard_overview_refresh_defer_reason()
-            .map(SqliteAdmissionDeferReason::as_str)
+            .map(AdmissionDeferReason::as_str)
     }
 
     pub async fn dashboard_rollup_integrity_status(
@@ -239,23 +239,23 @@ impl TavilyProxy {
             .await
     }
 
-    pub fn admit_request_logs_gc(&self) -> SqliteAdmissionOutcome {
+    pub fn admit_request_logs_gc(&self) -> AdmissionOutcome {
         match self.key_store.try_admit_request_logs_gc() {
-            Ok(permit) => SqliteAdmissionOutcome::Admitted(SqliteMaintenanceAdmission {
-                _kind: SqliteMaintenanceAdmissionKind::Bulk { _permit: permit },
+            Ok(permit) => AdmissionOutcome::Admitted(MaintenanceAdmission {
+                _kind: MaintenanceAdmissionKind::Bulk { _permit: permit },
             }),
-            Err(reason) => SqliteAdmissionOutcome::Deferred {
+            Err(reason) => AdmissionOutcome::Deferred {
                 reason: reason.as_str(),
             },
         }
     }
 
-    pub fn admit_request_logs_gc_recovery(&self) -> SqliteAdmissionOutcome {
+    pub fn admit_request_logs_gc_recovery(&self) -> AdmissionOutcome {
         match self.key_store.try_admit_request_logs_gc_recovery() {
-            Ok(permit) => SqliteAdmissionOutcome::Admitted(SqliteMaintenanceAdmission {
-                _kind: SqliteMaintenanceAdmissionKind::Bulk { _permit: permit },
+            Ok(permit) => AdmissionOutcome::Admitted(MaintenanceAdmission {
+                _kind: MaintenanceAdmissionKind::Bulk { _permit: permit },
             }),
-            Err(reason) => SqliteAdmissionOutcome::Deferred {
+            Err(reason) => AdmissionOutcome::Deferred {
                 reason: reason.as_str(),
             },
         }
@@ -267,12 +267,12 @@ impl TavilyProxy {
             .map(|reason| reason.as_str())
     }
 
-    pub fn admit_server_pressure_rebuild(&self) -> SqliteAdmissionOutcome {
+    pub fn admit_server_pressure_rebuild(&self) -> AdmissionOutcome {
         match self.key_store.try_admit_server_pressure_rebuild() {
-            Ok(permit) => SqliteAdmissionOutcome::Admitted(SqliteMaintenanceAdmission {
-                _kind: SqliteMaintenanceAdmissionKind::Bulk { _permit: permit },
+            Ok(permit) => AdmissionOutcome::Admitted(MaintenanceAdmission {
+                _kind: MaintenanceAdmissionKind::Bulk { _permit: permit },
             }),
-            Err(reason) => SqliteAdmissionOutcome::Deferred {
+            Err(reason) => AdmissionOutcome::Deferred {
                 reason: reason.as_str(),
             },
         }

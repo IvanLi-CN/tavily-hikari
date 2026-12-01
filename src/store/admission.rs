@@ -6,7 +6,7 @@ use super::KeyStore;
 /// queue and workload counters. PostgreSQL has none of that, so the types below only keep the
 /// vocabulary the call sites already speak; every admission is granted without a hold.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum SqliteOperation {
+pub(crate) enum DbOperation {
     AdminMutation,
     AdminAlertsRead,
     AdminAlertsCacheWarm,
@@ -27,7 +27,7 @@ pub(crate) enum SqliteOperation {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SqliteAdmissionDeferReason {
+pub(crate) enum AdmissionDeferReason {
     BulkBusy,
     CoverageReadiness,
     ForegroundPressure,
@@ -38,13 +38,13 @@ pub(crate) enum SqliteAdmissionDeferReason {
     Other,
 }
 
-impl std::fmt::Display for SqliteAdmissionDeferReason {
+impl std::fmt::Display for AdmissionDeferReason {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.as_str())
     }
 }
 
-impl SqliteAdmissionDeferReason {
+impl AdmissionDeferReason {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::BulkBusy => "bulk_busy",
@@ -64,9 +64,9 @@ impl SqliteAdmissionDeferReason {
 /// PostgreSQL needs no coordination between concurrent maintenance writers, so the permit holds
 /// nothing and dropping it releases nothing.
 #[derive(Debug)]
-pub(crate) struct SqliteMaintenanceBulkPermit;
+pub(crate) struct MaintenanceBulkPermit;
 
-impl SqliteMaintenanceBulkPermit {
+impl MaintenanceBulkPermit {
     pub(crate) fn postgres_unrestricted() -> Self {
         Self
     }
@@ -75,7 +75,7 @@ impl SqliteMaintenanceBulkPermit {
 }
 
 /// Waits for slices the retired engine owned. A PostgreSQL process owns none of them.
-pub(crate) async fn wait_for_owned_finishes(_operations: &[SqliteOperation]) {}
+pub(crate) async fn wait_for_owned_finishes(_operations: &[DbOperation]) {}
 
 /// Read session used by the admin alert reads.
 ///
@@ -126,7 +126,7 @@ impl AdminAlertsReadSession {
 
 /// Marker for a dashboard SSE connection. PostgreSQL keeps no foreground subscription book.
 #[derive(Debug)]
-pub(crate) struct SqliteForegroundSubscription;
+pub(crate) struct ForegroundSubscription;
 
 impl KeyStore {
     /// Admission for one admin-alerts cache-warm write. PostgreSQL has no single writer to
@@ -145,7 +145,7 @@ impl KeyStore {
 
     pub(crate) async fn begin_admin_alerts_read_session_for_operation(
         &self,
-        _operation: SqliteOperation,
+        _operation: DbOperation,
     ) -> Result<AdminAlertsReadSession, crate::models::ProxyError> {
         AdminAlertsReadSession::begin(self).await
     }
@@ -180,12 +180,12 @@ impl KeyStore {
         None
     }
 
-    pub(crate) fn subscribe_dashboard_sse(&self) -> SqliteForegroundSubscription {
-        SqliteForegroundSubscription
+    pub(crate) fn subscribe_dashboard_sse(&self) -> ForegroundSubscription {
+        ForegroundSubscription
     }
 }
 
-impl Drop for SqliteForegroundSubscription {
+impl Drop for ForegroundSubscription {
     fn drop(&mut self) {}
 }
 
@@ -195,24 +195,24 @@ impl Drop for SqliteForegroundSubscription {
 /// every method is a no-op and none of them can drive production behaviour.
 #[cfg(test)]
 #[derive(Debug, Default)]
-pub(crate) struct SqliteRuntimeTestDouble;
+pub(crate) struct AdmissionRuntimeTestDouble;
 
 #[cfg(test)]
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct SqliteOperationTelemetryTestDouble {
+pub(crate) struct OperationTelemetryTestDouble {
     pub(crate) cooperative_read_deadlines: u64,
     pub(crate) cooperative_read_elapsed_ms: u64,
 }
 
 #[cfg(test)]
-impl SqliteOperationTelemetryTestDouble {
+impl OperationTelemetryTestDouble {
     pub(crate) fn delta_since(self, _earlier: Self) -> Self {
         self
     }
 }
 
 #[cfg(test)]
-impl SqliteRuntimeTestDouble {
+impl AdmissionRuntimeTestDouble {
     pub(crate) fn disable_test_admission_bypass(&self) {}
     pub(crate) fn force_cooperative_query_deadline_after_reads_for_test(&self, _reads: u64) {}
     pub(crate) fn mark_recent_contention_for_test(&self) {}
@@ -223,19 +223,19 @@ impl SqliteRuntimeTestDouble {
     pub(crate) fn fail_next_owned_finish_restore_for_test(&self) {}
     pub(crate) fn deferred_count_for_test(
         &self,
-        _operation: SqliteOperation,
-        _reason: SqliteAdmissionDeferReason,
+        _operation: DbOperation,
+        _reason: AdmissionDeferReason,
     ) -> u64 {
         0
     }
-    pub(crate) fn discarded_connections_for_test(&self, _operation: SqliteOperation) -> u64 {
+    pub(crate) fn discarded_connections_for_test(&self, _operation: DbOperation) -> u64 {
         0
     }
     pub(crate) fn operation_telemetry(
         &self,
-        _operation: SqliteOperation,
-    ) -> SqliteOperationTelemetryTestDouble {
-        SqliteOperationTelemetryTestDouble::default()
+        _operation: DbOperation,
+    ) -> OperationTelemetryTestDouble {
+        OperationTelemetryTestDouble::default()
     }
     pub(crate) async fn shutdown_maintenance_bulk(&self, _timeout: std::time::Duration) -> bool {
         true
@@ -247,8 +247,8 @@ impl KeyStore {
     /// Retired-runtime accessor kept for the ignored SQLite cases.
     pub(crate) fn sqlite_runtime(
         &self,
-    ) -> Result<SqliteRuntimeTestDouble, crate::models::ProxyError> {
-        Ok(SqliteRuntimeTestDouble)
+    ) -> Result<AdmissionRuntimeTestDouble, crate::models::ProxyError> {
+        Ok(AdmissionRuntimeTestDouble)
     }
 }
 

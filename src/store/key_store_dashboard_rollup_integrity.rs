@@ -141,27 +141,27 @@ impl DashboardRollupIntegrityWorkItem {
 }
 
 impl KeyStore {
-    pub(crate) fn dashboard_overview_refresh_defer_reason(&self) -> Option<SqliteAdmissionDeferReason> {
+    pub(crate) fn dashboard_overview_refresh_defer_reason(&self) -> Option<AdmissionDeferReason> {
         // PostgreSQL has no shared writer lock, so a dashboard read never defers.
         None
     }
 
     pub(crate) fn try_admit_dashboard_rollup_integrity(
         &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.admit_maintenance_bulk_for_backend(SqliteOperation::DashboardIntegrityWrite)
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        self.admit_maintenance_bulk_for_backend(DbOperation::DashboardIntegrityWrite)
     }
 
     pub(crate) fn try_admit_dashboard_rollup_integrity_recovery(
         &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.admit_bounded_recovery_bulk_for_backend(SqliteOperation::DashboardIntegrityWrite)
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        self.admit_bounded_recovery_bulk_for_backend(DbOperation::DashboardIntegrityWrite)
     }
 
     pub(crate) fn try_admit_dashboard_rollup_integrity_exclusive_recovery(
         &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.admit_exclusive_recovery_bulk_for_backend(SqliteOperation::DashboardIntegrityWrite)
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        self.admit_exclusive_recovery_bulk_for_backend(DbOperation::DashboardIntegrityWrite)
     }
 
     pub(crate) async fn reset_dashboard_rollup_integrity_pending_work_on_startup(

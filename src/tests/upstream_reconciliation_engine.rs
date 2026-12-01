@@ -853,7 +853,7 @@ async fn reconciliation_candidate_read_deadline_defers_without_remote_or_billing
             .key_store
             .sqlite_runtime()
             .expect("sqlite runtime")
-            .operation_telemetry(SqliteOperation::ReconciliationProjection)
+            .operation_telemetry(DbOperation::ReconciliationProjection)
             .cooperative_read_deadlines
             >= 1,
         "the native SQLite deadline is recorded on the reconciliation operation"
@@ -1694,7 +1694,7 @@ async fn claimed_engine_run_reaches_a_safe_boundary_after_the_caller_is_cancelle
             .key_store
             .sqlite_runtime()
             .expect("sqlite runtime")
-            .discarded_connections_for_test(SqliteOperation::ReconciliationProjection),
+            .discarded_connections_for_test(DbOperation::ReconciliationProjection),
         0,
     );
 

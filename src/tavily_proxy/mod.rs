@@ -757,30 +757,28 @@ pub struct TavilyProxy {
 /// a runtime permit; the compatibility privacy-status admission is detached
 /// because that endpoint owns its separate bounded read session.
 #[derive(Debug)]
-pub struct SqliteMaintenanceAdmission {
-    _kind: SqliteMaintenanceAdmissionKind,
+pub struct MaintenanceAdmission {
+    _kind: MaintenanceAdmissionKind,
 }
 
-impl SqliteMaintenanceAdmission {
+impl MaintenanceAdmission {
     /// Keep a fair SQLite maintenance turn for a productive request-log GC continuation.
     pub fn retain_request_logs_gc_progress_continuation(&self) {
-        if let SqliteMaintenanceAdmissionKind::Bulk { _permit } = &self._kind {
+        if let MaintenanceAdmissionKind::Bulk { _permit } = &self._kind {
             _permit.retain_progress_continuation();
         }
     }
 }
 
 #[derive(Debug)]
-enum SqliteMaintenanceAdmissionKind {
-    Bulk {
-        _permit: SqliteMaintenanceBulkPermit,
-    },
+enum MaintenanceAdmissionKind {
+    Bulk { _permit: MaintenanceBulkPermit },
     DetachedRead,
 }
 
 #[derive(Debug)]
-pub enum SqliteAdmissionOutcome {
-    Admitted(SqliteMaintenanceAdmission),
+pub enum AdmissionOutcome {
+    Admitted(MaintenanceAdmission),
     Deferred { reason: &'static str },
 }
 
@@ -813,7 +811,7 @@ pub struct TavilyProxyOptions {
 
 impl TavilyProxyOptions {
     pub fn from_database_path(database_path: &str) -> Self {
-        let layout = SqliteDatabaseLayout::from_database_path(database_path);
+        let layout = DatabaseLayout::from_database_path(database_path);
         Self {
             xray_binary: forward_proxy::default_xray_binary(),
             xray_runtime_dir: forward_proxy::default_xray_runtime_dir(&layout.core_database_path),
@@ -829,7 +827,7 @@ impl TavilyProxyOptions {
     /// SQLite as their oracle.
     #[cfg(test)]
     pub fn from_database_path_without_test_override(database_path: &str) -> Self {
-        let layout = SqliteDatabaseLayout::from_database_path(database_path);
+        let layout = DatabaseLayout::from_database_path(database_path);
         Self {
             xray_binary: forward_proxy::default_xray_binary(),
             xray_runtime_dir: forward_proxy::default_xray_runtime_dir(&layout.core_database_path),

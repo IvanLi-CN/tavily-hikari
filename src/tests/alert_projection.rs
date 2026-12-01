@@ -105,7 +105,7 @@ async fn warm_canonical_alert_groups_for_token_until_published(
                 &[],
                 1,
                 20,
-                SqliteOperation::AdminAlertsCacheWarm,
+                DbOperation::AdminAlertsCacheWarm,
             )
             .await
         {
@@ -136,7 +136,7 @@ async fn warm_canonical_alert_groups_until_published(proxy: &TavilyProxy) -> Pag
                 &[],
                 1,
                 20,
-                SqliteOperation::AdminAlertsCacheWarm,
+                DbOperation::AdminAlertsCacheWarm,
             )
             .await
         {
@@ -380,7 +380,7 @@ async fn alert_projection_reclaims_rows_outside_its_32_day_retention_window() {
 
     let catalog = proxy
         .key_store
-        .fetch_admin_alert_catalog_for_operation(SqliteOperation::AdminAlertsCacheWarm)
+        .fetch_admin_alert_catalog_for_operation(DbOperation::AdminAlertsCacheWarm)
         .await
         .expect("read the retention-bounded alert catalog");
     assert_eq!(catalog.retention_days, 32);
@@ -847,7 +847,7 @@ async fn admin_alerts_canonical_groups_model_is_generation_fenced() {
             &[],
             1,
             20,
-            SqliteOperation::AdminAlertsRead,
+            DbOperation::AdminAlertsRead,
         )
         .await
         .expect("read existing default Groups semantics");
@@ -1324,7 +1324,7 @@ async fn admin_alerts_canonical_groups_reclaimer_preserves_inflight_build_genera
                 &[],
                 1,
                 20,
-                SqliteOperation::AdminAlertsCacheWarm,
+                DbOperation::AdminAlertsCacheWarm,
             )
             .await;
         assert!(

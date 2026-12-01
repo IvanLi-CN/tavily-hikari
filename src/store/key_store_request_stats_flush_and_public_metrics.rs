@@ -7,7 +7,7 @@ pub(crate) enum RequestStatsReadFreshness {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RequestStatsBackgroundFlushOutcome {
     Flushed,
-    Deferred(SqliteAdmissionDeferReason),
+    Deferred(AdmissionDeferReason),
 }
 
 #[derive(Debug)]
@@ -203,12 +203,12 @@ impl KeyStore {
             Ok(()) => Ok(RequestStatsBackgroundFlushOutcome::Flushed),
             Err(err) if is_transient_write_error(&err) => {
                 Ok(RequestStatsBackgroundFlushOutcome::Deferred(
-                    SqliteAdmissionDeferReason::RecentContention,
+                    AdmissionDeferReason::RecentContention,
                 ))
             }
             Err(err) if is_request_stats_flush_wait_budget_exhausted(&err) => {
                 Ok(RequestStatsBackgroundFlushOutcome::Deferred(
-                    SqliteAdmissionDeferReason::RecentContention,
+                    AdmissionDeferReason::RecentContention,
                 ))
             }
             Err(err) => Err(err),

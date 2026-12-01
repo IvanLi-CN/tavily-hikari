@@ -1587,7 +1587,7 @@ pub struct JobGroupCounts {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct SqliteDbStats {
+pub struct DbStats {
     pub database_bytes: u64,
     pub wal_bytes: u64,
     pub observability_database_bytes: u64,

@@ -49,14 +49,14 @@ where
 {
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        crate::store::wait_for_owned_finishes(&[crate::store::SqliteOperation::RequestLogsGc])
+        crate::store::wait_for_owned_finishes(&[crate::store::DbOperation::RequestLogsGc])
             .await;
         return Ok(None);
     }
     match tokio::time::timeout(remaining, future).await {
         Ok(result) => result.map(Some),
         Err(_) => {
-            crate::store::wait_for_owned_finishes(&[crate::store::SqliteOperation::RequestLogsGc])
+            crate::store::wait_for_owned_finishes(&[crate::store::DbOperation::RequestLogsGc])
                 .await;
             Ok(None)
         }
@@ -112,25 +112,25 @@ fn request_value_bucket_for_stored_request_log(
 impl KeyStore {
     pub(crate) fn try_admit_request_logs_gc(
         &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.admit_maintenance_bulk_for_backend(SqliteOperation::RequestLogsGc)
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        self.admit_maintenance_bulk_for_backend(DbOperation::RequestLogsGc)
     }
 
     pub(crate) fn try_admit_request_logs_gc_recovery(
         &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.admit_bounded_recovery_bulk_for_backend(SqliteOperation::RequestLogsGc)
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        self.admit_bounded_recovery_bulk_for_backend(DbOperation::RequestLogsGc)
     }
 
     pub(crate) fn try_admit_request_logs_gc_exclusive_recovery(
         &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.admit_exclusive_recovery_bulk_for_backend(SqliteOperation::RequestLogsGc)
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        self.admit_exclusive_recovery_bulk_for_backend(DbOperation::RequestLogsGc)
     }
 
     pub(crate) fn request_logs_gc_continue_defer_reason(
         &self,
-    ) -> Option<SqliteAdmissionDeferReason> {
+    ) -> Option<AdmissionDeferReason> {
         // PostgreSQL has no writer lock, so a maintenance slice never reports a continue reason.
         None
     }

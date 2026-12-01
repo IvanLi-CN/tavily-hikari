@@ -383,9 +383,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // PostgreSQL plumbing is validated here while the request path still serves from
-    // SQLite in this wave (see docs/specs/sqlite-to-postgresql). The handle stays alive
-    // for the process lifetime so the next wave can take over the pool.
+    // PostgreSQL is the only storage backend, so the handle for this probe stays alive for
+    // the process lifetime and the pool it opened serves the request path.
     let _postgres_store = match start_postgres_gate_if_configured(&cli).await {
         Ok(store) => store,
         Err(err) => {
@@ -678,9 +677,9 @@ async fn start_postgres_gate_if_configured(
     PgStore::assert_schema_present(store.pool()).await?;
     warn!(
         component = "startup",
-        event = "pg_runtime_not_serving",
+        event = "pg_runtime_started",
         database = %database,
-        "postgresql plumbing validated at startup; the request path still uses sqlite in this wave"
+        "postgresql runtime started; every storage path serves from this pool"
     );
     Ok(Some(store))
 }

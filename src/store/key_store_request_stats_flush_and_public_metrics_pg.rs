@@ -113,7 +113,7 @@ impl KeyStore {
             chunk.pending_account_request_rollups.len(),
             chunk.pending_request_log_catalog.len(),
         );
-        let log_fields = SqliteContentionLogFields {
+        let log_fields = ContentionLogFields {
             operation: "flush_request_stats_writes",
             request_path: "/internal/request-stats-flush",
             request_kind: "internal:request-stats-flush",

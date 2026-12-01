@@ -41,11 +41,11 @@ impl TavilyProxy {
         self.key_store.admin_privacy_read_refresh_defer_reason()
     }
 
-    pub fn admit_admin_privacy_status(&self) -> SqliteAdmissionOutcome {
+    pub fn admit_admin_privacy_status(&self) -> AdmissionOutcome {
         // Compatibility surface only: privacy status owns its bounded read
         // session and must never re-enter maintenance-bulk admission.
-        SqliteAdmissionOutcome::Admitted(SqliteMaintenanceAdmission {
-            _kind: SqliteMaintenanceAdmissionKind::DetachedRead,
+        AdmissionOutcome::Admitted(MaintenanceAdmission {
+            _kind: MaintenanceAdmissionKind::DetachedRead,
         })
     }
 
@@ -366,7 +366,7 @@ impl TavilyProxy {
                 &[],
                 page,
                 per_page,
-                crate::store::SqliteOperation::AdminAlertsCacheWarm,
+                crate::store::DbOperation::AdminAlertsCacheWarm,
             )
         .await
     }
@@ -409,7 +409,7 @@ impl TavilyProxy {
     ) -> Result<AlertCatalog, ProxyError> {
         self.key_store
             .fetch_admin_alert_catalog_for_operation(
-                crate::store::SqliteOperation::AdminAlertsCacheWarm,
+                crate::store::DbOperation::AdminAlertsCacheWarm,
             )
         .await
     }

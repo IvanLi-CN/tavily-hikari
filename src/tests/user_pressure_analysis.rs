@@ -1199,8 +1199,8 @@ async fn observability_deferred_writer_source_fence_does_not_double_count_rebuil
     let held = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             match proxy.admit_dashboard_rollup_integrity() {
-                SqliteAdmissionOutcome::Admitted(permit) => return permit,
-                SqliteAdmissionOutcome::Deferred { reason } => {
+                AdmissionOutcome::Admitted(permit) => return permit,
+                AdmissionOutcome::Deferred { reason } => {
                     assert_eq!(
                         reason, "pool_pressure",
                         "test setup must not mask a real bulk-admission defer"

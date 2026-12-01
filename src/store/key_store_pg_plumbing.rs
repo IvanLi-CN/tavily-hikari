@@ -11,10 +11,10 @@ impl KeyStore {
     /// hold. Deferring here would disable the maintenance path outright.
     pub(crate) fn admit_maintenance_bulk_for_backend(
         &self,
-        operation: SqliteOperation,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
+        operation: DbOperation,
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
         let _ = operation;
-        Ok(SqliteMaintenanceBulkPermit::postgres_unrestricted())
+        Ok(MaintenanceBulkPermit::postgres_unrestricted())
     }
 
     /// Bounded recovery admission for a maintenance slice.
@@ -23,10 +23,10 @@ impl KeyStore {
     /// runtime there is no recovery reserve to probe, so recovery proceeds.
     pub(crate) fn admit_bounded_recovery_bulk_for_backend(
         &self,
-        operation: SqliteOperation,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
+        operation: DbOperation,
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
         let _ = operation;
-        Ok(SqliteMaintenanceBulkPermit::postgres_unrestricted())
+        Ok(MaintenanceBulkPermit::postgres_unrestricted())
     }
 
     /// Exclusive recovery admission for a maintenance slice.
@@ -35,10 +35,10 @@ impl KeyStore {
     /// holds no such lock, so the slice is admitted.
     pub(crate) fn admit_exclusive_recovery_bulk_for_backend(
         &self,
-        operation: SqliteOperation,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
+        operation: DbOperation,
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
         let _ = operation;
-        Ok(SqliteMaintenanceBulkPermit::postgres_unrestricted())
+        Ok(MaintenanceBulkPermit::postgres_unrestricted())
     }
 
     /// PostgreSQL pool for the storage modules that have already been ported from the

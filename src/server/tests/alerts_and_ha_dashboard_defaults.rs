@@ -2,7 +2,7 @@ use super::*;
 use super::core_support_and_parsing::*;
 use super::linuxdo_oauth_and_admin_keys::*;
 use super::upstream_support_and_manual_jobs::*;
-use tavily_hikari::SqliteAdmissionOutcome;
+use tavily_hikari::AdmissionOutcome;
 
 #[tokio::test]
 async fn alerts_endpoints_default_to_all_history_while_dashboard_recent_alerts_stays_24h() {
@@ -1752,8 +1752,8 @@ async fn admin_privacy_status_uses_a_dedicated_read_session_outside_bulk_admissi
     expire_admin_privacy_status_last_good_for_test(state.as_ref()).await;
 
     let held = match state.proxy.admit_dashboard_rollup_integrity() {
-        SqliteAdmissionOutcome::Admitted(permit) => permit,
-        SqliteAdmissionOutcome::Deferred { reason } => {
+        AdmissionOutcome::Admitted(permit) => permit,
+        AdmissionOutcome::Deferred { reason } => {
             panic!("test must hold the shared bulk permit, got {reason}")
         }
     };
@@ -1821,8 +1821,8 @@ async fn admin_privacy_status_uses_a_dedicated_read_session_outside_bulk_admissi
     let cold_cookie = find_cookie_pair(cold_login.headers(), BUILTIN_ADMIN_COOKIE_NAME)
         .expect("cold admin session cookie");
     let cold_held = match cold_state.proxy.admit_dashboard_rollup_integrity() {
-        SqliteAdmissionOutcome::Admitted(permit) => permit,
-        SqliteAdmissionOutcome::Deferred { reason } => {
+        AdmissionOutcome::Admitted(permit) => permit,
+        AdmissionOutcome::Deferred { reason } => {
             panic!("test must hold the cold shared bulk permit, got {reason}")
         }
     };

@@ -286,8 +286,8 @@ fn cleanup_stale_test_db_dirs() {
     }
 }
 
-pub(super) fn sqlite_test_layout(database_path: &str) -> SqliteDatabaseLayout {
-    SqliteDatabaseLayout::from_database_path(database_path)
+pub(super) fn test_layout(database_path: &str) -> DatabaseLayout {
+    DatabaseLayout::from_database_path(database_path)
 }
 
 pub(super) async fn insert_summary_window_bucket(

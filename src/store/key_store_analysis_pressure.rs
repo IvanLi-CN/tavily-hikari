@@ -18,14 +18,14 @@ pub(crate) struct ServerPressureBucketDelta {
 impl KeyStore {
     pub(crate) fn try_admit_server_pressure_rebuild(
         &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.admit_maintenance_bulk_for_backend(SqliteOperation::ServerPressureRebuild)
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        self.admit_maintenance_bulk_for_backend(DbOperation::ServerPressureRebuild)
     }
 
     pub(crate) fn try_admit_observability_deferred_write(
         &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.admit_maintenance_bulk_for_backend(SqliteOperation::ObservabilityDeferredWrite)
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        self.admit_maintenance_bulk_for_backend(DbOperation::ObservabilityDeferredWrite)
     }
 
     pub(crate) async fn upsert_server_pressure_bucket_deltas(

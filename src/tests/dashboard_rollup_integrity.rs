@@ -461,8 +461,8 @@ async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing
         .sqlite_runtime()
         .expect("sqlite runtime")
         .deferred_count_for_test(
-            crate::store::SqliteOperation::DashboardIntegrityWrite,
-            crate::store::SqliteAdmissionDeferReason::SourceBaseline,
+            crate::store::DbOperation::DashboardIntegrityWrite,
+            crate::store::AdmissionDeferReason::SourceBaseline,
         );
     let slice = proxy
         .key_store
@@ -486,8 +486,8 @@ async fn recovery_fails_closed_when_legacy_gc_deleted_source_baseline_is_missing
             .sqlite_runtime()
             .expect("sqlite runtime")
             .deferred_count_for_test(
-                crate::store::SqliteOperation::DashboardIntegrityWrite,
-                crate::store::SqliteAdmissionDeferReason::SourceBaseline,
+                crate::store::DbOperation::DashboardIntegrityWrite,
+                crate::store::AdmissionDeferReason::SourceBaseline,
             ),
         source_baseline_defers_before + 1,
         "missing deleted-source baseline must enter typed source-baseline metrics",

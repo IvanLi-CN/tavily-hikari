@@ -787,8 +787,8 @@ fn cleanup_stale_test_db_dirs() {
     }
 }
 
-fn sqlite_test_layout(database_path: &str) -> SqliteDatabaseLayout {
-    SqliteDatabaseLayout::from_database_path(database_path)
+fn test_layout(database_path: &str) -> DatabaseLayout {
+    DatabaseLayout::from_database_path(database_path)
 }
 
 #[tokio::test]

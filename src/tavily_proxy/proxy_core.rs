@@ -1563,8 +1563,8 @@ impl TavilyProxy {
                     return;
                 }
                 let _admission = match proxy.admit_server_pressure_rebuild() {
-                    SqliteAdmissionOutcome::Admitted(admission) => admission,
-                    SqliteAdmissionOutcome::Deferred { reason } => {
+                    AdmissionOutcome::Admitted(admission) => admission,
+                    AdmissionOutcome::Deferred { reason } => {
                         let retry_delay = if reason == "recent_contention" {
                             Self::SERVER_PRESSURE_REBUILD_CONTENTION_DEFER_DELAY
                         } else {

@@ -875,7 +875,7 @@ impl KeyStore {
 
     async fn ensure_admin_alert_projection_coverage_for_warm(&self) -> Result<(), ProxyError> {
         let mut session = self
-            .begin_admin_alerts_read_session_for_operation(SqliteOperation::AdminAlertsCacheWarm)
+            .begin_admin_alerts_read_session_for_operation(DbOperation::AdminAlertsCacheWarm)
             .await?;
         let result = self.ensure_admin_alert_projection_coverage(&mut session).await;
         let finish = session.finish().await;
@@ -896,7 +896,7 @@ impl KeyStore {
         // durable projection lanes before staging and again before publish so
         // an intervening projection commit cannot mix their generations.
         let mut session = self
-            .begin_admin_alerts_read_session_for_operation(SqliteOperation::AdminAlertsCacheWarm)
+            .begin_admin_alerts_read_session_for_operation(DbOperation::AdminAlertsCacheWarm)
             .await?;
         let result = async {
             let query_result = match session.postgres_connection() {
@@ -994,7 +994,7 @@ impl KeyStore {
         &self,
     ) -> Result<PaginatedAlertEvents, ProxyError> {
         let started = Instant::now();
-        let operation = SqliteOperation::AdminAlertsCacheWarm;
+        let operation = DbOperation::AdminAlertsCacheWarm;
         let mut session = self
             .begin_admin_alerts_read_session_for_operation(operation)
             .await?;
@@ -1761,7 +1761,7 @@ impl KeyStore {
     async fn fetch_projected_alert_group_count_for_operation(
         &self,
         filters: AlertEventFilters<'_>,
-        _operation: SqliteOperation,
+        _operation: DbOperation,
     ) -> Result<i64, ProxyError> {
         let mut query = AlertSql::new();
         Self::push_projected_alert_groups_cte_any(&mut query, filters);
@@ -2012,7 +2012,7 @@ impl KeyStore {
             request_kinds,
             page,
             per_page,
-            SqliteOperation::AdminAlertsRead,
+            DbOperation::AdminAlertsRead,
         )
         .await
     }
@@ -2029,7 +2029,7 @@ impl KeyStore {
         request_kinds: &[String],
         page: i64,
         per_page: i64,
-        operation: SqliteOperation,
+        operation: DbOperation,
     ) -> Result<PaginatedAlertGroups, ProxyError> {
         let requested_filters = AlertEventFilters {
             alert_type,
@@ -2044,7 +2044,7 @@ impl KeyStore {
         let filters = self.retain_alert_filters(requested_filters);
         let page = page.max(1);
         let per_page = per_page.clamp(1, 100);
-        if operation == SqliteOperation::AdminAlertsCacheWarm
+        if operation == DbOperation::AdminAlertsCacheWarm
             && is_canonical_default
             && page == 1
             && per_page == 20
@@ -2066,13 +2066,13 @@ impl KeyStore {
     }
 
     pub(crate) async fn fetch_admin_alert_catalog(&self) -> Result<AlertCatalog, ProxyError> {
-        self.fetch_admin_alert_catalog_for_operation(SqliteOperation::AdminAlertsRead)
+        self.fetch_admin_alert_catalog_for_operation(DbOperation::AdminAlertsRead)
             .await
     }
 
     pub(crate) async fn fetch_admin_alert_catalog_for_operation(
         &self,
-        operation: SqliteOperation,
+        operation: DbOperation,
     ) -> Result<AlertCatalog, ProxyError> {
         let _ = operation;
         self.fetch_alert_catalog_from_source_pg(AlertReadSource::Projected)

@@ -105,7 +105,7 @@ enum MetricEvent {
         outcome: &'static str,
         elapsed_seconds: f64,
     },
-    Sqlite {
+    Database {
         workload_class: &'static str,
         operation: &'static str,
         outcome: &'static str,
@@ -949,7 +949,7 @@ impl Metrics {
             self.record_drop("cardinality");
             return;
         }
-        self.enqueue_event(MetricEvent::Sqlite {
+        self.enqueue_event(MetricEvent::Database {
             workload_class,
             operation,
             outcome,
@@ -1094,7 +1094,7 @@ impl Metrics {
                     .with_label_values(&[upstream_class, operation, outcome, "upstream"])
                     .observe(elapsed_seconds);
             }
-            MetricEvent::Sqlite {
+            MetricEvent::Database {
                 workload_class,
                 operation,
                 outcome,

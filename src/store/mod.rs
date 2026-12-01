@@ -20,8 +20,8 @@ mod pg_read_session;
 use pg::errors::is_transient_pg_write_error;
 mod admission;
 pub(crate) use admission::{
-    AdminAlertsReadSession, SqliteAdmissionDeferReason, SqliteMaintenanceBulkPermit,
-    SqliteOperation, wait_for_owned_finishes,
+    AdminAlertsReadSession, AdmissionDeferReason, DbOperation, MaintenanceBulkPermit,
+    wait_for_owned_finishes,
 };
 pub(crate) use pg_read_session::PgReadSession;
 
@@ -781,12 +781,12 @@ pub(crate) fn sqlite_paths_match(lhs: &str, rhs: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SqliteDatabaseLayout {
+pub(crate) struct DatabaseLayout {
     pub(crate) core_database_path: String,
     pub(crate) observability_database_path: Option<String>,
 }
 
-impl SqliteDatabaseLayout {
+impl DatabaseLayout {
     pub(crate) fn from_database_path(database_path: &str) -> Self {
         let database_path = database_path.trim();
         let path = std::path::Path::new(database_path);

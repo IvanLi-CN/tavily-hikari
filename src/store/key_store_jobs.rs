@@ -297,7 +297,7 @@ impl KeyStore {
             key_id,
             attempt,
             available_at,
-            SqliteOperation::ScheduledJobControl,
+            DbOperation::ScheduledJobControl,
         )
         .await
     }
@@ -316,7 +316,7 @@ impl KeyStore {
             key_id,
             attempt,
             available_at,
-            SqliteOperation::ForegroundJobTrigger,
+            DbOperation::ForegroundJobTrigger,
         )
         .await
     }
@@ -335,7 +335,7 @@ impl KeyStore {
             key_id,
             attempt,
             available_at,
-            SqliteOperation::ScheduledJobControl,
+            DbOperation::ScheduledJobControl,
         )
         .await
     }
@@ -347,7 +347,7 @@ impl KeyStore {
         key_id: Option<&str>,
         attempt: i64,
         available_at: i64,
-        _operation: SqliteOperation,
+        _operation: DbOperation,
     ) -> Result<ScheduledJobEnqueueResult, ProxyError> {
         // Fast-path repeated coalesce reads so owner-facing manual triggers do not
         // fail behind an unrelated long-lived write window.

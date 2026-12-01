@@ -412,8 +412,8 @@ where
         Ok(result) => result.map(Some),
         Err(_) => {
             crate::store::wait_for_owned_finishes(&[
-                crate::store::SqliteOperation::DashboardIntegrityWrite,
-                crate::store::SqliteOperation::RequestLogsGc,
+                crate::store::DbOperation::DashboardIntegrityWrite,
+                crate::store::DbOperation::RequestLogsGc,
             ])
             .await;
             Ok(None)
@@ -436,8 +436,8 @@ where
         Ok(result) => result.map(Some),
         Err(_) => {
             crate::store::wait_for_owned_finishes(&[
-                crate::store::SqliteOperation::DashboardIntegrityWrite,
-                crate::store::SqliteOperation::RequestLogsGc,
+                crate::store::DbOperation::DashboardIntegrityWrite,
+                crate::store::DbOperation::RequestLogsGc,
             ])
             .await;
             Ok(None)

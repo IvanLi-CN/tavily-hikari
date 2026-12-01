@@ -64,7 +64,7 @@ pub(crate) enum AlertProjectionSliceOutcome {
         dashboard_dirty: bool,
     },
     Idle,
-    Deferred { reason: SqliteAdmissionDeferReason },
+    Deferred { reason: AdmissionDeferReason },
 }
 
 impl KeyStore {
@@ -76,8 +76,8 @@ impl KeyStore {
 
     pub(crate) fn try_admit_alert_projection(
         &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.admit_maintenance_bulk_for_backend(SqliteOperation::AlertProjection)
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        self.admit_maintenance_bulk_for_backend(DbOperation::AlertProjection)
     }
 
     async fn alert_projection_source_state(
@@ -168,7 +168,7 @@ impl KeyStore {
                 // committed, so report the result as a normal slice defer instead of
                 // escalating it to scheduler failure logging.
                 Ok(AlertProjectionSliceOutcome::Deferred {
-                    reason: SqliteAdmissionDeferReason::QueryDeadline,
+                    reason: AdmissionDeferReason::QueryDeadline,
                 })
             }
             Err(err) if crate::is_transient_write_error(&err) => {
@@ -183,7 +183,7 @@ impl KeyStore {
                     "deferred an alert projection slice after write contention"
                 );
                 Ok(AlertProjectionSliceOutcome::Deferred {
-                    reason: SqliteAdmissionDeferReason::RecentContention,
+                    reason: AdmissionDeferReason::RecentContention,
                 })
             }
             Err(err) => Err(err),
@@ -619,7 +619,7 @@ impl KeyStore {
             } else {
                 self.fetch_projected_alert_group_count_for_operation(
                     grouped_filters,
-                    SqliteOperation::AlertProjection,
+                    DbOperation::AlertProjection,
                 )
                 .await?
             };

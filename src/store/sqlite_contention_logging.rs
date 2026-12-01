@@ -1,5 +1,5 @@
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct SqliteContentionLogFields<'a> {
+pub(crate) struct ContentionLogFields<'a> {
     pub(crate) operation: &'a str,
     pub(crate) request_path: &'a str,
     pub(crate) request_kind: &'a str,
@@ -11,7 +11,7 @@ pub(crate) struct SqliteContentionLogFields<'a> {
 }
 
 pub(crate) fn log_sqlite_transient_write_retry_with_fields(
-    fields: SqliteContentionLogFields<'_>,
+    fields: ContentionLogFields<'_>,
     attempt: usize,
     backoff: Duration,
     elapsed: Duration,
@@ -49,7 +49,7 @@ pub(crate) fn log_sqlite_transient_write_retry_with_fields(
 }
 
 pub(crate) fn log_sqlite_transient_write_exhaustion_with_fields(
-    fields: SqliteContentionLogFields<'_>,
+    fields: ContentionLogFields<'_>,
     attempts: usize,
     elapsed: Duration,
     err: &ProxyError,
