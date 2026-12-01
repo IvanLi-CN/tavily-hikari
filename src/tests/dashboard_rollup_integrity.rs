@@ -1838,68 +1838,6 @@ async fn request_stats_shutdown_waits_for_an_active_repair_barrier() {
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: defers on writer lock"]
-async fn integrity_defers_when_a_sqlite_writer_holds_the_sidecar() {
-    let db_path = temp_db_path("dashboard-rollup-integrity-write-lock");
-    let db_str = db_path.to_string_lossy().to_string();
-    let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-        .await
-        .expect("create proxy");
-    let now = proxy.backend_time().now_ts();
-    let range_start =
-        (now - 10 * SECS_PER_MINUTE).div_euclid(SECS_PER_FIVE_MINUTES) * SECS_PER_FIVE_MINUTES;
-    let range_end = range_start + SECS_PER_FIVE_MINUTES;
-    pin_integrity_hot_work(&proxy, range_start, range_end).await;
-    for offset in 0..501_i64 {
-        insert_visible_dashboard_log(
-            &proxy,
-            range_start + offset.rem_euclid(SECS_PER_FIVE_MINUTES),
-        )
-        .await;
-    }
-    proxy
-        .run_dashboard_rollup_integrity_slice()
-        .await
-        .expect("persist checkpoint before lock contention");
-
-    let mut lock_conn = proxy
-        .key_store
-        .sqlite_pool()
-        .expect("sqlite pool")
-        .acquire()
-        .await
-        .expect("acquire lock connection");
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut *lock_conn)
-        .await
-        .expect("hold sqlite writer lock");
-    let started = std::time::Instant::now();
-    let result = proxy.run_dashboard_rollup_integrity_slice().await;
-    let elapsed = started.elapsed();
-    sqlx::query("ROLLBACK")
-        .execute(&mut *lock_conn)
-        .await
-        .expect("release sqlite writer lock");
-
-    assert!(
-        result.is_err(),
-        "maintenance must defer instead of waiting for a writer"
-    );
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "write contention must honor the bounded retry budget; elapsed={elapsed:?}"
-    );
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM dashboard_rollup_integrity_work_items WHERE range_start = $1 AND status = 'pending'",
-    )
-    .bind(range_start)
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
-    .await
-    .expect("read deferred work item");
-    assert_eq!(pending, 1, "failed maintenance must retain its checkpoint");
-}
-
-#[tokio::test]
 async fn request_log_gc_requires_a_daily_seal_before_deleting_source_rows() {
     let db_path = temp_db_path("dashboard-rollup-integrity-gc-seal");
     let db_str = db_path.to_string_lossy().to_string();

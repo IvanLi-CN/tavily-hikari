@@ -1760,50 +1760,6 @@ async fn seed_charged_business_attempt(proxy: &TavilyProxy, token_id: &str, cred
 }
 
 #[tokio::test]
-#[ignore = "exercises a SQLite-era pool helper that has no PostgreSQL port yet"]
-async fn begin_immediate_sqlite_connection_takes_write_lock_up_front() {
-    use sqlx::Connection;
-
-    let db_path = temp_db_path("monthly-quota-rebase-begin-immediate");
-    let db_str = db_path.to_string_lossy().to_string();
-
-    let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-        .await
-        .expect("proxy created");
-
-    let immediate_conn =
-        begin_immediate_sqlite_connection(proxy.key_store.sqlite_pool().expect("sqlite pool"))
-            .await
-            .expect("begin immediate transaction");
-
-    let writer_options = SqliteConnectOptions::new()
-        .filename(&db_path)
-        .create_if_missing(false)
-        .journal_mode(SqliteJournalMode::Wal)
-        .busy_timeout(Duration::from_millis(20));
-    let mut competing_writer = sqlx::SqliteConnection::connect_with(&writer_options)
-        .await
-        .expect("connect competing writer");
-
-    let write_err = sqlx::query("INSERT INTO meta (key, value) VALUES ($1, $2)")
-        .bind(format!("begin-immediate-lock-{}", nanoid!(6)))
-        .bind("1")
-        .execute(&mut competing_writer)
-        .await
-        .expect_err("write should wait on the immediate transaction lock");
-    assert!(is_transient_write_error(&ProxyError::Database(write_err)));
-
-    immediate_conn
-        .rollback()
-        .await
-        .expect("rollback immediate transaction");
-
-    let _ = std::fs::remove_file(&db_path);
-    let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
-    let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
-}
-
-#[tokio::test]
 #[ignore = "SQLite-specific: pool transaction state"]
 async fn dropped_immediate_transaction_never_returns_polluted_connection_to_pool() {
     use sqlx::sqlite::SqlitePoolOptions;
