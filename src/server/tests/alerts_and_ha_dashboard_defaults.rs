@@ -129,8 +129,8 @@ async fn alerts_endpoints_default_to_all_history_while_dashboard_recent_alerts_s
         )
         .bind(&key_id)
         .bind(&token.id)
-        .bind(r#"{"query":"usage"}"#)
-        .bind(r#"{"detail":{"error":"This request exceeds your plan's set usage limit."}}"#)
+        .bind(br#"{"query":"usage"}"#.to_vec())
+        .bind(br#"{"detail":{"error":"This request exceeds your plan's set usage limit."}}"#.to_vec())
         .bind(now - 45)
         .fetch_one(&pool)
         .await

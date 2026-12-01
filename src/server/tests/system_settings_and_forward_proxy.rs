@@ -410,9 +410,9 @@ use super::upstream_support_and_manual_jobs::*;
             sqlx::query(
                 r#"
                 UPDATE forward_proxy_settings
-                SET subscription_urls_json = $11,
+                SET subscription_urls_json = $1,
                     insert_direct = 0,
-                    updated_at = strftime('%s', 'now')
+                    updated_at = EXTRACT(EPOCH FROM now())::bigint
                 WHERE id = 1
                 "#,
             )
