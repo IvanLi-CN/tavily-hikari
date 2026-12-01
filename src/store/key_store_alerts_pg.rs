@@ -60,7 +60,7 @@ impl KeyStore {
         let request_kind_expr = "COALESCE(NULLIF(TRIM(request_kind_key), ''), 'unknown')";
         let mut session = self.begin_pg_read_session().await?;
 
-        let mut count = AlertSql::new(SqlDialect::Postgres);
+        let mut count = AlertSql::new();
         Self::push_projected_alert_events_cte_any(&mut count, filters, SqlDialect::Postgres);
         count.push(" SELECT COUNT(*) FROM alerts WHERE 1 = 1");
         Self::push_alert_request_kind_filter_any(&mut count, request_kind_expr, filters.request_kinds);
@@ -71,7 +71,7 @@ impl KeyStore {
             .fetch_one(&mut *session.connection())
             .await?;
 
-        let mut query = AlertSql::new(SqlDialect::Postgres);
+        let mut query = AlertSql::new();
         Self::push_projected_alert_events_cte_any(&mut query, filters, SqlDialect::Postgres);
         query.push(" SELECT * FROM alerts WHERE 1 = 1");
         Self::push_alert_request_kind_filter_any(&mut query, request_kind_expr, filters.request_kinds);
@@ -226,7 +226,7 @@ impl KeyStore {
         let offset = (page - 1) * per_page;
         let mut session = self.begin_pg_read_session().await?;
 
-        let mut count = AlertSql::new(SqlDialect::Postgres);
+        let mut count = AlertSql::new();
         Self::push_projected_alert_groups_cte_any(&mut count, filters, SqlDialect::Postgres);
         count.push(" SELECT COUNT(*) FROM grouped_alerts");
         let total = count
@@ -236,7 +236,7 @@ impl KeyStore {
             .fetch_one(&mut *session.connection())
             .await?;
 
-        let mut query = AlertSql::new(SqlDialect::Postgres);
+        let mut query = AlertSql::new();
         Self::push_projected_alert_groups_cte_any(&mut query, filters, SqlDialect::Postgres);
         query.push(" SELECT * FROM grouped_alerts");
         query.push(
@@ -282,7 +282,7 @@ impl KeyStore {
         if groups.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut query = AlertSql::new(SqlDialect::Postgres);
+        let mut query = AlertSql::new();
         Self::push_projected_alert_events_cte_any(&mut query, filters, SqlDialect::Postgres);
         query.push(" SELECT * FROM alerts WHERE row_sort_id IN (");
         {
@@ -339,7 +339,7 @@ impl KeyStore {
 
         let subject_kind_sql = Self::alert_subject_kind_sql("alerts");
         let subject_id_sql = Self::alert_subject_id_sql("alerts");
-        let mut query = AlertSql::new(SqlDialect::Postgres);
+        let mut query = AlertSql::new();
         Self::push_projected_alert_events_cte_any(&mut query, filters, SqlDialect::Postgres);
         query.push(" SELECT * FROM alerts WHERE 1 = 1");
         Self::push_alert_request_kind_filter_any(
@@ -456,7 +456,7 @@ impl KeyStore {
         });
         let mut session = self.begin_pg_read_session().await?;
 
-        let mut request_kinds = AlertSql::new(SqlDialect::Postgres);
+        let mut request_kinds = AlertSql::new();
         Self::push_alert_events_for_source_cte_any(&mut request_kinds, filters, &source);
         request_kinds.push(
             " SELECT request_kind_key AS key, \
@@ -495,7 +495,7 @@ impl KeyStore {
             .alert_catalog_facet_options_pg(&mut session, filters, &source, r#" SELECT key_id AS value, key_id AS label, COUNT(*) AS count FROM alerts WHERE key_id IS NOT NULL GROUP BY key_id ORDER BY count DESC, label ASC, value ASC"#)
             .await?;
 
-        let mut types_query = AlertSql::new(SqlDialect::Postgres);
+        let mut types_query = AlertSql::new();
         Self::push_alert_events_for_source_cte_any(&mut types_query, filters, &source);
         types_query.push(
             " SELECT alert_type AS value, COUNT(*) AS count \
@@ -546,7 +546,7 @@ impl KeyStore {
         source: &AlertReadSource,
         sql: &'static str,
     ) -> Result<Vec<AlertFacetOption>, ProxyError> {
-        let mut query = AlertSql::new(SqlDialect::Postgres);
+        let mut query = AlertSql::new();
         Self::push_alert_events_for_source_cte_any(&mut query, filters, source);
         query.push(sql);
         let rows = query

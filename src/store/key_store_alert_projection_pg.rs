@@ -500,7 +500,7 @@ impl KeyStore {
             .iter()
             .map(|key| key.source_id.clone())
             .collect::<Vec<_>>();
-        let mut query = AlertSql::new(SqlDialect::Postgres);
+        let mut query = AlertSql::new();
         Self::push_alert_events_cte_for_projection_source_keys_any(
             &mut query,
             filters,

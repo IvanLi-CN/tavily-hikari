@@ -1102,7 +1102,7 @@ impl KeyStore {
         let offset = (page - 1) * per_page;
         let request_kind_expr = "COALESCE(NULLIF(TRIM(request_kind_key), ''), 'unknown')";
         let mut session = self.begin_pg_read_session().await?;
-        let mut count_query = AlertSql::new(SqlDialect::Postgres);
+        let mut count_query = AlertSql::new();
         Self::push_alert_events_cte_any(&mut count_query, filters);
         count_query.push(" SELECT COUNT(*) FROM alerts WHERE 1 = 1");
         Self::push_alert_request_kind_filter_any(
@@ -1117,7 +1117,7 @@ impl KeyStore {
             .fetch_one(&mut *session.connection())
             .await?;
 
-        let mut query = AlertSql::new(SqlDialect::Postgres);
+        let mut query = AlertSql::new();
         Self::push_alert_events_cte_any(&mut query, filters);
         query.push(" SELECT * FROM alerts WHERE 1 = 1");
         Self::push_alert_request_kind_filter_any(&mut query, request_kind_expr, filters.request_kinds);
@@ -1252,7 +1252,7 @@ impl KeyStore {
             key_id: None,
             request_kinds: &[],
         };
-        let mut inner = AlertSql::new(dialect);
+        let mut inner = AlertSql::new();
         Self::push_projected_alert_groups_cte_any(&mut inner, filters, dialect);
         format!("{} SELECT COUNT(*) FROM grouped_alerts", inner.sql())
     }
@@ -1265,26 +1265,6 @@ impl KeyStore {
     ) {
         Self::push_projected_alert_events_cte_any(query, filters, dialect);
         Self::push_alert_grouping_cte_tail(query, filters, dialect);
-    }
-
-    fn push_alert_groups_cte<'a>(
-        query: &mut QueryBuilder<'a, Sqlite>,
-        filters: AlertEventFilters<'a>,
-    ) {
-        let mut inner = AlertSql::new(SqlDialect::Sqlite);
-        Self::push_alert_events_cte_any(&mut inner, filters);
-        Self::push_alert_grouping_cte_tail(&mut inner, filters, SqlDialect::Sqlite);
-        *query = inner.into_sqlite().expect("sqlite alert builder");
-    }
-
-    fn push_projected_alert_groups_cte<'a>(
-        query: &mut QueryBuilder<'a, Sqlite>,
-        filters: AlertEventFilters<'a>,
-    ) {
-        let mut inner = AlertSql::new(SqlDialect::Sqlite);
-        Self::push_projected_alert_events_cte_any(&mut inner, filters, SqlDialect::Sqlite);
-        Self::push_alert_grouping_cte_tail(&mut inner, filters, SqlDialect::Sqlite);
-        *query = inner.into_sqlite().expect("sqlite alert builder");
     }
 
     fn push_alert_grouping_cte_tail<'a>(
@@ -1753,7 +1733,7 @@ impl KeyStore {
         let per_page = per_page.clamp(1, 100);
         let offset = (page - 1) * per_page;
         let mut session = self.begin_pg_read_session().await?;
-        let mut count_query = AlertSql::new(SqlDialect::Postgres);
+        let mut count_query = AlertSql::new();
         Self::push_projected_alert_groups_cte_any(
             &mut count_query,
             filters,
@@ -1767,7 +1747,7 @@ impl KeyStore {
             .fetch_one(&mut *session.connection())
             .await?;
 
-        let mut query = AlertSql::new(SqlDialect::Postgres);
+        let mut query = AlertSql::new();
         Self::push_projected_alert_groups_cte_any(&mut query, filters, SqlDialect::Postgres);
         query.push(" SELECT * FROM grouped_alerts");
         query.push(
@@ -1814,7 +1794,7 @@ impl KeyStore {
         filters: AlertEventFilters<'_>,
         _operation: SqliteOperation,
     ) -> Result<i64, ProxyError> {
-        let mut query = AlertSql::new(SqlDialect::Postgres);
+        let mut query = AlertSql::new();
         Self::push_projected_alert_groups_cte_any(&mut query, filters, SqlDialect::Postgres);
         query.push(" SELECT COUNT(*) FROM grouped_alerts");
         query
@@ -2150,7 +2130,7 @@ impl KeyStore {
             request_kinds: &[],
         };
         let pool = self.pg()?;
-        let mut total_query = AlertSql::new(SqlDialect::Postgres);
+        let mut total_query = AlertSql::new();
         Self::push_alert_events_cte_any(&mut total_query, filters);
         total_query.push(" SELECT COUNT(*) FROM alerts");
         let total_events: i64 = total_query
@@ -2178,7 +2158,7 @@ impl KeyStore {
                 key_id: None,
                 request_kinds: &[],
             };
-            let mut grouped_count_query = AlertSql::new(SqlDialect::Postgres);
+            let mut grouped_count_query = AlertSql::new();
             Self::push_alert_events_cte_any(&mut grouped_count_query, grouped_filters);
             Self::push_alert_grouping_cte_tail(
                 &mut grouped_count_query,
@@ -2197,7 +2177,7 @@ impl KeyStore {
             });
         }
 
-        let mut counts_query = AlertSql::new(SqlDialect::Postgres);
+        let mut counts_query = AlertSql::new();
         Self::push_alert_events_cte_any(&mut counts_query, filters);
         counts_query.push(
             " SELECT alert_type, COUNT(*) AS count \

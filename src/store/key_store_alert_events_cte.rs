@@ -1,7 +1,6 @@
 #[allow(dead_code)]
-enum AlertSql<'a> {
-    Sqlite(QueryBuilder<'a, Sqlite>),
-    Postgres(QueryBuilder<'a, sqlx::Postgres>),
+struct AlertSql<'a> {
+    query: QueryBuilder<'a, sqlx::Postgres>,
 }
 
 
@@ -100,25 +99,18 @@ fn rewrite_json_members(sql: &str) -> String {
 
 #[allow(dead_code)]
 impl<'a> AlertSql<'a> {
-    fn new(dialect: SqlDialect) -> Self {
-        match dialect {
-            SqlDialect::Sqlite => Self::Sqlite(QueryBuilder::new("")),
-            SqlDialect::Postgres => Self::Postgres(QueryBuilder::new("")),
+    fn new() -> Self {
+        Self {
+            query: QueryBuilder::new(""),
         }
     }
 
     fn push(&mut self, sql: impl std::fmt::Display) -> &mut Self {
-        match self {
-            Self::Sqlite(query) => {
-                query.push(sql);
-            }
-            Self::Postgres(query) => {
-                // The alert CTE text is written in SQLite's dialect because that is the historical
-                // implementation. Rewrite the constructs PostgreSQL spells differently here, once,
-                // instead of at every call site.
-                query.push(rewrite_json_members(&postgres_alert_sql(&sql.to_string())));
-            }
-        }
+        // The alert CTE text is written in SQLite's dialect because that is the historical
+        // implementation. Rewrite the constructs PostgreSQL spells differently here, once,
+        // instead of at every call site.
+        self.query
+            .push(rewrite_json_members(&postgres_alert_sql(&sql.to_string())));
         self
     }
 
@@ -127,19 +119,10 @@ impl<'a> AlertSql<'a> {
         T: 'a
             + Send
             + Sync
-            + sqlx::Encode<'a, Sqlite>
-            + sqlx::Type<Sqlite>
             + sqlx::Encode<'a, sqlx::Postgres>
             + sqlx::Type<sqlx::Postgres>,
     {
-        match self {
-            Self::Sqlite(query) => {
-                query.push_bind(value);
-            }
-            Self::Postgres(query) => {
-                query.push_bind(value);
-            }
-        }
+        self.query.push_bind(value);
         self
     }
 
@@ -153,27 +136,13 @@ impl<'a> AlertSql<'a> {
     }
 
     fn sql(&self) -> &str {
-        match self {
-            Self::Sqlite(query) => query.sql(),
-            Self::Postgres(query) => query.sql(),
-        }
+        self.query.sql()
     }
 
     /// Takes the PostgreSQL builder out of the dialect wrapper so the caller can execute it
     /// with the compiled statement type that `sqlx` expects.
     fn into_postgres(self) -> Option<QueryBuilder<'a, sqlx::Postgres>> {
-        match self {
-            Self::Postgres(query) => Some(query),
-            Self::Sqlite(_) => None,
-        }
-    }
-
-    /// SQLite counterpart of [`Self::into_postgres`].
-    fn into_sqlite(self) -> Option<QueryBuilder<'a, Sqlite>> {
-        match self {
-            Self::Sqlite(query) => Some(query),
-            Self::Postgres(_) => None,
-        }
+        Some(self.query)
     }
 }
 
@@ -209,8 +178,6 @@ impl<'q, 'a> Separated<'q, 'a> {
         T: 'a
             + Send
             + Sync
-            + sqlx::Encode<'a, Sqlite>
-            + sqlx::Type<Sqlite>
             + sqlx::Encode<'a, sqlx::Postgres>
             + sqlx::Type<sqlx::Postgres>,
     {
@@ -224,8 +191,6 @@ impl<'q, 'a> Separated<'q, 'a> {
         T: 'a
             + Send
             + Sync
-            + sqlx::Encode<'a, Sqlite>
-            + sqlx::Type<Sqlite>
             + sqlx::Encode<'a, sqlx::Postgres>
             + sqlx::Type<sqlx::Postgres>,
     {
@@ -1448,13 +1413,9 @@ mod alert_sql_tests {
     use super::{AlertSql, SqlDialect};
 
     #[test]
-    fn emits_placeholders_for_each_dialect() {
-        let mut postgres = AlertSql::new(SqlDialect::Postgres);
-        postgres.push("SELECT ").push_bind(1_i64);
-        assert_eq!(postgres.sql(), "SELECT $1");
-
-        let mut sqlite = AlertSql::new(SqlDialect::Sqlite);
-        sqlite.push("SELECT ").push_bind(1_i64);
-        assert_eq!(sqlite.sql(), "SELECT ?");
+    fn emits_postgres_placeholders() {
+        let mut query = AlertSql::new();
+        query.push("SELECT ").push_bind(1_i64);
+        assert_eq!(query.sql(), "SELECT $1");
     }
 }
