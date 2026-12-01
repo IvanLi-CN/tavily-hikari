@@ -1,3 +1,4 @@
+use sqlx::Row;
 #[tokio::test]
 #[ignore = "SQLite-specific: effect-bucket migration"]
 async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {

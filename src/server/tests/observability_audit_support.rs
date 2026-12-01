@@ -1,7 +1,7 @@
 pub(super) async fn wait_for_rebalance_audit_count(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     expected_count: usize,
-) -> Vec<sqlx::sqlite::SqliteRow> {
+) -> Vec<sqlx::postgres::PgRow> {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
             let rows = sqlx::query(
@@ -26,9 +26,9 @@ pub(super) async fn wait_for_rebalance_audit_count(
 }
 
 pub(super) async fn wait_for_rebalance_audit_with_fallback(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     fallback_reason: &str,
-) -> sqlx::sqlite::SqliteRow {
+) -> sqlx::postgres::PgRow {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
             let row = sqlx::query(

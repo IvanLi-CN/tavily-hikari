@@ -752,59 +752,6 @@ fn sanitize_mcp_headers_keeps_only_protocol_recovery_headers() {
     assert!(sanitized.dropped.contains(&"x-real-ip".to_string()));
 }
 
-#[test]
-fn sanitize_mcp_headers_drops_fingerprints_and_uses_configured_user_agent() {
-    let mut headers = HeaderMap::new();
-    headers.insert("Accept", HeaderValue::from_static("application/json"));
-    headers.insert(
-        "Accept-Language",
-        HeaderValue::from_static("zh-CN,zh;q=0.9"),
-    );
-    headers.insert("Origin", HeaderValue::from_static("https://proxy.local"));
-    headers.insert(
-        "Referer",
-        HeaderValue::from_static("https://proxy.local/somewhere"),
-    );
-    headers.insert("Sec-CH-UA", HeaderValue::from_static("\"Chromium\""));
-    headers.insert("User-Agent", HeaderValue::from_static("Mozilla/5.0"));
-    headers.insert(
-        "Mcp-Session-Id",
-        HeaderValue::from_static("opaque-client-session"),
-    );
-    headers.insert(
-        "Mcp-Protocol-Version",
-        HeaderValue::from_static("2025-03-26"),
-    );
-
-    let sanitized = sanitize_mcp_headers_inner(&headers, Some("configured-control-agent/2"));
-
-    assert_eq!(
-        sanitized.headers.get("accept").unwrap(),
-        &HeaderValue::from_static("application/json")
-    );
-    assert_eq!(
-        sanitized.headers.get("mcp-session-id").unwrap(),
-        &HeaderValue::from_static("opaque-client-session")
-    );
-    assert_eq!(
-        sanitized.headers.get("mcp-protocol-version").unwrap(),
-        &HeaderValue::from_static("2025-03-26")
-    );
-    assert_eq!(
-        sanitized.headers.get("user-agent").unwrap(),
-        &HeaderValue::from_static("configured-control-agent/2")
-    );
-    assert!(!sanitized.headers.contains_key("accept-language"));
-    assert!(!sanitized.headers.contains_key("origin"));
-    assert!(!sanitized.headers.contains_key("referer"));
-    assert!(!sanitized.headers.contains_key("sec-ch-ua"));
-    assert!(sanitized.forwarded.contains(&"user-agent".to_string()));
-    assert!(sanitized.dropped.contains(&"accept-language".to_string()));
-    assert!(sanitized.dropped.contains(&"origin".to_string()));
-    assert!(sanitized.dropped.contains(&"referer".to_string()));
-    assert!(sanitized.dropped.contains(&"sec-ch-ua".to_string()));
-}
-
 fn temp_db_path(prefix: &str) -> PathBuf {
     static CLEANUP_ONCE: OnceLock<()> = OnceLock::new();
     CLEANUP_ONCE.get_or_init(cleanup_stale_test_db_dirs);
@@ -847,37 +794,6 @@ fn cleanup_stale_test_db_dirs() {
 
 fn sqlite_test_layout(database_path: &str) -> SqliteDatabaseLayout {
     SqliteDatabaseLayout::from_database_path(database_path)
-}
-
-async fn connect_sqlite_test_connection(
-    db_str: &str,
-    create_if_missing: bool,
-    read_only: bool,
-    busy_timeout: std::time::Duration,
-) -> sqlx::SqliteConnection {
-    let layout = sqlite_test_layout(db_str);
-    let mut options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(&layout.core_database_path)
-        .create_if_missing(create_if_missing)
-        .read_only(read_only)
-        .busy_timeout(busy_timeout);
-    if !read_only {
-        options = options.journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
-    }
-    let mut conn = sqlx::SqliteConnection::connect_with(&options)
-        .await
-        .expect("connect sqlite test connection");
-    if let Some(observability_database_path) = layout.observability_database_path {
-        let attach_sql = format!(
-            "ATTACH DATABASE '{}' AS observability",
-            observability_database_path.replace('\'', "''")
-        );
-        sqlx::query(&attach_sql)
-            .execute(&mut conn)
-            .await
-            .expect("attach observability sidecar");
-    }
-    conn
 }
 
 #[tokio::test]

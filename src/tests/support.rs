@@ -8,7 +8,6 @@ use axum::{
     routing::{any, post},
 };
 use nanoid::nanoid;
-use sqlx::Connection;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -289,37 +288,6 @@ fn cleanup_stale_test_db_dirs() {
 
 pub(super) fn sqlite_test_layout(database_path: &str) -> SqliteDatabaseLayout {
     SqliteDatabaseLayout::from_database_path(database_path)
-}
-
-pub(super) async fn connect_sqlite_test_connection(
-    db_str: &str,
-    create_if_missing: bool,
-    read_only: bool,
-    busy_timeout: Duration,
-) -> sqlx::SqliteConnection {
-    let layout = sqlite_test_layout(db_str);
-    let mut options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(&layout.core_database_path)
-        .create_if_missing(create_if_missing)
-        .read_only(read_only)
-        .busy_timeout(busy_timeout);
-    if !read_only {
-        options = options.journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
-    }
-    let mut conn = sqlx::SqliteConnection::connect_with(&options)
-        .await
-        .expect("connect sqlite test connection");
-    if let Some(observability_database_path) = layout.observability_database_path {
-        let attach_sql = format!(
-            "ATTACH DATABASE '{}' AS observability",
-            observability_database_path.replace('\'', "''")
-        );
-        sqlx::query(&attach_sql)
-            .execute(&mut conn)
-            .await
-            .expect("attach observability sidecar");
-    }
-    conn
 }
 
 pub(super) async fn insert_summary_window_bucket(

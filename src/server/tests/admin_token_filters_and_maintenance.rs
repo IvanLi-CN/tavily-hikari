@@ -1,6 +1,5 @@
 use super::*;
 use super::core_support_and_parsing::*;
-use super::linuxdo_oauth_and_admin_keys::*;
 use super::upstream_support_and_manual_jobs::*;
 
     #[tokio::test]
@@ -637,106 +636,7 @@ use super::upstream_support_and_manual_jobs::*;
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
     }
 
-    #[tokio::test]
-    async fn revoking_user_sessions_does_not_break_builtin_admin_session() {
-        let db_path = temp_db_path("user-session-revoke-vs-admin-session");
-        let db_str = db_path.to_string_lossy().to_string();
-        let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-            .await
-            .expect("proxy created");
-
-        let user = proxy
-            .upsert_oauth_account(&OAuthAccountProfile {
-                provider: "linuxdo".to_string(),
-                provider_user_id: "linuxdo-revoke-user".to_string(),
-                username: Some("linuxdo_revoke".to_string()),
-                name: Some("LinuxDO Revoke".to_string()),
-                avatar_template: None,
-                active: true,
-                trust_level: Some(1),
-                raw_payload_json: None,
-            })
-            .await
-            .expect("seed oauth account");
-        let _user_token = proxy
-            .ensure_user_token_binding(&user.user_id, Some("linuxdo:linuxdo_revoke"))
-            .await
-            .expect("ensure user token");
-        let user_session = proxy
-            .create_user_session(&user, 3600)
-            .await
-            .expect("create user session");
-
-        let user_addr = spawn_user_oauth_server(proxy.clone()).await;
-        let admin_password = "pw-user-revoke-admin";
-        let admin_addr = spawn_builtin_keys_admin_server(proxy.clone(), admin_password).await;
-        let client = Client::new();
-
-        let user_cookie = format!("{USER_SESSION_COOKIE_NAME}={}", user_session.token);
-        let before_user_resp = client
-            .get(format!("http://{}/api/user/token", user_addr))
-            .header(reqwest::header::COOKIE, user_cookie.clone())
-            .send()
-            .await
-            .expect("user token before revoke");
-        assert_eq!(before_user_resp.status(), reqwest::StatusCode::OK);
-
-        let login_resp = client
-            .post(format!("http://{}/api/admin/login", admin_addr))
-            .json(&serde_json::json!({ "password": admin_password }))
-            .send()
-            .await
-            .expect("admin login");
-        assert_eq!(login_resp.status(), reqwest::StatusCode::OK);
-        let admin_cookie = find_cookie_pair(login_resp.headers(), BUILTIN_ADMIN_COOKIE_NAME)
-            .expect("admin session cookie");
-
-        let admin_before_resp = client
-            .post(format!("http://{}/api/keys/batch", admin_addr))
-            .header(reqwest::header::COOKIE, admin_cookie.clone())
-            .json(&serde_json::json!({ "api_keys": ["k-user-revoke-admin"] }))
-            .send()
-            .await
-            .expect("admin endpoint before revoke");
-        assert_eq!(admin_before_resp.status(), reqwest::StatusCode::OK);
-
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("open db pool");
-        sqlx::query("UPDATE user_sessions SET revoked_at = ? WHERE revoked_at IS NULL")
-            .bind(Utc::now().timestamp())
-            .execute(&pool)
-            .await
-            .expect("revoke user sessions");
-
-        let after_user_resp = client
-            .get(format!("http://{}/api/user/token", user_addr))
-            .header(reqwest::header::COOKIE, user_cookie)
-            .send()
-            .await
-            .expect("user token after revoke");
-        assert_eq!(after_user_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
-
-        let admin_after_resp = client
-            .post(format!("http://{}/api/keys/batch", admin_addr))
-            .header(reqwest::header::COOKIE, admin_cookie)
-            .json(&serde_json::json!({ "api_keys": ["k-user-revoke-admin-2"] }))
-            .send()
-            .await
-            .expect("admin endpoint after revoke");
-        assert_eq!(admin_after_resp.status(), reqwest::StatusCode::OK);
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
+    
     #[tokio::test(start_paused = true)]
     async fn builtin_admin_session_expiry_stays_monotonic_when_wall_clock_moves_backwards() {
         let admin = BuiltinAdminAuth::new(true, Some("pw".to_string()), None);

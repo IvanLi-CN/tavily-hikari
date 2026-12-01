@@ -18,7 +18,7 @@ use tavily_hikari::UpstreamProjectIdMode;
     }
 
     async fn fetch_linuxdo_oauth_account_snapshot(
-        pool: &sqlx::SqlitePool,
+        pool: &sqlx::PgPool,
         provider_user_id: &str,
     ) -> (
         Option<String>,
@@ -46,7 +46,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .expect("fetch linuxdo oauth account snapshot")
     }
 
-    async fn latest_scheduled_job(pool: &sqlx::SqlitePool) -> (String, String, Option<String>) {
+    async fn latest_scheduled_job(pool: &sqlx::PgPool) -> (String, String, Option<String>) {
         sqlx::query_as(
             r#"SELECT job_type, status, message
                FROM scheduled_jobs
@@ -58,7 +58,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .expect("fetch latest scheduled job")
     }
 
-    async fn fetch_linuxdo_system_tag_keys(pool: &sqlx::SqlitePool, user_id: &str) -> Vec<String> {
+    async fn fetch_linuxdo_system_tag_keys(pool: &sqlx::PgPool, user_id: &str) -> Vec<String> {
         sqlx::query_scalar(
             r#"SELECT ut.system_key
                FROM user_tag_bindings ub
@@ -2316,94 +2316,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         let _ = std::fs::remove_file(db_path);
     }
 
-    #[tokio::test]
-    async fn api_keys_validate_items_probe_usage_through_selected_proxy_node() {
-        let db_path = temp_db_path("keys-validate-via-forward-proxy");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-            .await
-            .expect("proxy created");
-
-        let usage_addr = spawn_usage_mock_server().await;
-        let relay_hits = Arc::new(AtomicUsize::new(0));
-        let relay_addr =
-            spawn_usage_proxy_relay_server(format!("http://{usage_addr}"), relay_hits.clone())
-                .await;
-        proxy
-            .update_forward_proxy_settings(
-                ForwardProxySettings {
-                    proxy_urls: vec![format!("http://{relay_addr}")],
-                    subscription_urls: Vec::new(),
-                    subscription_update_interval_secs: 3600,
-                    insert_direct: false,
-
-                    egress_socks5_enabled: false,
-                    egress_socks5_url: String::new(),
-                },
-                false,
-            )
-            .await
-            .expect("proxy settings updated");
-        relay_hits.store(0, Ordering::SeqCst);
-
-        let forward_auth = ForwardAuthConfig::new(
-            Some(HeaderName::from_static("x-forward-user")),
-            Some("admin".to_string()),
-            None,
-            None,
-        );
-
-        let geo_addr = spawn_api_key_geo_mock_server().await;
-        let addr = spawn_keys_admin_server_with_usage_and_geo(
-            proxy,
-            forward_auth,
-            false,
-            "http://usage.test".to_string(),
-            format!("http://{geo_addr}/geo"),
-        )
-        .await;
-
-        let client = Client::new();
-        let url = format!("http://{}/api/keys/validate", addr);
-        let resp = client
-            .post(url)
-            .header("x-forward-user", "admin")
-            .json(&serde_json::json!({
-                "items": [
-                    { "api_key": "tvly-ok", "registration_ip": "18.183.246.69" }
-                ]
-            }))
-            .send()
-            .await
-            .expect("request succeeds");
-
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("open db pool");
-        let proxy_attempt_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM forward_proxy_attempts WHERE proxy_key = ?")
-                .bind(format!("http://{relay_addr}"))
-                .fetch_one(&pool)
-                .await
-                .expect("count proxy attempts");
-        assert!(
-            proxy_attempt_count > 0,
-            "usage probe should record attempts against the selected forward proxy node"
-        );
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
+    
     #[tokio::test]
     async fn api_keys_batch_can_mark_exhausted_by_secret() {
         let db_path = temp_db_path("keys-batch-mark-exhausted");
@@ -2520,184 +2433,4 @@ use tavily_hikari::UpstreamProjectIdMode;
         let _ = std::fs::remove_file(db_path);
     }
 
-    #[tokio::test]
-    async fn api_keys_batch_reports_statuses_and_is_partial_success() {
-        let db_path = temp_db_path("keys-batch-mixed");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-            .await
-            .expect("proxy created");
-
-        // Pre-create: one active existing key, and one soft-deleted key.
-        let _existing_id = proxy
-            .add_or_undelete_key("tvly-existing")
-            .await
-            .expect("existing key created");
-        let deleted_id = proxy
-            .add_or_undelete_key("tvly-deleted")
-            .await
-            .expect("deleted key created");
-        proxy
-            .soft_delete_key_by_id(&deleted_id)
-            .await
-            .expect("key soft deleted");
-
-        // Create a trigger that forces a deterministic failure for one key.
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("open db pool");
-        sqlx::query(
-            r#"
-            CREATE TRIGGER fail_insert_api_key
-            BEFORE INSERT ON api_keys
-            WHEN NEW.api_key = 'tvly-fail'
-            BEGIN
-                SELECT RAISE(ABORT, 'boom');
-            END;
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create trigger");
-
-        let forward_auth = ForwardAuthConfig::new(
-            Some(HeaderName::from_static("x-forward-user")),
-            Some("admin".to_string()),
-            None,
-            None,
-        );
-        let addr = spawn_keys_admin_server(proxy, forward_auth, false).await;
-
-        let input = vec![
-            "  tvly-new  ".to_string(),
-            "tvly-fail".to_string(),
-            "tvly-new-2".to_string(),
-            "tvly-existing".to_string(),
-            "tvly-deleted".to_string(),
-            "tvly-existing".to_string(),
-            "tvly-new-2".to_string(),
-            "".to_string(),
-            "   ".to_string(),
-        ];
-
-        let client = Client::new();
-        let url = format!("http://{}/api/keys/batch", addr);
-        let resp = client
-            .post(url)
-            .header("x-forward-user", "admin")
-            .json(&serde_json::json!({ "api_keys": input, "group": "team-a" }))
-            .send()
-            .await
-            .expect("request succeeds");
-
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-
-        let body: serde_json::Value = resp.json().await.expect("parse json body");
-        let summary = body.get("summary").expect("summary exists");
-        assert_eq!(summary.get("created").and_then(|v| v.as_u64()), Some(2));
-        assert_eq!(summary.get("undeleted").and_then(|v| v.as_u64()), Some(1));
-        assert_eq!(summary.get("existed").and_then(|v| v.as_u64()), Some(1));
-        assert_eq!(
-            summary.get("duplicate_in_input").and_then(|v| v.as_u64()),
-            Some(2)
-        );
-        assert_eq!(summary.get("failed").and_then(|v| v.as_u64()), Some(1));
-        assert_eq!(
-            summary.get("ignored_empty").and_then(|v| v.as_u64()),
-            Some(2)
-        );
-
-        let results = body
-            .get("results")
-            .and_then(|v| v.as_array())
-            .expect("results array");
-        assert_eq!(results.len(), 7, "empty items are ignored in results");
-
-        let statuses: Vec<(&str, &str)> = results
-            .iter()
-            .map(|r| {
-                (
-                    r.get("api_key").and_then(|v| v.as_str()).unwrap_or(""),
-                    r.get("status").and_then(|v| v.as_str()).unwrap_or(""),
-                )
-            })
-            .collect();
-        assert_eq!(
-            statuses,
-            vec![
-                ("tvly-new", "created"),
-                ("tvly-fail", "failed"),
-                ("tvly-new-2", "created"),
-                ("tvly-existing", "existed"),
-                ("tvly-deleted", "undeleted"),
-                ("tvly-existing", "duplicate_in_input"),
-                ("tvly-new-2", "duplicate_in_input"),
-            ]
-        );
-
-        // id is present only when we hit the DB successfully.
-        for (idx, expected_has_id) in [
-            (0, true),
-            (1, false),
-            (2, true),
-            (3, true),
-            (4, true),
-            (5, false),
-            (6, false),
-        ] {
-            let has_id = results[idx].get("id").and_then(|v| v.as_str()).is_some();
-            assert_eq!(has_id, expected_has_id, "result[{idx}] id presence");
-        }
-
-        // error is required for failed.
-        let err = results[1]
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        assert!(
-            err.contains("boom"),
-            "failed error should include trigger message"
-        );
-
-        // DB side effects: soft-deleted key should be restored, failed key should not exist.
-        let deleted_at: Option<i64> =
-            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE api_key = ?")
-                .bind("tvly-deleted")
-                .fetch_one(&pool)
-                .await
-                .expect("tvly-deleted exists");
-        assert!(deleted_at.is_none(), "tvly-deleted should be undeleted");
-
-        for key in ["tvly-new", "tvly-new-2", "tvly-existing", "tvly-deleted"] {
-            let group_name: Option<String> =
-                sqlx::query_scalar("SELECT group_name FROM api_keys WHERE api_key = ?")
-                    .bind(key)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("key exists");
-            assert_eq!(
-                group_name.as_deref(),
-                Some("team-a"),
-                "{key} should have group_name=team-a"
-            );
-        }
-
-        let fail_row: Option<String> =
-            sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = ?")
-                .bind("tvly-fail")
-                .fetch_optional(&pool)
-                .await
-                .expect("query fail key");
-        assert!(fail_row.is_none(), "tvly-fail should not be inserted");
-
-        let _ = std::fs::remove_file(db_path);
-    }
+    

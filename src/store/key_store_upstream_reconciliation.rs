@@ -1429,7 +1429,9 @@ impl KeyStore {
                 .push_bind(period_code)
                 .push(")");
         }
-        query.push(" ORDER BY token_id ASC, period_code ASC, key_id ASC");
+        query.push(
+            " ORDER BY token_id COLLATE \"C\" ASC, period_code COLLATE \"C\" ASC, key_id COLLATE \"C\" ASC",
+        );
         let mut session = self.begin_pg_read_session().await?;
         let rows = query
             .build_query_as::<(String, String, String)>()

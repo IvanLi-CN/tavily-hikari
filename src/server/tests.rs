@@ -4,15 +4,13 @@ mod tests {
     use axum::Router;
     use axum::body::Body;
     use axum::extract::{Form, Json, Query, State};
-    use axum::http::{HeaderMap, Method, Uri};
-    use axum::response::{IntoResponse, Response};
+    use axum::http::{HeaderMap, Method};
+    use axum::response::IntoResponse;
     use axum::routing::{any, delete, get, patch, post};
     use bytes::Bytes;
     use reqwest::Client;
     use sha2::{Digest, Sha256};
-    use sqlx::Connection;
     use sqlx::Row;
-    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
     use std::collections::HashMap;
     use std::convert::Infallible;
     use std::future::pending;

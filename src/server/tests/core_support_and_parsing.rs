@@ -8,14 +8,12 @@
     use bytes::Bytes;
     use nanoid::nanoid;
     use sha2::{Digest, Sha256};
-    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
     use tokio::net::TcpListener;
-    use tokio::sync::Notify;
 
     pub(super) fn temp_db_path(prefix: &str) -> PathBuf {
         static CLEANUP_ONCE: OnceLock<()> = OnceLock::new();
@@ -141,137 +139,22 @@
         phase_sums
     }
 
-    pub(super) fn sqlite_test_layout(database_path: &str) -> (String, Option<String>) {
-        let database_path = database_path.trim();
-        let path = std::path::Path::new(database_path);
-        let is_explicit_sqlite_file = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| ext.eq_ignore_ascii_case("db"))
-            .unwrap_or(false);
-        if is_explicit_sqlite_file {
-            let parent = path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."));
-            let stem = path
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .filter(|value| !value.is_empty())
-                .unwrap_or("sqlite");
-            return (
-                database_path.to_string(),
-                Some(
-                    parent
-                        .join(format!("{stem}-observability.db"))
-                        .to_string_lossy()
-                        .to_string(),
-                ),
-            );
-        }
-
-        let trimmed = database_path.trim_end_matches(std::path::MAIN_SEPARATOR);
-        let base = if trimmed.is_empty() {
-            database_path
-        } else {
-            trimmed
-        };
-        (
-            format!("{}{}core.db", base, std::path::MAIN_SEPARATOR),
-            Some(format!(
-                "{}{}observability.db",
-                base,
-                std::path::MAIN_SEPARATOR
-            )),
-        )
-    }
-
-    pub(super) async fn connect_test_pool(db_str: &str) -> sqlx::SqlitePool {
-        let (core_database_path, observability_database_path) = sqlite_test_layout(db_str);
-        let observability_database_path = observability_database_path.clone();
-        let pool_options = if let Some(observability_database_path) = observability_database_path {
-            SqlitePoolOptions::new().after_connect(move |conn, _meta| {
-                let observability_database_path = observability_database_path.clone();
-                Box::pin(async move {
-                    let attach_sql = format!(
-                        "ATTACH DATABASE '{}' AS observability",
-                        observability_database_path.replace('\'', "''")
-                    );
-                    sqlx::query(&attach_sql).execute(conn).await?;
-                    Ok(())
-                })
-            })
-        } else {
-            SqlitePoolOptions::new()
-        };
-
-        let options = SqliteConnectOptions::new()
-            .filename(core_database_path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        pool_options
-            .min_connections(1)
-            .max_connections(5)
-            .connect_with(options)
+    pub(super) async fn connect_test_pool(_db_str: &str) -> sqlx::PgPool {
+        let url = std::env::var("TAVILY_TEST_PG_URL")
+            .expect("TAVILY_TEST_PG_URL must name the test database");
+        sqlx::PgPool::connect(&url)
             .await
-            .expect("connect to sqlite")
+            .expect("connect the PostgreSQL test database")
     }
 
-    pub(super) fn sqlite_test_observability_table(table: &str) -> bool {
-        matches!(
-            table,
-            "request_logs"
-                | "request_log_catalog_rollups"
-                | "api_key_usage_buckets"
-                | "dashboard_request_rollup_buckets"
-        )
-    }
-
-    pub(super) fn sqlite_test_table_info_source(table: &str) -> String {
-        if sqlite_test_observability_table(table) {
-            format!("observability.pragma_table_info('{table}')")
-        } else {
-            format!("pragma_table_info('{table}')")
-        }
-    }
-
-    pub(super) async fn sqlite_column_exists(pool: &sqlx::SqlitePool, table: &str, column: &str) -> bool {
-        let sql = format!(
-            "SELECT 1 FROM {} WHERE name = ? LIMIT 1",
-            sqlite_test_table_info_source(table)
-        );
-        sqlx::query_scalar::<_, i64>(&sql)
-            .bind(column)
-            .fetch_optional(pool)
-            .await
-            .expect("probe sqlite column")
-            .is_some()
-    }
-
-    pub(super) async fn sqlite_column_not_null(
-        pool: &sqlx::SqlitePool,
-        table: &str,
-        column: &str,
-    ) -> Option<i64> {
-        let sql = format!(
-            r#"SELECT "notnull" FROM {} WHERE name = $1 LIMIT 1"#,
-            sqlite_test_table_info_source(table)
-        );
-        sqlx::query_scalar::<_, i64>(&sql)
-            .bind(column)
-            .fetch_optional(pool)
-            .await
-            .expect("probe sqlite column notnull")
-    }
-
-    pub(super) async fn fetch_api_key_rows(pool: &sqlx::SqlitePool) -> Vec<(String, String)> {
+    pub(super) async fn fetch_api_key_rows(pool: &sqlx::PgPool) -> Vec<(String, String)> {
         sqlx::query_as("SELECT id, api_key FROM api_keys ORDER BY api_key ASC")
             .fetch_all(pool)
             .await
             .expect("fetch api key rows")
     }
 
-    pub(super) async fn fetch_user_last_login_at(pool: &sqlx::SqlitePool, user_id: &str) -> Option<i64> {
+    pub(super) async fn fetch_user_last_login_at(pool: &sqlx::PgPool, user_id: &str) -> Option<i64> {
         sqlx::query_scalar("SELECT last_login_at FROM users WHERE id = ? LIMIT 1")
             .bind(user_id)
             .fetch_one(pool)
@@ -279,7 +162,7 @@
             .expect("fetch user last_login_at")
     }
 
-    pub(super) async fn fetch_user_active(pool: &sqlx::SqlitePool, user_id: &str) -> i64 {
+    pub(super) async fn fetch_user_active(pool: &sqlx::PgPool, user_id: &str) -> i64 {
         sqlx::query_scalar("SELECT active FROM users WHERE id = ? LIMIT 1")
             .bind(user_id)
             .fetch_one(pool)
@@ -287,7 +170,7 @@
             .expect("fetch user active")
     }
 
-    pub(super) async fn install_refresh_token_write_failure_trigger(pool: &sqlx::SqlitePool) {
+    pub(super) async fn install_refresh_token_write_failure_trigger(pool: &sqlx::PgPool) {
         sqlx::query(
             r#"
             CREATE TRIGGER fail_oauth_refresh_token_persist
@@ -385,7 +268,7 @@
     }
 
     pub(super) async fn fetch_key_quota_snapshot(
-        pool: &sqlx::SqlitePool,
+        pool: &sqlx::PgPool,
         key_id: &str,
     ) -> (Option<i64>, Option<i64>, Option<i64>) {
         sqlx::query_as(
@@ -397,168 +280,12 @@
         .expect("fetch key quota snapshot")
     }
 
-    pub(super) async fn fetch_key_quota_sample_count(pool: &sqlx::SqlitePool, key_id: &str) -> i64 {
+    pub(super) async fn fetch_key_quota_sample_count(pool: &sqlx::PgPool, key_id: &str) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM api_key_quota_sync_samples WHERE key_id = ?")
             .bind(key_id)
             .fetch_one(pool)
             .await
             .expect("fetch quota sync sample count")
-    }
-
-    pub(super) async fn create_request_log_reference_tables(pool: &sqlx::SqlitePool) {
-        sqlx::query(
-            r#"
-            CREATE TABLE users (
-                id TEXT PRIMARY KEY,
-                display_name TEXT,
-                username TEXT,
-                avatar_template TEXT,
-                active INTEGER NOT NULL DEFAULT 1,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                last_login_at INTEGER
-            )
-            "#,
-        )
-        .execute(pool)
-        .await
-        .expect("create users");
-
-        sqlx::query(
-            r#"
-            CREATE TABLE auth_tokens (
-                id TEXT PRIMARY KEY,
-                secret TEXT NOT NULL,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                note TEXT,
-                group_name TEXT,
-                total_requests INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                last_used_at INTEGER,
-                deleted_at INTEGER
-            )
-            "#,
-        )
-        .execute(pool)
-        .await
-        .expect("create auth_tokens");
-
-        sqlx::query(
-            r#"
-            CREATE TABLE auth_token_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                token_id TEXT NOT NULL,
-                method TEXT NOT NULL,
-                path TEXT NOT NULL,
-                query TEXT,
-                http_status INTEGER,
-                mcp_status INTEGER,
-                request_kind_key TEXT,
-                request_kind_label TEXT,
-                request_kind_detail TEXT,
-                result_status TEXT NOT NULL,
-                error_message TEXT,
-                failure_kind TEXT,
-                key_effect_code TEXT NOT NULL DEFAULT 'none',
-                key_effect_summary TEXT,
-                binding_effect_code TEXT NOT NULL DEFAULT 'none',
-                binding_effect_summary TEXT,
-                selection_effect_code TEXT NOT NULL DEFAULT 'none',
-                selection_effect_summary TEXT,
-                counts_business_quota INTEGER NOT NULL DEFAULT 1,
-                business_credits INTEGER,
-                billing_subject TEXT,
-                billing_state TEXT NOT NULL DEFAULT 'none',
-                api_key_id TEXT,
-                request_log_id INTEGER REFERENCES request_logs(id),
-                created_at INTEGER NOT NULL
-            )
-            "#,
-        )
-        .execute(pool)
-        .await
-        .expect("create auth_token_logs");
-
-        sqlx::query(
-            r#"
-            CREATE TABLE api_key_maintenance_records (
-                id TEXT PRIMARY KEY,
-                key_id TEXT NOT NULL,
-                source TEXT NOT NULL,
-                operation_code TEXT NOT NULL,
-                operation_summary TEXT NOT NULL,
-                reason_code TEXT,
-                reason_summary TEXT,
-                reason_detail TEXT,
-                request_log_id INTEGER,
-                auth_token_log_id INTEGER,
-                auth_token_id TEXT,
-                actor_user_id TEXT,
-                actor_display_name TEXT,
-                status_before TEXT,
-                status_after TEXT,
-                quarantine_before INTEGER NOT NULL DEFAULT 0,
-                quarantine_after INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                FOREIGN KEY (key_id) REFERENCES api_keys(id),
-                FOREIGN KEY (auth_token_id) REFERENCES auth_tokens(id),
-                FOREIGN KEY (request_log_id) REFERENCES request_logs(id),
-                FOREIGN KEY (auth_token_log_id) REFERENCES auth_token_logs(id)
-            )
-            "#,
-        )
-        .execute(pool)
-        .await
-        .expect("create api_key_maintenance_records");
-    }
-
-    pub(super) async fn insert_request_log_reference_rows(
-        pool: &sqlx::SqlitePool,
-        key_id: &str,
-        request_log_id: i64,
-    ) {
-        let auth_token_log_id: i64 = sqlx::query_scalar(
-            r#"
-            INSERT INTO auth_token_logs (
-                token_id,
-                method,
-                path,
-                result_status,
-                request_log_id,
-                created_at
-            ) VALUES ($1, 'POST', '/mcp', 'error', $2, $3)
-            RETURNING id
-            "#,
-        )
-        .bind("tok-ref")
-        .bind(request_log_id)
-        .bind(181_i64)
-        .fetch_one(pool)
-        .await
-        .expect("insert auth_token_log reference");
-
-        sqlx::query(
-            r#"
-            INSERT INTO api_key_maintenance_records (
-                id,
-                key_id,
-                source,
-                operation_code,
-                operation_summary,
-                request_log_id,
-                auth_token_log_id,
-                created_at
-            ) VALUES ($1, $2, 'system', 'mark_exhausted', 'Mark Exhausted', $3, $4, $5)
-            "#,
-        )
-        .bind("maint-ref")
-        .bind(key_id)
-        .bind(request_log_id)
-        .bind(auth_token_log_id)
-        .bind(182_i64)
-        .execute(pool)
-        .await
-        .expect("insert maintenance reference");
     }
 
     pub(super) struct EnvVarGuard {
@@ -2516,96 +2243,6 @@
                                     "error": { "code": -32000, "message": "extract boom" }
                                 }
                             ])),
-                        )
-                    }
-                }
-            }),
-        );
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service())
-                .await
-                .unwrap();
-        });
-        (addr, hits)
-    }
-
-    pub(super) async fn spawn_mock_mcp_upstream_for_tavily_search_delayed(
-        expected_api_key: String,
-        arrived: Arc<Notify>,
-        release: Arc<Notify>,
-    ) -> (SocketAddr, Arc<AtomicUsize>) {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let app = Router::new().route(
-            "/mcp",
-            any({
-                let hits = hits.clone();
-                move |Query(params): Query<HashMap<String, String>>, Json(body): Json<Value>| {
-                    let expected_api_key = expected_api_key.clone();
-                    let hits = hits.clone();
-                    let arrived = arrived.clone();
-                    let release = release.clone();
-                    async move {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        let received = params.get("tavilyApiKey").cloned();
-                        assert_eq!(
-                            received.as_deref(),
-                            Some(expected_api_key.as_str()),
-                            "missing or incorrect tavilyApiKey"
-                        );
-
-                        assert_eq!(
-                            body.get("method").and_then(|v| v.as_str()),
-                            Some("tools/call"),
-                            "expected MCP tools/call"
-                        );
-                        assert_eq!(
-                            body.get("params")
-                                .and_then(|p| p.get("name"))
-                                .and_then(|v| v.as_str()),
-                            Some("tavily-search"),
-                            "expected tavily-search tool call"
-                        );
-                        assert_eq!(
-                            body.get("params")
-                                .and_then(|p| p.get("arguments"))
-                                .and_then(|a| a.get("include_usage"))
-                                .and_then(|v| v.as_bool()),
-                            None,
-                            "proxy should not inject include_usage for MCP tools"
-                        );
-
-                        let args = body
-                            .get("params")
-                            .and_then(|p| p.get("arguments"))
-                            .unwrap_or(&Value::Null);
-                        let depth = args
-                            .get("search_depth")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let credits = if depth.eq_ignore_ascii_case("advanced") {
-                            2
-                        } else {
-                            1
-                        };
-
-                        arrived.notify_one();
-                        release.notified().await;
-
-                        (
-                            StatusCode::OK,
-                            Json(serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "id": body.get("id").cloned().unwrap_or_else(|| serde_json::json!(1)),
-                                "result": {
-                                    "structuredContent": {
-                                        "status": 200,
-                                        "usage": { "credits": credits },
-                                    }
-                                }
-                            })),
                         )
                     }
                 }

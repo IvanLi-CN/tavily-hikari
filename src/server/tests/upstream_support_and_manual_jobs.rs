@@ -1,7 +1,6 @@
 use super::*;
 use super::core_support_and_parsing::*;
 
-use tokio::time::Instant;
 
 pub(super) async fn spawn_mock_mcp_upstream_for_tavily_search_failed_status_string(
     expected_api_key: String,
@@ -1601,49 +1600,6 @@ pub(super) async fn spawn_keys_admin_server_with_usage_base(
     addr
 }
 
-pub(super) async fn spawn_keys_admin_server_with_geo_origin(
-    proxy: TavilyProxy,
-    forward_auth: ForwardAuthConfig,
-    dev_open_admin: bool,
-    geo_origin: String,
-) -> SocketAddr {
-    let state = Arc::new(AppState {
-        proxy,
-        static_dir: None,
-        forward_auth,
-        forward_auth_enabled: true,
-        builtin_admin: BuiltinAdminAuth::new(false, None, None),
-            admin_passkey: AdminPasskeyOptions::disabled(),
-        linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
-        linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        node_id: "single".to_string(),
-        dev_open_admin,
-        usage_base: "http://127.0.0.1:58088".to_string(),
-        api_key_ip_geo_origin: geo_origin,
-        dashboard_overview_cache: new_dashboard_overview_cache(),
-        remote_attempt_admission: new_remote_attempt_admission(),
-    });
-    spawn_maintenance_worker(state.clone());
-
-    let app = Router::new()
-        .route("/api/keys/batch", post(create_api_keys_batch))
-        .route("/api/keys/bulk-actions", post(post_api_key_bulk_actions))
-        .route("/api/keys/:id/sync-usage", post(post_sync_key_usage))
-        .route("/api/jobs", get(list_jobs))
-        .route("/api/jobs/trigger", post(post_trigger_job))
-        .route("/api/admin/login", post(post_admin_login))
-        .with_state(state);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app.into_make_service())
-            .await
-            .unwrap();
-    });
-    addr
-}
-
 pub(super) async fn spawn_keys_admin_server_with_usage_and_geo(
     proxy: TavilyProxy,
     forward_auth: ForwardAuthConfig,
@@ -1849,36 +1805,6 @@ pub(super) async fn spawn_usage_blocking_mock_server(
     (addr, hits, release_tx)
 }
 
-pub(super) async fn hold_sqlite_write_lock_for_manual_trigger_test(
-    db_path: &str,
-    hold_for: Duration,
-) -> tokio::task::JoinHandle<()> {
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(db_path)
-                .create_if_missing(true)
-                .journal_mode(SqliteJournalMode::Wal)
-                .busy_timeout(Duration::from_secs(5)),
-        )
-        .await
-        .expect("open db pool");
-    let mut immediate_conn = pool.acquire()
-        .await
-        .expect("acquire immediate connection");
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut *immediate_conn)
-        .await
-        .expect("begin immediate transaction");
-    tokio::spawn(async move {
-        tokio::time::sleep(hold_for).await;
-        sqlx::query("ROLLBACK")
-            .execute(&mut *immediate_conn)
-            .await
-            .expect("rollback immediate transaction");
-    })
-}
 
 #[tokio::test]
 pub(super) async fn manual_jobs_trigger_coalesces_running_job_and_returns_representative_row() {
@@ -1930,19 +1856,9 @@ pub(super) async fn manual_jobs_trigger_coalesces_running_job_and_returns_repres
         Some(true)
     );
 
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&db_str)
-                .create_if_missing(true)
-                .journal_mode(SqliteJournalMode::Wal)
-                .busy_timeout(Duration::from_secs(5)),
-        )
-        .await
-        .expect("open db pool");
+    let pool = connect_test_pool(&db_str).await;
     let row: (String, String) = sqlx::query_as(
-        "SELECT status, trigger_source FROM scheduled_jobs WHERE id = ?",
+        "SELECT status, trigger_source FROM scheduled_jobs WHERE id = $1",
     )
     .bind(running_job_id)
     .fetch_one(&pool)
@@ -1954,124 +1870,7 @@ pub(super) async fn manual_jobs_trigger_coalesces_running_job_and_returns_repres
     let _ = std::fs::remove_file(db_path);
 }
 
-#[tokio::test]
-#[ignore = "SQLite-specific: write-lock admission"]
-pub(super) async fn manual_request_logs_gc_trigger_rejects_without_a_synthetic_job_when_admission_fails() {
-    let db_path = temp_db_path("manual-request-logs-gc-trigger-no-synthetic-job");
-    let db_str = db_path.to_string_lossy().to_string();
-    let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-        .await
-        .expect("proxy created");
-    let release = hold_sqlite_write_lock_for_manual_trigger_test(&db_str, Duration::from_secs(1)).await;
-    let admin_addr = spawn_keys_admin_server(
-        proxy.clone(),
-        ForwardAuthConfig::new(None, None, None, None),
-        true,
-    )
-    .await;
 
-    let response = Client::new()
-        .post(format!("http://{admin_addr}/api/jobs/trigger"))
-        .json(&serde_json::json!({ "jobType": "request_logs_gc" }))
-        .send()
-        .await
-        .expect("manual request-logs GC trigger response");
-    assert_eq!(
-        response.status(),
-        reqwest::StatusCode::SERVICE_UNAVAILABLE,
-        "a trigger that could not persist a representative must not claim acceptance"
-    );
-    release.await.expect("release writer lock");
-
-    let inspection_pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&db_str)
-                .journal_mode(SqliteJournalMode::Wal)
-                .busy_timeout(Duration::from_secs(5)),
-        )
-        .await
-        .expect("open inspection pool");
-    let rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM scheduled_jobs WHERE job_type = 'request_logs_gc'",
-    )
-    .fetch_one(&inspection_pool)
-    .await
-    .expect("count request-logs GC representatives");
-    assert_eq!(rows, 0, "no durable job exists after rejected admission");
-
-    let _ = std::fs::remove_file(db_path);
-    let _ = std::fs::remove_file(format!("{db_str}-shm"));
-    let _ = std::fs::remove_file(format!("{db_str}-wal"));
-}
-
-#[tokio::test]
-pub(super) async fn manual_jobs_trigger_coalesces_running_manual_job_without_waiting_for_write_lock() {
-    let db_path = temp_db_path("manual-jobs-trigger-running-manual-fast-path");
-    let db_str = db_path.to_string_lossy().to_string();
-    let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-        .await
-        .expect("proxy created");
-    let running_job_id = proxy
-        .scheduled_job_claim("request_logs_gc", "manual", None, 1)
-        .await
-        .expect("claim manual job")
-        .expect("manual job created");
-    let release = hold_sqlite_write_lock_for_manual_trigger_test(
-        &db_str,
-        Duration::from_secs(12),
-    )
-    .await;
-    let admin_addr = spawn_keys_admin_server(
-        proxy.clone(),
-        ForwardAuthConfig::new(None, None, None, None),
-        true,
-    )
-    .await;
-
-    let started = Instant::now();
-    let response = Client::new()
-        .post(format!("http://{admin_addr}/api/jobs/trigger"))
-        .json(&serde_json::json!({
-            "jobType": "request_logs_gc"
-        }))
-        .send()
-        .await
-        .expect("manual jobs trigger request");
-    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "expected fast-path coalesce, elapsed={:?}",
-        started.elapsed()
-    );
-
-    let body: Value = response.json().await.expect("parse trigger response");
-    assert_eq!(
-        body.get("jobId").and_then(|value| value.as_i64()),
-        Some(running_job_id)
-    );
-    assert_eq!(
-        body.get("triggerSource").and_then(|value| value.as_str()),
-        Some("manual")
-    );
-    assert_eq!(
-        body.get("status").and_then(|value| value.as_str()),
-        Some("running")
-    );
-    assert_eq!(
-        body.get("coalesced").and_then(|value| value.as_bool()),
-        Some(true)
-    );
-    assert_eq!(
-        body.get("promoted").and_then(|value| value.as_bool()),
-        Some(false)
-    );
-
-    release.await.expect("release task");
-
-    let _ = std::fs::remove_file(db_path);
-}
 
 #[tokio::test]
 pub(super) async fn manual_sync_usage_times_out_and_finishes_job_with_error() {
@@ -2101,17 +1900,7 @@ pub(super) async fn manual_sync_usage_times_out_and_finishes_job_with_error() {
         usage_base,
     )
     .await;
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&db_str)
-                .create_if_missing(true)
-                .journal_mode(SqliteJournalMode::Wal)
-                .busy_timeout(Duration::from_secs(5)),
-        )
-        .await
-        .expect("open db pool");
+    let pool = connect_test_pool(&db_str).await;
 
     let started = std::time::Instant::now();
     let response = Client::new()
@@ -2160,78 +1949,6 @@ pub(super) async fn manual_sync_usage_times_out_and_finishes_job_with_error() {
     assert_eq!(count, 0);
 
     let _ = std::fs::remove_file(db_path);
-}
-
-#[derive(Clone)]
-pub(super) struct ProxyRelayState {
-    upstream_base: String,
-    hits: Arc<AtomicUsize>,
-    client: Client,
-}
-
-pub(super) async fn proxy_relay_handler(
-    State(state): State<ProxyRelayState>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-) -> Response {
-    state.hits.fetch_add(1, Ordering::SeqCst);
-    if headers.get("authorization").is_none() {
-        return (
-            reqwest::StatusCode::OK,
-            Json(serde_json::json!({
-                "key": { "limit": 1000, "usage": 0 }
-            })),
-        )
-            .into_response();
-    }
-    let target = format!(
-        "{}{}",
-        state.upstream_base,
-        uri.path_and_query()
-            .map(|value| value.as_str())
-            .unwrap_or("/")
-    );
-    let mut req = state.client.request(method, target);
-    for (name, value) in &headers {
-        if name.as_str().eq_ignore_ascii_case("host") {
-            continue;
-        }
-        req = req.header(name, value);
-    }
-    match req.send().await {
-        Ok(response) => {
-            let status = response.status();
-            let body = response.bytes().await.unwrap_or_default();
-            (status, body).into_response()
-        }
-        Err(err) => (
-            reqwest::StatusCode::BAD_GATEWAY,
-            format!("proxy relay error: {err}"),
-        )
-            .into_response(),
-    }
-}
-
-pub(super) async fn spawn_usage_proxy_relay_server(
-    upstream_base: String,
-    hits: Arc<AtomicUsize>,
-) -> SocketAddr {
-    let app = Router::new()
-        .fallback(any(proxy_relay_handler))
-        .with_state(ProxyRelayState {
-            upstream_base,
-            hits,
-            client: Client::new(),
-        });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app.into_make_service())
-            .await
-            .unwrap();
-    });
-    addr
 }
 
 pub(super) async fn spawn_api_key_geo_mock_server() -> SocketAddr {

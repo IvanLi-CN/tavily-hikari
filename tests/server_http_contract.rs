@@ -15,7 +15,7 @@ use chrono::Utc;
 use nanoid::nanoid;
 use reqwest::Client;
 use serde_json::Value;
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -285,7 +285,7 @@ async fn assert_upstream_rewrite_contract_with_usage_base(
 
 async fn insert_auth_token(db_path: &Path, id: &str, secret: &str) {
     let db_url = format!("sqlite://{}", db_path.display());
-    let pool = SqlitePool::connect(&db_url).await.expect("connect sqlite");
+    let pool = PgPool::connect(&db_url).await.expect("connect sqlite");
     let now = Utc::now().timestamp();
     sqlx::query(
         r#"
