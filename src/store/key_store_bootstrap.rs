@@ -507,90 +507,17 @@ impl KeyStore {
         database_path: &str,
         backend_time: BackendTime,
     ) -> Result<Self, ProxyError> {
-        // Tests select PostgreSQL through `TAVILY_TEST_PG_URL`; every caller keeps passing a
-        // throwaway SQLite path, so the override is resolved here instead of per call site.
+        // The file store is gone: a caller that cannot name a PostgreSQL database is a
+        // configuration error. Tests select their database through `TAVILY_TEST_PG_URL`.
         #[cfg(test)]
         if let Some(database_url) = test_postgres_url() {
             return Self::new_postgres_with_time(&database_url, backend_time).await;
         }
-        #[cfg(test)]
-        let _schema_init_guard = Self::acquire_test_schema_init_guard().await;
-        let startup_started = Instant::now();
-        let layout = SqliteDatabaseLayout::from_database_path(database_path);
-        let _schema_startup_lock = acquire_schema_startup_lock(&layout.core_database_path)?;
-        let observability_lock =
-            acquire_observability_service_shared_lock(&layout.core_database_path)?;
-        let startup_context =
-            sqlite_runtime_log_context(&layout.core_database_path, "startup", false, true);
-        let pool = instrument_db_operation(
-            "sqlite startup open pool",
-            Some(startup_context.as_str()),
-            open_sqlite_pool_with_observability(
-                &layout.core_database_path,
-                layout.observability_database_path.as_deref(),
-                true,
-                false,
-            ),
-        )
-        .await?;
-        let observability_database_path = attached_database_path(&pool, "observability").await?;
-        let store = Self {
-            database_path: layout.core_database_path.clone(),
-            observability_database_path,
-            _observability_lock: Some(observability_lock),
-            pg_pool: None,
-            pool: Some(pool),
-            backend_time,
-            token_binding_cache: RwLock::new(HashMap::new()),
-            account_quota_resolution_cache: Arc::new(RwLock::new(HashMap::new())),
-            account_quota_resolution_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            account_quota_resolution_transitions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            account_quota_resolution_user_generations: RwLock::new(HashMap::new()),
-            request_logs_catalog_cache: RwLock::new(HashMap::new()),
-            request_log_retention_cache: RwLock::new(None),
-            request_log_diagnostic_handoff: Mutex::new(RequestLogDiagnosticHandoff::default()),
-            user_debug_info_shared_cache: RwLock::new(HashMap::new()),
-            request_stats_coalescer: RequestStatsCoalescer::default(),
-            reconciliation_maintenance_hint: Arc::new(
-                UpstreamReconciliationMaintenanceHint::default(),
-            ),
-            admin_heavy_read_semaphore: Semaphore::new(ADMIN_HEAVY_READ_CONCURRENCY),
-            #[cfg(test)]
-            forced_pending_claim_miss_log_ids: Mutex::new(HashSet::new()),
-            #[cfg(debug_assertions)]
-            dashboard_overview_read_pause: Arc::new(Mutex::new(None)),
-            #[cfg(debug_assertions)]
-            admin_privacy_read_pause: Arc::new(Mutex::new(None)),
-            forced_quota_subject_lock_loss_subjects: std::sync::Mutex::new(HashSet::new()),
-        };
-        // Existing deployments may predate newly added observability control
-        // tables. Create only the small derived-schema objects before the
-        // strict migration baseline check so warm upgrades remain online.
-        Self::ensure_observability_sidecar_derived_schema_in_pool(store.sqlite_pool()?).await?;
-        #[cfg(test)]
-        instrument_db_operation(
-            "sqlite startup initialize schema",
-            Some(startup_context.as_str()),
-            store.initialize_schema(),
-        )
-        .await?;
-        #[cfg(not(test))]
-        {
-            instrument_db_operation(
-                "sqlite startup initialize schema",
-                Some(startup_context.as_str()),
-                store.initialize_schema(),
-            )
-            .await?;
-            store.run_warm_schema_semantic_maintenance().await?;
-        }
-        store.reset_dashboard_rollup_integrity_pending_work_on_startup().await?;
-        log_slow_db_operation(
-            "sqlite startup total",
-            startup_started.elapsed(),
-            Some(startup_context.as_str()),
-        );
-        Ok(store)
+        let _ = (database_path, backend_time);
+        Err(ProxyError::Other(
+            "PostgreSQL is required: set --database-url or DATABASE_URL; the SQLite file store was removed"
+                .to_string(),
+        ))
     }
  
     #[cfg_attr(not(test), allow(dead_code))]
