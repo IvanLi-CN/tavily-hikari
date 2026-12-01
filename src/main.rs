@@ -804,10 +804,7 @@ mod main_tests {
             "postgres://app@db.internal:5432/hikari",
         ]);
         let PgStartupPlan::Postgres(config) =
-            super::resolve_storage_plan(&cli).expect("valid database url")
-        else {
-            panic!("expected the postgresql startup plan");
-        };
+            super::resolve_storage_plan(&cli).expect("valid database url");
         assert!(config.auto_migrate());
     }
 
@@ -821,10 +818,7 @@ mod main_tests {
         ]);
         assert!(cli.no_auto_migrate);
         let PgStartupPlan::Postgres(config) =
-            super::resolve_storage_plan(&cli).expect("valid database url")
-        else {
-            panic!("expected the postgresql startup plan");
-        };
+            super::resolve_storage_plan(&cli).expect("valid database url");
         assert!(!config.auto_migrate());
     }
 

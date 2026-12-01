@@ -128,10 +128,7 @@ mod tests {
     #[test]
     fn startup_plan_with_database_url_auto_migrates_by_default() {
         let PgStartupPlan::Postgres(config) =
-            PgStartupPlan::resolve(Some(URL), true).expect("valid url")
-        else {
-            panic!("expected the postgresql startup plan");
-        };
+            PgStartupPlan::resolve(Some(URL), true).expect("valid url");
         assert!(config.auto_migrate());
         assert_eq!(config.database_url(), URL);
         assert_eq!(config.max_connections(), DEFAULT_PG_MAX_CONNECTIONS);
@@ -140,10 +137,7 @@ mod tests {
     #[test]
     fn startup_plan_honours_no_auto_migrate() {
         let PgStartupPlan::Postgres(config) =
-            PgStartupPlan::resolve(Some(URL), false).expect("valid url")
-        else {
-            panic!("expected the postgresql startup plan");
-        };
+            PgStartupPlan::resolve(Some(URL), false).expect("valid url");
         assert!(!config.auto_migrate());
         assert_eq!(config.database_url(), URL);
     }
