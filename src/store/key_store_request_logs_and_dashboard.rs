@@ -315,7 +315,7 @@ impl KeyStore {
         let stored_request_kind_sql = col("request_kind_key");
         let effective_request_kind_sql = stored_request_kind_sql.clone();
         let fallback_counts_business_quota_sql =
-            request_log_counts_business_quota_sql(&effective_request_kind_sql, &col("request_body"), SqlDialect::Postgres);
+            request_log_counts_business_quota_sql(&effective_request_kind_sql, &col("request_body"), SqlDialect::Sqlite);
         let counts_business_quota_sql = format!(
             "COALESCE({}, {fallback_counts_business_quota_sql})",
             col("counts_business_quota")
