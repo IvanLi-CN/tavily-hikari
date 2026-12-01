@@ -256,6 +256,7 @@ pub(crate) struct AdminAlertsWarmPause {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 impl AdminAlertsWarmPause {
     fn new() -> Self {
         Self {
@@ -648,6 +649,7 @@ async fn record_admin_alerts_last_good_at_generation(
     }
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn expire_admin_alerts_canonical_last_good_for_test(
     state: &AppState,
@@ -1260,6 +1262,7 @@ async fn spawn_admin_alerts_canonical_groups_reclaimer(state: Arc<AppState>) {
     cache.lock().await.admin_alerts_groups_reclaimer_task = Some(task);
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn install_admin_alerts_warm_after_catalog_pause_for_test(
     state: &AppState,
@@ -1272,6 +1275,7 @@ pub(crate) async fn install_admin_alerts_warm_after_catalog_pause_for_test(
     pause
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn install_admin_alerts_warm_after_groups_pause_for_test(
     state: &AppState,
@@ -1284,6 +1288,7 @@ pub(crate) async fn install_admin_alerts_warm_after_groups_pause_for_test(
     pause
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn install_admin_alerts_warm_before_projection_fence_pause_for_test(
     state: &AppState,
@@ -1296,6 +1301,7 @@ pub(crate) async fn install_admin_alerts_warm_before_projection_fence_pause_for_
     pause
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn rearm_admin_alerts_prewarm_for_test(state: &AppState) {
     dashboard_overview_cache_for_state(state)
@@ -1361,6 +1367,7 @@ async fn pause_admin_alerts_warm_for_test(pause: AdminAlertsWarmPause) {
     }
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn admin_privacy_status_cached(
     state: &AppState,
@@ -1371,6 +1378,7 @@ pub(crate) async fn admin_privacy_status_cached(
     Some((entry.value.clone(), entry.observed_at))
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn admin_privacy_status_prewarm_deferred_signal_for_test(
     state: &AppState,
@@ -1383,6 +1391,7 @@ pub(crate) async fn admin_privacy_status_prewarm_deferred_signal_for_test(
         .clone()
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn admin_privacy_status_last_good_published_signal_for_test(
     state: &AppState,
