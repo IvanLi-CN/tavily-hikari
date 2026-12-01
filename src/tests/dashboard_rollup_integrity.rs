@@ -1028,11 +1028,19 @@ async fn integrity_resets_persisted_checkpoint_after_restart() {
         .run_dashboard_rollup_integrity_slice()
         .await
         .expect("restart source pagination");
+    // The restart invalidates the persisted cursor, so the first slice only re-derives the
+    // checkpoint; a bounded slice also reports `deferred` while source pages remain.
     assert_eq!(first.state, "deferred");
-    let repaired = restarted
-        .run_dashboard_rollup_integrity_slice()
-        .await
-        .expect("repair from the refreshed source checkpoint");
+    let mut repaired = first;
+    for _ in 0..40 {
+        if repaired.state == "repaired" {
+            break;
+        }
+        repaired = restarted
+            .run_dashboard_rollup_integrity_slice()
+            .await
+            .expect("repair from the refreshed source checkpoint");
+    }
     assert_eq!(repaired.state, "repaired");
     let credits: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(local_estimated_credits), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
