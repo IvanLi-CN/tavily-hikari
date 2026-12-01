@@ -1,6 +1,6 @@
 impl KeyStore {
     pub(crate) async fn fetch_dashboard_rollup_bucket_metrics_in_range_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         bucket_secs: i64,
         bucket_start: i64,
         bucket_end: i64,
@@ -15,7 +15,7 @@ impl KeyStore {
     }
 
     async fn fetch_dashboard_rollup_window_metrics_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         bucket_secs: i64,
         bucket_start_at_least: i64,
         bucket_start_before: Option<i64>,
@@ -61,7 +61,7 @@ impl KeyStore {
     }
 
     async fn fetch_dashboard_rollup_aligned_window_metrics_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         bucket_secs: i64,
         bucket_start_at_least: i64,
         bucket_start_before: Option<i64>,
@@ -137,7 +137,7 @@ impl KeyStore {
     }
 
     async fn fetch_dashboard_request_log_window_metrics_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         start: i64,
         end: i64,
     ) -> Result<SummaryWindowMetrics, ProxyError> {

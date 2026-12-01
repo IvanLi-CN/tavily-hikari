@@ -93,7 +93,7 @@ impl KeyStore {
     }
 
     async fn upsert_request_log_catalog_rollup_delta(
-        tx: &mut SqliteConnection,
+        tx: &mut PgConnection,
         key: &RequestLogCatalogRollupKey,
         request_count_delta: i64,
         updated_at: i64,
@@ -181,7 +181,7 @@ impl KeyStore {
     }
 
     async fn upsert_api_key_usage_bucket_delta(
-        tx: &mut SqliteConnection,
+        tx: &mut PgConnection,
         key_id: &str,
         bucket_start: i64,
         delta: ApiKeyUsageBucketDelta,
@@ -240,7 +240,7 @@ impl KeyStore {
     }
 
     async fn upsert_auth_token_activity_delta(
-        tx: &mut SqliteConnection,
+        tx: &mut PgConnection,
         token_id: &str,
         delta: AuthTokenActivityDelta,
     ) -> Result<(), ProxyError> {
@@ -364,7 +364,7 @@ impl KeyStore {
     }
 
     fn push_request_log_catalog_rollup_filters<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         scoped_key_id: Option<&'a str>,
         since: Option<i64>,
         filters: RequestLogsCatalogFilters<'a>,
@@ -860,7 +860,7 @@ impl KeyStore {
     }
 
     async fn fetch_dashboard_rollup_success_count_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         bucket_secs: i64,
         bucket_start_at_least: i64,
         bucket_start_before: i64,
@@ -887,7 +887,7 @@ impl KeyStore {
     }
 
     async fn fetch_dashboard_rollup_success_count_for_range_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         start: i64,
         end: i64,
     ) -> Result<i64, ProxyError> {
@@ -944,7 +944,7 @@ impl KeyStore {
     }
 
     async fn fetch_visible_request_log_success_count_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         start: i64,
         end: i64,
     ) -> Result<i64, ProxyError> {
@@ -980,7 +980,7 @@ impl KeyStore {
     }
 
     async fn fetch_dashboard_rollup_month_metrics_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         month_start: i64,
         today_start: i64,
         today_end: i64,

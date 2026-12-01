@@ -786,7 +786,7 @@ impl KeyStore {
     }
 
     fn push_alert_events_for_source_cte<'a>(
-        query: &mut QueryBuilder<'a, Sqlite>,
+        query: &mut QueryBuilder<'a, Postgres>,
         filters: AlertEventFilters<'a>,
         source: &AlertReadSource,
     ) {
@@ -1807,7 +1807,7 @@ impl KeyStore {
     }
 
     fn decode_default_alert_event_projection_row(
-        row: sqlx::sqlite::SqliteRow,
+        row: sqlx::postgres::PgRow,
     ) -> Result<AlertEventProjectionRow, ProxyError> {
         let payload_json = row.try_get::<String, _>("payload_json")?;
         let mut projection = serde_json::from_str::<AlertEventProjectionRow>(&payload_json)

@@ -290,7 +290,7 @@ impl KeyStore {
     }
 
     pub(crate) async fn fetch_summary_without_flush_tx(
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
     ) -> Result<ProxySummary, ProxyError> {
         let totals_row = sqlx::query(
             r#"

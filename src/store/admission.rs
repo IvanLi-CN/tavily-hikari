@@ -107,7 +107,7 @@ impl AdminAlertsReadSession {
     }
 
     /// The SQLite branch of the alert readers asks for this first; a PostgreSQL session has none.
-    pub(crate) fn sqlite_connection(&mut self) -> Option<&mut sqlx::SqliteConnection> {
+    pub(crate) fn sqlite_connection(&mut self) -> Option<&mut sqlx::PgConnection> {
         None
     }
 

@@ -1,6 +1,6 @@
 impl KeyStore {
     fn decode_alert_group_projection_row(
-        row: &sqlx::sqlite::SqliteRow,
+        row: &sqlx::postgres::PgRow,
     ) -> Result<AlertGroupProjectionRow, sqlx::Error> {
         Ok(AlertGroupProjectionRow {
             grouping_kind: row.try_get("grouping_kind")?,

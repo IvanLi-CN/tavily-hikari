@@ -722,7 +722,7 @@ impl KeyStore {
     }
 
     pub(crate) fn map_api_key_metrics_row(
-        row: sqlx::sqlite::SqliteRow,
+        row: sqlx::postgres::PgRow,
     ) -> Result<ApiKeyMetrics, sqlx::Error> {
         let id: String = row.try_get("id")?;
         let status: String = row.try_get("status")?;
@@ -831,7 +831,7 @@ impl KeyStore {
     }
 
     pub(crate) fn push_api_key_group_filters<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         groups: &'a [String],
     ) {
         if groups.is_empty() {
@@ -856,7 +856,7 @@ impl KeyStore {
     }
 
     pub(crate) fn push_api_key_status_filters<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         statuses: &'a [String],
     ) {
         if statuses.is_empty() {
@@ -890,7 +890,7 @@ impl KeyStore {
     }
 
     pub(crate) fn push_api_key_registration_ip_filter<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         registration_ip: Option<&'a str>,
     ) {
         let Some(registration_ip) = registration_ip
@@ -906,7 +906,7 @@ impl KeyStore {
     }
 
     pub(crate) fn push_api_key_region_filters<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         regions: &'a [String],
     ) {
         if regions.is_empty() {

@@ -165,7 +165,7 @@ async fn upsert_account_usage_rollup_executor<'e, E>(
     updated_at: i64,
 ) -> Result<(), ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     if delta <= 0 {
         return Ok(());
@@ -246,7 +246,7 @@ where
 }
 
 async fn replace_account_usage_rollup_records(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_, Postgres>,
     metric_kind: AccountUsageRollupMetricKind,
     bucket_kind: AccountUsageRollupBucketKind,
     records: &[AccountUsageRollupRecord],
@@ -257,7 +257,7 @@ async fn replace_account_usage_rollup_records(
     }
 
     for chunk in records.chunks(ACCOUNT_USAGE_ROLLUP_INSERT_CHUNK_SIZE) {
-        let mut query = QueryBuilder::<Sqlite>::new(
+        let mut query = QueryBuilder::<Postgres>::new(
             "INSERT INTO account_usage_rollup_buckets (user_id, metric_kind, bucket_kind, bucket_start, value, updated_at) ",
         );
         query.push_values(chunk, |mut row, record| {
@@ -369,7 +369,7 @@ impl KeyStore {
 
     pub(crate) async fn record_account_business_credit_rollups(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         user_id: &str,
         created_at: i64,
         credits: i64,

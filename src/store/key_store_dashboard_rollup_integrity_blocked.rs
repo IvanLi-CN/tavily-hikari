@@ -350,7 +350,7 @@ impl KeyStore {
 
     async fn dashboard_rollup_integrity_blocked_status(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut sqlx::PgConnection,
     ) -> Result<(i64, Option<(String, i64)>), ProxyError> {
         if self.pg_pool.is_some() {
             let count = sqlx::query_scalar(

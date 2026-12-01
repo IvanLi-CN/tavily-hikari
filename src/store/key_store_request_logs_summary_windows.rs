@@ -1,6 +1,6 @@
 impl KeyStore {
     pub(crate) async fn fetch_dashboard_rollup_freshness_signature_without_flush_tx(
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
         range_start: i64,
     ) -> Result<[i64; 19], ProxyError> {
         let row = sqlx::query(
@@ -316,7 +316,7 @@ impl KeyStore {
     }
 
     async fn fetch_summary_windows_tx(
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
         bounds: SummaryWindowBounds,
     ) -> Result<SummaryWindows, ProxyError> {
         let SummaryWindowBounds {
@@ -463,7 +463,7 @@ impl KeyStore {
     }
 
     async fn fetch_dashboard_hourly_request_window_tx(
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
         current_bucket_start: i64,
         bucket_seconds: i64,
         visible_buckets: i64,

@@ -1,6 +1,6 @@
 impl KeyStore {
     async fn dashboard_month_series_has_retained_data_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         range_start: i64,
         range_end: i64,
     ) -> Result<bool, ProxyError> {
@@ -97,7 +97,7 @@ impl KeyStore {
     }
 
     async fn fetch_dashboard_month_lifecycle_daily_counts_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         range_start: i64,
         range_end: i64,
     ) -> Result<
@@ -180,7 +180,7 @@ impl KeyStore {
     }
 
     async fn fetch_dashboard_month_series_points_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         range_start: i64,
         range_end: i64,
         now_cutoff: i64,

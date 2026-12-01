@@ -1,3 +1,4 @@
+use sqlx::Postgres;
 use crate::*;
 use axum::http::{HeaderMap, HeaderName};
 use chrono::Timelike;
@@ -2416,7 +2417,7 @@ pub(crate) async fn get_meta_i64_executor<'e, E>(
     key: &str,
 ) -> Result<Option<i64>, ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     let value = sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key = ? LIMIT 1")
         .bind(key)
@@ -2431,7 +2432,7 @@ pub(crate) async fn set_meta_i64_executor<'e, E>(
     value: i64,
 ) -> Result<(), ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     sqlx::query(
         r#"
@@ -2453,7 +2454,7 @@ pub(crate) async fn ensure_charged_subjects_are_valid<'e, E>(
     generated_at: i64,
 ) -> Result<(), ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     let invalid_count: i64 = sqlx::query_scalar(
         r#"
@@ -2495,7 +2496,7 @@ pub(crate) async fn fetch_current_month_charged_totals<'e, E>(
     generated_at: i64,
 ) -> Result<(i64, i64), ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     let row = sqlx::query_as::<_, (i64, i64)>(
         r#"
@@ -2523,7 +2524,7 @@ pub(crate) async fn fetch_charged_ledger_window<'e, E>(
     generated_at: i64,
 ) -> Result<Vec<(String, i64, i64)>, ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     sqlx::query_as::<_, (String, i64, i64)>(
         r#"
@@ -2555,7 +2556,7 @@ pub(crate) async fn fetch_token_quota_window<'e, E>(
     window_end: i64,
 ) -> Result<Vec<(String, i64)>, ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     sqlx::query_as::<_, (String, i64)>(
         r#"
@@ -2585,7 +2586,7 @@ pub(crate) async fn fetch_account_quota_window<'e, E>(
     window_end: i64,
 ) -> Result<Vec<(String, i64)>, ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     sqlx::query_as::<_, (String, i64)>(
         r#"
@@ -2612,7 +2613,7 @@ pub(crate) async fn fetch_token_monthly_quota_rows<'e, E>(
     executor: E,
 ) -> Result<Vec<(String, i64, i64)>, ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     sqlx::query_as::<_, (String, i64, i64)>(
         r#"
@@ -2630,7 +2631,7 @@ pub(crate) async fn fetch_account_monthly_quota_rows<'e, E>(
     executor: E,
 ) -> Result<Vec<(String, i64, i64)>, ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     sqlx::query_as::<_, (String, i64, i64)>(
         r#"

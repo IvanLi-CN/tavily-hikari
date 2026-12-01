@@ -5,7 +5,7 @@ use crate::*;
 use futures_util::TryStreamExt;
 use sqlx::ConnectOptions;
 use sqlx::Row;
-use sqlx::SqliteConnection;
+use sqlx::{PgConnection, PgPool, Postgres};
 use std::collections::HashSet;
 use std::collections::{HashMap as StdHashMap, VecDeque};
 use std::fs::{File, OpenOptions};

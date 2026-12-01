@@ -6,7 +6,7 @@
 // They used to be built by the versioned schema-migration stack, which is retired.
 
 impl KeyStore {
-    async fn ensure_alert_canonical_schema_in_pool(pool: &SqlitePool) -> Result<(), ProxyError> {
+    async fn ensure_alert_canonical_schema_in_pool(pool: &PgPool) -> Result<(), ProxyError> {
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS observability.admin_alert_canonical_groups_state (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),

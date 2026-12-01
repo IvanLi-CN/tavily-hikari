@@ -237,7 +237,7 @@ impl KeyStore {
     }
 
     async fn upsert_dashboard_request_rollup_bucket(
-        tx: &mut SqliteConnection,
+        tx: &mut PgConnection,
         bucket_start: i64,
         bucket_secs: i64,
         counts: DashboardRequestRollupCounts,
@@ -808,7 +808,7 @@ impl KeyStore {
 
     pub(crate) async fn increment_api_key_user_usage_bucket(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         api_key_id: &str,
         user_id: &str,
         bucket_start: i64,
@@ -857,7 +857,7 @@ impl KeyStore {
 
     pub(crate) async fn refresh_user_api_key_binding(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         user_id: &str,
         api_key_id: &str,
         success_at: i64,
@@ -913,7 +913,7 @@ impl KeyStore {
 
     pub(crate) async fn refresh_token_api_key_binding(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         token_id: &str,
         api_key_id: &str,
         success_at: i64,
@@ -1061,7 +1061,7 @@ impl KeyStore {
     #[allow(clippy::too_many_arguments)]
     async fn upsert_subject_key_breakage_tx(
         &self,
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         subject_kind: &str,
         subject_id: &str,
         key_id: &str,

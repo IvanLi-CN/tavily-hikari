@@ -767,7 +767,7 @@ impl KeyStore {
     }
 
     fn push_alert_projection_source_selection<'a>(
-        query: &mut QueryBuilder<'a, Sqlite>,
+        query: &mut QueryBuilder<'a, Postgres>,
         selected_source: Option<(&str, &'a [String])>,
         branch_source: &str,
         source_id_expr: &str,
@@ -816,7 +816,7 @@ impl KeyStore {
     }
 
     fn push_alert_request_kind_filter(
-        query: &mut QueryBuilder<'_, Sqlite>,
+        query: &mut QueryBuilder<'_, Postgres>,
         request_kind_expr: &str,
         request_kinds: &[String],
     ) {
@@ -837,7 +837,7 @@ impl KeyStore {
     }
 
     fn push_auth_alert_filters<'a>(
-        query: &mut QueryBuilder<'a, Sqlite>,
+        query: &mut QueryBuilder<'a, Postgres>,
         filters: AlertEventFilters<'a>,
         key_expr: &str,
     ) {
@@ -891,7 +891,7 @@ impl KeyStore {
     }
 
     fn push_maintenance_alert_filters<'a>(
-        query: &mut QueryBuilder<'a, Sqlite>,
+        query: &mut QueryBuilder<'a, Postgres>,
         filters: AlertEventFilters<'a>,
         branch_alert_type: &str,
     ) {
@@ -920,7 +920,7 @@ impl KeyStore {
     }
 
     fn push_job_alert_filters<'a>(
-        query: &mut QueryBuilder<'a, Sqlite>,
+        query: &mut QueryBuilder<'a, Postgres>,
         filters: AlertEventFilters<'a>,
     ) {
         if let Some(alert_type) = filters.alert_type
@@ -952,7 +952,7 @@ impl KeyStore {
     }
 
     fn push_alert_events_cte<'a>(
-        query: &mut QueryBuilder<'a, Sqlite>,
+        query: &mut QueryBuilder<'a, Postgres>,
         filters: AlertEventFilters<'a>,
     ) {
         Self::push_alert_events_cte_for_selected_source(query, filters, None);
@@ -962,7 +962,7 @@ impl KeyStore {
     // watermark seek. Restricting this CTE to those keys keeps its joins from
     // becoming a full source-table scan during catch-up.
     fn push_alert_events_cte_for_projection_source_keys<'a>(
-        query: &mut QueryBuilder<'a, Sqlite>,
+        query: &mut QueryBuilder<'a, Postgres>,
         filters: AlertEventFilters<'a>,
         source_kind: &'a str,
         source_ids: &'a [String],
@@ -975,7 +975,7 @@ impl KeyStore {
     }
 
     fn push_alert_events_cte_for_selected_source<'a>(
-        query: &mut QueryBuilder<'a, Sqlite>,
+        query: &mut QueryBuilder<'a, Postgres>,
         filters: AlertEventFilters<'a>,
         selected_source: Option<(&'a str, &'a [String])>,
     ) {
@@ -1266,7 +1266,7 @@ impl KeyStore {
     // grouping and pagination behavior while avoiding joins and scans of the
     // live log tables once the projection has complete coverage.
     fn push_projected_alert_events_cte<'a>(
-        query: &mut QueryBuilder<'a, Sqlite>,
+        query: &mut QueryBuilder<'a, Postgres>,
         filters: AlertEventFilters<'a>,
         dialect: SqlDialect,
     ) {
@@ -1330,7 +1330,7 @@ impl KeyStore {
     }
 
     fn push_projected_alert_events_cte_from_relation<'a>(
-        query: &mut QueryBuilder<'a, Sqlite>,
+        query: &mut QueryBuilder<'a, Postgres>,
         filters: AlertEventFilters<'a>,
         relation: &str,
         dialect: SqlDialect,

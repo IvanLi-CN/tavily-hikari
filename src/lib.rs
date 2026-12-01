@@ -88,8 +88,7 @@ use reqwest::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
-use sqlx::{Executor, QueryBuilder, Sqlite, SqlitePool, Transaction};
+use sqlx::{Executor, QueryBuilder, Transaction};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use tokio::time::Instant;

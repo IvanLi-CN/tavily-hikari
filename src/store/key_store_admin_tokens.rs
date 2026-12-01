@@ -1,6 +1,6 @@
 impl KeyStore {
     fn push_admin_token_filters<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         filters: &'a AdminTokenListFilters,
         search_like: Option<&'a str>,
     ) {

@@ -86,7 +86,7 @@ impl KeyStore {
     }
 
     fn dashboard_rollup_counts_from_row(
-        row: &sqlx::sqlite::SqliteRow,
+        row: &sqlx::postgres::PgRow,
     ) -> Result<DashboardRequestRollupCounts, sqlx::Error> {
         Ok(DashboardRequestRollupCounts {
             total_requests: row.try_get("total_requests")?,
@@ -128,7 +128,7 @@ impl KeyStore {
     }
 
     async fn insert_dashboard_rollup_bucket_exact(
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut sqlx::PgConnection,
         bucket_start: i64,
         bucket_secs: i64,
         counts: DashboardRequestRollupCounts,
