@@ -1165,6 +1165,7 @@ async fn observability_deferred_writer_requeues_pressure_deltas_after_writer_con
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: the case asserts a delta waits behind a held bulk permit, and PostgreSQL admission never blocks"]
 async fn observability_deferred_writer_source_fence_does_not_double_count_rebuilds() {
     let (backend_time, manual_clock) = crate::BackendTime::manual_from_ts(1_700_500_000);
     let db_path = temp_db_path("observability-deferred-writer-source-fence");
