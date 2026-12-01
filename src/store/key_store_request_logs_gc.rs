@@ -1411,10 +1411,6 @@ impl KeyStore {
         } else {
             "incomplete_zero_progress"
         };
-        let committed_range_rows = cleaned_request_log_bodies
-            .saturating_add(deleted_request_logs)
-            .saturating_add(deleted_rollups)
-            .max(0) as u64;
         tracing::debug!(
             component = "request_logs_gc",
             event = "bounded_pass_completed",

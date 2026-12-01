@@ -187,7 +187,6 @@ impl KeyStore {
     ) -> Result<RequestStatsBackgroundFlushOutcome, ProxyError> {
         // PostgreSQL has no shared writer lock, so a background slice runs unadmitted rather
         // than deferring forever.
-        let permit: Option<()> = None;
         let result = self
             .flush_request_stats_writes_with_wait_policy(
                 // A background slice must yield before a foreground control
@@ -200,7 +199,6 @@ impl KeyStore {
                 Some(REQUEST_STATS_BACKGROUND_MAX_COMMITTED_CHUNKS),
             )
             .await;
-        drop(permit);
         match result {
             Ok(()) => Ok(RequestStatsBackgroundFlushOutcome::Flushed),
             Err(err) if is_transient_write_error(&err) => {
