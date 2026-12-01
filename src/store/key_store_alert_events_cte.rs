@@ -1410,7 +1410,7 @@ impl KeyStore {
 
 #[cfg(test)]
 mod alert_sql_tests {
-    use super::{AlertSql, SqlDialect};
+    use super::AlertSql;
 
     #[test]
     fn emits_postgres_placeholders() {

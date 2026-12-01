@@ -3,7 +3,6 @@ use crate::backend_time::BackendTime;
 use crate::models::*;
 use crate::*;
 use futures_util::TryStreamExt;
-use sqlx::ConnectOptions;
 use sqlx::Row;
 use sqlx::{PgConnection, PgPool, Postgres};
 use std::collections::HashSet;
@@ -13,7 +12,6 @@ use std::hash::{Hash, Hasher};
 use std::os::fd::AsRawFd;
 use std::sync::{Mutex as StdMutex, OnceLock as StdOnceLock};
 
-use tracing::log::LevelFilter;
 use tracing::{error, info, warn};
 
 mod key_store_alert_event_projection;

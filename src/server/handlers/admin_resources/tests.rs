@@ -60,31 +60,6 @@ mod admin_resources_tests {
         headers
     }
 
-    /// The mutation contract is retryable: after the writer lock is released the handler may
-    /// still answer one more `503` while other pooled connections finish their own statements.
-    /// Retry the same request until it stops reporting contention, within a bounded budget.
-    async fn retry_until_contention_clears<F, Fut, E>(mut call: F) -> axum::response::Response
-    where
-        F: FnMut() -> Fut,
-        Fut: Future<Output = Result<axum::response::Response, E>>,
-        E: std::fmt::Debug,
-    {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let response = call()
-                .await
-                .expect("contention recovery is an HTTP response, not a handler failure");
-            if response.status() != StatusCode::SERVICE_UNAVAILABLE {
-                return response;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "mutation stayed retryable for the whole recovery budget"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
     #[test]
     fn alert_read_cache_key_preserves_optional_time_filter_presence() {
         let request_kinds = vec!["proxy".to_string()];
