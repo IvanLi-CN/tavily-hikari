@@ -1737,7 +1737,10 @@ async fn get_key_logs_catalog(
         .await
         .map(RequestLogsCatalogView::from)
         .map(Json)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("token logs catalog error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -2230,7 +2233,10 @@ async fn get_log_details(
         .proxy
         .request_log_bodies(log_id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|err| {
+            eprintln!("request log bodies error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
         .map(RequestLogBodiesView::from)
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
