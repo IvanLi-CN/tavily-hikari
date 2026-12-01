@@ -12,32 +12,34 @@ impl KeyStore {
     }
 
     async fn main_table_exists(&self, table: &str) -> Result<bool, ProxyError> {
-        let exists = sqlx::query_scalar::<_, i64>(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.tables \
+             WHERE table_name = $1 AND table_schema IN ('core', 'observability'))",
         )
         .bind(table)
-        .fetch_optional(self.sqlite_pool()?)
+        .fetch_one(self.pg()?)
         .await?;
-        Ok(exists.is_some())
+        Ok(exists)
     }
 
     async fn table_has_foreign_key_to(
         &self,
         table: &str,
-        parent_table: &str,
+        referenced: &str,
     ) -> Result<bool, ProxyError> {
-        if !self.main_table_exists(table).await? {
-            return Ok(false);
-        }
-
-        let rows = sqlx::query(&format!("PRAGMA foreign_key_list({table})"))
-            .fetch_all(self.sqlite_pool()?)
-            .await?;
-        Ok(rows.into_iter().any(|row| {
-            row.try_get::<String, _>("table")
-                .map(|value| value == parent_table)
-                .unwrap_or(false)
-        }))
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.table_constraints tc \
+             JOIN information_schema.constraint_column_usage ccu \
+               ON ccu.constraint_name = tc.constraint_name \
+              AND ccu.constraint_schema = tc.constraint_schema \
+             WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_name = $1 \
+               AND ccu.table_name = $2)",
+        )
+        .bind(table)
+        .bind(referenced)
+        .fetch_one(self.pg()?)
+        .await?;
+        Ok(exists)
     }
 
     async fn rebuild_billing_ledger_without_request_log_foreign_key(
@@ -158,20 +160,6 @@ impl KeyStore {
     /// SQLite schema stack. It is not schema creation, so it stays.
     #[cfg(not(test))]
     async fn run_warm_schema_semantic_maintenance(&self) -> Result<(), ProxyError> {
-        // The suppression row is a SQLite-only artifact; a PostgreSQL process has no file
-        // store to read it from.
-        if let Ok(pool) = self.sqlite_pool() {
-            let suppression_present = sqlx::query_scalar::<_, i64>(
-                "SELECT EXISTS(SELECT 1 FROM ha_outbox_suppression WHERE id = 'local')",
-            )
-            .fetch_one(pool)
-            .await?;
-            if suppression_present != 0 {
-                sqlx::query("DELETE FROM ha_outbox_suppression WHERE id = 'local'")
-                    .execute(pool)
-                    .await?;
-            }
-        }
         // The semantic maintenance below is PostgreSQL work; a SQLite-only store
         // has no pool to run it against.
         if self.pg_pool.is_none() {
@@ -784,52 +772,8 @@ impl KeyStore {
         Ok(())
     }
 
-    async fn ensure_users_debug_info_shared_column(&self) -> Result<(), ProxyError> {
-        if !self.table_exists("users").await? {
-            return Ok(());
-        }
-        if !self
-            .table_column_exists("users", "debug_info_shared")
-            .await?
-        {
-            sqlx::query(
-                "ALTER TABLE users ADD COLUMN debug_info_shared INTEGER NOT NULL DEFAULT 0",
-            )
-            .execute(self.sqlite_pool()?)
-            .await?;
-        }
-        Ok(())
-    }
 
-    async fn ensure_meta_schema(&self) -> Result<(), ProxyError> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            )
-            "#,
-        )
-        .execute(self.sqlite_pool()?)
-        .await?;
-        Ok(())
-    }
 
-    async fn ensure_request_logs_read_indexes(&self) -> Result<(), ProxyError> {
-        for sql in [
-            r#"CREATE INDEX IF NOT EXISTS observability.idx_request_logs_request_kind_time
-               ON request_logs(request_kind_key, created_at DESC, id DESC)"#,
-            r#"CREATE INDEX IF NOT EXISTS observability.idx_request_logs_binding_effect_time
-               ON request_logs(binding_effect_code, created_at DESC, id DESC)"#,
-            r#"CREATE INDEX IF NOT EXISTS observability.idx_request_logs_selection_effect_time
-               ON request_logs(selection_effect_code, created_at DESC, id DESC)"#,
-            r#"CREATE INDEX IF NOT EXISTS observability.idx_request_logs_user_ip_time
-               ON request_logs(request_user_id, client_ip, created_at DESC)"#,
-        ] {
-            sqlx::query(sql).execute(self.sqlite_pool()?).await?;
-        }
-        Ok(())
-    }
 }
 
 /// The PostgreSQL server a test run should use, if any. Mirrors
