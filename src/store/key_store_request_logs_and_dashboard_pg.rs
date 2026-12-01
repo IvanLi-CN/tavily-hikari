@@ -2233,3 +2233,22 @@ impl KeyStore {
         })
     }
 }
+
+impl KeyStore {
+    /// Whether `observability.request_logs` still carries a column. The SQLite pragma helper
+    /// went away with the file store; this answers the same question from the catalogue.
+    pub(crate) async fn request_logs_column_exists(
+        &self,
+        column: &str,
+    ) -> Result<bool, ProxyError> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.columns \
+             WHERE table_schema = 'observability' AND table_name = 'request_logs' \
+               AND column_name = $1)",
+        )
+        .bind(column)
+        .fetch_one(self.pg()?)
+        .await?;
+        Ok(exists)
+    }
+}

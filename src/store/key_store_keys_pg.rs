@@ -2525,4 +2525,21 @@ impl KeyStore {
                 ORDER BY (u.last_login_at IS NULL) ASC, u.last_login_at DESC, u.id ASC"#,
         );
     }
+    /// PostgreSQL twin of [`Self::generate_unique_key_id`].
+    pub(crate) async fn generate_unique_key_id_pg(
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<String, ProxyError> {
+        loop {
+            let candidate = nanoid!(4);
+            let exists = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT id FROM core.api_keys WHERE id = $1 LIMIT 1",
+            )
+            .bind(&candidate)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if exists.is_none() {
+                return Ok(candidate);
+            }
+        }
+    }
 }
