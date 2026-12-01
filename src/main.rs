@@ -648,19 +648,11 @@ fn resolve_storage_plan(cli: &Cli) -> Result<PgStartupPlan, PgConfigError> {
 }
 
 /// Connects to PostgreSQL, applies migrations unless disabled, and asserts the baseline
-/// schema. Returns `None` when no database URL is configured.
+/// schema. A missing database URL is a startup error: PostgreSQL is the only backend.
 async fn start_postgres_gate_if_configured(
     cli: &Cli,
 ) -> Result<Option<PgStore>, Box<dyn std::error::Error>> {
-    let PgStartupPlan::Postgres(config) = resolve_storage_plan(cli)? else {
-        info!(
-            component = "startup",
-            event = "storage_backend_selected",
-            backend = "sqlite",
-            "no database URL configured; the SQLite path is unchanged"
-        );
-        return Ok(None);
-    };
+    let PgStartupPlan::Postgres(config) = resolve_storage_plan(cli)?;
 
     let auto_migrate = config.auto_migrate();
     let database = config.redacted_url();
@@ -799,12 +791,9 @@ mod main_tests {
     }
 
     #[test]
-    fn startup_plan_without_database_url_keeps_the_sqlite_path() {
+    fn startup_plan_without_database_url_is_rejected() {
         let cli = Cli::parse_from(["tavily-hikari"]);
-        assert_eq!(
-            super::resolve_storage_plan(&cli).expect("no database url"),
-            PgStartupPlan::Sqlite
-        );
+        assert!(super::resolve_storage_plan(&cli).is_err());
     }
 
     #[test]
