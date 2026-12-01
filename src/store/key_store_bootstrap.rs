@@ -197,9 +197,28 @@ impl KeyStore {
         self.backfill_linuxdo_user_tag_bindings().await?;
         self.sync_account_quota_limits_with_defaults().await?;
         // The one-time account quota and entitlement backfills that the SQLite startup runs
-        // also apply here; each is guarded by its own meta key and only the PostgreSQL-capable
-        // variants are listed. `backfill_account_quota_v1` and `force_user_relogin_v1` still
-        // read the file store, so the SQLite-only startup keeps owning those.
+        // also apply here; each is guarded by its own meta key so a deployment applies it once.
+        if self
+            .get_meta_i64(META_KEY_ACCOUNT_QUOTA_BACKFILL_V1)
+            .await?
+            .is_none()
+        {
+            self.backfill_account_quota_v1().await?;
+            self.set_meta_i64(META_KEY_ACCOUNT_QUOTA_BACKFILL_V1, 1)
+                .await?;
+        }
+        if self
+            .get_meta_i64(META_KEY_FORCE_USER_RELOGIN_V1)
+            .await?
+            .is_none()
+        {
+            self.force_user_relogin_v1().await?;
+            self.set_meta_i64(
+                META_KEY_FORCE_USER_RELOGIN_V1,
+                self.backend_time.now_ts(),
+            )
+            .await?;
+        }
         if self
             .get_meta_i64(META_KEY_ACCOUNT_QUOTA_INHERITS_DEFAULTS_BACKFILL_V1)
             .await?

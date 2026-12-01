@@ -168,9 +168,9 @@ impl KeyStore {
 
     pub(crate) async fn force_user_relogin_v1(&self) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
-        sqlx::query("UPDATE user_sessions SET revoked_at = ? WHERE revoked_at IS NULL")
+        sqlx::query("UPDATE core.user_sessions SET revoked_at = $1 WHERE revoked_at IS NULL")
             .bind(now)
-            .execute(self.sqlite_pool()?)
+            .execute(self.pg()?)
             .await?;
         Ok(())
     }
@@ -1088,7 +1088,7 @@ impl KeyStore {
         // Ensure every bound account has a default limits row.
         sqlx::query(
             r#"
-            INSERT INTO account_quota_limits (
+            INSERT INTO core.account_quota_limits (
                 user_id,
                 business_calls_1h_limit,
                 daily_credits_limit,
@@ -1098,12 +1098,12 @@ impl KeyStore {
             )
             SELECT
                 b.user_id,
-                ?,
-                ?,
-                ?,
-                ?,
-                ?
-            FROM user_token_bindings b
+                $1,
+                $2,
+                $3,
+                $4,
+                $5
+            FROM core.user_token_bindings b
             GROUP BY b.user_id
             ON CONFLICT(user_id) DO NOTHING
             "#,
@@ -1113,26 +1113,26 @@ impl KeyStore {
         .bind(monthly_credits_limit)
         .bind(now)
         .bind(now)
-        .execute(self.sqlite_pool()?)
+        .execute(self.pg()?)
         .await?;
 
         // Copy existing token rolling buckets to account scope.
         sqlx::query(
             r#"
-            INSERT INTO account_usage_buckets (user_id, bucket_start, granularity, count)
+            INSERT INTO core.account_usage_buckets (user_id, bucket_start, granularity, count)
             SELECT
                 b.user_id,
                 u.bucket_start,
                 u.granularity,
                 SUM(u.count) AS count
-            FROM user_token_bindings b
-            JOIN token_usage_buckets u ON u.token_id = b.token_id
+            FROM core.user_token_bindings b
+            JOIN core.token_usage_buckets u ON u.token_id = b.token_id
             GROUP BY b.user_id, u.bucket_start, u.granularity
             ON CONFLICT(user_id, bucket_start, granularity)
             DO UPDATE SET count = excluded.count
             "#,
         )
-        .execute(self.sqlite_pool()?)
+        .execute(self.pg()?)
         .await?;
 
         // Copy monthly counters to account scope. If multiple tokens map to one account,
@@ -1141,15 +1141,15 @@ impl KeyStore {
             r#"
             WITH mapped AS (
                 SELECT b.user_id AS user_id, q.month_start AS month_start, q.month_count AS month_count
-                FROM user_token_bindings b
-                JOIN auth_token_quota q ON q.token_id = b.token_id
+                FROM core.user_token_bindings b
+                JOIN core.auth_token_quota q ON q.token_id = b.token_id
             ),
             latest AS (
                 SELECT user_id, MAX(month_start) AS latest_month_start
                 FROM mapped
                 GROUP BY user_id
             )
-            INSERT INTO account_monthly_quota (user_id, month_start, month_count)
+            INSERT INTO core.account_monthly_quota (user_id, month_start, month_count)
             SELECT
                 l.user_id,
                 l.latest_month_start,
@@ -1162,7 +1162,7 @@ impl KeyStore {
                 month_count = excluded.month_count
             "#,
         )
-        .execute(self.sqlite_pool()?)
+        .execute(self.pg()?)
         .await?;
 
         Ok(())
