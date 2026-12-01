@@ -1100,7 +1100,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let row = sqlx::query(
             r#"
             SELECT token_id, billing_subject, billing_state, business_credits
@@ -1582,7 +1582,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
                 .expect("build request")
         };
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"
             CREATE TRIGGER fail_auth_token_logs_insert
@@ -1729,7 +1729,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let row = sqlx::query(
             r#"
             SELECT result_status, error_message, business_credits, billing_state
@@ -2428,7 +2428,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             .clone();
         assert_eq!(recorded.len(), 2, "expected initialize + tools/list upstream hits");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let request_rows = sqlx::query(
             r#"
             SELECT gateway_mode, experiment_variant, proxy_session_id, upstream_operation
@@ -2639,7 +2639,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             .expect("proxy session id")
             .to_string();
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let key_id: String = sqlx::query_scalar(
             r#"SELECT upstream_key_id
                FROM mcp_sessions
@@ -2783,7 +2783,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             Some(1)
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let revoke_reason: Option<String> = sqlx::query_scalar(
             r#"SELECT revoke_reason
                FROM mcp_sessions
@@ -2869,7 +2869,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             .expect("old proxy session id")
             .to_string();
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let old_key_id: String = sqlx::query_scalar(
             r#"SELECT upstream_key_id
                FROM mcp_sessions

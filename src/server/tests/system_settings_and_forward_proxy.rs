@@ -587,7 +587,7 @@ use super::upstream_support_and_manual_jobs::*;
                     .await
                     .expect("create proxy schema");
             drop(proxy);
-            let pool = connect_sqlite_test_pool(&db_str).await;
+            let pool = connect_test_pool(&db_str).await;
             sqlx::query(
                 r#"
                 UPDATE forward_proxy_settings
@@ -2267,7 +2267,7 @@ use super::upstream_support_and_manual_jobs::*;
             "invalid rebalance tool args should never hit upstream"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let rows = super::observability_audit_support::wait_for_rebalance_audit_count(
             &pool,
             1 + invalid_case_count,
@@ -2422,7 +2422,7 @@ use super::upstream_support_and_manual_jobs::*;
             "unknown rebalance tool should never hit upstream"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let row = super::observability_audit_support::wait_for_rebalance_audit_with_fallback(
             &pool,
             "unknown_tool",
@@ -2587,7 +2587,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("create access token");
         let now = proxy.backend_time().now_ts();
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"
             INSERT INTO mcp_sessions (
@@ -2688,7 +2688,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("create access token");
         let now = proxy.backend_time().now_ts();
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         for (
             proxy_session_id,
             upstream_session_id,

@@ -950,7 +950,7 @@ async fn startup_migration_preserves_legacy_mcp_session_retry_key_effects() {
         .expect("create token");
     drop(proxy);
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
 
     let now = Utc::now().timestamp();
     sqlx::query(
@@ -998,7 +998,7 @@ async fn startup_migration_preserves_legacy_mcp_session_retry_key_effects() {
             .await
             .expect("proxy reopened for migration");
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
 
     let request_row = sqlx::query(
         "SELECT key_effect_code, key_effect_summary FROM request_logs ORDER BY id DESC LIMIT 1",

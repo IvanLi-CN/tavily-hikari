@@ -47,7 +47,7 @@ async fn analysis_pressure_snapshot_requires_admin_auth_and_exposes_expected_sha
         .await
         .expect("bind bob token");
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let now_ts = Utc::now().timestamp();
 
     sqlx::query(

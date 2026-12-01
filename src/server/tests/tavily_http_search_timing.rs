@@ -64,7 +64,7 @@ async fn tavily_http_search_returns_429_when_quota_exhausted_and_logs_token_atte
     );
 
     // Verify token logs contain a quota_exhausted entry with HTTP 429.
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
 
     let row = sqlx::query(
         r#"
@@ -180,7 +180,7 @@ async fn tavily_http_search_serializes_bound_tokens_but_not_distinct_accounts() 
         .await
         .expect("bind account B token");
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     for (token_id, expected_user_id) in [
         (&first_a.id, &user_a.user_id),
         (&second_a.id, &user_a.user_id),

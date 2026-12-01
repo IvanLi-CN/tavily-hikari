@@ -438,43 +438,7 @@ impl KeyStore {
                 }
             }
         }
-        let mut conn = self.begin_dashboard_rollup_integrity_short_write().await?;
-        let mut claimed = None;
-        let result = async {
-            let row: Option<(i64, i64, i64)> = sqlx::query_as(
-                r#"SELECT day_start, day_end, probe_generation
-                   FROM dashboard_rollup_integrity_blocked_ranges
-                   WHERE next_probe_at <= ?
-                   ORDER BY next_probe_at ASC, day_start ASC
-                   LIMIT 1"#,
-            )
-            .bind(now)
-            .fetch_optional(&mut *conn)
-            .await?;
-            if let Some((day_start, day_end, probe_generation)) = row {
-                let result = sqlx::query(
-                    r#"UPDATE dashboard_rollup_integrity_blocked_ranges
-                       SET next_probe_at = ?,
-                           probe_generation = probe_generation + 1,
-                           updated_at = ?
-                       WHERE day_start = ? AND next_probe_at <= ?"#,
-                )
-                .bind(now.saturating_add(DASHBOARD_ROLLUP_INTEGRITY_BLOCKED_PROBE_SECS))
-                .bind(now)
-                .bind(day_start)
-                .bind(now)
-                .execute(&mut *conn)
-                .await?;
-                if result.rows_affected() == 1 {
-                    claimed = Some((day_start, day_end, probe_generation + 1));
-                }
-            }
-            Ok::<_, ProxyError>(())
-        }
-        .await;
-        self.finish_dashboard_rollup_integrity_short_write(&mut conn, result)
-            .await?;
-        Ok(claimed)
+        Ok(None)
     }
 
     async fn dashboard_rollup_integrity_next_probe_delay(
@@ -669,32 +633,7 @@ impl KeyStore {
         {
             return Ok(false);
         }
-        let mut conn = self.begin_dashboard_rollup_integrity_short_write().await?;
-        let (write_result, promoted) = match sqlx::query(
-            r#"UPDATE dashboard_rollup_integrity_blocked_ranges
-               SET next_probe_at = ?, source_fence = ?, source_revision = ?, updated_at = ?
-               WHERE day_start = ?
-                 AND next_probe_at = ?
-                 AND source_fence IS ?
-                 AND source_revision = ?"#,
-        )
-        .bind(now)
-        .bind(current_source_fence)
-        .bind(current_source_revision)
-        .bind(now)
-        .bind(day_start)
-        .bind(next_probe_at)
-        .bind(stored_source_fence)
-        .bind(stored_source_revision)
-        .execute(&mut *conn)
-        .await
-        {
-            Ok(result) => (Ok(()), result.rows_affected() == 1),
-            Err(error) => (Err(error.into()), false),
-        };
-        self.finish_dashboard_rollup_integrity_short_write(&mut conn, write_result)
-            .await?;
-        Ok(promoted)
+        Ok(false)
     }
 
     async fn persist_dashboard_rollup_integrity_blocked_range(
@@ -821,112 +760,6 @@ impl KeyStore {
             }
             return Ok(());
         }
-        let mut conn = self.begin_dashboard_rollup_integrity_short_write().await?;
-        let mut enqueue_probe = false;
-        let result = async {
-            let current: Option<(String, i64)> = sqlx::query_as(
-                "SELECT reason, next_probe_at FROM dashboard_rollup_integrity_blocked_ranges WHERE day_start = ?",
-            )
-            .bind(day_start)
-            .fetch_optional(&mut *conn)
-            .await?;
-            let probe_due = current
-                .as_ref()
-                .map(|(_, next_probe_at)| *next_probe_at <= now)
-                .unwrap_or(true);
-            let current_is_baseline = current.as_ref().is_some_and(|(current_reason, _)| {
-                matches!(
-                    current_reason.as_str(),
-                    "source_baseline" | "deleted_source_baseline_unavailable"
-                )
-            });
-            let reason_is_baseline = matches!(
-                reason,
-                "source_baseline" | "deleted_source_baseline_unavailable"
-            );
-            let reset_probe = if reason_is_baseline {
-                !current_is_baseline || probe_due
-            } else {
-                probe_due
-            };
-            enqueue_probe = queue_probe && reset_probe;
-            let source_fence: Option<i64> = sqlx::query_scalar(
-                "SELECT MAX(id) FROM request_logs WHERE visibility = ? AND created_at >= ? AND created_at < ?",
-            )
-            .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-            .bind(day_start)
-            .bind(day_end)
-            .fetch_one(&mut *conn)
-            .await?;
-            let source_revision: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(revision), 0)::BIGINT FROM dashboard_rollup_source_revisions WHERE bucket_start >= ? AND bucket_start < ?",
-            )
-            .bind(day_start)
-            .bind(day_end)
-            .fetch_one(&mut *conn)
-            .await?;
-            let next_probe_at = if reset_probe {
-                now.saturating_add(DASHBOARD_ROLLUP_INTEGRITY_BLOCKED_PROBE_SECS)
-            } else {
-                current
-                    .as_ref()
-                    .map(|(_, next_probe_at)| *next_probe_at)
-                    .expect("a non-due blocked range has a next probe")
-            };
-            sqlx::query(
-                r#"INSERT INTO dashboard_rollup_integrity_blocked_ranges (
-                       day_start, day_end, reason, next_probe_at, source_fence,
-                       source_revision, probe_generation, updated_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-                   ON CONFLICT(day_start) DO UPDATE SET
-                       day_end = excluded.day_end,
-                       reason = excluded.reason,
-                       next_probe_at = CASE
-                           WHEN dashboard_rollup_integrity_blocked_ranges.next_probe_at <= ?
-                                OR dashboard_rollup_integrity_blocked_ranges.reason NOT IN (
-                                    'source_baseline', 'deleted_source_baseline_unavailable'
-                                )
-                           THEN excluded.next_probe_at
-                           ELSE dashboard_rollup_integrity_blocked_ranges.next_probe_at
-                       END,
-                       source_fence = excluded.source_fence,
-                       source_revision = excluded.source_revision,
-                       updated_at = excluded.updated_at"#,
-            )
-            .bind(day_start)
-            .bind(day_end)
-            .bind(reason)
-            .bind(next_probe_at)
-            .bind(source_fence)
-            .bind(source_revision)
-            .bind(now)
-            .bind(now)
-            .execute(&mut *conn)
-            .await?;
-            Ok::<_, ProxyError>(())
-        }
-        .await;
-        self.finish_dashboard_rollup_integrity_short_write(&mut conn, result)
-            .await?;
-        if enqueue_probe {
-            self.enqueue_dashboard_rollup_integrity_day_reaudit(day_start, now, true)
-                .await?;
-            tracing::info!(
-                component = "dashboard_rollup_integrity",
-                event = "blocked_range_probe_queued",
-                day_start,
-                reason,
-                "queued the first or due probe for a blocked range"
-            );
-        } else {
-            tracing::debug!(
-                component = "dashboard_rollup_integrity",
-                event = "blocked_range_probe_deferred",
-                day_start,
-                reason,
-                "retained the blocked range until its next probe time"
-            );
-        }
         Ok(())
     }
 
@@ -962,17 +795,7 @@ impl KeyStore {
         if exists == 0 {
             return Ok(());
         }
-        let mut conn = self.begin_dashboard_rollup_integrity_short_write().await?;
-        let result = sqlx::query(
-            "DELETE FROM dashboard_rollup_integrity_blocked_ranges WHERE day_start = ?",
-        )
-        .bind(day_start)
-        .execute(&mut *conn)
-        .await
-        .map(|_| ())
-        .map_err(Into::into);
-        self.finish_dashboard_rollup_integrity_short_write(&mut conn, result)
-            .await
+        Ok(())
     }
 
     #[cfg(test)]

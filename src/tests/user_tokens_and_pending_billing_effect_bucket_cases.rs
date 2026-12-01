@@ -13,7 +13,7 @@ async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
         .expect("create token");
     drop(proxy);
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let now = Utc::now().timestamp();
 
     sqlx::query(
@@ -74,7 +74,7 @@ async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
             .await
             .expect("proxy reopened for partial migration repair");
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let request_row = sqlx::query(
         r#"
         SELECT key_effect_code, binding_effect_code, selection_effect_code
@@ -155,7 +155,7 @@ async fn effect_bucket_migration_precheck_ignores_main_request_logs_leftovers() 
     let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
         .await
         .expect("proxy created");
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let now = Utc::now().timestamp();
 
     sqlx::query(

@@ -10,15 +10,6 @@ impl KeyStore {
     self.process_dashboard_rollup_integrity_work_item_pg(item, now, deadline, recovery_target, claimed_probe_day_start).await
     }
 
-    async fn begin_dashboard_rollup_integrity_short_write(
-        &self,
-    ) -> Result<ImmediateSqliteTransaction, ProxyError> {
-        let mut transaction =
-            begin_immediate_sqlite_connection(self.sqlite_pool()?).await?;
-        transaction.make_cancel_safe_on_drop();
-        Ok(transaction)
-    }
-
     fn dashboard_integrity_read_deferred() -> ProxyError {
         ProxyError::Deferred {
             operation: "dashboard_integrity",
@@ -178,14 +169,6 @@ impl KeyStore {
         .execute(&mut *conn)
         .await?;
         Ok(())
-    }
-
-    async fn finish_dashboard_rollup_integrity_short_write(
-        &self,
-        conn: &mut ImmediateSqliteTransaction,
-        write_result: Result<(), ProxyError>,
-    ) -> Result<(), ProxyError> {
-        conn.finish_in_place(write_result).await
     }
 
     async fn finish_dashboard_rollup_integrity_work_item(

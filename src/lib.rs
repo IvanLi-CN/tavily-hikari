@@ -1,6 +1,3 @@
-// Transitional: the SQLite-side modules stay compiled until the cutover deletes them,
-// so their remaining helpers and types have no reachable callers yet.
-
 #![allow(dead_code)]
 #[macro_use]
 mod runtime_logging;
@@ -70,7 +67,7 @@ pub use upstream_privacy_status::*;
 use std::{
     cell::Cell,
     cmp::min,
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
@@ -91,7 +88,7 @@ use reqwest::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
 use sqlx::{Executor, QueryBuilder, Sqlite, SqlitePool, Transaction};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
@@ -1484,33 +1481,6 @@ const API_KEY_UPSERT_TRANSIENT_RETRY_BACKOFF_MS: [u64; 2] = [20, 50];
 const API_KEY_UPSERT_RETRY_BUDGET: Duration = Duration::from_millis(250);
 const ACCESS_TOKEN_CREATE_RETRY_BUDGET: Duration = Duration::from_millis(250);
 const TOKEN_USAGE_ROLLUP_TRANSIENT_RETRY_BACKOFF_MS: [u64; 3] = [20, 50, 100];
-
-pub async fn run_request_kind_canonical_backfill(
-    database_path: &str,
-    batch_size: i64,
-    dry_run: bool,
-) -> Result<RequestKindCanonicalBackfillReport, ProxyError> {
-    let pool = store::open_sqlite_pool(database_path, true, false).await?;
-    let backend_time = BackendTime::system();
-    store::run_request_kind_canonical_backfill_with_pool(
-        &pool,
-        batch_size,
-        dry_run,
-        None,
-        None,
-        &backend_time,
-    )
-    .await
-}
-
-pub async fn run_request_user_id_backfill(
-    database_path: &str,
-    batch_size: i64,
-) -> Result<RequestUserIdBackfillReport, ProxyError> {
-    let pool = store::open_sqlite_pool(database_path, true, false).await?;
-    let backend_time = BackendTime::system();
-    store::run_request_user_id_backfill_with_pool(&pool, batch_size, &backend_time).await
-}
 
 fn token_limit_from_env(var: &str, default: i64) -> i64 {
     match std::env::var(var) {

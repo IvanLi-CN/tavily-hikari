@@ -42,7 +42,7 @@ async fn alerts_endpoints_default_to_all_history_while_dashboard_recent_alerts_s
         .await
         .expect("ensure token binding");
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let now = Utc::now().timestamp();
     let request_log_id: i64 = sqlx::query_scalar(
             r#"
@@ -713,7 +713,7 @@ async fn admin_alerts_canonical_events_use_bounded_projection_reads() {
     .await
     .expect("proxy created");
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let occurred_at = Utc::now().timestamp().saturating_sub(60);
     let payload = serde_json::json!({
         "source_kind": "auth_token_log",
@@ -1466,7 +1466,7 @@ async fn admin_alerts_warm_discards_a_snapshot_after_source_advance() {
     .await
     .expect("the retry reaches the catalog-to-events pause");
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let changed = sqlx::query(
         "UPDATE observability.dashboard_alert_projection_history_state SET generation = generation + 1",
     )
@@ -1688,7 +1688,7 @@ async fn admin_alerts_canonical_read_waits_for_history_projection_coverage() {
         }
     }
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     sqlx::query(
         "UPDATE observability.dashboard_alert_projection_history_state SET phase = 'catching_up'",
     )
@@ -1826,7 +1826,7 @@ async fn admin_privacy_status_uses_a_dedicated_read_session_outside_bulk_admissi
             panic!("test must hold the cold shared bulk permit, got {reason}")
         }
     };
-    let cold_lock_pool = connect_sqlite_test_pool(&cold_db_str).await;
+    let cold_lock_pool = connect_test_pool(&cold_db_str).await;
     let mut cold_writer = cold_lock_pool.acquire().await.expect("acquire cold writer");
     sqlx::query("BEGIN EXCLUSIVE")
         .execute(&mut *cold_writer)
@@ -2060,7 +2060,7 @@ async fn alerts_and_dashboard_recent_alerts_include_api_key_exhausted_and_job_fa
         .expect("seeded key exists")
         .id;
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let now = Utc::now().timestamp();
 
     sqlx::query(

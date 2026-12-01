@@ -180,7 +180,6 @@ impl KeyStore {
             database_path: String::new(),
             observability_database_path: None,
             _observability_lock: None,
-            pool: None,
             pg_pool: None,
             backend_time,
             token_binding_cache: RwLock::new(HashMap::new()),

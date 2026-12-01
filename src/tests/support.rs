@@ -291,18 +291,6 @@ pub(super) fn sqlite_test_layout(database_path: &str) -> SqliteDatabaseLayout {
     SqliteDatabaseLayout::from_database_path(database_path)
 }
 
-pub(super) async fn connect_sqlite_test_pool(db_str: &str) -> sqlx::SqlitePool {
-    let layout = sqlite_test_layout(db_str);
-    open_sqlite_pool_with_observability(
-        &layout.core_database_path,
-        layout.observability_database_path.as_deref(),
-        true,
-        false,
-    )
-    .await
-    .expect("open sqlite test pool")
-}
-
 pub(super) async fn connect_sqlite_test_connection(
     db_str: &str,
     create_if_missing: bool,
@@ -908,4 +896,16 @@ pub(super) async fn seed_request_log_for_gc(
     .fetch_one(pool)
     .await
     .expect("seed request log")
+}
+
+/// Pool for the PostgreSQL test database selected by `TAVILY_TEST_PG_URL`.
+///
+/// The argument is kept so the call sites that still name their scratch database keep
+/// compiling; the pool always points at the shared PostgreSQL test database.
+pub(super) async fn connect_test_pool(_db_str: &str) -> sqlx::PgPool {
+    let url = std::env::var("TAVILY_TEST_PG_URL")
+        .expect("TAVILY_TEST_PG_URL must name the test database");
+    sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect the PostgreSQL test database")
 }

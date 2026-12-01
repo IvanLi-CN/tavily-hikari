@@ -222,7 +222,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             callback_resp.json().await.expect("oauth finalize body");
         assert_eq!(finalize_body.get("outcome").and_then(|value| value.as_str()), Some("success"));
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let (ciphertext, nonce, trust_level, attempted_at, success_at, sync_error) =
             fetch_linuxdo_oauth_account_snapshot(&pool, "linuxdo-callback-user").await;
         assert_eq!(trust_level, Some(2));
@@ -326,7 +326,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             "inactive callbacks should still clear the OAuth binding cookie"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let (_, _, trust_level, attempted_at, success_at, sync_error) =
             fetch_linuxdo_oauth_account_snapshot(&pool, "linuxdo-inactive-callback-user").await;
         assert_eq!(trust_level, Some(2));
@@ -361,7 +361,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
             .await
             .expect("proxy created");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         install_refresh_token_write_failure_trigger(&pool).await;
 
         let oauth_upstream =
@@ -502,7 +502,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             .set_oauth_account_refresh_token("linuxdo", "linuxdo-sync-user", &ciphertext, &nonce)
             .await
             .expect("persist refresh token");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let original_last_login_at = 1_700_000_123i64;
         sqlx::query("UPDATE users SET last_login_at = ? WHERE id = ?")
             .bind(original_last_login_at)
@@ -570,7 +570,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         sync.await
             .expect("LinuxDo scheduler task completes after reconciliation releases its turn");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let (new_ciphertext, new_nonce, trust_level, attempted_at, success_at, sync_error) =
             fetch_linuxdo_oauth_account_snapshot(&pool, "linuxdo-sync-user").await;
         assert_eq!(trust_level, Some(4));
@@ -693,7 +693,7 @@ use tavily_hikari::UpstreamProjectIdMode;
 
         run_linuxdo_user_status_sync_job(state.clone()).await;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         assert_eq!(fetch_user_active(&pool, &user.user_id).await, 0);
         assert!(
             proxy
@@ -799,7 +799,7 @@ use tavily_hikari::UpstreamProjectIdMode;
 
         run_linuxdo_user_status_sync_job(state.clone()).await;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let (_, _, trust_level, attempted_at, success_at, sync_error) =
             fetch_linuxdo_oauth_account_snapshot(&pool, "linuxdo-invalid-grant-user").await;
         assert_eq!(trust_level, Some(2));
@@ -872,7 +872,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             .await
             .expect("persist refresh token");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         install_refresh_token_write_failure_trigger(&pool).await;
 
         let oauth_upstream =
@@ -992,7 +992,7 @@ use tavily_hikari::UpstreamProjectIdMode;
 
         run_linuxdo_user_status_sync_job(state.clone()).await;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let latest_job = latest_scheduled_job(&pool).await;
         assert_eq!(latest_job.0, LINUXDO_USER_STATUS_SYNC_JOB_TYPE);
         assert_eq!(latest_job.1, "success");
@@ -1110,7 +1110,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             .set_system_settings(&settings)
             .await
             .expect("enable passthrough project id mode for dev-open-admin fallback test");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let key_rows = sqlx::query_as::<_, (String, String)>(
             "SELECT id, api_key FROM api_keys ORDER BY api_key ASC",
@@ -1286,7 +1286,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             );
         }
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let hikari_binding_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM http_project_api_key_affinity WHERE owner_subject = ? AND project_id_hash = ?",
         )
@@ -1367,7 +1367,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let row = sqlx::query(
             r#"
             SELECT token_id, billing_subject, billing_state, business_credits
@@ -1496,7 +1496,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .await
         .expect("proxy created");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let rows = fetch_api_key_rows(&pool).await;
         let delete_a_id = find_api_key_id(&rows, "tvly-delete-a");
         let delete_b_id = find_api_key_id(&rows, "tvly-delete-b");
@@ -1583,7 +1583,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .await
         .expect("proxy created");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let rows = fetch_api_key_rows(&pool).await;
         let active_id = find_api_key_id(&rows, "tvly-clear-active");
         let quarantined_id = find_api_key_id(&rows, "tvly-clear-quarantined");
@@ -1713,7 +1713,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .await
         .expect("proxy created");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let rows = fetch_api_key_rows(&pool).await;
         let disabled_id = find_api_key_id(&rows, "tvly-ok-disabled");
         let exhausted_id = find_api_key_id(&rows, "tvly-ok-exhausted");
@@ -1832,7 +1832,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .await
         .expect("proxy created");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let rows = fetch_api_key_rows(&pool).await;
         let active_id = find_api_key_id(&rows, "tvly-ok-active");
         let disabled_id = find_api_key_id(&rows, "tvly-ok-disabled");
@@ -1980,7 +1980,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .await
         .expect("proxy created");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let rows = fetch_api_key_rows(&pool).await;
         let ok_a_id = find_api_key_id(&rows, "tvly-ok-active");
         let ok_b_id = find_api_key_id(&rows, "tvly-ok-disabled");

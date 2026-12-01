@@ -16,7 +16,6 @@ use std::sync::{Mutex as StdMutex, OnceLock as StdOnceLock};
 use tracing::log::LevelFilter;
 use tracing::{error, info, warn};
 
-mod immediate_transaction;
 mod key_store_alert_event_projection;
 pub mod pg;
 mod pg_read_session;
@@ -26,7 +25,6 @@ pub(crate) use admission::{
     AdminAlertsReadSession, SqliteAdmissionDeferReason, SqliteMaintenanceBulkPermit,
     SqliteOperation, wait_for_owned_finishes,
 };
-pub(crate) use immediate_transaction::{ImmediateSqliteTransaction, SavepointSqliteTransaction};
 pub(crate) use pg_read_session::PgReadSession;
 
 pub(crate) const SQLITE_BUSY_TIMEOUT_DEFAULT: Duration = Duration::from_secs(5);
@@ -775,21 +773,6 @@ impl DashboardRequestRollupCounts {
     }
 }
 
-pub(crate) async fn open_sqlite_pool(
-    database_path: &str,
-    create_if_missing: bool,
-    read_only: bool,
-) -> Result<SqlitePool, ProxyError> {
-    let layout = SqliteDatabaseLayout::from_database_path(database_path);
-    open_sqlite_pool_with_observability(
-        &layout.core_database_path,
-        layout.observability_database_path.as_deref(),
-        create_if_missing,
-        read_only,
-    )
-    .await
-}
-
 fn sqlite_connect_options(
     database_path: &str,
     create_if_missing: bool,
@@ -806,51 +789,6 @@ fn sqlite_connect_options(
         options = options.journal_mode(SqliteJournalMode::Wal);
     }
     options
-}
-
-pub(crate) async fn open_sqlite_pool_with_observability(
-    database_path: &str,
-    observability_database_path: Option<&str>,
-    create_if_missing: bool,
-    read_only: bool,
-) -> Result<SqlitePool, ProxyError> {
-    let options = sqlite_connect_options(
-        database_path,
-        create_if_missing,
-        read_only,
-        SQLITE_BUSY_TIMEOUT_DEFAULT,
-    );
-
-    let mut pool_options = SqlitePoolOptions::new()
-        // Keep startup lazy so the fixed pool does not allocate three SQLite
-        // page caches before foreground traffic exists. Admission observes
-        // actual idle capacity once the pool has grown under load.
-        .min_connections(1)
-        .max_connections(SQLITE_POOL_MAX_CONNECTIONS_DEFAULT);
-    if let Some(observability_database_path) = observability_database_path {
-        let observability_database_path = observability_database_path.to_string();
-        pool_options = pool_options.after_connect(move |conn, _meta| {
-            let observability_database_path = observability_database_path.clone();
-            Box::pin(async move {
-                attach_observability_database(conn, &observability_database_path).await?;
-                Ok(())
-            })
-        });
-    }
-
-    let open_context =
-        sqlite_runtime_log_context(database_path, "runtime", read_only, create_if_missing);
-    instrument_db_operation(
-        "sqlite open pool",
-        Some(open_context.as_str()),
-        async move {
-            pool_options
-                .connect_with(options)
-                .await
-                .map_err(ProxyError::Database)
-        },
-    )
-    .await
 }
 
 async fn attach_observability_database(
@@ -971,15 +909,6 @@ pub(crate) fn is_observability_table(table: &str) -> bool {
             | "dashboard_alert_projection_events"
             | "dashboard_alert_projection_revision_state"
     )
-}
-
-pub(crate) async fn begin_immediate_sqlite_connection(
-    pool: &SqlitePool,
-) -> Result<ImmediateSqliteTransaction, ProxyError> {
-    instrument_db_operation("sqlite begin immediate", None, async {
-        ImmediateSqliteTransaction::begin(pool.acquire().await?).await
-    })
-    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2001,216 +1930,6 @@ async fn backfill_auth_token_log_request_kinds_with_pool(
     })
 }
 
-pub(crate) async fn run_request_kind_canonical_backfill_with_pool(
-    pool: &SqlitePool,
-    batch_size: i64,
-    dry_run: bool,
-    migration_state_key: Option<&str>,
-    upper_bounds: Option<RequestKindCanonicalBackfillUpperBounds>,
-    backend_time: &BackendTime,
-) -> Result<RequestKindCanonicalBackfillReport, ProxyError> {
-    let batch_size = batch_size.max(1);
-    let request_logs = backfill_request_log_request_kinds_with_pool(
-        pool,
-        batch_size,
-        dry_run,
-        migration_state_key,
-        upper_bounds.map(|upper_bounds| upper_bounds.request_logs),
-        backend_time,
-    )
-    .await?;
-    let auth_token_logs = backfill_auth_token_log_request_kinds_with_pool(
-        pool,
-        batch_size,
-        dry_run,
-        migration_state_key,
-        upper_bounds.map(|upper_bounds| upper_bounds.auth_token_logs),
-        backend_time,
-    )
-    .await?;
-
-    Ok(RequestKindCanonicalBackfillReport {
-        dry_run,
-        batch_size,
-        request_logs,
-        auth_token_logs,
-    })
-}
-
-pub(crate) async fn run_request_user_id_backfill_with_pool(
-    pool: &SqlitePool,
-    batch_size: i64,
-    backend_time: &BackendTime,
-) -> Result<RequestUserIdBackfillReport, ProxyError> {
-    let batch_size = batch_size.max(1);
-    let cursor_before =
-        read_request_kind_backfill_meta_i64(pool, META_KEY_REQUEST_USER_ID_BACKFILL_CURSOR_V1)
-            .await?;
-    let upper_bound = sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(id), 0) FROM request_logs")
-        .fetch_one(pool)
-        .await?;
-    let stable_before = backend_time
-        .now_utc()
-        .timestamp()
-        .saturating_sub(REQUEST_USER_ID_BACKFILL_STABILITY_GRACE_SECS);
-
-    sqlx::query(
-        r#"
-        CREATE INDEX IF NOT EXISTS idx_auth_token_logs_request_log_user_id
-        ON auth_token_logs(request_log_id, request_user_id, id)
-        "#,
-    )
-    .execute(pool)
-    .await?;
-
-    let rows = sqlx::query(
-        r#"
-        SELECT
-            request_logs.id AS id,
-            (
-                SELECT atl.request_user_id
-                FROM auth_token_logs atl
-                WHERE atl.request_log_id = request_logs.id
-                  AND atl.request_user_id IS NOT NULL
-                ORDER BY atl.id DESC
-                LIMIT 1
-            ) AS request_user_id
-        FROM request_logs
-        WHERE request_logs.id > ?
-          AND request_logs.id <= ?
-          AND request_logs.created_at <= ?
-          AND request_logs.request_user_id IS NULL
-        ORDER BY id ASC
-        LIMIT ?
-        "#,
-    )
-    .bind(cursor_before)
-    .bind(upper_bound)
-    .bind(stable_before)
-    .bind(batch_size)
-    .fetch_all(pool)
-    .await?;
-    if rows.is_empty() {
-        return Ok(RequestUserIdBackfillReport {
-            batch_size,
-            cursor_before,
-            cursor_after: cursor_before,
-            upper_bound,
-            rows_scanned: 0,
-            rows_updated: 0,
-        });
-    }
-
-    let updates = rows
-        .into_iter()
-        .map(|row| {
-            Ok((
-                row.try_get::<i64, _>("id")?,
-                row.try_get::<Option<String>, _>("request_user_id")?,
-            ))
-        })
-        .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    let batch_max_id = updates
-        .last()
-        .map(|(id, _)| *id)
-        .unwrap_or(cursor_before)
-        .max(cursor_before);
-    let rows_scanned = updates.len() as i64;
-    let rows_updated: i64;
-
-    loop {
-        let mut tx = match pool.begin().await {
-            Ok(tx) => tx,
-            Err(err) => {
-                let err = ProxyError::Database(err);
-                if is_transient_write_error(&err) {
-                    backend_time
-                        .sleep(Duration::from_millis(
-                            REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
-                        ))
-                        .await;
-                    continue;
-                }
-                return Err(err);
-            }
-        };
-
-        let batch_result: Result<u64, ProxyError> = async {
-            let mut updated = 0_u64;
-            for (id, request_user_id) in &updates {
-                let Some(request_user_id) = request_user_id else {
-                    continue;
-                };
-                let result = sqlx::query(
-                    r#"
-                    UPDATE request_logs
-                    SET request_user_id = ?
-                    WHERE id = ?
-                      AND request_user_id IS NULL
-                    "#,
-                )
-                .bind(request_user_id)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-                updated += result.rows_affected();
-            }
-
-            write_request_kind_backfill_meta_i64(
-                &mut tx,
-                META_KEY_REQUEST_USER_ID_BACKFILL_CURSOR_V1,
-                batch_max_id,
-            )
-            .await?;
-            Ok(updated)
-        }
-        .await;
-
-        match batch_result {
-            Ok(updated) => match tx.commit().await {
-                Ok(()) => {
-                    rows_updated = updated as i64;
-                    break;
-                }
-                Err(err) => {
-                    let err = ProxyError::Database(err);
-                    if is_transient_write_error(&err) {
-                        backend_time
-                            .sleep(Duration::from_millis(
-                                REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
-                            ))
-                            .await;
-                        continue;
-                    }
-                    return Err(err);
-                }
-            },
-            Err(err) => {
-                let retry = is_transient_write_error(&err);
-                let _ = tx.rollback().await;
-                if retry {
-                    backend_time
-                        .sleep(Duration::from_millis(
-                            REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
-                        ))
-                        .await;
-                    continue;
-                }
-                return Err(err);
-            }
-        }
-    }
-
-    Ok(RequestUserIdBackfillReport {
-        batch_size,
-        cursor_before,
-        cursor_after: batch_max_id,
-        upper_bound,
-        rows_scanned,
-        rows_updated,
-    })
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct RequestLogsCatalogCacheEntry {
     value: RequestLogsCatalog,
@@ -2335,9 +2054,6 @@ pub(crate) struct KeyStore {
     pub(crate) database_path: String,
     pub(crate) observability_database_path: Option<String>,
     pub(crate) _observability_lock: Option<File>,
-    /// SQLite pool for the modules that still serve the SQLite dialect. Absent on a
-    /// PostgreSQL-only process; reach it through [`KeyStore::sqlite_pool`].
-    pub(crate) pool: Option<SqlitePool>,
     /// PostgreSQL pool used by the storage modules that have already been ported. The
     /// SQLite pool keeps serving until the cutover wave; see the migration spec.
     pub(crate) pg_pool: Option<sqlx::PgPool>,
@@ -2395,16 +2111,7 @@ impl KeyStore {
             .await?;
             return Ok(exists);
         }
-        let sql = if is_observability_table(table) {
-            "SELECT EXISTS(SELECT 1 FROM observability.sqlite_master WHERE type = 'table' AND name = ?)"
-        } else {
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)"
-        };
-        Ok(sqlx::query_scalar::<_, i64>(sql)
-            .bind(table)
-            .fetch_one(self.sqlite_pool()?)
-            .await?
-            != 0)
+        Ok(false)
     }
 }
 
@@ -2423,7 +2130,6 @@ pub(crate) fn sha256_hex_bytes(value: &[u8]) -> String {
 include!("key_store_bootstrap.rs");
 include!("key_store_pg_plumbing.rs");
 include!("key_store_request_pause_failpoints.rs");
-include!("key_store_observability_schema.rs");
 include!("key_store_alert_canonical_schema.rs");
 include!("key_store_public_metrics_freshness.rs");
 include!("key_store_blog_runtime.rs");

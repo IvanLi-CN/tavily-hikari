@@ -146,7 +146,7 @@ use super::upstream_support_and_manual_jobs::*;
                 .await
                 .expect("advance alert projection after alert write");
         }
-        let projection_pool = connect_sqlite_test_pool(&db_str).await;
+        let projection_pool = connect_test_pool(&db_str).await;
         sqlx::query(
             "UPDATE observability.dashboard_alert_projection_recent_summaries SET computed_at = ? WHERE window_hours = 24",
         )
@@ -421,7 +421,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("record error");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let now = Utc::now();
         let local_now = now.with_timezone(&Local);
         let day_start = Local
@@ -2051,7 +2051,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("create breakage key b");
         let now = chrono::Utc::now().timestamp();
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"INSERT INTO token_api_key_bindings (token_id, api_key_id, created_at, updated_at, last_success_at)
                VALUES ($1, $2, $3, $4, $5), ($6, $7, $8, $9, $10), ($11, $12, $13, $14, $15)"#,
@@ -3186,7 +3186,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("bind bob token");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let now = Utc::now().timestamp();
         let recent = now - 600;
         let week_recent = now - 2 * 86_400;
@@ -3452,7 +3452,7 @@ use super::upstream_support_and_manual_jobs::*;
         let created_at = Utc::now()
             .timestamp()
             .saturating_sub(5 * 60 + 1);
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"
             INSERT INTO request_logs (

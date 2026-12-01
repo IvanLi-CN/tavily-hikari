@@ -27,7 +27,7 @@ use super::upstream_support_and_manual_jobs::*;
             .expect("seeded key exists")
             .id;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let created_at = Utc::now().timestamp();
         let request_log_id: i64 = sqlx::query_scalar(
             r#"
@@ -201,7 +201,7 @@ use super::upstream_support_and_manual_jobs::*;
             .expect("seeded key exists")
             .id;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let created_at = Utc::now().timestamp();
         let token_log_id: i64 = sqlx::query_scalar(
             r#"

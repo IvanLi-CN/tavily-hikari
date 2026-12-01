@@ -581,7 +581,7 @@ use tower::ServiceExt;
         // the proxy attempts to charge credits.
         arrived.notified().await;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query("DROP TABLE token_usage_buckets")
             .execute(&pool)
             .await
@@ -745,7 +745,7 @@ use tower::ServiceExt;
         let verdict = proxy.peek_token_quota(&token.id).await.expect("peek quota");
         assert_eq!(verdict.hourly_used, 0);
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let row = sqlx::query(
             r#"
@@ -976,7 +976,7 @@ use tower::ServiceExt;
                 .expect("build request")
         };
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"
             CREATE TRIGGER fail_auth_token_logs_insert
@@ -1473,7 +1473,7 @@ use tower::ServiceExt;
         assert_eq!(body.get("status").and_then(|v| v.as_i64()), Some(200));
 
         // Verify request_logs entry has success status, structured status, and redacted bodies.
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let row = sqlx::query(
             r#"
@@ -1584,7 +1584,7 @@ use tower::ServiceExt;
             .set_system_settings(&settings)
             .await
             .expect("enable passthrough project id mode");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let access_token = proxy
             .create_access_token(Some("http-search-project-header"))
@@ -1695,7 +1695,7 @@ use tower::ServiceExt;
             .set_system_settings(&settings)
             .await
             .expect("enable API rebalance with passthrough project id mode");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let access_token = proxy
             .create_access_token(Some("http-search-api-rebalance-enabled"))
             .await
@@ -1759,7 +1759,7 @@ use tower::ServiceExt;
         )
         .await
         .expect("proxy created");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let token = proxy
             .create_access_token(Some("http-search-api-rebalance-zero"))
             .await
@@ -3121,7 +3121,7 @@ use tower::ServiceExt;
             .create_access_token(Some("http-research-result"))
             .await
             .expect("create token");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let api_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
             .fetch_one(&pool)
             .await
@@ -3191,7 +3191,7 @@ use tower::ServiceExt;
             .create_access_token(Some("http-research-result-encoded-path"))
             .await
             .expect("create token");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let api_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
             .fetch_one(&pool)
             .await

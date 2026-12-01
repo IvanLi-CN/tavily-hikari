@@ -281,8 +281,7 @@ impl KeyStore {
             "atl.request_kind_key",
             request_body_expr,
             "atl.counts_business_quota",
-            crate::analysis::SqlDialect::Postgres,
-        );
+        SqlDialect::Postgres);
 
         match metric_kind {
             AccountUsageRollupMetricKind::PrimarySuccess => {

@@ -24,7 +24,7 @@ async fn startup_migrates_legacy_quota_schema_to_semantic_columns() {
         .expect("upsert user");
     drop(proxy);
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     sqlx::query("PRAGMA foreign_keys = OFF")
         .execute(&pool)
         .await

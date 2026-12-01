@@ -1363,7 +1363,7 @@ colo=LAX
             .create_user_session(&user, 3600)
             .await
             .expect("create user session");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let now = Utc::now().timestamp();
         for offset in 0..55 {
             let billable = offset % 2 == 0;
@@ -2261,7 +2261,7 @@ colo=LAX
             .await
             .expect("create outsider session");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"
             INSERT INTO auth_token_logs (

@@ -387,7 +387,7 @@ async fn dashboard_overview_snapshot_serves_last_good_while_quota_recovery_runs(
         .next()
         .expect("seeded key")
         .id;
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let now = Utc::now().timestamp();
     sqlx::query(
         r#"
@@ -543,7 +543,7 @@ async fn dashboard_overview_releases_loading_after_quota_recovery_restart_budget
         .next()
         .expect("seeded key")
         .id;
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let now = Utc::now().timestamp();
     sqlx::query(
         r#"
@@ -1204,7 +1204,7 @@ async fn dashboard_snapshot_event_emits_latest_log_cursor_from_rebuilt_snapshot(
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
 
     let (probe_sig, stale_latest_id) = compute_signatures(&state)
         .await
@@ -1302,7 +1302,7 @@ async fn dashboard_overview_snapshot_ignores_retained_out_request_logs_in_freshn
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
 
     let first = load_dashboard_overview_snapshot(&state)
         .await
@@ -1382,7 +1382,7 @@ async fn dashboard_overview_freshness_notices_same_second_rollup_updates() {
     let initial = load_dashboard_overview_snapshot(&state)
         .await
         .expect("initial overview snapshot");
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let summary_windows = state.proxy.summary_windows().await.expect("summary windows");
     let bucket_start = summary_windows.today_start;
     let updated_at = Utc::now().timestamp();
@@ -1503,7 +1503,7 @@ async fn dashboard_overview_freshness_tracks_time_driven_stale_key_transitions()
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
 
     let key_id = proxy
         .list_api_key_metrics()
@@ -1581,7 +1581,7 @@ async fn dashboard_overview_snapshot_rebuilds_when_displayed_log_signature_chang
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
 
     let newest_created_at = Utc::now().timestamp();
     let newest_id = sqlx::query(
@@ -1692,7 +1692,7 @@ async fn dashboard_overview_snapshot_rebuilds_when_trend_only_log_window_changes
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let base_created_at = Utc::now().timestamp();
 
     for offset in 0..DASHBOARD_TREND_SOURCE_LIMIT {
@@ -1807,7 +1807,7 @@ async fn dashboard_overview_snapshot_does_not_reuse_recent_cache_after_freshness
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
 
     let first = load_dashboard_overview_snapshot(&state)
         .await
@@ -1874,7 +1874,7 @@ async fn dashboard_overview_snapshot_rebuilds_when_previous_month_lifecycle_chan
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let summary_windows = proxy.summary_windows().await.expect("summary windows");
 
     let first = load_dashboard_overview_snapshot(&state)
@@ -1966,7 +1966,7 @@ async fn dashboard_overview_snapshot_patches_contiguous_quota_samples() {
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let summary_windows = proxy.summary_windows().await.expect("summary windows");
     let key_id = proxy
         .list_api_key_metrics()
@@ -2069,7 +2069,7 @@ async fn dashboard_recent_job_changes_patch_last_good_without_a_full_overview_re
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let job = state
         .proxy
         .scheduled_job_enqueue("dashboard_recent_job_patch", "test", None, 1)
@@ -2146,7 +2146,7 @@ async fn dashboard_future_quota_sample_patches_when_it_enters_the_window() {
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let key_id = proxy
         .list_api_key_metrics()
         .await
@@ -2291,7 +2291,7 @@ async fn dashboard_quota_backfill_recovers_in_background_from_last_good() {
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let key_id = proxy
         .list_api_key_metrics()
         .await
@@ -2401,7 +2401,7 @@ async fn dashboard_quota_baseline_backfill_recovers_from_source_revision() {
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let summary_windows = proxy.summary_windows().await.expect("summary windows");
     let key_id = proxy
         .list_api_key_metrics()

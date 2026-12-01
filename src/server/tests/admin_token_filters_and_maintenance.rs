@@ -253,7 +253,7 @@ use super::upstream_support_and_manual_jobs::*;
         )
         .await
         .expect("proxy created");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let key_rows = fetch_api_key_rows(&pool).await;
         let first_key_id = key_rows
             .iter()
@@ -353,7 +353,7 @@ use super::upstream_support_and_manual_jobs::*;
         )
         .await
         .expect("proxy created");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = 'tvly-ok'")
             .fetch_one(&pool)
             .await
@@ -524,7 +524,7 @@ use super::upstream_support_and_manual_jobs::*;
         )
         .await
         .expect("proxy created");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let key_id: String =
             sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = 'tvly-block-a' LIMIT 1")
                 .fetch_one(&pool)

@@ -240,13 +240,6 @@ impl SqliteRuntimeTestDouble {
     pub(crate) async fn shutdown_maintenance_bulk(&self, _timeout: std::time::Duration) -> bool {
         true
     }
-    pub(crate) async fn begin_immediate(
-        &self,
-        store: &KeyStore,
-        _operation: SqliteOperation,
-    ) -> Result<super::ImmediateSqliteTransaction, crate::models::ProxyError> {
-        super::begin_immediate_sqlite_connection(store.sqlite_pool()?).await
-    }
 }
 
 #[cfg(test)]

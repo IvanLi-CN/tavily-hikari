@@ -3,17 +3,6 @@
 /// The pool lives on [`KeyStore`] itself; keeping the accessors here holds the module hub
 /// within its line budget while the port is in progress.
 impl KeyStore {
-    /// SQLite pool for the storage modules that still serve the SQLite dialect.
-    ///
-    /// Absent when the process runs without a SQLite database. Callers that serve only the
-    /// SQLite dialect rely on that, so reaching this accessor on a PostgreSQL-only process is
-    /// a programming error rather than a user-facing condition.
-    pub(crate) fn sqlite_pool(&self) -> Result<&SqlitePool, ProxyError> {
-        self.pool.as_ref().ok_or_else(|| {
-            ProxyError::Other("sqlite store is not configured for this process".to_string())
-        })
-    }
-
     /// Admission for a maintenance slice on the active backend.
     ///
     /// The SQLite runtime implements the fairness the single-file writer needs. A

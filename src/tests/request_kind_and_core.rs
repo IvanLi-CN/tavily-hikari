@@ -112,7 +112,7 @@ fn request_log_request_kind_key_sql_avoids_extra_parentheses_in_mcp_batch_aggreg
         "path",
         "request_body",
         "request_kind_key",
-        crate::analysis::SqlDialect::Sqlite,
+        SqlDialect::Postgres,
     );
 
     assert!(!sql.contains("COUNT(DISTINCT ("));
@@ -847,18 +847,6 @@ fn cleanup_stale_test_db_dirs() {
 
 fn sqlite_test_layout(database_path: &str) -> SqliteDatabaseLayout {
     SqliteDatabaseLayout::from_database_path(database_path)
-}
-
-async fn connect_sqlite_test_pool(db_str: &str) -> sqlx::SqlitePool {
-    let layout = sqlite_test_layout(db_str);
-    open_sqlite_pool_with_observability(
-        &layout.core_database_path,
-        layout.observability_database_path.as_deref(),
-        true,
-        false,
-    )
-    .await
-    .expect("open sqlite test pool")
 }
 
 async fn connect_sqlite_test_connection(
@@ -1827,4 +1815,16 @@ async fn startup_blocks_on_request_kind_database_migration() {
     assert_eq!(migration_state, format!("done:{migration_done_at}"));
 
     let _ = std::fs::remove_file(db_path);
+}
+
+/// Pool for the PostgreSQL test database selected by `TAVILY_TEST_PG_URL`.
+///
+/// The argument is kept so the call sites that still name their scratch database keep
+/// compiling; the pool always points at the shared PostgreSQL test database.
+pub(super) async fn connect_test_pool(_db_str: &str) -> sqlx::PgPool {
+    let url = std::env::var("TAVILY_TEST_PG_URL")
+        .expect("TAVILY_TEST_PG_URL must name the test database");
+    sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect the PostgreSQL test database")
 }

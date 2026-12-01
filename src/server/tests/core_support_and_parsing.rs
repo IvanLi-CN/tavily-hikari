@@ -185,7 +185,7 @@
         )
     }
 
-    pub(super) async fn connect_sqlite_test_pool(db_str: &str) -> sqlx::SqlitePool {
+    pub(super) async fn connect_test_pool(db_str: &str) -> sqlx::SqlitePool {
         let (core_database_path, observability_database_path) = sqlite_test_layout(db_str);
         let observability_database_path = observability_database_path.clone();
         let pool_options = if let Some(observability_database_path) = observability_database_path {

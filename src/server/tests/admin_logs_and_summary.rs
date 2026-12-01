@@ -354,7 +354,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("mark gamma exhausted");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         for (key_id, last_used_at) in [
             (&alpha_active_id, 500_i64),
@@ -756,7 +756,7 @@ use super::upstream_support_and_manual_jobs::*;
         let quarantined_key_id = rows[0].id.clone();
         let temporary_isolated_key_id = rows[1].id.clone();
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
                (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
@@ -954,7 +954,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("finish job");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"
             INSERT INTO dashboard_request_rollup_buckets (
@@ -1190,7 +1190,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("create access token");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         sqlx::query("DROP TABLE scheduled_jobs")
             .execute(&pool)
@@ -1324,7 +1324,7 @@ use super::upstream_support_and_manual_jobs::*;
         let yesterday_window_anchor = yesterday_start + (today_window_anchor - today_start);
         let yesterday_log_start = (yesterday_window_anchor - 3).max(yesterday_start);
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         sqlx::query(
             r#"
@@ -1713,7 +1713,7 @@ use super::upstream_support_and_manual_jobs::*;
             .expect("seeded key exists")
             .id;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let now = chrono::Utc::now().timestamp();
         sqlx::query(
             r#"
@@ -2189,7 +2189,7 @@ use super::upstream_support_and_manual_jobs::*;
             .expect("seeded key exists")
             .id;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let now = chrono::Utc::now().timestamp();
         sqlx::query(
             r#"

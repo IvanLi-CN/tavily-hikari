@@ -21,7 +21,7 @@ use super::upstream_support_and_manual_jobs::*;
             .create_access_token(Some("http-research-result-pinned-unavailable"))
             .await
             .expect("create token");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let pinned_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = ?")
             .bind(pinned_secret)
             .fetch_one(&pool)
@@ -109,7 +109,7 @@ use super::upstream_support_and_manual_jobs::*;
             .create_access_token(Some("http-research-result-exhausted-pinned"))
             .await
             .expect("create token");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let pinned_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = ?")
             .bind(pinned_secret)
             .fetch_one(&pool)
@@ -190,7 +190,7 @@ use super::upstream_support_and_manual_jobs::*;
             .create_access_token(Some("http-research-result-prefixed-path"))
             .await
             .expect("create token");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let api_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
             .fetch_one(&pool)
             .await
@@ -274,7 +274,7 @@ use super::upstream_support_and_manual_jobs::*;
         let usage_base = format!("http://{}", upstream_addr);
         let proxy_addr = spawn_proxy_server_with_dev(proxy.clone(), usage_base, true).await;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE api_key = ?")
             .bind(2)
             .bind("tvly-http-research-key-a")
@@ -357,7 +357,7 @@ use super::upstream_support_and_manual_jobs::*;
         )
         .await
         .expect("proxy created");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let access_token = proxy
             .create_access_token(Some("http-research-request-id-priority"))
@@ -1012,7 +1012,7 @@ use super::upstream_support_and_manual_jobs::*;
         assert!(!latest_token_log.counts_business_quota);
         assert_eq!(latest_token_log.business_credits, None);
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let request_row = sqlx::query(
             r#"
             SELECT
@@ -1231,7 +1231,7 @@ use super::upstream_support_and_manual_jobs::*;
             "401 rejects must not hit upstream"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let request_log_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_logs")
             .fetch_one(&pool)
             .await
@@ -1293,7 +1293,7 @@ use super::upstream_support_and_manual_jobs::*;
             "401 rejects must not hit upstream"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let request_log_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_logs")
             .fetch_one(&pool)
             .await
@@ -1570,7 +1570,7 @@ use super::upstream_support_and_manual_jobs::*;
             "session delete 405 must not consume an extra business quota unit"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let request_row = sqlx::query(
             r#"
             SELECT
@@ -1677,7 +1677,7 @@ use super::upstream_support_and_manual_jobs::*;
         assert_eq!(latest_token_log.request_kind_key, "mcp:unknown-payload");
         assert!(latest_token_log.counts_business_quota);
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let request_row = sqlx::query(
             r#"
             SELECT request_kind_key, business_credits

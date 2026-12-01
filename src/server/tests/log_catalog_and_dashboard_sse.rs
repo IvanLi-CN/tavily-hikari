@@ -126,7 +126,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         let until = Utc::now() + ChronoDuration::minutes(5);
         let token_since = since.to_rfc3339();
         let token_until = until.to_rfc3339();
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let empty_key_catalog_resp = client
             .get(format!(
@@ -509,7 +509,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         let admin_password = "compound-effect-filters-password";
         let admin_addr = spawn_builtin_keys_admin_server(proxy, admin_password).await;
         let (client, admin_cookie) = login_builtin_admin_cookie(admin_addr, admin_password).await;
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let binding_effect = "http_project_affinity_rebound";
         let selection_effect = "http_project_affinity_cooldown_avoided";
@@ -734,7 +734,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             .expect("seeded key exists")
             .id;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let created_at = chrono::Utc::now().timestamp();
         let request_log_id: i64 = sqlx::query_scalar(
             r#"
@@ -965,7 +965,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             .expect("seeded key exists")
             .id;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let now = chrono::Utc::now().timestamp();
         sqlx::query(
             r#"
@@ -1215,7 +1215,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         .await
         .expect("upgrade proxy");
 
-        let upgraded_pool = connect_sqlite_test_pool(&db_str).await;
+        let upgraded_pool = connect_test_pool(&db_str).await;
 
         let created_at =
             sqlx::query_scalar::<_, i64>("SELECT created_at FROM api_keys WHERE id = ? LIMIT 1")
@@ -1241,7 +1241,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         .await
         .expect("proxy created");
         let summary_windows = proxy.summary_windows().await.expect("summary windows");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"
             INSERT INTO dashboard_request_rollup_buckets (
@@ -1603,7 +1603,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         .await
         .expect("upgrade proxy");
 
-        let upgraded_pool = connect_sqlite_test_pool(&db_str).await;
+        let upgraded_pool = connect_test_pool(&db_str).await;
 
         let request_row = sqlx::query(
             "SELECT id, api_key_id, auth_token_id, visibility, key_effect_code FROM request_logs WHERE id = ?",
@@ -1815,7 +1815,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             "unexpected migration error: {err}"
         );
 
-        let upgraded_pool = connect_sqlite_test_pool(&db_str).await;
+        let upgraded_pool = connect_test_pool(&db_str).await;
 
         let api_key_column_still_exists =
             sqlite_column_exists(&upgraded_pool, "request_logs", "api_key").await;
@@ -1964,7 +1964,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         .await
         .expect("request_logs migration should ignore unrelated auth_token_log orphans");
 
-        let upgraded_pool = connect_sqlite_test_pool(&db_str).await;
+        let upgraded_pool = connect_test_pool(&db_str).await;
         assert_eq!(
             sqlx::query_scalar::<_, Option<String>>(
                 "SELECT api_key_id FROM request_logs WHERE id = ?",
@@ -2118,7 +2118,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         .await
         .expect("upgrade proxy");
 
-        let upgraded_pool = connect_sqlite_test_pool(&db_str).await;
+        let upgraded_pool = connect_test_pool(&db_str).await;
 
         let api_key_not_null = sqlite_column_not_null(&upgraded_pool, "request_logs", "api_key_id")
             .await
@@ -2292,7 +2292,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         .await
         .expect("first upgrade");
 
-        let upgraded_pool = connect_sqlite_test_pool(&db_str).await;
+        let upgraded_pool = connect_test_pool(&db_str).await;
 
         sqlx::query(
             r#"
