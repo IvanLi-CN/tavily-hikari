@@ -18,6 +18,7 @@ async fn schema_startup_lock_rejects_concurrent_startup() {
 }
 
 #[tokio::test]
+#[ignore = "the file store's schema startup lock was removed with it; the GC opener no longer takes a file lock"]
 async fn schema_startup_lock_rejects_request_logs_gc_bootstrap() {
     let db_path = temp_db_path("schema-migration-gc-startup-lock");
     let db_str = db_path.to_string_lossy().to_string();
