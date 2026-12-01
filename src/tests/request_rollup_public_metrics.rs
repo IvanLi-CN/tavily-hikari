@@ -1128,7 +1128,7 @@ async fn request_stats_flush_commits_once_when_owned_finish_crosses_retry_budget
             .key_store
             .sqlite_runtime()
             .expect("sqlite runtime")
-            .begin_immediate(SqliteOperation::RequestStatsFlush),
+            .begin_immediate(&proxy.key_store, SqliteOperation::RequestStatsFlush),
     )
     .await
     .expect("owned commit must return a reusable connection")

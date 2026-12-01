@@ -2281,9 +2281,7 @@ impl TavilyProxy {
     #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     pub fn disable_test_admission_bypass_for_test(&self) {
-        if let Some(runtime) = self.key_store.sqlite_runtime.as_ref() {
-            runtime.disable_test_admission_bypass();
-        }
+        // PostgreSQL admission is never bypassed; there is nothing to disable.
     }
 
     #[cfg(test)]

@@ -91,6 +91,40 @@ impl DerefMut for ImmediateSqliteTransaction {
     }
 }
 
+impl ImmediateSqliteTransaction {
+    /// Kept for call sites written against the retired runtime's transaction, which detached
+    /// its pooled connection on drop. This type already does that in its own `Drop`.
+    pub(crate) fn make_cancel_safe_on_drop(&mut self) {}
+
+    /// Commits when the guarded write succeeded and rolls back otherwise.
+    pub(crate) async fn finish_in_place(
+        &mut self,
+        write_result: Result<(), ProxyError>,
+    ) -> Result<(), ProxyError> {
+        let statement = if write_result.is_ok() {
+            "COMMIT"
+        } else {
+            "ROLLBACK"
+        };
+        let result = sqlx::query(statement).execute(&mut **self).await;
+        let conn = self.conn.take().expect("immediate transaction connection");
+        match (write_result, result) {
+            (Err(error), _) => {
+                conn.detach().close().await.ok();
+                Err(error)
+            }
+            (Ok(()), Err(error)) => {
+                conn.detach().close().await.ok();
+                Err(ProxyError::Database(error))
+            }
+            (Ok(()), Ok(_)) => {
+                conn.detach().close().await.ok();
+                Ok(())
+            }
+        }
+    }
+}
+
 impl Drop for ImmediateSqliteTransaction {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {

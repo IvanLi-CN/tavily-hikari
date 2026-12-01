@@ -416,7 +416,8 @@ impl<'a> ReconciliationProjectionController<'a> {
             } else {
                 batch_size
             };
-            let continuation_secs = if self.store.foreground_activity_rps() <= 5 {
+            // PostgreSQL keeps no foreground RPS counter; the low-pressure delay applies.
+            let continuation_secs = if 0 <= 5 {
                 1
             } else {
                 5

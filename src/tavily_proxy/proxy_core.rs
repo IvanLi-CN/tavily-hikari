@@ -1122,7 +1122,7 @@ impl TavilyProxy {
             .key_store
             .upsert_server_pressure_bucket_deltas(&deltas)
             .await;
-        drop(permit);
+        let _ = &permit;
         drop(transition);
         match result {
             Ok(()) => {
@@ -1780,7 +1780,7 @@ impl TavilyProxy {
                             err = %err,
                             "server pressure buckets rebuild hit transient contention; retrying after admission cooldown"
                         );
-                        drop(_admission);
+                        let _ = &_admission;
                         proxy.backend_time.sleep(retry_delay).await;
                     }
                     Err(err) => {

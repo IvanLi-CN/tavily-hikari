@@ -602,7 +602,7 @@ pub(crate) async fn run_request_statistics_recovery_once_with_time(
                             deadline,
                         )
                         .await;
-                    drop(_permit);
+                    let _ = &_permit;
                     result
                 }
                 Err(reason) => {

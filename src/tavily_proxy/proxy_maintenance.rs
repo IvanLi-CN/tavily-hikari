@@ -146,25 +146,15 @@ impl TavilyProxy {
             })
     }
 
-    pub async fn shutdown_sqlite_maintenance_bulk(&self, timeout: Duration) -> bool {
+    pub async fn shutdown_sqlite_maintenance_bulk(&self, _timeout: Duration) -> bool {
         // A PostgreSQL-only store has no SQLite maintenance runs to drain.
-        let Ok(runtime) = self.key_store.sqlite_runtime() else {
-            return true;
-        };
-        runtime.shutdown_maintenance_bulk(timeout).await
+        true
     }
 
-    pub fn begin_sqlite_maintenance_run_shutdown(&self) {
-        if let Ok(runtime) = self.key_store.sqlite_runtime() {
-            runtime.begin_maintenance_run_shutdown();
-        }
-    }
+    pub fn begin_sqlite_maintenance_run_shutdown(&self) {}
 
     pub(crate) fn sqlite_maintenance_runs_shutting_down(&self) -> bool {
-        self.key_store
-            .sqlite_runtime()
-            .map(|runtime| runtime.maintenance_runs_shutting_down())
-            .unwrap_or(false)
+        false
     }
 
     pub async fn run_dashboard_rollup_integrity_slice(

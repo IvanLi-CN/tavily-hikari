@@ -10,20 +10,13 @@ impl KeyStore {
     self.process_dashboard_rollup_integrity_work_item_pg(item, now, deadline, recovery_target, claimed_probe_day_start).await
     }
 
-    async fn begin_dashboard_integrity_read(
+    async fn begin_dashboard_rollup_integrity_short_write(
         &self,
-        read_budget: Duration,
-    ) -> Result<SqliteReadSnapshot, ProxyError> {
-        let mut snapshot = self.sqlite_runtime()?.begin_read_snapshot(SqliteOperation::DashboardIntegrityWrite)
-            .await?;
-        if let Err(error) = snapshot
-            .arm_cooperative_run_budget_with_cadence(read_budget, 1_000)
-            .await
-        {
-            let close = snapshot.close_after_query(Some(&error)).await;
-            return Err(close.err().unwrap_or(error));
-        }
-        Ok(snapshot)
+    ) -> Result<ImmediateSqliteTransaction, ProxyError> {
+        let mut transaction =
+            begin_immediate_sqlite_connection(self.sqlite_pool()?).await?;
+        transaction.make_cancel_safe_on_drop();
+        Ok(transaction)
     }
 
     fn dashboard_integrity_read_deferred() -> ProxyError {
@@ -187,18 +180,9 @@ impl KeyStore {
         Ok(())
     }
 
-    async fn begin_dashboard_rollup_integrity_short_write(
-        &self,
-    ) -> Result<SqliteImmediateTransaction, ProxyError> {
-        let mut transaction = self.sqlite_runtime()?.begin_immediate(SqliteOperation::DashboardIntegrityWrite)
-            .await?;
-        transaction.make_cancel_safe_on_drop();
-        Ok(transaction)
-    }
-
     async fn finish_dashboard_rollup_integrity_short_write(
         &self,
-        conn: &mut SqliteImmediateTransaction,
+        conn: &mut ImmediateSqliteTransaction,
         write_result: Result<(), ProxyError>,
     ) -> Result<(), ProxyError> {
         conn.finish_in_place(write_result).await

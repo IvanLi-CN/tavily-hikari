@@ -89,7 +89,7 @@ impl TavilyProxy {
             }
         };
         let committed = self.key_store.log_rebalance_audit_entries(batch.clone()).await;
-        drop(permit);
+        let _ = &permit;
         let receipts = match committed {
             Ok(receipts) => receipts,
             Err(error) => {

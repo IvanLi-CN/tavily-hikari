@@ -19,7 +19,6 @@ async fn quota_subject_lock_retries_transient_sqlite_write_lock() {
         database_path: db_path.to_string_lossy().into_owned(),
         observability_database_path: None,
         _observability_lock: None,
-        sqlite_runtime: Some(SqliteRuntime::new(pool.clone())),
         pool: Some(pool),
         pg_pool: None,
         backend_time: BackendTime::system(),

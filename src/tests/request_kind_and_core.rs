@@ -2294,7 +2294,6 @@ async fn request_kind_database_migration_retries_after_transient_write_lock() {
         database_path: db_path.to_string_lossy().into_owned(),
         observability_database_path: sqlite_test_layout(&db_str).observability_database_path,
         _observability_lock: None,
-        sqlite_runtime: Some(SqliteRuntime::new(pool.clone())),
         pool: Some(pool),
         pg_pool: None,
         backend_time: BackendTime::system(),

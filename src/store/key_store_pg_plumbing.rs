@@ -14,25 +14,6 @@ impl KeyStore {
         })
     }
 
-    /// SQLite runtime that owns admission, workload metrics, and the shared pool for the
-    /// storage modules that still serve the SQLite dialect.
-    pub(crate) fn sqlite_runtime(&self) -> Result<&SqliteRuntime, ProxyError> {
-        self.sqlite_runtime.as_ref().ok_or_else(|| {
-            ProxyError::Other("sqlite runtime is not configured for this process".to_string())
-        })
-    }
-
-    /// Runtime for admission guards whose error type is the SQLite defer reason rather than
-    /// [`ProxyError`]. Absent SQLite means there is no SQLite work to admit, so the guard
-    /// defers instead of propagating a configuration error.
-    pub(crate) fn sqlite_runtime_or_defer(
-        &self,
-    ) -> Result<&SqliteRuntime, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
-            .as_ref()
-            .ok_or(SqliteAdmissionDeferReason::Other)
-    }
-
     /// Admission for a maintenance slice on the active backend.
     ///
     /// The SQLite runtime implements the fairness the single-file writer needs. A
@@ -43,10 +24,8 @@ impl KeyStore {
         &self,
         operation: SqliteOperation,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        match self.sqlite_runtime.as_ref() {
-            Some(runtime) => runtime.try_admit_maintenance_bulk(operation),
-            None => Ok(SqliteMaintenanceBulkPermit::postgres_unrestricted()),
-        }
+        let _ = operation;
+        Ok(SqliteMaintenanceBulkPermit::postgres_unrestricted())
     }
 
     /// Bounded recovery admission for a maintenance slice.
@@ -57,10 +36,8 @@ impl KeyStore {
         &self,
         operation: SqliteOperation,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        match self.sqlite_runtime.as_ref() {
-            Some(runtime) => runtime.try_admit_bounded_recovery_bulk(operation),
-            None => Ok(SqliteMaintenanceBulkPermit::postgres_unrestricted()),
-        }
+        let _ = operation;
+        Ok(SqliteMaintenanceBulkPermit::postgres_unrestricted())
     }
 
     /// Exclusive recovery admission for a maintenance slice.
@@ -71,10 +48,8 @@ impl KeyStore {
         &self,
         operation: SqliteOperation,
     ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        match self.sqlite_runtime.as_ref() {
-            Some(runtime) => runtime.try_admit_exclusive_recovery_bulk(operation),
-            None => Ok(SqliteMaintenanceBulkPermit::postgres_unrestricted()),
-        }
+        let _ = operation;
+        Ok(SqliteMaintenanceBulkPermit::postgres_unrestricted())
     }
 
     /// PostgreSQL pool for the storage modules that have already been ported from the

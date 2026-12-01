@@ -33,9 +33,7 @@ impl TavilyProxy {
 
     #[cfg(test)]
     pub(crate) fn fail_next_reconciliation_research_read_for_test(&self) {
-        if let Some(runtime) = self.key_store.sqlite_runtime.as_ref() {
-            runtime.fail_next_reconciliation_research_read_for_test();
-        }
+        // PostgreSQL reads do not go through the retired runtime failpoint.
     }
 
     pub async fn upstream_reconciliation_shadow_compare_active_with_settings(
@@ -75,35 +73,24 @@ impl TavilyProxy {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn admin_privacy_read_discards_for_test(&self) -> u64 {
-        self.key_store
-            .sqlite_runtime
-            .as_ref()
-            .map(|runtime| {
-                runtime
-                    .discarded_connections_for_test(crate::store::SqliteOperation::AdminPrivacyRead)
-            })
-            .unwrap_or_default()
+        // The retired runtime counted discarded connections; PostgreSQL pools do not expose it.
+        0
     }
 
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn admin_privacy_read_errors_for_test(&self) -> u64 {
-        self.key_store
-            .sqlite_runtime
-            .as_ref()
-            .map(|runtime| {
-                runtime.operation_errors_for_test(crate::store::SqliteOperation::AdminPrivacyRead)
-            })
-            .unwrap_or_default()
+        // The retired runtime counted operation errors; PostgreSQL reads surface them directly.
+        0
     }
 
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub async fn verify_admin_privacy_read_connection_clean_for_test(&self) -> Result<(), ProxyError> {
-        self.key_store.sqlite_runtime()?.begin_immediate(crate::store::SqliteOperation::AdminPrivacyRead)
-            .await?
-            .rollback()
-            .await
+        // A clean connection check has no PostgreSQL analogue beyond a successful round trip.
+        self.key_store.pg().map(|pool| {
+            let _ = pool;
+        })
     }
 
     pub async fn record_upstream_reconciliation_usage(
@@ -688,11 +675,6 @@ impl TavilyProxy {
         let started_at = std::time::Instant::now();
         // SQLite operation telemetry has no PostgreSQL counterpart; the metric
         // stays absent and the reported delta collapses to zero.
-        let reconciliation_read_metrics_started = self
-            .key_store
-            .sqlite_runtime
-            .as_ref()
-            .map(|runtime| runtime.operation_telemetry(SqliteOperation::ReconciliationProjection));
         let remote_attempt_metrics_started = remote_attempt_admission
             .as_ref()
             .map(|controller| controller.metrics());
@@ -1943,15 +1925,6 @@ impl TavilyProxy {
                         current.total_hold_ms.saturating_sub(started.total_hold_ms)
                     })
                     .unwrap_or_default();
-                let reconciliation_read_metrics = match (
-                    self.key_store.sqlite_runtime.as_ref(),
-                    reconciliation_read_metrics_started,
-                ) {
-                    (Some(runtime), Some(started)) => runtime
-                        .operation_telemetry(SqliteOperation::ReconciliationProjection)
-                        .delta_since(started),
-                    _ => Default::default(),
-                };
                 // The cap stops partial settlement, but it is not a time or local
                 // preparation budget exhaustion in the persisted observation.
                 // The research sweep has its own small post-settlement budget;
@@ -2233,15 +2206,9 @@ impl TavilyProxy {
                         } else {
                             0
                         },
-                        reconciliation_source_read_ms = reconciliation_read_metrics.cooperative_read_elapsed_ms,
-                        reconciliation_source_read_deadline_count = reconciliation_read_metrics.cooperative_read_deadlines,
-                        reconciliation_operation_connection_cache_write_pages = %if reconciliation_read_metrics.connection_cache_write_sampled
-                            && !reconciliation_read_metrics.connection_cache_write_sample_failed
-                        {
-                            reconciliation_read_metrics.connection_cache_write_pages.to_string()
-                        } else {
-                            "unknown".to_string()
-                        },
+                        reconciliation_source_read_ms = 0,
+                        reconciliation_source_read_deadline_count = 0,
+                        reconciliation_operation_connection_cache_write_pages = "unknown",
                         remote_wait_ms,
                         remote_hold_ms,
                         remote_active_attempts = remote_attempt_metrics

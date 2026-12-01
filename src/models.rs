@@ -2664,7 +2664,9 @@ pub(crate) async fn audit_business_quota_ledger_with_pool(
     pool: &SqlitePool,
     now: chrono::DateTime<Utc>,
 ) -> Result<BillingLedgerAuditReport, ProxyError> {
-    let mut conn = begin_read_snapshot_sqlite_connection(pool).await?;
+    // One deferred transaction gives the audit a consistent read without the retired
+    // runtime's cooperative budget machinery.
+    let mut conn = pool.begin().await.map_err(ProxyError::Database)?;
     let windows = BillingLedgerWindows::from_now(now);
     let result = async {
         ensure_charged_subjects_are_valid(
@@ -2879,12 +2881,14 @@ pub(crate) async fn audit_business_quota_ledger_with_pool(
     }
     .await;
 
-    let close_result = conn.close().await;
     match result {
-        Err(err) => Err(err),
         Ok(report) => {
-            close_result?;
+            conn.commit().await.map_err(ProxyError::Database)?;
             Ok(report)
+        }
+        Err(err) => {
+            let _ = conn.rollback().await;
+            Err(err)
         }
     }
 }

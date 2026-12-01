@@ -21,16 +21,13 @@ mod key_store_alert_event_projection;
 pub mod pg;
 mod pg_read_session;
 use pg::errors::is_transient_pg_write_error;
-mod sqlite_runtime;
-pub(crate) use immediate_transaction::{
-    ImmediateSqliteTransaction, SavepointSqliteTransaction, SqliteTransaction,
+mod admission;
+pub(crate) use admission::{
+    AdminAlertsReadSession, SqliteAdmissionDeferReason, SqliteMaintenanceBulkPermit,
+    SqliteOperation, wait_for_owned_finishes,
 };
+pub(crate) use immediate_transaction::{ImmediateSqliteTransaction, SavepointSqliteTransaction};
 pub(crate) use pg_read_session::PgReadSession;
-pub(crate) use sqlite_runtime::{
-    AdminAlertsReadSession, SqliteAdmissionDeferReason, SqliteImmediateTransaction,
-    SqliteMaintenanceBulkPermit, SqliteOperation, SqliteReadSnapshot, SqliteRuntime,
-    wait_for_owned_finishes,
-};
 
 pub(crate) const SQLITE_BUSY_TIMEOUT_DEFAULT: Duration = Duration::from_secs(5);
 pub(crate) const SQLITE_SLOW_STATEMENT_THRESHOLD: Duration = Duration::from_millis(250);
@@ -1023,14 +1020,6 @@ pub(crate) async fn begin_immediate_sqlite_connection_for_monthly_quota_rebase(
         Duration::from_secs(5),
     )
     .await
-}
-
-pub(crate) async fn begin_read_snapshot_sqlite_connection(
-    pool: &SqlitePool,
-) -> Result<SqliteReadSnapshot, ProxyError> {
-    SqliteRuntime::new(pool.clone())
-        .begin_read_snapshot(SqliteOperation::BillingLedgerAuditRead)
-        .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2392,10 +2381,6 @@ pub(crate) struct KeyStore {
     /// PostgreSQL pool used by the storage modules that have already been ported. The
     /// SQLite pool keeps serving until the cutover wave; see the migration spec.
     pub(crate) pg_pool: Option<sqlx::PgPool>,
-    /// SQLite workload runtime that owns the shared pool's admission and metrics. Optional
-    /// for the same reason as [`KeyStore::pool`]; reach it through
-    /// [`KeyStore::sqlite_runtime`].
-    pub(crate) sqlite_runtime: Option<SqliteRuntime>,
     pub(crate) backend_time: BackendTime,
     pub(crate) token_binding_cache: RwLock<HashMap<String, TokenBindingCacheEntry>>,
     pub(crate) account_quota_resolution_cache:

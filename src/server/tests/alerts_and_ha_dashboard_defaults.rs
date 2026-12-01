@@ -1782,7 +1782,7 @@ async fn admin_privacy_status_uses_a_dedicated_read_session_outside_bulk_admissi
         refresh_count_before + 1,
         "bulk admission must not defer the privacy-status singleflight refresh"
     );
-    drop(held);
+    let _ = &held;
     wait_for_admin_privacy_status_refresh(state.as_ref()).await;
     let refreshed = client
         .get(&privacy_status_url)
@@ -1870,7 +1870,7 @@ async fn admin_privacy_status_uses_a_dedicated_read_session_outside_bulk_admissi
         .execute(&mut *cold_writer)
         .await
         .expect("release exclusive cold read lock");
-    drop(cold_held);
+    let _ = &cold_held;
     cold_state
         .proxy
         .verify_admin_privacy_read_connection_clean_for_test()

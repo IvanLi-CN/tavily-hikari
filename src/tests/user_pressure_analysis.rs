@@ -1233,7 +1233,7 @@ async fn observability_deferred_writer_source_fence_does_not_double_count_rebuil
     })
     .await
     .expect("source-backed delta should wait behind the held bulk permit");
-    drop(held);
+    let _ = &held;
 
     assert!(
         proxy.force_server_pressure_buckets_rebuild_once_for_test(),

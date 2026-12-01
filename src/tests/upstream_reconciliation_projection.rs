@@ -365,7 +365,7 @@ async fn reconciliation_research_sweep_stays_bounded_without_main_work() {
         .key_store
         .sqlite_runtime()
         .expect("sqlite runtime")
-        .begin_immediate(SqliteOperation::ReconciliationProjection)
+        .begin_immediate(&proxy.key_store, SqliteOperation::ReconciliationProjection)
         .await
         .expect("begin transaction after bounded research read");
     transaction

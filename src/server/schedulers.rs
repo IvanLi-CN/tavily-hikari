@@ -1026,7 +1026,7 @@ async fn run_request_logs_gc_catchup_claimed_job(
     {
         bulk_admission.retain_request_logs_gc_progress_continuation();
     }
-    drop(bulk_admission);
+    let _ = &bulk_admission;
 
     match result {
         Ok(report) => {

@@ -110,9 +110,6 @@ impl TavilyProxy {
     pub async fn prewarm_admin_alerts_cache_capacity(&self) -> Result<(), ProxyError> {
         // Capacity prewarm only exists for the SQLite connection pool; a
         // PostgreSQL deployment has nothing to warm.
-        if let Some(runtime) = self.key_store.sqlite_runtime.as_ref() {
-            runtime.prewarm_maintenance_bulk_capacity().await?;
-        }
         Ok(())
     }
 
@@ -144,9 +141,7 @@ impl TavilyProxy {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn force_next_admin_alert_read_deadline_for_test(&self) {
-        if let Some(runtime) = self.key_store.sqlite_runtime.as_ref() {
-            runtime.force_next_cooperative_query_deadline_for_test();
-        }
+        // PostgreSQL reads are bounded by their own statement timeouts.
     }
 
     async fn advance_dashboard_alert_projection_slice_outcome(

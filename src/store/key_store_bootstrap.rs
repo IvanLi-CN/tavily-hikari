@@ -469,7 +469,6 @@ impl KeyStore {
             _observability_lock: None,
             pool: None,
             pg_pool: None,
-            sqlite_runtime: None,
             backend_time,
             token_binding_cache: RwLock::new(HashMap::new()),
             account_quota_resolution_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -540,7 +539,6 @@ impl KeyStore {
             observability_database_path,
             _observability_lock: Some(observability_lock),
             pg_pool: None,
-            sqlite_runtime: Some(SqliteRuntime::new(pool.clone())),
             pool: Some(pool),
             backend_time,
             token_binding_cache: RwLock::new(HashMap::new()),
@@ -565,10 +563,6 @@ impl KeyStore {
             admin_privacy_read_pause: Arc::new(Mutex::new(None)),
             forced_quota_subject_lock_loss_subjects: std::sync::Mutex::new(HashSet::new()),
         };
-        store.sqlite_runtime()?.configure_file_state_sampling(
-            &store.database_path,
-            store.observability_database_path.as_deref(),
-        );
         // Existing deployments may predate newly added observability control
         // tables. Create only the small derived-schema objects before the
         // strict migration baseline check so warm upgrades remain online.
@@ -662,7 +656,6 @@ impl KeyStore {
             observability_database_path,
             _observability_lock: Some(observability_lock),
             pg_pool: None,
-            sqlite_runtime: Some(SqliteRuntime::new(pool.clone())),
             pool: Some(pool),
             backend_time,
             token_binding_cache: RwLock::new(HashMap::new()),
@@ -687,10 +680,6 @@ impl KeyStore {
             admin_privacy_read_pause: Arc::new(Mutex::new(None)),
             forced_quota_subject_lock_loss_subjects: std::sync::Mutex::new(HashSet::new()),
         };
-        store.sqlite_runtime()?.configure_file_state_sampling(
-            &store.database_path,
-            store.observability_database_path.as_deref(),
-        );
         instrument_db_operation(
             if exclusive {
                 "sqlite request statistics recovery bootstrap schema"

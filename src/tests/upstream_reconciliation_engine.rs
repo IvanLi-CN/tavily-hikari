@@ -828,7 +828,7 @@ async fn reconciliation_projection_is_cancellation_safe() {
         .key_store
         .sqlite_runtime()
         .expect("sqlite runtime")
-        .begin_immediate(SqliteOperation::ReconciliationProjection)
+        .begin_immediate(&proxy.key_store, SqliteOperation::ReconciliationProjection)
         .await
         .expect("next transaction begins on a clean connection");
     tx.rollback().await.expect("rollback clean transaction");
@@ -913,7 +913,7 @@ async fn reconciliation_projection_read_deadline_interrupts_without_discarding_c
         .key_store
         .sqlite_runtime()
         .expect("sqlite runtime")
-        .begin_immediate(SqliteOperation::ReconciliationProjection)
+        .begin_immediate(&proxy.key_store, SqliteOperation::ReconciliationProjection)
         .await
         .expect("next transaction begins after the interrupted source read");
     tx.rollback().await.expect("rollback clean transaction");
@@ -1938,7 +1938,7 @@ async fn reconciliation_projection_rolls_back_sql_errors_without_discarding_conn
         .key_store
         .sqlite_runtime()
         .expect("sqlite runtime")
-        .begin_immediate(SqliteOperation::ReconciliationProjection)
+        .begin_immediate(&proxy.key_store, SqliteOperation::ReconciliationProjection)
         .await
         .expect("next transaction begins on the rolled-back connection");
     tx.rollback().await.expect("rollback clean transaction");
@@ -1988,7 +1988,7 @@ async fn reconciliation_projection_returns_read_errors_without_discarding_connec
         .key_store
         .sqlite_runtime()
         .expect("sqlite runtime")
-        .begin_immediate(SqliteOperation::ReconciliationProjection)
+        .begin_immediate(&proxy.key_store, SqliteOperation::ReconciliationProjection)
         .await
         .expect("next transaction begins after the read error");
     tx.rollback().await.expect("rollback clean transaction");
