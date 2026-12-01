@@ -523,6 +523,28 @@ impl KeyStore {
             ) {
                 return Ok(None);
             }
+            if reason == "source_baseline" {
+                // Waiting for the baseline probe is pointless once the day has visible source
+                // rows again: the recovery can rebuild straight from them.
+                let day_end = next_local_day_start_utc_ts(day_start);
+                let source_available: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM observability.request_logs WHERE visibility = $1 AND created_at >= $2 AND created_at < $3)",
+                )
+                .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
+                .bind(day_start)
+                .bind(day_end)
+                .fetch_one(self.pg()?)
+                .await?;
+                if source_available {
+                    sqlx::query(
+                        "DELETE FROM observability.dashboard_rollup_integrity_blocked_ranges WHERE day_start = $1",
+                    )
+                    .bind(day_start)
+                    .execute(self.pg()?)
+                    .await?;
+                    return Ok(None);
+                }
+            }
             return Ok((next_probe_at > now).then(|| next_probe_at.saturating_sub(now).max(1)));
         }
         let blocked: Option<(String, i64)> = sqlx::query_as(
