@@ -2436,7 +2436,6 @@ include!("key_store_admin_tokens.rs");
 include!("key_store_keys.rs");
 include!("key_store_keys_pg.rs");
 include!("key_store_account_base_entitlement_backfill.rs");
-include!("key_store_admin_passkey_schema.rs");
 include!("key_store_admin_passkeys.rs");
 include!("key_store_sessions.rs");
 include!("key_store_session_accounting.rs");
