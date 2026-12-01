@@ -677,13 +677,11 @@ impl KeyStore {
     fn push_projected_alert_events_cte_any<'a>(
         query: &mut AlertSql<'a>,
         filters: AlertEventFilters<'a>,
-        dialect: SqlDialect,
     ) {
         Self::push_projected_alert_events_cte_from_relation_any(
             query,
             filters,
             "observability.dashboard_alert_projection_events",
-            dialect,
         );
     }
 
@@ -692,7 +690,6 @@ impl KeyStore {
         query: &mut AlertSql<'a>,
         filters: AlertEventFilters<'a>,
         relation: &str,
-        dialect: SqlDialect,
     ) {
         query.push(Self::alert_payload_projection_sql(
             r#"WITH alerts AS (
@@ -730,7 +727,6 @@ impl KeyStore {
                        json_extract(payload_json, '$.job_started_at') AS job_started_at,
                        json_extract(payload_json, '$.job_finished_at') AS job_finished_at
                   FROM "#,
-            dialect,
         ));
         query.push(relation);
         query.push(
@@ -1268,23 +1264,18 @@ impl KeyStore {
     fn push_projected_alert_events_cte<'a>(
         query: &mut QueryBuilder<'a, Postgres>,
         filters: AlertEventFilters<'a>,
-        dialect: SqlDialect,
     ) {
         Self::push_projected_alert_events_cte_from_relation(
             query,
             filters,
             "observability.dashboard_alert_projection_events",
-            dialect,
         );
     }
 
     /// Rewrites the SQLite `json_extract(payload_json, '$.field')` projection for PostgreSQL.
     /// The payload column is text on both engines, so the PostgreSQL form needs an explicit
     /// `jsonb` cast; the SQLite statement itself stays untouched.
-    pub(crate) fn alert_payload_projection_sql(sql: &str, dialect: SqlDialect) -> String {
-        if dialect == SqlDialect::Sqlite {
-            return sql.to_string();
-        }
+    pub(crate) fn alert_payload_projection_sql(sql: &str) -> String {
         let marker = "json_extract(payload_json, '$.";
         let mut out = String::with_capacity(sql.len());
         let mut rest = sql;
@@ -1333,7 +1324,6 @@ impl KeyStore {
         query: &mut QueryBuilder<'a, Postgres>,
         filters: AlertEventFilters<'a>,
         relation: &str,
-        dialect: SqlDialect,
     ) {
         query.push(Self::alert_payload_projection_sql(
             r#"WITH alerts AS (
@@ -1371,7 +1361,6 @@ impl KeyStore {
                        json_extract(payload_json, '$.job_started_at') AS job_started_at,
                        json_extract(payload_json, '$.job_finished_at') AS job_finished_at
                   FROM "#,
-            dialect,
         ));
         query.push(relation);
         query.push(

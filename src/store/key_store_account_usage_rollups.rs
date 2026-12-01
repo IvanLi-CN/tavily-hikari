@@ -545,8 +545,7 @@ impl KeyStore {
         let request_value_bucket_sql = request_value_bucket_for_stored_request_log_sql(
             "l.request_kind_key",
             request_body_expr,
-            "l.counts_business_quota",
-        SqlDialect::Sqlite);
+            "l.counts_business_quota");
         let request_day_bucket_sql = Self::request_local_day_bucket_start_sql_pg("l.created_at");
         let request_rows = sqlx::query_as::<_, (String, i64, i64, i64, i64, i64)>(&format!(
             r#"

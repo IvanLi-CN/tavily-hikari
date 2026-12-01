@@ -1332,7 +1332,7 @@ async fn projected_alert_groups_sql_runs_on_postgres() {
         .await;
     }
 
-    let sql = KeyStore::projected_alert_groups_count_sql_for_test(SqlDialect::Postgres);
+    let sql = KeyStore::projected_alert_groups_count_sql_for_test();
     let count = sqlx::query_scalar::<_, i64>(&sql)
         .fetch_one(proxy.key_store.pg().expect("postgres pool"))
         .await

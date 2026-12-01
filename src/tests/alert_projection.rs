@@ -2344,13 +2344,13 @@ async fn alert_projection_marks_expired_observation_as_stale() {
 async fn alert_payload_projection_rewrites_json_extract_for_postgres() {
     let sql = "SELECT json_extract(payload_json, '$.alert_type'), \
                       COALESCE(json_extract(payload_json, '$.job_id'), '') FROM alerts";
-    let sqlite = KeyStore::alert_payload_projection_sql(sql, SqlDialect::Sqlite);
+    let sqlite = KeyStore::alert_payload_projection_sql(sql);
     assert_eq!(
         sqlite, sql,
         "the SQLite statement must stay byte for byte identical"
     );
 
-    let postgres = KeyStore::alert_payload_projection_sql(sql, SqlDialect::Postgres);
+    let postgres = KeyStore::alert_payload_projection_sql(sql);
     assert!(
         !postgres.contains("json_extract"),
         "no SQLite JSON function may survive the rewrite: {postgres}"

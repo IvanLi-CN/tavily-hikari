@@ -280,8 +280,7 @@ impl KeyStore {
         let request_value_bucket_sql = request_value_bucket_for_stored_request_log_sql(
             "atl.request_kind_key",
             request_body_expr,
-            "atl.counts_business_quota",
-        SqlDialect::Sqlite);
+            "atl.counts_business_quota");
 
         match metric_kind {
             AccountUsageRollupMetricKind::PrimarySuccess => {

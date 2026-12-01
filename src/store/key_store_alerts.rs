@@ -792,7 +792,7 @@ impl KeyStore {
     ) {
         match source {
             AlertReadSource::Raw => Self::push_alert_events_cte(query, filters),
-            AlertReadSource::Projected => Self::push_projected_alert_events_cte(query, filters, SqlDialect::Sqlite),
+            AlertReadSource::Projected => Self::push_projected_alert_events_cte(query, filters),
         }
     }
 
@@ -1171,78 +1171,53 @@ impl KeyStore {
     /// Case-sensitive substring test. SQLite spells it `instr`, PostgreSQL `strpos`; both return
     /// a 1-based position or zero.
     #[allow(dead_code)] // wired into the grouping CTE next
-    fn alert_text_contains_sql(expr: &str, needle: &str, dialect: SqlDialect) -> String {
-        match dialect {
-            SqlDialect::Sqlite => format!("instr({expr}, '{needle}') > 0"),
-            SqlDialect::Postgres => format!("strpos({expr}, '{needle}') > 0"),
-        }
+    fn alert_text_contains_sql(expr: &str, needle: &str) -> String {
+        format!("strpos({expr}, '{needle}') > 0")
     }
 
     /// Start of the server-local day or month that contains `expr` (an epoch second), as an epoch
     /// second. SQLite converts through `localtime`; PostgreSQL needs an explicit zone, which the
     /// read session pins with `SET LOCAL TimeZone`.
     #[allow(dead_code)] // wired into the grouping CTE next
-    fn alert_local_period_start_sql(period: &str, expr: &str, dialect: SqlDialect) -> String {
-        match dialect {
-            SqlDialect::Sqlite => format!(
-                "CAST(strftime('%s', datetime({expr}, 'unixepoch', 'localtime', 'start of {period}', 'utc')) AS INTEGER)"
-            ),
-            SqlDialect::Postgres => format!(
-                "CAST(EXTRACT(EPOCH FROM (date_trunc('{period}', to_timestamp({expr}) AT TIME ZONE current_setting('TimeZone'))) AT TIME ZONE current_setting('TimeZone')) AS BIGINT)"
-            ),
-        }
+    fn alert_local_period_start_sql(period: &str, expr: &str) -> String {
+        format!(
+            "CAST(EXTRACT(EPOCH FROM (date_trunc('{period}', to_timestamp({expr}) AT TIME ZONE current_setting('TimeZone'))) AT TIME ZONE current_setting('TimeZone')) AS BIGINT)"
+        )
     }
 
     /// Last second of the server-local day or month that contains `expr`.
     #[allow(dead_code)] // wired into the grouping CTE next
-    fn alert_local_period_end_sql(period: &str, expr: &str, dialect: SqlDialect) -> String {
-        match dialect {
-            SqlDialect::Sqlite => format!(
-                "CAST(strftime('%s', datetime({expr}, 'unixepoch', 'localtime', 'start of {period}', '+1 {period}', 'utc')) AS INTEGER) - 1"
-            ),
-            SqlDialect::Postgres => format!(
-                "CAST(EXTRACT(EPOCH FROM (date_trunc('{period}', to_timestamp({expr}) AT TIME ZONE current_setting('TimeZone')) + interval '1 {period}' - interval '1 second') AT TIME ZONE current_setting('TimeZone')) AS BIGINT)"
-            ),
-        }
+    fn alert_local_period_end_sql(period: &str, expr: &str) -> String {
+        format!(
+            "CAST(EXTRACT(EPOCH FROM (date_trunc('{period}', to_timestamp({expr}) AT TIME ZONE current_setting('TimeZone')) + interval '1 {period}' - interval '1 second') AT TIME ZONE current_setting('TimeZone')) AS BIGINT)"
+        )
     }
 
     /// Typed null or zero literal for a union branch. SQLite tolerates untyped `NULL` against a
     /// typed column in `UNION ALL`; PostgreSQL requires the branch types to match exactly.
-    fn alert_typed_null_sql(kind: &str, dialect: SqlDialect) -> String {
-        let sql_type = match dialect {
-            SqlDialect::Sqlite => match kind {
-                "text" => "TEXT",
-                _ => "INTEGER",
-            },
-            SqlDialect::Postgres => match kind {
-                "text" => "text",
-                _ => "bigint",
-            },
+    fn alert_typed_null_sql(kind: &str) -> String {
+        let sql_type = match kind {
+            "text" => "text",
+            _ => "bigint",
         };
         format!("CAST(NULL AS {sql_type})")
     }
 
-    fn alert_typed_zero_sql(dialect: SqlDialect) -> String {
-        match dialect {
-            SqlDialect::Sqlite => "CAST(0 AS INTEGER)".to_string(),
-            SqlDialect::Postgres => "CAST(0 AS bigint)".to_string(),
-        }
+    fn alert_typed_zero_sql() -> String {
+        "CAST(0 AS bigint)".to_string()
     }
 
     /// Window identity string `<prefix>:<value>`.
     #[allow(dead_code)] // wired into the grouping CTE next
-    fn alert_window_key_sql(prefix: &str, expr: &str, dialect: SqlDialect) -> String {
-        match dialect {
-            SqlDialect::Sqlite => format!("printf('{prefix}:%lld', {expr})"),
-            SqlDialect::Postgres => format!("'{prefix}:' || CAST({expr} AS text)"),
-        }
+    fn alert_window_key_sql(prefix: &str, expr: &str) -> String {
+        format!("'{prefix}:' || CAST({expr} AS text)")
     }
 
     /// Renders the grouped-alert count query for one dialect. Test-only seam: the PostgreSQL
     /// grouping SQL has no other consumer until the groups page is ported, and this lets the
     /// `pg-write-paths` job execute it against a real server.
     #[cfg(test)]
-    pub(crate) fn projected_alert_groups_count_sql_for_test(dialect: SqlDialect) -> String {
+    pub(crate) fn projected_alert_groups_count_sql_for_test() -> String {
         let filters = AlertEventFilters {
             alert_type: None,
             since: None,
@@ -1253,7 +1228,7 @@ impl KeyStore {
             request_kinds: &[],
         };
         let mut inner = AlertSql::new();
-        Self::push_projected_alert_groups_cte_any(&mut inner, filters, dialect);
+        Self::push_projected_alert_groups_cte_any(&mut inner, filters);
         format!("{} SELECT COUNT(*) FROM grouped_alerts", inner.sql())
     }
 
@@ -1261,41 +1236,36 @@ impl KeyStore {
     fn push_projected_alert_groups_cte_any<'a>(
         query: &mut AlertSql<'a>,
         filters: AlertEventFilters<'a>,
-        dialect: SqlDialect,
     ) {
-        Self::push_projected_alert_events_cte_any(query, filters, dialect);
-        Self::push_alert_grouping_cte_tail(query, filters, dialect);
+        Self::push_projected_alert_events_cte_any(query, filters);
+        Self::push_alert_grouping_cte_tail(query, filters);
     }
 
     fn push_alert_grouping_cte_tail<'a>(
         query: &mut AlertSql<'a>,
         filters: AlertEventFilters<'a>,
-        dialect: SqlDialect,
     ) {
         let error_message = "COALESCE(alerts.error_message, '')";
         let occurred_at = "alerts.occurred_at";
-        let instr_month = Self::alert_text_contains_sql(error_message, "month window", dialect);
-        let instr_day = Self::alert_text_contains_sql(error_message, "day window", dialect);
-        let instr_hour = Self::alert_text_contains_sql(error_message, "hour window", dialect);
-        let day_start = Self::alert_local_period_start_sql("day", occurred_at, dialect);
-        let day_end = Self::alert_local_period_end_sql("day", occurred_at, dialect);
-        let month_start = Self::alert_local_period_start_sql("month", occurred_at, dialect);
-        let month_end = Self::alert_local_period_end_sql("month", occurred_at, dialect);
-        let key_hour = Self::alert_window_key_sql("hour", "alerts.occurred_at - 3540", dialect);
-        let key_day = Self::alert_window_key_sql("day", &day_start, dialect);
-        let key_month = Self::alert_window_key_sql("month", &month_start, dialect);
-        let null_kind = Self::alert_typed_null_sql("text", dialect);
-        let null_minutes = Self::alert_typed_null_sql("int", dialect);
-        let null_start = Self::alert_typed_null_sql("int", dialect);
-        let null_end = Self::alert_typed_null_sql("int", dialect);
-        let null_request_kind = Self::alert_typed_null_sql("text", dialect);
-        let zero_count = Self::alert_typed_zero_sql(dialect);
+        let instr_month = Self::alert_text_contains_sql(error_message, "month window");
+        let instr_day = Self::alert_text_contains_sql(error_message, "day window");
+        let instr_hour = Self::alert_text_contains_sql(error_message, "hour window");
+        let day_start = Self::alert_local_period_start_sql("day", occurred_at);
+        let day_end = Self::alert_local_period_end_sql("day", occurred_at);
+        let month_start = Self::alert_local_period_start_sql("month", occurred_at);
+        let month_end = Self::alert_local_period_end_sql("month", occurred_at);
+        let key_hour = Self::alert_window_key_sql("hour", "alerts.occurred_at - 3540");
+        let key_day = Self::alert_window_key_sql("day", &day_start);
+        let key_month = Self::alert_window_key_sql("month", &month_start);
+        let null_kind = Self::alert_typed_null_sql("text");
+        let null_minutes = Self::alert_typed_null_sql("int");
+        let null_start = Self::alert_typed_null_sql("int");
+        let null_end = Self::alert_typed_null_sql("int");
+        let null_request_kind = Self::alert_typed_null_sql("text");
+        let zero_count = Self::alert_typed_zero_sql();
         // PostgreSQL widens `SUM` over bigint to `numeric`; the row decoder reads `i64`, so the
-        // window result must be cast back. SQLite needs neither wrapper.
-        let (total_count_sum, total_count_cast) = match dialect {
-            SqlDialect::Sqlite => ("", ""),
-            SqlDialect::Postgres => ("CAST(", " AS BIGINT)"),
-        };
+        // window result must be cast back.
+        let (total_count_sum, total_count_cast) = ("CAST(", " AS BIGINT)");
         let subject_kind_sql = Self::alert_subject_kind_sql("alerts");
         let subject_id_sql = Self::alert_subject_id_sql("alerts");
         let request_kind_sql = Self::alert_group_request_kind_sql("alerts");
@@ -1737,7 +1707,6 @@ impl KeyStore {
         Self::push_projected_alert_groups_cte_any(
             &mut count_query,
             filters,
-            SqlDialect::Postgres,
         );
         count_query.push(" SELECT COUNT(*) FROM grouped_alerts");
         let total = count_query
@@ -1748,7 +1717,7 @@ impl KeyStore {
             .await?;
 
         let mut query = AlertSql::new();
-        Self::push_projected_alert_groups_cte_any(&mut query, filters, SqlDialect::Postgres);
+        Self::push_projected_alert_groups_cte_any(&mut query, filters);
         query.push(" SELECT * FROM grouped_alerts");
         query.push(
             " ORDER BY last_seen DESC, total_count DESC, alert_type DESC, row_sort_id DESC LIMIT ",
@@ -1795,7 +1764,7 @@ impl KeyStore {
         _operation: SqliteOperation,
     ) -> Result<i64, ProxyError> {
         let mut query = AlertSql::new();
-        Self::push_projected_alert_groups_cte_any(&mut query, filters, SqlDialect::Postgres);
+        Self::push_projected_alert_groups_cte_any(&mut query, filters);
         query.push(" SELECT COUNT(*) FROM grouped_alerts");
         query
             .into_postgres()
@@ -2163,7 +2132,6 @@ impl KeyStore {
             Self::push_alert_grouping_cte_tail(
                 &mut grouped_count_query,
                 grouped_filters,
-                SqlDialect::Postgres,
             );
             grouped_count_query.push(" SELECT COUNT(*) FROM grouped_alerts");
             grouped_count_windows.push(RecentAlertsGroupedWindowCount {

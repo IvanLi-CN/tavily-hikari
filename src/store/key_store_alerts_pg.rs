@@ -61,7 +61,7 @@ impl KeyStore {
         let mut session = self.begin_pg_read_session().await?;
 
         let mut count = AlertSql::new();
-        Self::push_projected_alert_events_cte_any(&mut count, filters, SqlDialect::Postgres);
+        Self::push_projected_alert_events_cte_any(&mut count, filters);
         count.push(" SELECT COUNT(*) FROM alerts WHERE 1 = 1");
         Self::push_alert_request_kind_filter_any(&mut count, request_kind_expr, filters.request_kinds);
         let total = count
@@ -72,7 +72,7 @@ impl KeyStore {
             .await?;
 
         let mut query = AlertSql::new();
-        Self::push_projected_alert_events_cte_any(&mut query, filters, SqlDialect::Postgres);
+        Self::push_projected_alert_events_cte_any(&mut query, filters);
         query.push(" SELECT * FROM alerts WHERE 1 = 1");
         Self::push_alert_request_kind_filter_any(&mut query, request_kind_expr, filters.request_kinds);
         query.push(" ORDER BY occurred_at DESC, row_sort_id DESC LIMIT ");
@@ -227,7 +227,7 @@ impl KeyStore {
         let mut session = self.begin_pg_read_session().await?;
 
         let mut count = AlertSql::new();
-        Self::push_projected_alert_groups_cte_any(&mut count, filters, SqlDialect::Postgres);
+        Self::push_projected_alert_groups_cte_any(&mut count, filters);
         count.push(" SELECT COUNT(*) FROM grouped_alerts");
         let total = count
             .into_postgres()
@@ -237,7 +237,7 @@ impl KeyStore {
             .await?;
 
         let mut query = AlertSql::new();
-        Self::push_projected_alert_groups_cte_any(&mut query, filters, SqlDialect::Postgres);
+        Self::push_projected_alert_groups_cte_any(&mut query, filters);
         query.push(" SELECT * FROM grouped_alerts");
         query.push(
             " ORDER BY last_seen DESC, total_count DESC, alert_type DESC, row_sort_id DESC LIMIT ",
@@ -283,7 +283,7 @@ impl KeyStore {
             return Ok(HashMap::new());
         }
         let mut query = AlertSql::new();
-        Self::push_projected_alert_events_cte_any(&mut query, filters, SqlDialect::Postgres);
+        Self::push_projected_alert_events_cte_any(&mut query, filters);
         query.push(" SELECT * FROM alerts WHERE row_sort_id IN (");
         {
             let mut separated = query.push("").separated(", ");
@@ -340,7 +340,7 @@ impl KeyStore {
         let subject_kind_sql = Self::alert_subject_kind_sql("alerts");
         let subject_id_sql = Self::alert_subject_id_sql("alerts");
         let mut query = AlertSql::new();
-        Self::push_projected_alert_events_cte_any(&mut query, filters, SqlDialect::Postgres);
+        Self::push_projected_alert_events_cte_any(&mut query, filters);
         query.push(" SELECT * FROM alerts WHERE 1 = 1");
         Self::push_alert_request_kind_filter_any(
             &mut query,
@@ -435,7 +435,7 @@ impl KeyStore {
         match source {
             AlertReadSource::Raw => Self::push_alert_events_cte_any(query, filters),
             AlertReadSource::Projected => {
-                Self::push_projected_alert_events_cte_any(query, filters, SqlDialect::Postgres)
+                Self::push_projected_alert_events_cte_any(query, filters)
             }
         }
     }

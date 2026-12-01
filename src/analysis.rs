@@ -1268,33 +1268,23 @@ pub(crate) fn canonical_request_kind_label_sql(kind_expr: &str) -> String {
 }
 
 /// SQL text in this module is generated for PostgreSQL only.
-///
-/// The enum keeps both variants because callers outside this module still thread a dialect while
-/// their own slices of the cutover land. No SQLite SQL remains here: every helper emits the
-/// PostgreSQL fragment regardless of the value passed in.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum SqlDialect {
-    Sqlite,
-    Postgres,
-}
-
-fn json_document_sql(payload_expr: &str, _dialect: SqlDialect) -> String {
+fn json_document_sql(payload_expr: &str) -> String {
     format!("observability.request_body_text({payload_expr})")
 }
 
-fn json_array_element_document_sql(element_expr: &str, _dialect: SqlDialect) -> String {
+fn json_array_element_document_sql(element_expr: &str) -> String {
     element_expr.to_string()
 }
 
-fn json_valid_sql(document_sql: &str, _dialect: SqlDialect) -> String {
+fn json_valid_sql(document_sql: &str) -> String {
     format!("pg_input_is_valid({document_sql}, 'jsonb')")
 }
 
-fn json_type_sql(document_sql: &str, _dialect: SqlDialect) -> String {
+fn json_type_sql(document_sql: &str) -> String {
     format!("jsonb_typeof(({document_sql})::jsonb)")
 }
 
-fn json_array_elements_sql(document_sql: &str, _dialect: SqlDialect) -> String {
+fn json_array_elements_sql(document_sql: &str) -> String {
     format!("jsonb_array_elements(({document_sql})::jsonb) AS items(value)")
 }
 
@@ -1351,9 +1341,9 @@ fn token_log_stored_kind_sql(path_expr: &str, key_expr: &str) -> String {
     )
 }
 
-fn mcp_message_request_kind_sql(document_sql: &str, dialect: SqlDialect) -> String {
-    let method = request_body_json_text_sql(document_sql, "$.method", dialect);
-    let tool_name = request_body_json_text_sql(document_sql, "$.params.name", dialect);
+fn mcp_message_request_kind_sql(document_sql: &str) -> String {
+    let method = request_body_json_text_sql(document_sql, "$.method");
+    let tool_name = request_body_json_text_sql(document_sql, "$.params.name");
     format!(
         "
         CASE
@@ -1399,18 +1389,15 @@ pub(crate) fn request_log_request_kind_key_sql(
     path_expr: &str,
     body_expr: &str,
     key_expr: &str,
-    dialect: SqlDialect,
 ) -> String {
     let path = format!("LOWER(COALESCE({path_expr}, ''))");
-    let body_json = json_document_sql(body_expr, dialect);
-    let body_valid = json_valid_sql(&body_json, dialect);
-    let body_type = json_type_sql(&body_json, dialect);
-    let body_array = json_array_elements_sql(&body_json, dialect);
-    let object_kind = mcp_message_request_kind_sql(&body_json, dialect);
-    let array_item_kind = mcp_message_request_kind_sql(
-        &json_array_element_document_sql("items.value", dialect),
-        dialect,
-    );
+    let body_json = json_document_sql(body_expr);
+    let body_valid = json_valid_sql(&body_json);
+    let body_type = json_type_sql(&body_json);
+    let body_array = json_array_elements_sql(&body_json);
+    let object_kind = mcp_message_request_kind_sql(&body_json);
+    let array_item_kind =
+        mcp_message_request_kind_sql(&json_array_element_document_sql("items.value"));
     let token_fallback = token_log_stored_kind_sql(path_expr, key_expr);
     format!(
         "
@@ -1763,15 +1750,15 @@ pub(crate) fn token_request_kind_non_billable_mcp_sql(expr: &str) -> String {
     )
 }
 
-fn request_body_json_text_sql(document_sql: &str, path: &str, _dialect: SqlDialect) -> String {
+fn request_body_json_text_sql(document_sql: &str, path: &str) -> String {
     let json_path = path.trim_start_matches("$.").replace('.', ",");
     let extracted = format!("(({document_sql})::jsonb #>> '{{{json_path}}}')");
     format!("LOWER(COALESCE(NULLIF({extracted}, ''), ''))")
 }
 
-fn mcp_message_non_billable_kind_sql(document_sql: &str, dialect: SqlDialect) -> String {
-    let method = request_body_json_text_sql(document_sql, "$.method", dialect);
-    let tool_name = request_body_json_text_sql(document_sql, "$.params.name", dialect);
+fn mcp_message_non_billable_kind_sql(document_sql: &str) -> String {
+    let method = request_body_json_text_sql(document_sql, "$.method");
+    let tool_name = request_body_json_text_sql(document_sql, "$.params.name");
     format!(
         "
         CASE
@@ -1813,15 +1800,13 @@ fn mcp_message_non_billable_kind_sql(document_sql: &str, dialect: SqlDialect) ->
     )
 }
 
-fn mcp_request_body_all_non_billable_sql(body_expr: &str, dialect: SqlDialect) -> String {
-    let body_json = json_document_sql(body_expr, dialect);
-    let body_valid = json_valid_sql(&body_json, dialect);
-    let body_type = json_type_sql(&body_json, dialect);
-    let body_array = json_array_elements_sql(&body_json, dialect);
-    let array_item_kind = mcp_message_non_billable_kind_sql(
-        &json_array_element_document_sql("items.value", dialect),
-        dialect,
-    );
+fn mcp_request_body_all_non_billable_sql(body_expr: &str) -> String {
+    let body_json = json_document_sql(body_expr);
+    let body_valid = json_valid_sql(&body_json);
+    let body_type = json_type_sql(&body_json);
+    let body_array = json_array_elements_sql(&body_json);
+    let array_item_kind =
+        mcp_message_non_billable_kind_sql(&json_array_element_document_sql("items.value"));
     format!(
         "
         (
@@ -1895,15 +1880,13 @@ fn request_value_bucket_from_kind_sql(expr: &str) -> String {
     )
 }
 
-fn request_value_bucket_for_batch_body_sql(body_expr: &str, dialect: SqlDialect) -> String {
-    let body_json = json_document_sql(body_expr, dialect);
-    let body_valid = json_valid_sql(&body_json, dialect);
-    let body_type = json_type_sql(&body_json, dialect);
-    let body_array = json_array_elements_sql(&body_json, dialect);
-    let array_item_kind = mcp_message_request_kind_sql(
-        &json_array_element_document_sql("items.value", dialect),
-        dialect,
-    );
+fn request_value_bucket_for_batch_body_sql(body_expr: &str) -> String {
+    let body_json = json_document_sql(body_expr);
+    let body_valid = json_valid_sql(&body_json);
+    let body_type = json_type_sql(&body_json);
+    let body_array = json_array_elements_sql(&body_json);
+    let array_item_kind =
+        mcp_message_request_kind_sql(&json_array_element_document_sql("items.value"));
     let array_item_bucket = request_value_bucket_from_kind_sql(&array_item_kind);
     format!(
         "
@@ -1929,13 +1912,9 @@ fn request_value_bucket_for_batch_body_sql(body_expr: &str, dialect: SqlDialect)
     )
 }
 
-pub(crate) fn request_value_bucket_sql(
-    request_kind_expr: &str,
-    body_expr: &str,
-    dialect: SqlDialect,
-) -> String {
+pub(crate) fn request_value_bucket_sql(request_kind_expr: &str, body_expr: &str) -> String {
     let normalized = format!("LOWER(TRIM(COALESCE({request_kind_expr}, '')))");
-    let batch_bucket = request_value_bucket_for_batch_body_sql(body_expr, dialect);
+    let batch_bucket = request_value_bucket_for_batch_body_sql(body_expr);
     let single_bucket = request_value_bucket_from_kind_sql(request_kind_expr);
     format!(
         "
@@ -1951,10 +1930,9 @@ pub(crate) fn request_value_bucket_for_stored_request_log_sql(
     request_kind_expr: &str,
     body_expr: &str,
     counts_business_quota_expr: &str,
-    dialect: SqlDialect,
 ) -> String {
     let normalized = format!("LOWER(TRIM(COALESCE({request_kind_expr}, '')))");
-    let live_bucket = request_value_bucket_sql(request_kind_expr, body_expr, dialect);
+    let live_bucket = request_value_bucket_sql(request_kind_expr, body_expr);
     format!(
         "
         CASE
@@ -2045,10 +2023,9 @@ pub(crate) fn request_log_operational_class_case_sql(
 pub(crate) fn request_log_counts_business_quota_sql(
     request_kind_expr: &str,
     body_expr: &str,
-    dialect: SqlDialect,
 ) -> String {
     let normalized = format!("LOWER(TRIM(COALESCE({request_kind_expr}, '')))");
-    let batch_non_billable = mcp_request_body_all_non_billable_sql(body_expr, dialect);
+    let batch_non_billable = mcp_request_body_all_non_billable_sql(body_expr);
     format!(
         "
         CASE
