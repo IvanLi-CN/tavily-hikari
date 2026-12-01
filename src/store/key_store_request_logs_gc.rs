@@ -131,7 +131,8 @@ impl KeyStore {
     pub(crate) fn request_logs_gc_continue_defer_reason(
         &self,
     ) -> Option<SqliteAdmissionDeferReason> {
-        self.sqlite_runtime.as_ref()?.maintenance_bulk_continue_reason()
+        // PostgreSQL has no writer lock, so a maintenance slice never reports a continue reason.
+        None
     }
 
     pub(crate) async fn ensure_request_logs_gc_support_indexes(&self) -> Result<(), ProxyError> {
@@ -1414,13 +1415,6 @@ impl KeyStore {
             .saturating_add(deleted_request_logs)
             .saturating_add(deleted_rollups)
             .max(0) as u64;
-        if let Some(runtime) = self.sqlite_runtime.as_ref() {
-            runtime.record_committed_maintenance_progress(
-                body_scan_cursor_advanced,
-                committed_range_rows,
-                !has_more,
-            );
-        }
         tracing::debug!(
             component = "request_logs_gc",
             event = "bounded_pass_completed",

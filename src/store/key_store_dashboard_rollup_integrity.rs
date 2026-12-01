@@ -142,7 +142,8 @@ impl DashboardRollupIntegrityWorkItem {
 
 impl KeyStore {
     pub(crate) fn dashboard_overview_refresh_defer_reason(&self) -> Option<SqliteAdmissionDeferReason> {
-        self.sqlite_runtime.as_ref()?.dashboard_read_defer_reason()
+        // PostgreSQL has no shared writer lock, so a dashboard read never defers.
+        None
     }
 
     pub(crate) fn try_admit_dashboard_rollup_integrity(

@@ -806,12 +806,6 @@ impl KeyStore {
     }
 
     fn dashboard_quota_read_budget_deferred(&self) -> ProxyError {
-        if let Some(runtime) = self.sqlite_runtime.as_ref() {
-            runtime.record_deferred(
-                SqliteOperation::DashboardQuotaRead,
-                SqliteAdmissionDeferReason::QueryDeadline,
-            );
-        }
         ProxyError::Deferred {
             operation: "dashboard_quota_read",
             reason: "read_budget".to_string(),
