@@ -607,7 +607,7 @@ async fn alerts_endpoints_default_to_all_history_while_dashboard_recent_alerts_s
     );
 
     sqlx::query(
-        "UPDATE observability.dashboard_alert_projection_recent_summaries SET computed_at = ? WHERE window_hours = 24",
+        "UPDATE observability.dashboard_alert_projection_recent_summaries SET computed_at = $1 WHERE window_hours = 24",
     )
     .bind(Utc::now().timestamp().saturating_sub(61))
     .execute(&pool)
@@ -1082,7 +1082,7 @@ async fn admin_alerts_canonical_events_use_bounded_projection_reads() {
     for facet_kind in ["type", "request_kind", "user", "key"] {
         sqlx::query(
             "INSERT INTO observability.admin_alert_canonical_catalog_payloads \
-             (build_generation, facet_kind, payload_status) VALUES (20, ?, 'complete')",
+             (build_generation, facet_kind, payload_status) VALUES (20, $1, 'complete')",
         )
         .bind(facet_kind)
         .execute(&pool)

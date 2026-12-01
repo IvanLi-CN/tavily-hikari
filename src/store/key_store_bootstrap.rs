@@ -171,7 +171,6 @@ impl KeyStore {
         database_url: &str,
         backend_time: BackendTime,
     ) -> Result<Self, ProxyError> {
-        #[cfg(test)]
         ensure_test_database(database_url).await;
         let pg_store = crate::store::pg::PgStore::connect(database_url)
             .await
@@ -277,7 +276,6 @@ impl KeyStore {
 /// The PostgreSQL server a test run should use, if any. Mirrors
 /// [`crate::tavily_proxy::TavilyProxyOptions::from_database_path`] so stores opened directly
 /// follow the same selection.
-#[cfg(test)]
 fn test_postgres_url() -> Option<String> {
     crate::tavily_proxy::test_database_url_override_for_store()
         .map(|url| test_database_url_with_isolation(&url))
@@ -286,8 +284,8 @@ fn test_postgres_url() -> Option<String> {
 
 /// The schemas are `core` and `observability`, while the suite asserts against bare names such
 /// as `request_logs`. Raising them in `search_path` keeps those statements unchanged.
-#[cfg(test)]
-pub(crate) fn with_test_search_path(url: &str) -> String {
+#[doc(hidden)]
+pub fn with_test_search_path(url: &str) -> String {
     const OPTION: &str = "options=-csearch_path%3Dcore%2Cobservability%2Cpublic";
     if url.contains("search_path") {
         return url.to_string();
@@ -304,8 +302,8 @@ pub(crate) fn with_test_search_path(url: &str) -> String {
 /// The suite shares one PostgreSQL server and seeds rows freely, so a single database makes the
 /// pass/fail count depend on execution order (observed 394/482 vs 374/491 on identical code).
 /// `libtest` names the worker thread after the running test, which gives a stable per-test key.
-#[cfg(test)]
-pub(crate) fn test_database_url_with_isolation(base: &str) -> String {
+#[doc(hidden)]
+pub fn test_database_url_with_isolation(base: &str) -> String {
     let key = std::thread::current()
         .name()
         .map(test_database_key)
@@ -316,7 +314,6 @@ pub(crate) fn test_database_url_with_isolation(base: &str) -> String {
 }
 
 /// Database names are limited to 63 bytes and test names are long, so the key is a hash.
-#[cfg(test)]
 fn test_database_key(name: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in name.as_bytes() {
@@ -327,7 +324,6 @@ fn test_database_key(name: &str) -> String {
 }
 
 /// Replaces the database component of a `postgres://` URL, keeping credentials, host and query.
-#[cfg(test)]
 fn with_test_database_name(url: &str, database: &str) -> String {
     match url.rsplit_once('/') {
         Some((prefix, tail)) => {
@@ -343,8 +339,10 @@ fn with_test_database_name(url: &str, database: &str) -> String {
 
 /// Creates the per-test database by cloning `th_test_template`, so each test starts from the
 /// migrated-but-empty schema without paying for a migration run.
-#[cfg(test)]
-pub(crate) async fn ensure_test_database(database_url: &str) {
+///
+/// Returns immediately unless `TAVILY_TEST_PG_URL` is set, which only the test suites do.
+#[doc(hidden)]
+pub async fn ensure_test_database(database_url: &str) {
     use sqlx::postgres::PgPoolOptions;
 
     const TEMPLATE: &str = "th_test_template";

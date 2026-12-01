@@ -316,7 +316,7 @@ use super::upstream_support_and_manual_jobs::*;
             .expect("token next cursor")
             .to_string();
 
-        sqlx::query("DELETE FROM auth_token_logs WHERE token_id = ? AND query = 'seed=a'")
+        sqlx::query("DELETE FROM auth_token_logs WHERE token_id = $1 AND query = 'seed=a'")
             .bind(&token.id)
             .execute(&pool)
             .await
@@ -456,7 +456,7 @@ use super::upstream_support_and_manual_jobs::*;
                 dropped_headers,
                 visibility,
                 created_at
-            ) VALUES ($1, $2, 'POST', '/api/tavily/search', 'q=compound', 200, 200, NULL, 'success', 'api:search', 'API | search', 'none', $3, $4, X'7B7D', X'5B5D', '[]', '[]', 'visible', $5)
+            ) VALUES ($1, $2, 'POST', '/api/tavily/search', 'q=compound', 200, 200, NULL, 'success', 'api:search', 'API | search', 'none', $3, $4, decode('7B7D', 'hex'), decode('5B5D', 'hex'), '[]', '[]', 'visible', $5)
             RETURNING id
             "#,
         )
@@ -904,8 +904,8 @@ use super::upstream_support_and_manual_jobs::*;
                 dropped_headers,
                 created_at
             ) VALUES
-                ($1, 'token-backfilled-billable', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, 'mcp:search', 'MCP | search', X'6E6F742D6A736F6E', X'5B5D', '[]', '[]', $2),
-                ($3, 'token-backfilled-neutral', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, 'mcp:notifications/initialized', 'MCP | notifications/initialized', X'6E6F742D6A736F6E', X'5B5D', '[]', '[]', $4)
+                ($1, 'token-backfilled-billable', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, 'mcp:search', 'MCP | search', decode('6E6F742D6A736F6E', 'hex'), decode('5B5D', 'hex'), '[]', '[]', $2),
+                ($3, 'token-backfilled-neutral', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, 'mcp:notifications/initialized', 'MCP | notifications/initialized', decode('6E6F742D6A736F6E', 'hex'), decode('5B5D', 'hex'), '[]', '[]', $4)
             "#,
         )
         .bind(&key_id)

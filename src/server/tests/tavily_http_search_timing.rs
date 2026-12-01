@@ -187,7 +187,7 @@ async fn tavily_http_search_serializes_bound_tokens_but_not_distinct_accounts() 
         (&token_b.id, &user_b.user_id),
     ] {
         let owner = sqlx::query_scalar::<_, String>(
-            "SELECT user_id FROM user_token_bindings WHERE token_id = ? LIMIT 1",
+            "SELECT user_id FROM user_token_bindings WHERE token_id = $1 LIMIT 1",
         )
         .bind(token_id)
         .fetch_one(&pool)

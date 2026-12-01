@@ -334,7 +334,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         assert!(success_at.is_some());
         assert_eq!(sync_error, None);
         let user_id: String = sqlx::query_scalar(
-            "SELECT user_id FROM oauth_accounts WHERE provider = 'linuxdo' AND provider_user_id = ? LIMIT 1",
+            "SELECT user_id FROM oauth_accounts WHERE provider = 'linuxdo' AND provider_user_id = $1 LIMIT 1",
         )
         .bind("linuxdo-inactive-callback-user")
         .fetch_one(&pool)
@@ -504,7 +504,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             .expect("persist refresh token");
         let pool = connect_test_pool(&db_str).await;
         let original_last_login_at = 1_700_000_123i64;
-        sqlx::query("UPDATE users SET last_login_at = ? WHERE id = ?")
+        sqlx::query("UPDATE users SET last_login_at = $1 WHERE id = $2")
             .bind(original_last_login_at)
             .bind(&user.user_id)
             .execute(&pool)
@@ -1288,7 +1288,7 @@ use tavily_hikari::UpstreamProjectIdMode;
 
         let pool = connect_test_pool(&db_str).await;
         let hikari_binding_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM http_project_api_key_affinity WHERE owner_subject = ? AND project_id_hash = ?",
+            "SELECT COUNT(*) FROM http_project_api_key_affinity WHERE owner_subject = $1 AND project_id_hash = $2",
         )
         .bind(format!("token:{}", token.id))
         .bind(sha256_hex("hikari-route-alpha"))
@@ -1300,7 +1300,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             "Hikari routing key should create the generic API route binding"
         );
         let legacy_project_binding_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM http_project_api_key_affinity WHERE owner_subject = ? AND project_id_hash = ?",
+            "SELECT COUNT(*) FROM http_project_api_key_affinity WHERE owner_subject = $1 AND project_id_hash = $2",
         )
         .bind(format!("token:{}", token.id))
         .bind(sha256_hex("legacy-project-alpha"))
@@ -1391,7 +1391,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         assert_eq!(business_credits, Some(1));
 
         let account_month: (i64, i64) = sqlx::query_as(
-            "SELECT month_start, month_count FROM account_monthly_quota WHERE user_id = ? LIMIT 1",
+            "SELECT month_start, month_count FROM account_monthly_quota WHERE user_id = $1 LIMIT 1",
         )
         .bind(&user.user_id)
         .fetch_one(&pool)
@@ -1400,7 +1400,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         assert_eq!(account_month.1, 1);
 
         let token_month: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT month_start, month_count FROM auth_token_quota WHERE token_id = ? LIMIT 1",
+            "SELECT month_start, month_count FROM auth_token_quota WHERE token_id = $1 LIMIT 1",
         )
         .bind(&access_token.id)
         .fetch_optional(&pool)
@@ -1542,19 +1542,19 @@ use tavily_hikari::UpstreamProjectIdMode;
         );
 
         let deleted_a: Option<i64> =
-            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE id = ?")
+            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE id = $1")
                 .bind(find_api_key_id(&rows, "tvly-delete-a"))
                 .fetch_one(&pool)
                 .await
                 .expect("fetch deleted_at for delete-a");
         let deleted_b: Option<i64> =
-            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE id = ?")
+            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE id = $1")
                 .bind(find_api_key_id(&rows, "tvly-delete-b"))
                 .fetch_one(&pool)
                 .await
                 .expect("fetch deleted_at for delete-b");
         let keep_deleted_at: Option<i64> =
-            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE id = ?")
+            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE id = $1")
                 .bind(&keep_id)
                 .fetch_one(&pool)
                 .await
@@ -1590,8 +1590,8 @@ use tavily_hikari::UpstreamProjectIdMode;
 
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
-               (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES ($1, $2, $3, $4, $5, $6, NULL)"#,
+               (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
+               VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&quarantined_id)
         .bind("/api/tavily/search")
@@ -1676,14 +1676,14 @@ use tavily_hikari::UpstreamProjectIdMode;
         );
 
         let active_quarantine_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM api_key_quarantines WHERE key_id = ? AND cleared_at IS NULL",
+            "SELECT COUNT(*) FROM api_key_quarantines WHERE key_id = $1 AND cleared_at IS NULL",
         )
         .bind(find_api_key_id(&rows, "tvly-clear-active"))
         .fetch_one(&pool)
         .await
         .expect("count active key quarantine rows");
         let quarantined_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM api_key_quarantines WHERE key_id = ? AND cleared_at IS NULL",
+            "SELECT COUNT(*) FROM api_key_quarantines WHERE key_id = $1 AND cleared_at IS NULL",
         )
         .bind(find_api_key_id(&rows, "tvly-clear-quarantined"))
         .fetch_one(&pool)
@@ -1730,8 +1730,8 @@ use tavily_hikari::UpstreamProjectIdMode;
             .expect("mark exhausted key");
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
-               (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES ($1, $2, $3, $4, $5, $6, NULL)"#,
+               (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
+               VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&quarantined_id)
         .bind("/api/tavily/usage")
@@ -1744,7 +1744,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .expect("seed quarantined key");
 
         sqlx::query(
-            "UPDATE api_keys SET quota_limit = ?, quota_remaining = ?, quota_synced_at = ? WHERE id = ?",
+            "UPDATE api_keys SET quota_limit = $1, quota_remaining = $2, quota_synced_at = $3 WHERE id = $4",
         )
         .bind(555_i64)
         .bind(444_i64)
@@ -1850,8 +1850,8 @@ use tavily_hikari::UpstreamProjectIdMode;
             .expect("mark exhausted key");
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
-               (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES ($1, $2, $3, $4, $5, $6, NULL)"#,
+               (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
+               VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&quarantined_id)
         .bind("/api/tavily/usage")
@@ -1864,7 +1864,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .expect("seed quarantined key");
 
         sqlx::query(
-            "UPDATE api_keys SET quota_limit = ?, quota_remaining = ?, quota_synced_at = ? WHERE id = ?",
+            "UPDATE api_keys SET quota_limit = $1, quota_remaining = $2, quota_synced_at = $3 WHERE id = $4",
         )
         .bind(777_i64)
         .bind(666_i64)

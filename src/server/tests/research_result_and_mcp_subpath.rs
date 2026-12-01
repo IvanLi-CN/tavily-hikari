@@ -22,7 +22,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("create token");
         let pool = connect_test_pool(&db_str).await;
-        let pinned_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = ?")
+        let pinned_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = $1")
             .bind(pinned_secret)
             .fetch_one(&pool)
             .await
@@ -45,7 +45,7 @@ use super::upstream_support_and_manual_jobs::*;
         .execute(&pool)
         .await
         .expect("seed research request owner");
-        sqlx::query("UPDATE api_keys SET status = 'disabled', status_changed_at = ? WHERE id = ?")
+        sqlx::query("UPDATE api_keys SET status = 'disabled', status_changed_at = $1 WHERE id = $2")
             .bind(now)
             .bind(&pinned_key_id)
             .execute(&pool)
@@ -77,7 +77,7 @@ use super::upstream_support_and_manual_jobs::*;
         );
 
         let request_log_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM request_logs WHERE path = ?")
+            sqlx::query_scalar("SELECT COUNT(*) FROM request_logs WHERE path = $1")
                 .bind(format!("/api/tavily/research/{request_id}"))
                 .fetch_one(&pool)
                 .await
@@ -110,7 +110,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("create token");
         let pool = connect_test_pool(&db_str).await;
-        let pinned_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = ?")
+        let pinned_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = $1")
             .bind(pinned_secret)
             .fetch_one(&pool)
             .await
@@ -133,7 +133,7 @@ use super::upstream_support_and_manual_jobs::*;
         .execute(&pool)
         .await
         .expect("seed research request owner");
-        sqlx::query("UPDATE api_keys SET status = 'exhausted', status_changed_at = ? WHERE id = ?")
+        sqlx::query("UPDATE api_keys SET status = 'exhausted', status_changed_at = $1 WHERE id = $2")
             .bind(now)
             .bind(&pinned_key_id)
             .execute(&pool)
@@ -275,13 +275,13 @@ use super::upstream_support_and_manual_jobs::*;
         let proxy_addr = spawn_proxy_server_with_dev(proxy.clone(), usage_base, true).await;
 
         let pool = connect_test_pool(&db_str).await;
-        sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE api_key = ?")
+        sqlx::query("UPDATE api_keys SET last_used_at = $1 WHERE api_key = $2")
             .bind(2)
             .bind("tvly-http-research-key-a")
             .execute(&pool)
             .await
             .expect("seed hotter key a");
-        sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE api_key = ?")
+        sqlx::query("UPDATE api_keys SET last_used_at = $1 WHERE api_key = $2")
             .bind(1)
             .bind("tvly-http-research-key-b")
             .execute(&pool)
@@ -392,13 +392,13 @@ use super::upstream_support_and_manual_jobs::*;
             .to_string();
 
         let request_key_id: String =
-            sqlx::query_scalar("SELECT key_id FROM research_requests WHERE request_id = ? LIMIT 1")
+            sqlx::query_scalar("SELECT key_id FROM research_requests WHERE request_id = $1 LIMIT 1")
                 .bind(&request_id)
                 .fetch_one(&pool)
                 .await
                 .expect("load research request affinity");
         let other_key_id: String =
-            sqlx::query_scalar("SELECT id FROM api_keys WHERE id != ? ORDER BY id ASC LIMIT 1")
+            sqlx::query_scalar("SELECT id FROM api_keys WHERE id != $1 ORDER BY id ASC LIMIT 1")
                 .bind(&request_key_id)
                 .fetch_one(&pool)
                 .await

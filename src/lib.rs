@@ -60,6 +60,8 @@ pub use store::{
     DbLogStatus, PerfLogScope, emit_low_memory_protection_decision, emit_perf_log,
     emit_sampled_perf_log, is_transient_write_error,
 };
+#[doc(hidden)]
+pub use store::{ensure_test_database, test_database_url_with_isolation, with_test_search_path};
 pub use tavily_proxy::*;
 pub use upstream_privacy::*;
 pub use upstream_privacy_status::*;

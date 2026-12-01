@@ -140,8 +140,12 @@
     }
 
     pub(super) async fn connect_test_pool(_db_str: &str) -> sqlx::PgPool {
-        let url = std::env::var("TAVILY_TEST_PG_URL")
+        let base = std::env::var("TAVILY_TEST_PG_URL")
             .expect("TAVILY_TEST_PG_URL must name the test database");
+        let url = tavily_hikari::with_test_search_path(
+            &tavily_hikari::test_database_url_with_isolation(&base),
+        );
+        tavily_hikari::ensure_test_database(&url).await;
         sqlx::PgPool::connect(&url)
             .await
             .expect("connect the PostgreSQL test database")
@@ -155,7 +159,7 @@
     }
 
     pub(super) async fn fetch_user_last_login_at(pool: &sqlx::PgPool, user_id: &str) -> Option<i64> {
-        sqlx::query_scalar("SELECT last_login_at FROM users WHERE id = ? LIMIT 1")
+        sqlx::query_scalar("SELECT last_login_at FROM users WHERE id = $1 LIMIT 1")
             .bind(user_id)
             .fetch_one(pool)
             .await
@@ -163,7 +167,7 @@
     }
 
     pub(super) async fn fetch_user_active(pool: &sqlx::PgPool, user_id: &str) -> i64 {
-        sqlx::query_scalar("SELECT active FROM users WHERE id = ? LIMIT 1")
+        sqlx::query_scalar("SELECT active FROM users WHERE id = $1 LIMIT 1")
             .bind(user_id)
             .fetch_one(pool)
             .await
@@ -173,11 +177,21 @@
     pub(super) async fn install_refresh_token_write_failure_trigger(pool: &sqlx::PgPool) {
         sqlx::query(
             r#"
+            CREATE OR REPLACE FUNCTION fail_oauth_refresh_token_persist() RETURNS trigger AS $$
+            BEGIN
+                RAISE EXCEPTION 'refresh token persistence failed';
+            END;
+            $$ LANGUAGE plpgsql
+            "#,
+        )
+        .execute(pool)
+        .await
+        .expect("install refresh token failure function");
+        sqlx::query(
+            r#"
             CREATE TRIGGER fail_oauth_refresh_token_persist
             BEFORE UPDATE OF refresh_token_ciphertext, refresh_token_nonce ON oauth_accounts
-            BEGIN
-                SELECT RAISE(FAIL, 'refresh token persistence failed');
-            END
+            FOR EACH ROW EXECUTE FUNCTION fail_oauth_refresh_token_persist()
             "#,
         )
         .execute(pool)
@@ -272,7 +286,7 @@
         key_id: &str,
     ) -> (Option<i64>, Option<i64>, Option<i64>) {
         sqlx::query_as(
-            "SELECT quota_limit, quota_remaining, quota_synced_at FROM api_keys WHERE id = ?",
+            "SELECT quota_limit, quota_remaining, quota_synced_at FROM api_keys WHERE id = $1",
         )
         .bind(key_id)
         .fetch_one(pool)
@@ -281,7 +295,7 @@
     }
 
     pub(super) async fn fetch_key_quota_sample_count(pool: &sqlx::PgPool, key_id: &str) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM api_key_quota_sync_samples WHERE key_id = ?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM api_key_quota_sync_samples WHERE key_id = $1")
             .bind(key_id)
             .fetch_one(pool)
             .await

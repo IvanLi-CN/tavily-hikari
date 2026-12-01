@@ -858,13 +858,17 @@ where
 }
 
 /// The store layer resolves the same override, including its suspension.
-#[cfg(test)]
 pub(crate) fn test_database_url_override_for_store() -> Option<String> {
     test_database_url_override()
 }
 
-#[cfg(test)]
+/// The suite selects its database through `TAVILY_TEST_PG_URL`.
+///
+/// The override is read from the environment rather than gated on `cfg(test)`: the binary
+/// targets run their tests against the library as a compiled dependency, where `cfg(test)` is
+/// absent, and they need the same database. A deployment never sets this variable.
 fn test_database_url_override() -> Option<String> {
+    #[cfg(test)]
     if TEST_PG_OVERRIDE_SUSPENDED
         .try_with(|suspended| *suspended)
         .unwrap_or(false)
@@ -877,11 +881,6 @@ fn test_database_url_override() -> Option<String> {
         )),
         _ => None,
     }
-}
-
-#[cfg(not(test))]
-fn test_database_url_override() -> Option<String> {
-    None
 }
 
 #[derive(Debug)]

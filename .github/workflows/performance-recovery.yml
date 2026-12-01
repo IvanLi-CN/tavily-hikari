@@ -4,13 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: Select the comparison or the synthetic request-log GC recovery test
+        description: Select the synthetic request-log GC recovery load test
         required: true
         type: choice
         options:
-          - comparison
           - request-log-gc
-        default: comparison
+        default: request-log-gc
       confirm:
         description: Type yes to start the selected GitHub-hosted synthetic suite
         required: true
@@ -55,101 +54,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  performance-recovery:
-    if: ${{ inputs.suite == 'comparison' }}
-    name: Performance Recovery Comparison
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    steps:
-      - name: Prepare local evidence directory
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/performance-recovery"
-
-      - name: Checkout candidate
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.candidate_ref || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Validate dispatch and candidate identity
-        shell: bash
-        env:
-          CONFIRM: ${{ inputs.confirm }}
-          BASELINE_REF: ${{ inputs.baseline_ref }}
-          DURATION_SECS: ${{ inputs.duration_secs }}
-        run: |
-          set -euo pipefail
-          if [[ "${CONFIRM}" != "yes" ]]; then
-            echo "Refusing to start: dispatch the workflow with confirm=yes." >&2
-            exit 2
-          fi
-          if ! [[ "${DURATION_SECS}" =~ ^[0-9]+$ ]] ||
-            (( DURATION_SECS < 600 || DURATION_SECS > 1800 )); then
-            echo "duration_secs must be an integer between 600 and 1800." >&2
-            exit 2
-          fi
-          baseline_sha="$(git rev-parse --verify "${BASELINE_REF}^{commit}")"
-          candidate_sha="$(git rev-parse HEAD)"
-          if [[ "${baseline_sha}" == "${candidate_sha}" ]]; then
-            echo "baseline_ref and candidate_ref must resolve to different commits." >&2
-            exit 2
-          fi
-          {
-            echo "candidate_sha=${candidate_sha}"
-            echo "baseline_sha=${baseline_sha}"
-            echo "duration_secs=${DURATION_SECS}"
-          } | tee "${RUNNER_TEMP}/performance-recovery/identity.txt"
-
-      - name: Install local fixture dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y sqlite3 zstd
-
-      - name: Run GitHub-hosted fixture comparison
-        shell: bash
-        env:
-          BASELINE_REF: ${{ inputs.baseline_ref }}
-          DURATION_SECS: ${{ inputs.duration_secs }}
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          scripts/run-performance-recovery-github-hosted.sh 2>&1 \
-            | tee "${RUNNER_TEMP}/performance-recovery/comparison.log"
-
-      - name: Upload sanitized comparison evidence
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: performance-recovery-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/performance-recovery
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Write comparison handoff
-        if: ${{ always() }}
-        shell: bash
-        env:
-          JOB_STATUS: ${{ job.status }}
-          RUN_URL: >-
-            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          {
-            echo "## Performance Recovery A/B"
-            echo ""
-            echo "- Job status: ${JOB_STATUS}"
-            echo "- Run: ${RUN_URL}"
-            echo "- Execution target: GitHub-hosted ubuntu-24.04."
-            echo "- Databases are generated local fixtures; no production snapshot or private network host is used."
-            echo "- Sanitized logs and comparison output are in the uploaded artifact."
-          } >> "${GITHUB_STEP_SUMMARY}"
-
   request-log-gc-recovery:
     if: ${{ inputs.suite == 'request-log-gc' }}
     name: Request Log GC Recovery Load
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: th_test
+          POSTGRES_PASSWORD: th_test
+          POSTGRES_DB: th_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U th_test -d th_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TAVILY_TEST_PG_URL: postgres://th_test:th_test@127.0.0.1:5432/th_test
     steps:
       - name: Prepare private evidence directory
         shell: bash
@@ -199,7 +124,7 @@ jobs:
             "${candidate_sha}" "${GITHUB_RUN_ID}" \
             > "${RUNNER_TEMP}/gc-recovery-identity.json"
 
-      - name: Install SQLite build dependencies
+      - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y pkg-config libsqlite3-dev
 
       - name: Set up Rust toolchain

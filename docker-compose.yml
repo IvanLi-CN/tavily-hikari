@@ -6,6 +6,8 @@ services:
     environment:
       PROXY_BIND: 0.0.0.0
       PROXY_PORT: 8787
+      # PostgreSQL is the only backend; the process refuses to start without it.
+      PROXY_DATABASE_URL: ${PROXY_DATABASE_URL:?set PROXY_DATABASE_URL to a postgres:// DSN}
       PROXY_DB_PATH: /srv/app/data/tavily_proxy.db
       WEB_STATIC_DIR: /srv/app/web
     ports:

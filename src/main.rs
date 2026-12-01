@@ -76,7 +76,7 @@ struct Cli {
     #[arg(long, env = "PROXY_DB_PATH", default_value = "data/tavily_proxy.db")]
     db_path: String,
 
-    /// PostgreSQL 连接串；留空则完全走现有 SQLite 路径
+    /// PostgreSQL 连接串；留空时启动直接拒绝（服务端只支持 PostgreSQL）
     #[arg(long, env = "PROXY_DATABASE_URL", hide_env_values = true)]
     database_url: Option<String>,
 

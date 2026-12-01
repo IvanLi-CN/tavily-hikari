@@ -2734,7 +2734,7 @@ use super::upstream_support_and_manual_jobs::*;
         );
 
         let rebalance_revoked_at = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT revoked_at FROM mcp_sessions WHERE proxy_session_id = ? LIMIT 1",
+            "SELECT revoked_at FROM mcp_sessions WHERE proxy_session_id = $1 LIMIT 1",
         )
         .bind("sess-rebalance-active")
         .fetch_one(&pool)

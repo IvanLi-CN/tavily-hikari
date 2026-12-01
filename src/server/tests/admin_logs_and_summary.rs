@@ -295,8 +295,8 @@ use super::upstream_support_and_manual_jobs::*;
 
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
-               (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES ($1, $2, $3, $4, $5, $6, NULL)"#,
+               (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
+               VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&alpha_quarantined_id)
         .bind("/api/tavily/search")
@@ -652,8 +652,8 @@ use super::upstream_support_and_manual_jobs::*;
         let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
-               (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES ($1, $2, $3, $4, $5, $6, NULL)"#,
+               (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
+               VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&quarantined_key_id)
         .bind("/api/tavily/search")
@@ -884,7 +884,7 @@ use super::upstream_support_and_manual_jobs::*;
         .await
         .expect("insert previous month dashboard rollup");
 
-        sqlx::query("UPDATE api_keys SET status = 'exhausted', status_changed_at = ? WHERE id = ?")
+        sqlx::query("UPDATE api_keys SET status = 'exhausted', status_changed_at = $1 WHERE id = $2")
             .bind(Utc::now().timestamp())
             .bind(&key_id)
             .execute(&pool)
@@ -1089,7 +1089,7 @@ use super::upstream_support_and_manual_jobs::*;
             .execute(&pool)
             .await
             .expect("drop scheduled_jobs");
-        sqlx::query("DROP TABLE auth_tokens")
+        sqlx::query("DROP TABLE auth_tokens CASCADE")
             .execute(&pool)
             .await
             .expect("drop auth_tokens");
@@ -1629,10 +1629,10 @@ use super::upstream_support_and_manual_jobs::*;
                 dropped_headers,
                 created_at
             ) VALUES
-                ($1, 'token-success', 'POST', '/search', 'q=koha', 200, 200, NULL, 'success', NULL, 'none', NULL, X'7B7D', X'5B5D', '[]', '[]', $2),
-                ($3, 'token-error', 'POST', '/search', 'q=bug', 401, 401, 'account deactivated', 'error', 'upstream_account_deactivated_401', 'quarantined', 'The system automatically quarantined this key', X'7B7D', X'5B5D', '[\"x-forwarded-for\"]', '[\"authorization\"]', $4),
-                ($5, 'token-search-initialize', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, $6, X'5B5D', '[]', '[]', $7),
-                ($8, 'token-batch-mixed', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, $9, X'5B5D', '[]', '[]', $10)
+                ($1, 'token-success', 'POST', '/search', 'q=koha', 200, 200, NULL, 'success', NULL, 'none', NULL, decode('7B7D', 'hex'), decode('5B5D', 'hex'), '[]', '[]', $2),
+                ($3, 'token-error', 'POST', '/search', 'q=bug', 401, 401, 'account deactivated', 'error', 'upstream_account_deactivated_401', 'quarantined', 'The system automatically quarantined this key', decode('7B7D', 'hex'), decode('5B5D', 'hex'), '[\"x-forwarded-for\"]', '[\"authorization\"]', $4),
+                ($5, 'token-search-initialize', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, $6, decode('5B5D', 'hex'), '[]', '[]', $7),
+                ($8, 'token-batch-mixed', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, $9, decode('5B5D', 'hex'), '[]', '[]', $10)
             "#,
         )
         .bind(&key_id)
@@ -1668,7 +1668,7 @@ use super::upstream_support_and_manual_jobs::*;
                 forwarded_headers,
                 dropped_headers,
                 created_at
-            ) VALUES ($1, 'token-neutral', 'POST', '/mcp', NULL, 202, NULL, NULL, 'unknown', NULL, 'none', NULL, $2, X'5B5D', '[]', '[]', $3)
+            ) VALUES ($1, 'token-neutral', 'POST', '/mcp', NULL, 202, NULL, NULL, 'unknown', NULL, 'none', NULL, $2, decode('5B5D', 'hex'), '[]', '[]', $3)
             "#,
         )
         .bind(&key_id)
@@ -1701,7 +1701,7 @@ use super::upstream_support_and_manual_jobs::*;
                 forwarded_headers,
                 dropped_headers,
                 created_at
-            ) VALUES ($1, 'token-session-delete', 'DELETE', '/mcp', NULL, 405, 405, 'Method Not Allowed: Session termination not supported', 'error', 'mcp:session-delete-unsupported', 'MCP | session delete unsupported', NULL, NULL, 'mcp_method_405', 'none', NULL, X'7B7D', $2, '[]', '[]', $3)
+            ) VALUES ($1, 'token-session-delete', 'DELETE', '/mcp', NULL, 405, 405, 'Method Not Allowed: Session termination not supported', 'error', 'mcp:session-delete-unsupported', 'MCP | session delete unsupported', NULL, NULL, 'mcp_method_405', 'none', NULL, decode('7B7D', 'hex'), $2, '[]', '[]', $3)
             "#,
         )
         .bind(&key_id)
@@ -2110,9 +2110,9 @@ use super::upstream_support_and_manual_jobs::*;
                 visibility,
                 created_at
             ) VALUES
-                ($1, 'token-a', 'POST', '/api/tavily/search', 'q=a', 200, 200, NULL, 'success', 'api:search', 'API | search', NULL, 2, NULL, 'none', NULL, X'7B7D', X'5B5D', '[]', '[]', 'visible', $2),
-                ($3, 'token-b', 'POST', '/api/tavily/search', 'q=b', 500, 500, 'boom', 'error', 'api:search', 'API | search', NULL, NULL, 'upstream_500', 'quarantined', 'The system automatically quarantined this key', X'7B7D', X'5B5D', '[]', '[]', 'visible', $4),
-                ($5, 'token-c', 'POST', '/api/tavily/extract', 'q=c', 200, 200, NULL, 'success', 'api:extract', 'API | extract', NULL, 3, NULL, 'none', NULL, X'7B7D', X'5B5D', '[]', '[]', 'visible', $6)
+                ($1, 'token-a', 'POST', '/api/tavily/search', 'q=a', 200, 200, NULL, 'success', 'api:search', 'API | search', NULL, 2, NULL, 'none', NULL, decode('7B7D', 'hex'), decode('5B5D', 'hex'), '[]', '[]', 'visible', $2),
+                ($3, 'token-b', 'POST', '/api/tavily/search', 'q=b', 500, 500, 'boom', 'error', 'api:search', 'API | search', NULL, NULL, 'upstream_500', 'quarantined', 'The system automatically quarantined this key', decode('7B7D', 'hex'), decode('5B5D', 'hex'), '[]', '[]', 'visible', $4),
+                ($5, 'token-c', 'POST', '/api/tavily/extract', 'q=c', 200, 200, NULL, 'success', 'api:extract', 'API | extract', NULL, 3, NULL, 'none', NULL, decode('7B7D', 'hex'), decode('5B5D', 'hex'), '[]', '[]', 'visible', $6)
             "#,
         )
         .bind(&key_id)

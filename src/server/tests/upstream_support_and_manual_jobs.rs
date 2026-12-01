@@ -1940,7 +1940,7 @@ pub(super) async fn manual_sync_usage_times_out_and_finishes_job_with_error() {
     );
 
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM api_key_quota_sync_samples WHERE key_id = ?",
+        "SELECT COUNT(*) FROM api_key_quota_sync_samples WHERE key_id = $1",
     )
     .bind(&key_id)
     .fetch_one(&pool)

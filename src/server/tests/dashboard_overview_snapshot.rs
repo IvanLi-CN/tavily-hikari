@@ -1415,7 +1415,7 @@ async fn dashboard_overview_freshness_tracks_time_driven_stale_key_transitions()
         .expect("seeded key")
         .id;
     let now_ts = Utc::now().timestamp();
-    sqlx::query("UPDATE api_keys SET last_used_at = ?, quota_synced_at = ? WHERE id = ?")
+    sqlx::query("UPDATE api_keys SET last_used_at = $1, quota_synced_at = $2 WHERE id = $3")
         .bind(now_ts - 10 * 60)
         .bind(now_ts - 15 * 60 + 1)
         .bind(&key_id)
@@ -1498,7 +1498,7 @@ async fn dashboard_overview_snapshot_does_not_reuse_recent_cache_after_freshness
     expire_dashboard_overview_freshness_probe(&state).await;
 
     sqlx::query(
-        "UPDATE api_keys SET quota_limit = ?, quota_remaining = ?, quota_synced_at = ?",
+        "UPDATE api_keys SET quota_limit = $1, quota_remaining = $2, quota_synced_at = $3",
     )
     .bind(2_000_i64)
     .bind(1_234_i64)
@@ -1759,7 +1759,7 @@ async fn dashboard_recent_job_changes_patch_last_good_without_a_full_overview_re
     reset_dashboard_overview_build_count(&state).await;
 
     sqlx::query(
-        "UPDATE scheduled_jobs SET status = 'failed', message = 'bounded patch', finished_at = ? WHERE id = ?",
+        "UPDATE scheduled_jobs SET status = 'failed', message = 'bounded patch', finished_at = $1 WHERE id = $2",
     )
     .bind(state.proxy.backend_time().now_ts())
     .bind(job.job_id)

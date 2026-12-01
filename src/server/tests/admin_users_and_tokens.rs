@@ -248,7 +248,7 @@ use super::upstream_support_and_manual_jobs::*;
             }
         }
         sqlx::query(
-            "UPDATE auth_token_logs SET created_at = ? WHERE token_id IN (?, ?)",
+            "UPDATE auth_token_logs SET created_at = $1 WHERE token_id IN ($2, $3)",
         )
         .bind(now.saturating_sub(10))
         .bind(&alice_token.id)

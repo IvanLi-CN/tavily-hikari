@@ -979,11 +979,21 @@ use tower::ServiceExt;
         let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"
+            CREATE OR REPLACE FUNCTION fail_auth_token_logs_insert() RETURNS trigger AS $$
+            BEGIN
+                RAISE EXCEPTION 'forced auth_token_log failure';
+            END;
+            $$ LANGUAGE plpgsql
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .expect("install auth_token_logs failure function");
+        sqlx::query(
+            r#"
             CREATE TRIGGER fail_auth_token_logs_insert
             BEFORE INSERT ON auth_token_logs
-            BEGIN
-              SELECT RAISE(ABORT, 'forced auth_token_log failure');
-            END;
+            FOR EACH ROW EXECUTE FUNCTION fail_auth_token_logs_insert()
             "#,
         )
         .execute(&pool)
@@ -1022,7 +1032,7 @@ use tower::ServiceExt;
         );
 
         let token_log_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM auth_token_logs WHERE token_id = ?",
+            "SELECT COUNT(*) FROM auth_token_logs WHERE token_id = $1",
         )
         .bind(&token.id)
         .fetch_one(&pool)
@@ -1580,7 +1590,7 @@ use tower::ServiceExt;
             .create_access_token(Some("http-search-api-rebalance-zero"))
             .await
             .expect("create token");
-        let primary_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = ?")
+        let primary_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = $1")
             .bind(primary_secret)
             .fetch_one(&pool)
             .await

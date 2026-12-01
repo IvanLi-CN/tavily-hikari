@@ -49,7 +49,8 @@ PROXY_HOST="${SMOKE_PROXY_HOST:-127.0.0.1}"
 MOCK_PORT="${SMOKE_MOCK_PORT:-$(allocate_port "${MOCK_BIND_HOST}")}"
 PROXY_PORT="${SMOKE_PROXY_PORT:-$(allocate_port "${PROXY_HOST}" "${MOCK_PORT}")}"
 DATA_DIR="${SMOKE_DATA_DIR:-${TEMP_ROOT}/tavily-hikari-release-smoke-data-${MOCK_PORT}-${PROXY_PORT}}"
-DB_PATH="${DATA_DIR}/tavily_proxy.db"
+SMOKE_PG_URL="${SMOKE_PG_URL:-postgres://s2pg_smoke:s2pg_smoke@127.0.0.1:5432/s2pg_smoke}"
+CONTAINER_PG_URL="${SMOKE_CONTAINER_PG_URL:-postgres://s2pg_smoke:s2pg_smoke@host.docker.internal:5432/s2pg_smoke}"
 MOCK_LOG="${SMOKE_MOCK_LOG:-${TEMP_ROOT}/mock-tavily-${MOCK_PORT}.log}"
 CONTAINER_NAME="${SMOKE_CONTAINER_NAME:-tavily-hikari-release-smoke-${MOCK_PORT}-${PROXY_PORT}}"
 MOCK_BASE_URL="http://${MOCK_HOST}:${MOCK_PORT}"
@@ -130,10 +131,7 @@ dump_data_dir_state() {
   else
     echo "data dir missing: ${DATA_DIR}" >&2
   fi
-  if [[ -f "${DB_PATH}" ]]; then
-    echo "db_path=${DB_PATH}"
-    ls -la "${DB_PATH}" || true
-  fi
+  echo "pg_url=${SMOKE_PG_URL}"
   end_section
 }
 
@@ -236,7 +234,7 @@ docker run -d --rm \
   -e TAVILY_UPSTREAM="http://host.docker.internal:${MOCK_PORT}/mcp" \
   -e TAVILY_USAGE_BASE="http://host.docker.internal:${MOCK_PORT}" \
   -e DEV_OPEN_ADMIN=true \
-  -e PROXY_DB_PATH=/srv/app/data/tavily_proxy.db \
+  -e PROXY_DATABASE_URL="${CONTAINER_PG_URL}" \
   "${LOCAL_SMOKE_IMAGE}" \
   >/dev/null
 
@@ -337,7 +335,41 @@ if [[ "${UPSTREAM_ERROR_HTTP}" != "429" ]]; then
   exit 1
 fi
 
-python3 ./.github/scripts/release_smoke_sqlite_check.py "${DB_PATH}" "${TOKEN_ID}"
+# Billing ledger assertions run against the PostgreSQL that served the container.
+pg_query() {
+  docker run --rm --network host postgres:18 \
+    psql "${SMOKE_PG_URL}" -tAqc "$1"
+}
+
+cleaned_bodies="$(pg_query "SELECT count(*) FROM observability.request_logs WHERE auth_token_id = '${TOKEN_ID}' AND request_body IS NULL")"
+if [[ "${cleaned_bodies}" -lt 1 ]]; then
+  echo "expected at least one request_logs row with a cleaned or omitted body under release smoke retention policy" >&2
+  exit 1
+fi
+
+search_rows="$(pg_query "SELECT count(*) FROM observability.request_logs WHERE auth_token_id = '${TOKEN_ID}' AND result_status = 'success' AND failure_kind IS NULL AND convert_from(request_body, 'UTF8')::jsonb ->> 'id' = 'release-smoke-search'")"
+if [[ "${search_rows}" != "1" ]]; then
+  echo "expected exactly one successful MCP search request_logs row for smoke token, got ${search_rows}" >&2
+  exit 1
+fi
+
+forwarded_usage="$(pg_query "SELECT count(*) FROM observability.request_logs WHERE auth_token_id = '${TOKEN_ID}' AND (convert_from(request_body, 'UTF8')::jsonb #> '{params,arguments}') ? 'include_usage'")"
+if [[ "${forwarded_usage}" != "0" ]]; then
+  echo "include_usage must not be forwarded for MCP smoke" >&2
+  exit 1
+fi
+
+charged_credits="$(pg_query "SELECT COALESCE(max(business_credits), 0) FROM core.auth_token_logs WHERE token_id = '${TOKEN_ID}' AND request_kind_key = 'mcp:search' AND result_status = 'success'")"
+if [[ "${charged_credits}" -le 0 ]]; then
+  echo "missing charged credits for smoke token: ${charged_credits}" >&2
+  exit 1
+fi
+
+month_count="$(pg_query "SELECT COALESCE(month_count, 0) FROM core.auth_token_quota WHERE token_id = '${TOKEN_ID}'")"
+if [[ "${month_count}" -lt "${charged_credits}" ]]; then
+  echo "token monthly quota did not increase with billed credits: month_count=${month_count} charged=${charged_credits}" >&2
+  exit 1
+fi
 
 ADMIN_LOGS_JSON="$({
   curl -fsS "${PROXY_BASE_URL}/api/logs?page=1&per_page=20"

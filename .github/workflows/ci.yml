@@ -162,7 +162,7 @@ jobs:
           path: web/dist
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libsqlite3-dev
+        run: sudo apt-get update && sudo apt-get install -y pkg-config
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@v1
@@ -186,10 +186,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Cargo clippy
-        run: cargo clippy -p tavily-hikari --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Cargo check
-        run: cargo check -p tavily-hikari --locked --all-targets --all-features
+        run: cargo check --workspace --locked --all-targets --all-features
 
   backend-shard-plan:
     name: Backend Shard Plan
@@ -277,10 +277,26 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [backend-shard-plan]
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: th_test
+          POSTGRES_PASSWORD: th_test
+          POSTGRES_DB: th_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U th_test -d th_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     strategy:
       fail-fast: false
       matrix:
         lane: ${{ fromJson(needs.backend-shard-plan.outputs.lane-matrix) }}
+    env:
+      TAVILY_TEST_PG_URL: postgres://th_test:th_test@127.0.0.1:5432/th_test
     steps:
       - name: Checkout source tree
         uses: actions/checkout@v7
@@ -352,6 +368,14 @@ jobs:
             echo "postgres write-path tests skipped despite a configured database"
             exit 1
           fi
+
+      - name: Build and test the migrator crate
+        env:
+          RUSTFLAGS: -C link-arg=-fuse-ld=mold
+          S2PG_TEST_PG_URL: postgres://th_test:th_test@127.0.0.1:5432/th_test
+        run: |
+          cargo build -p s2pg --locked
+          cargo test -p s2pg --locked
 
   backend-tests:
     name: Backend Tests
@@ -544,7 +568,7 @@ jobs:
           path: web/dist
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libsqlite3-dev
+        run: sudo apt-get update && sudo apt-get install -y pkg-config
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@v1
