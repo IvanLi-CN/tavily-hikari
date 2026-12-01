@@ -2252,3 +2252,23 @@ impl KeyStore {
         Ok(exists)
     }
 }
+
+impl KeyStore {
+    /// Whether a table still carries a column, resolved across both application schemas.
+    pub(crate) async fn table_column_exists(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Result<bool, ProxyError> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.columns \
+             WHERE table_name = $1 AND column_name = $2 \
+               AND table_schema IN ('core', 'observability'))",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(self.pg()?)
+        .await?;
+        Ok(exists)
+    }
+}
