@@ -955,9 +955,6 @@ impl KeyStore {
         }
         tx.commit().await.map_err(ProxyError::Database)?;
         self.record_admin_alerts_warm_slice();
-        if let Some(runtime) = self.sqlite_runtime.as_ref() {
-            runtime.record_admin_alerts_canonical_group_reduction_slice();
-        }
-        Ok(())
+                Ok(())
     }
 }

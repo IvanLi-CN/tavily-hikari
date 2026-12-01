@@ -1086,10 +1086,7 @@ impl KeyStore {
         let finish_result = session.finish().await;
         finish_result?;
         let value = result?;
-        if let Some(runtime) = self.sqlite_runtime.as_ref() {
-            runtime.record_admin_alerts_canonical_events_indexed_read();
-        }
-        emit_perf_log(
+                emit_perf_log(
             DbLogStatus::Info,
             "admin_read",
             "alerts_projection_indexed",

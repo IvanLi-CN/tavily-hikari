@@ -157,10 +157,7 @@ impl KeyStore {
                 });
             }
             self.record_admin_alerts_warm_slice();
-            if let Some(runtime) = self.sqlite_runtime.as_ref() {
-                runtime.record_admin_alerts_canonical_catalog_payload_slice();
-            }
-            return Err(ProxyError::Deferred {
+                        return Err(ProxyError::Deferred {
                 operation: "admin_alerts_cache_warm",
                 reason: "catalog_payload_build_in_progress".to_string(),
             });
@@ -247,10 +244,7 @@ impl KeyStore {
         }
         tx.commit().await.map_err(ProxyError::Database)?;
         self.record_admin_alerts_warm_slice();
-        if let Some(runtime) = self.sqlite_runtime.as_ref() {
-            runtime.record_admin_alerts_canonical_catalog_payload_slice();
-        }
-        Err(ProxyError::Deferred {
+                Err(ProxyError::Deferred {
             operation: "admin_alerts_cache_warm",
             reason: "catalog_payload_build_in_progress".to_string(),
         })
