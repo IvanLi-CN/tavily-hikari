@@ -2145,8 +2145,11 @@ use super::upstream_support_and_manual_jobs::*;
             .send()
             .await
             .expect("create user token request");
-        assert_eq!(create_resp.status(), reqwest::StatusCode::CREATED);
-        let create_body: serde_json::Value = create_resp.json().await.expect("create token json");
+        let create_status = create_resp.status();
+        let create_text = create_resp.text().await.unwrap_or_default();
+        assert_eq!(create_status, reqwest::StatusCode::CREATED, "{create_text}");
+        let create_body: serde_json::Value =
+            serde_json::from_str(&create_text).expect("create token json");
         let created_token = create_body
             .get("token")
             .and_then(|value| value.as_str())

@@ -214,10 +214,11 @@ use super::upstream_support_and_manual_jobs::*;
             .send()
             .await
             .expect("filtered token catalog");
-        assert_eq!(
-            filtered_token_catalog_resp.status(),
-            reqwest::StatusCode::OK
-        );
+        let filtered_status = filtered_token_catalog_resp.status();
+        if filtered_status != reqwest::StatusCode::OK {
+            let body = filtered_token_catalog_resp.text().await.unwrap_or_default();
+            panic!("filtered token catalog failed: {filtered_status} {body}");
+        }
         let filtered_token_catalog: serde_json::Value = filtered_token_catalog_resp
             .json()
             .await

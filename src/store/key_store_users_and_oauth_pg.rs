@@ -511,7 +511,7 @@ impl KeyStore {
             let mut tx = self.pg()?.begin().await?;
 
             let user_exists = sqlx::query_scalar::<_, Option<i64>>(
-                r#"SELECT 1 FROM core.users WHERE id = $1 LIMIT 1"#,
+                r#"SELECT 1::bigint FROM core.users WHERE id = $1 LIMIT 1"#,
             )
             .bind(user_id)
             .fetch_optional(&mut *tx)

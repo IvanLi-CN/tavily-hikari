@@ -1424,7 +1424,7 @@ impl KeyStore {
     ) -> Result<AuthTokenSecret, ProxyError> {
         // Ensure token exists first to provide a clearer error on missing id
         let exists = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT 1 FROM core.auth_tokens WHERE id = $1 AND deleted_at IS NULL LIMIT 1",
+            "SELECT 1::bigint FROM core.auth_tokens WHERE id = $1 AND deleted_at IS NULL LIMIT 1",
         )
         .bind(id)
         .fetch_optional(self.pg()?)
@@ -1500,7 +1500,7 @@ impl KeyStore {
         token_id: &str,
     ) -> Result<bool, ProxyError> {
         let exists = sqlx::query_scalar::<_, Option<i64>>(
-            r#"SELECT 1
+            r#"SELECT 1::bigint
                FROM core.user_token_bindings
                WHERE user_id = $1 AND token_id = $2
                LIMIT 1"#,
