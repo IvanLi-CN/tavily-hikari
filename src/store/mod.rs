@@ -982,46 +982,6 @@ pub(crate) async fn begin_immediate_sqlite_connection(
     .await
 }
 
-pub(crate) async fn begin_immediate_sqlite_connection_with_retry(
-    pool: &SqlitePool,
-    backend_time: &BackendTime,
-    operation: &str,
-    retry_window: Duration,
-) -> Result<ImmediateSqliteTransaction, ProxyError> {
-    let deadline = backend_time.instant_now() + retry_window;
-    let mut attempt = 0;
-    loop {
-        match begin_immediate_sqlite_connection(pool).await {
-            Ok(conn) => return Ok(conn),
-            Err(err)
-                if sleep_before_sqlite_transient_write_retry(
-                    backend_time,
-                    operation,
-                    attempt,
-                    deadline,
-                    &err,
-                )
-                .await =>
-            {
-                attempt += 1;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-pub(crate) async fn begin_immediate_sqlite_connection_for_monthly_quota_rebase(
-    pool: &SqlitePool,
-) -> Result<ImmediateSqliteTransaction, ProxyError> {
-    begin_immediate_sqlite_connection_with_retry(
-        pool,
-        &BackendTime::system(),
-        "rebase_current_month_business_quota_with_pool",
-        Duration::from_secs(5),
-    )
-    .await
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ApiKeyTransientBackoffState {
     pub(crate) cooldown_until: i64,
@@ -2463,7 +2423,6 @@ pub(crate) fn sha256_hex_bytes(value: &[u8]) -> String {
 include!("key_store_bootstrap.rs");
 include!("key_store_pg_plumbing.rs");
 include!("key_store_request_pause_failpoints.rs");
-include!("key_store_quota_schema_semantic_migration.rs");
 include!("key_store_observability_schema.rs");
 include!("key_store_alert_canonical_schema.rs");
 include!("key_store_public_metrics_freshness.rs");

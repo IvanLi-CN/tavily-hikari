@@ -1599,13 +1599,6 @@ pub struct SqliteDbStats {
     pub reclaimable_ratio: f64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct SqliteWalCheckpointStats {
-    pub busy: bool,
-    pub log_frames: i64,
-    pub checkpointed_frames: i64,
-}
-
 pub(crate) fn random_string(alphabet: &[u8], len: usize) -> String {
     let mut s = String::with_capacity(len);
     let mut rng = rand::thread_rng();

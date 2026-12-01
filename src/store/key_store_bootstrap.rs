@@ -1942,7 +1942,6 @@ impl KeyStore {
         )
         .execute(self.sqlite_pool()?)
         .await?;
-        self.migrate_quota_schema_to_semantic_columns().await?;
 
         if !self
             .table_column_exists("account_quota_limits", "inherits_defaults")
