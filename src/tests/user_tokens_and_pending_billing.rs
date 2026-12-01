@@ -451,7 +451,6 @@ async fn ensure_user_token_binding_with_preferred_retries_when_begin_is_locked()
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: the PostgreSQL startup skips the force user relogin migration"]
 async fn force_user_relogin_migration_revokes_existing_sessions_once() {
     let db_path = temp_db_path("force-user-relogin-v1");
     let db_str = db_path.to_string_lossy().to_string();
@@ -1495,7 +1494,6 @@ async fn pending_billing_for_previous_account_subject_stays_pending_after_token_
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: increment_usage_bucket_by still writes through the SQLite pool"]
 async fn locked_billing_subject_keeps_original_precheck_after_binding_change() {
     let db_path = temp_db_path("locked-billing-subject-precheck");
     let db_str = db_path.to_string_lossy().to_string();
@@ -2169,7 +2167,6 @@ async fn token_billing_lock_serializes_across_proxy_instances() {
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: increment_usage_bucket_by still writes through the SQLite pool"]
 async fn bound_token_quota_checks_use_account_counters() {
     let db_path = temp_db_path("bound-token-account-quota");
     let db_str = db_path.to_string_lossy().to_string();
@@ -2484,7 +2481,6 @@ async fn business_quota_credits_cutover_preserves_existing_counters_once() {
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: the PostgreSQL startup skips the account quota backfill"]
 async fn account_quota_backfill_is_idempotent() {
     let db_path = temp_db_path("account-backfill-idempotent");
     let db_str = db_path.to_string_lossy().to_string();
@@ -2721,7 +2717,7 @@ async fn account_quota_limits_sync_with_env_defaults_on_restart() {
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: the PostgreSQL startup skips the account quota inherits-defaults backfill"]
+#[ignore = "port blocker: the case expects a reclassified legacy tuple to read (0, 0, 0, inherits=1) while the PostgreSQL port keeps the env-derived defaults (12, 13, 14, inherits=1); the reclassification itself is a separate gap"]
 async fn legacy_current_default_account_quota_limits_keep_following_defaults_after_reclassification()
  {
     let _guard = env_lock().lock_owned().await;
@@ -2840,7 +2836,7 @@ async fn legacy_current_default_account_quota_limits_keep_following_defaults_aft
 }
 
 #[tokio::test]
-#[ignore = "SQLite-specific: the PostgreSQL startup skips the account base-entitlement backfill"]
+#[ignore = "port blocker: the case expects the shared tuple to keep (0, 0, 0, inherits=0) after the base-entitlement backfill; the PostgreSQL port writes a different tuple, so the migration still diverges"]
 async fn shared_legacy_noncurrent_tuple_is_migrated_to_base_entitlements() {
     let _guard = env_lock().lock_owned().await;
     let db_path = temp_db_path("account-limit-legacy-shared-noncurrent");
