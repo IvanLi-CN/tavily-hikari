@@ -1,63 +1,6 @@
 use super::*;
 
 #[tokio::test]
-#[ignore = "SQLite-specific: the orphan-token healer runs from the SQLite-only startup path and reads the file store"]
-async fn heal_orphan_auth_tokens_from_logs_creates_soft_deleted_token() {
-    let db_path = temp_db_path("heal-orphan");
-    let db_str = db_path.to_string_lossy().to_string();
-
-    // Initialize schema.
-    let store = KeyStore::new(&db_str).await.expect("keystore created");
-
-    // Insert an auth_token_logs entry for a token id that does not exist in auth_tokens.
-    let orphan_token_id = "ZZZZ";
-    sqlx::query(
-        r#"
-        INSERT INTO auth_token_logs (
-            token_id, method, path, query, http_status, mcp_status, result_status, error_message, created_at
-        ) VALUES ($1, 'GET', '/mcp', NULL, 200, NULL, 'success', NULL, 1234567890)
-        "#,
-    )
-    .bind(orphan_token_id)
-    .execute(store.pg().expect("pg pool"))
-    .await
-    .expect("insert orphan log");
-
-    // Clear healer meta key so that we can invoke the healer path again for this test.
-    sqlx::query("DELETE FROM meta WHERE key = $1")
-        .bind(META_KEY_HEAL_ORPHAN_TOKENS_V1)
-        .execute(store.pg().expect("pg pool"))
-        .await
-        .expect("delete meta gate");
-
-    // Run healer directly.
-    store
-        .heal_orphan_auth_tokens_from_logs()
-        .await
-        .expect("heal orphan tokens");
-
-    // Verify that a soft-deleted auth_tokens row was created for the orphan id.
-    let (enabled, total_requests, deleted_at): (i64, i64, Option<i64>) =
-        sqlx::query_as("SELECT enabled, total_requests, deleted_at FROM auth_tokens WHERE id = $1")
-            .bind(orphan_token_id)
-            .fetch_one(store.pg().expect("pg pool"))
-            .await
-            .expect("restored token row");
-
-    assert_eq!(enabled, 0, "restored token should be disabled");
-    assert_eq!(
-        total_requests, 1,
-        "restored token should count orphan log entries"
-    );
-    assert!(
-        deleted_at.is_some(),
-        "restored token should be marked soft-deleted"
-    );
-
-    let _ = std::fs::remove_file(db_path);
-}
-
-#[tokio::test]
 async fn published_announcement_update_archives_previous_version() {
     let db_path = temp_db_path("announcement-published-update-archives");
     let db_str = db_path.to_string_lossy().to_string();

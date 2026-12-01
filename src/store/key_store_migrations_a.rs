@@ -1,59 +1,5 @@
 impl KeyStore {
 
-    pub(crate) async fn ensure_request_kind_canonical_migration_v1(
-        &self,
-    ) -> Result<(), ProxyError> {
-        loop {
-            match self
-                .try_claim_request_kind_canonical_migration_v1(self.backend_time.now_ts())
-                .await?
-            {
-                RequestKindCanonicalMigrationClaim::AlreadyDone(_) => return Ok(()),
-                RequestKindCanonicalMigrationClaim::Claimed => break,
-                RequestKindCanonicalMigrationClaim::RunningElsewhere(_)
-                | RequestKindCanonicalMigrationClaim::RetryLater => {
-                    self.backend_time
-                        .sleep(Duration::from_millis(
-                            REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
-                        ))
-                        .await;
-                }
-            }
-        }
-
-        let upper_bounds = read_request_kind_canonical_backfill_upper_bounds(self.sqlite_pool()?)
-            .await?
-            .ok_or_else(|| {
-                ProxyError::Other(
-                    "request kind canonical migration missing persisted upper bounds".to_string(),
-                )
-            })?;
-
-        match run_request_kind_canonical_backfill_with_pool(
-            self.sqlite_pool()?,
-            REQUEST_KIND_CANONICAL_BACKFILL_BATCH_SIZE,
-            false,
-            Some(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE),
-            Some(upper_bounds),
-            &self.backend_time,
-        )
-        .await
-        {
-            Ok(_) => {
-                self.finish_request_kind_canonical_migration_v1(
-                    RequestKindCanonicalMigrationState::Done(self.backend_time.now_ts()),
-                )
-                .await
-            }
-            Err(err) => {
-                self.finish_request_kind_canonical_migration_v1(
-                    RequestKindCanonicalMigrationState::Failed(self.backend_time.now_ts()),
-                )
-                .await?;
-                Err(err)
-            }
-        }
-    }
 
 
 
@@ -696,63 +642,6 @@ impl KeyStore {
     }
 
 
-    /// Ensure that every token_id referenced in auth_token_logs has a corresponding
-    /// auth_tokens row. Missing rows are backfilled as disabled, soft-deleted tokens
-    /// so that downstream usage aggregation into token_usage_stats (with FOREIGN KEYs)
-    /// does not fail for legacy data.
-    pub(crate) async fn heal_orphan_auth_tokens_from_logs(&self) -> Result<(), ProxyError> {
-        // Skip if auth_token_logs table does not exist (very old databases).
-        let has_logs_table = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_token_logs' LIMIT 1",
-        )
-        .fetch_optional(self.sqlite_pool()?)
-        .await?;
-        if has_logs_table.is_none() {
-            self.set_meta_i64(META_KEY_HEAL_ORPHAN_TOKENS_V1, 0).await?;
-            return Ok(());
-        }
-
-        let now = self.backend_time.now_ts();
-
-        sqlx::query(
-            r#"
-            INSERT INTO auth_tokens (
-                id,
-                secret,
-                enabled,
-                note,
-                group_name,
-                total_requests,
-                created_at,
-                last_used_at,
-                deleted_at
-            )
-            SELECT
-                l.token_id,
-                'restored-from-logs',
-                0,
-                '[auto-restored from logs]',
-                NULL,
-                COUNT(*) AS total_requests,
-                MIN(l.created_at) AS created_at,
-                MAX(l.created_at) AS last_used_at,
-                ?
-            FROM auth_token_logs l
-            LEFT JOIN auth_tokens t ON t.id = l.token_id
-            WHERE t.id IS NULL
-            GROUP BY l.token_id
-            "#,
-        )
-        .bind(now)
-        .execute(self.sqlite_pool()?)
-        .await?;
-
-        // Record completion so this healer is only ever run once per database.
-        self.set_meta_i64(META_KEY_HEAL_ORPHAN_TOKENS_V1, now)
-            .await?;
-
-        Ok(())
-    }
 
     pub(crate) async fn backfill_account_quota_v1(&self) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
@@ -1736,10 +1625,10 @@ impl KeyStore {
 
         let bucket_secs = TOKEN_USAGE_STATS_BUCKET_SECS;
         let bucket_start_sql = format!("(created_at / {bucket_secs}) * {bucket_secs}");
-        let mut tx = self.sqlite_pool()?.begin().await?;
+        let mut tx = self.pg()?.begin().await?;
 
         let mut delete_query =
-            QueryBuilder::<Sqlite>::new("DELETE FROM token_usage_stats WHERE token_id IN (");
+            QueryBuilder::<sqlx::Postgres>::new("DELETE FROM core.token_usage_stats WHERE token_id IN (");
         {
             let mut separated = delete_query.separated(", ");
             for token_id in &normalized {
@@ -1753,9 +1642,9 @@ impl KeyStore {
             .await?
             .rows_affected() as i64;
 
-        let mut insert_query = QueryBuilder::<Sqlite>::new(format!(
+        let mut insert_query = QueryBuilder::<sqlx::Postgres>::new(format!(
             r#"
-            INSERT INTO token_usage_stats (
+            INSERT INTO core.token_usage_stats (
                 token_id,
                 bucket_start,
                 bucket_secs,
@@ -1793,7 +1682,7 @@ impl KeyStore {
                 ) AS external_failure_count,
                 SUM(CASE WHEN result_status = 'quota_exhausted' THEN 1 ELSE 0 END)
                     AS quota_exhausted_count
-            FROM auth_token_logs
+            FROM core.auth_token_logs
             WHERE counts_business_quota = 1
               AND token_id IN (
             "#,
