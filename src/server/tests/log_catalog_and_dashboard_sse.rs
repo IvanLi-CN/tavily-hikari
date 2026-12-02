@@ -216,8 +216,9 @@ use super::upstream_support_and_manual_jobs::*;
             .expect("filtered token catalog");
         let filtered_status = filtered_token_catalog_resp.status();
         if filtered_status != reqwest::StatusCode::OK {
+            let url = filtered_token_catalog_resp.url().clone();
             let body = filtered_token_catalog_resp.text().await.unwrap_or_default();
-            panic!("filtered token catalog failed: {filtered_status} {body}");
+            panic!("filtered token catalog failed: {filtered_status} {url} {body}");
         }
         let filtered_token_catalog: serde_json::Value = filtered_token_catalog_resp
             .json()

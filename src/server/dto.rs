@@ -1465,7 +1465,10 @@ async fn get_key_metrics(
         .key_summary_since(&id, since)
         .await
         .map(|s| Json(s.into()))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1501,7 +1504,10 @@ async fn get_key_logs(
         .key_recent_logs(&id, limit, q.since)
         .await
         .map(|logs| Json(logs.into_iter().map(RequestLogView::from_summary_record).collect()))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 async fn get_key_log_details(
@@ -1517,7 +1523,10 @@ async fn get_key_log_details(
         .proxy
         .key_request_log_bodies(&id, log_id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
         .map(RequestLogBodiesView::from)
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
@@ -1629,7 +1638,10 @@ async fn get_key_logs_page(
                 },
             })
         })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 async fn get_key_logs_list(
@@ -1686,7 +1698,10 @@ async fn get_key_logs_list(
         .await
         .map(build_request_logs_cursor_page_view)
         .map(Json)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 async fn get_key_logs_catalog(
@@ -1770,7 +1785,10 @@ async fn get_key_sticky_users(
                 per_page: result.per_page,
             })
         })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 async fn get_key_sticky_nodes(
@@ -1793,7 +1811,10 @@ async fn get_key_sticky_nodes(
                 nodes: result.nodes.into_iter().map(StickyNodeView::from).collect(),
             })
         })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 // ---- Token detail endpoints ----
@@ -1831,7 +1852,10 @@ async fn get_token_metrics(
         .token_summary_since(&id, since, Some(until))
         .await
         .map(|s| Json(s.into()))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1872,7 +1896,10 @@ async fn get_token_logs(
                 .collect();
             Json(mapped)
         })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -2079,7 +2106,10 @@ async fn get_token_logs_page(
                 },
             })
         })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 async fn get_token_logs_list(
@@ -2151,7 +2181,10 @@ async fn get_token_logs_list(
         .await
         .map(|page| build_token_logs_cursor_page_view(page, &id))
         .map(Json)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 async fn get_token_logs_catalog(
@@ -2217,7 +2250,10 @@ async fn get_token_logs_catalog(
         .await
         .map(RequestLogsCatalogView::from)
         .map(Json)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 async fn get_log_details(
@@ -2255,7 +2291,10 @@ async fn get_token_log_details(
         .proxy
         .token_request_log_bodies(&id, log_id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
         .map(RequestLogBodiesView::from)
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
@@ -2295,7 +2334,10 @@ async fn get_token_hourly_breakdown(
                     .collect(),
             )
         })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -2393,24 +2435,36 @@ async fn get_token_leaderboard(
         .proxy
         .list_access_tokens()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     let token_ids: Vec<String> = tokens.iter().map(|t| t.id.clone()).collect();
     let owners = state
         .proxy
         .get_admin_token_owners(&token_ids)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     let monthly_broken_counts = state
         .proxy
         .fetch_monthly_broken_counts_for_tokens(&token_ids)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     let monthly_broken_subjects = state
         .proxy
         .list_monthly_broken_subjects_for_tokens(&token_ids)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     let mut owner_user_ids: Vec<String> = owners.values().map(|owner| owner.user_id.clone()).collect();
     owner_user_ids.sort_unstable();
     owner_user_ids.dedup();
@@ -2418,12 +2472,18 @@ async fn get_token_leaderboard(
         .proxy
         .fetch_account_monthly_broken_limits_bulk(&owner_user_ids)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     let hourly_any_map = state
         .proxy
         .token_hourly_any_snapshot(&token_ids)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     let mut items: Vec<TokenLeaderboardItemView> = Vec::with_capacity(tokens.len());
 
@@ -2434,17 +2494,26 @@ async fn get_token_leaderboard(
             .proxy
             .token_summary_since(&token.id, day_since, None)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
         let month = state
             .proxy
             .token_summary_since(&token.id, month_since, None)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
         let all = state
             .proxy
             .token_summary_since(&token.id, 0, None)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
         let other_today = (today.total_requests - today.success_count - today.error_count).max(0);
         let other_month = (month.total_requests - month.success_count - month.error_count).max(0);
@@ -2457,7 +2526,10 @@ async fn get_token_leaderboard(
                 .proxy
                 .token_quota_snapshot(&token.id)
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
                 .clone(),
         };
         let (hour_used, hour_limit, day_used, day_limit) = quota_verdict
@@ -2568,7 +2640,10 @@ async fn get_token_monthly_broken_keys(
         .proxy
         .get_access_token_secret(&id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     if exists.is_none() {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -2579,7 +2654,10 @@ async fn get_token_monthly_broken_keys(
         .await
         .map(build_monthly_broken_keys_view)
         .map(Json)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|err| {
+            eprintln!("admin read error: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 #[cfg(test)]
