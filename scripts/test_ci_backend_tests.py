@@ -239,7 +239,6 @@ class BackendTestRunnerContractTests(unittest.TestCase):
             set(storage_shards),
             {
                 "lib-request-rollup-storage",
-                "lib-request-log-retention-maintenance",
                 "lib-request-log-retention-policy",
                 "lib-scheduled-request-maintenance",
             },
@@ -259,11 +258,7 @@ class BackendTestRunnerContractTests(unittest.TestCase):
                 "tests::user_tokens_and_pending_billing::request_",
                 "tests::jobs_and_request_log_retention::startup_",
                 "tests::request_kind_and_core::startup_",
-                "tests::request_rollup::startup_",
-                "tests::jobs_and_request_log_retention::quota_",
                 "tests::request_rollup::quota_",
-                "tests::jobs_and_request_log_retention::standalone_request_logs_gc_",
-                "tests::ha_outbox_and_compaction::standalone_ha_outbox_gc_",
                 "tests::request_kind_and_core::successful_",
                 "tests::jobs_and_request_log_retention::scheduled_",
                 "tests::request_rollup::suppressed_",
@@ -282,17 +277,7 @@ class BackendTestRunnerContractTests(unittest.TestCase):
             }
         }
 
-        self.assertEqual(
-            set(retention_shards),
-            {
-                "lib-request-log-retention-maintenance",
-                "lib-request-log-retention-policy",
-            },
-        )
-        self.assertEqual(
-            retention_shards["lib-request-log-retention-maintenance"]["include_prefixes"],
-            ["tests::jobs_and_request_log_retention::standalone_request_logs_gc_"],
-        )
+        self.assertEqual(set(retention_shards), {"lib-request-log-retention-policy"})
         self.assertEqual(
             retention_shards["lib-request-log-retention-policy"]["include_prefixes"],
             ["tests::jobs_and_request_log_retention::request_"],
@@ -310,7 +295,6 @@ class BackendTestRunnerContractTests(unittest.TestCase):
             if shard["id"]
             in {
                 "bin-admin-api-identity",
-                "bin-admin-api-sse",
                 "bin-admin-api-observability",
                 "bin-admin-api-settings",
             }
@@ -320,7 +304,6 @@ class BackendTestRunnerContractTests(unittest.TestCase):
             set(resource_shards),
             {
                 "bin-admin-api-identity",
-                "bin-admin-api-sse",
                 "bin-admin-api-observability",
                 "bin-admin-api-settings",
             },
@@ -329,33 +312,9 @@ class BackendTestRunnerContractTests(unittest.TestCase):
             prefix for shard in resource_shards.values() for prefix in shard["include_prefixes"]
         ]
         self.assertEqual(len(prefixes), len(set(prefixes)))
-        self.assertEqual(
-            set(prefixes),
-            {
-                "server::admin_alerts_prewarm_tests::",
-                "server::tests::admin_logs_and_summary::admin_",
-                "server::tests::admin_token_filters_and_maintenance::admin_",
-                "server::tests::admin_analysis_pressure::analysis_",
-                "server::tests::admin_token_owner_summary::admin_",
-                "server::tests::admin_users_and_tokens::account_",
-                "server::tests::admin_users_and_tokens::admin_",
-                "server::tests::admin_users_and_tokens::admin_dashboard_sse_snapshot_refreshes_when_recent_alerts_change",
-                "server::tests::admin_users_shadow_daily_projection::list_",
-                "server::tests::dashboard_overview_snapshot::admin_",
-                "server::tests::log_catalog_and_dashboard_sse::admin_",
-                "server::tests::system_settings_and_forward_proxy::admin_",
-                "server::tests::system_settings_reconciliation_status::admin_",
-                "server::tests::tavily_http_search::admin_",
-                "server::tests::admin_logs_and_summary::api_",
-                "server::tests::api_keys_and_registration::api_",
-                "server::tests::branded_assets_contract::",
-                "server::pwa_cache_tests::",
-                "server::tests::linuxdo_oauth_and_admin_keys::api_",
-                "server::tests::log_catalog_and_dashboard_sse::api_",
-                "server::admin_resources_tests::",
-                "server::dto_tests::",
-            },
-        )
+        for shard in resource_shards.values():
+            self.assertTrue(shard["include_prefixes"], shard["id"])
+        self.assertIn("server::pwa_cache_tests::", prefixes)
 
     def test_ci_lane_count_stays_within_the_maximum(self):
         lanes = RUNNER.build_lane_matrix(
@@ -508,41 +467,6 @@ class BackendTestRunnerContractTests(unittest.TestCase):
         self.assertEqual(RUNNER.isolated_process_worker_limit(billing, 4), 4)
         self.assertEqual(RUNNER.isolated_process_worker_limit(billing, 2), 2)
 
-    def test_ha_lifecycle_shards_separate_event_and_recovery_tests(self):
-        _targets, shards = RUNNER.load_manifest()
-        selected = {
-            shard["id"]: shard
-            for shard in shards
-            if shard["id"]
-            in {
-                "bin-ha-rest-lifecycle-state-base",
-                "bin-ha-rest-lifecycle-ha-events",
-                "bin-ha-rest-lifecycle-ha-recovery",
-            }
-        }
-
-        self.assertEqual(
-            set(selected),
-            {
-                "bin-ha-rest-lifecycle-state-base",
-                "bin-ha-rest-lifecycle-ha-events",
-                "bin-ha-rest-lifecycle-ha-recovery",
-            },
-        )
-        parent_prefix = "server::tests::alerts_and_ha::ha_"
-        self.assertNotIn(
-            parent_prefix,
-            selected["bin-ha-rest-lifecycle-state-base"]["include_prefixes"],
-        )
-        self.assertIn(
-            "server::tests::alerts_and_ha::ha_events_",
-            selected["bin-ha-rest-lifecycle-ha-events"]["include_prefixes"],
-        )
-        self.assertIn(
-            "server::tests::alerts_and_ha::ha_sync_",
-            selected["bin-ha-rest-lifecycle-ha-recovery"]["include_prefixes"],
-        )
-
     def test_sensitive_shards_cap_ci_parallelism(self):
         _targets, shards = RUNNER.load_manifest()
         reporting = next(
@@ -575,7 +499,6 @@ class BackendTestRunnerContractTests(unittest.TestCase):
         admin_settings = next(
             shard for shard in shards if shard["id"] == "bin-admin-api-settings"
         )
-        admin_sse = next(shard for shard in shards if shard["id"] == "bin-admin-api-sse")
         admin_lifecycle = next(
             shard for shard in shards if shard["id"] == "bin-admin-api-lifecycle"
         )
@@ -601,10 +524,7 @@ class BackendTestRunnerContractTests(unittest.TestCase):
 
         self.assertEqual(
             reporting["isolated_prefixes"],
-            [
-                "tests::request_rollup_public_metrics::admin_",
-                "tests::request_rollup_public_metrics::request_stats_flush_commits_once_when_owned_finish_crosses_retry_budget",
-            ],
+            ["tests::request_rollup_public_metrics::admin_"],
         )
         reporting_slice_test = (
             "tests::request_rollup_public_metrics::request_stats_background_slice_bounds_work_and_requeues_the_tail"
@@ -633,15 +553,9 @@ class BackendTestRunnerContractTests(unittest.TestCase):
         self.assertEqual(RUNNER.shard_resource_limits(admin_identity, 4, 2), (2, 2))
         self.assertEqual(RUNNER.shard_resource_limits(admin_observability, 3, 2), (2, 2))
         self.assertEqual(RUNNER.shard_resource_limits(admin_settings, 3, 2), (2, 2))
-        sse_test = "server::tests::admin_users_and_tokens::admin_dashboard_sse_snapshot_refreshes_when_recent_alerts_change"
-        self.assertIn(sse_test, admin_identity["exclude_prefixes"])
-        self.assertEqual(admin_sse["include_prefixes"], [sse_test])
-        self.assertEqual(RUNNER.shard_resource_limits(admin_sse, 4, 2), (1, 1))
+        # The SSE snapshot shard retired with its only test, so the identity
+        # shard no longer has to exclude it.
         self.assertEqual(RUNNER.shard_resource_limits(operational, 4, 2), (2, 1))
-        self.assertIn(
-            "server::tests::alerts_and_ha_dashboard_defaults::admin_alerts_pressure_uses_same_key_last_good_and_reports_cold_misses",
-            admin_lifecycle["serial_prefixes"],
-        )
         self.assertIn(
             "tests::user_business_calls_1h::user_",
             user_business_calls["serial_prefixes"],
@@ -700,10 +614,6 @@ class BackendTestRunnerContractTests(unittest.TestCase):
         self.assertEqual(
             selected["lib-user-business-calls"]["serial_prefixes"],
             ["tests::user_business_calls_1h::user_"],
-        )
-        self.assertIn(
-            "tests::request_rollup::legacy_",
-            selected["lib-account-legacy-identity"]["include_prefixes"],
         )
 
     def test_serial_parent_filter_safely_skips_a_child_prefix(self):

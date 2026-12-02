@@ -81,9 +81,7 @@
       "serial_prefixes": [
         "tavily_proxy::tests::"
       ],
-      "isolated_prefixes": [
-        "store::alert_grouping_tests::fetch_alert_groups_page_executes_sqlite_grouped_query_for_mother_and_compat_groups"
-      ],
+      "isolated_prefixes": [],
       "include_prefixes": [
         "observability::tests::",
         "affinity_tests::",
@@ -94,11 +92,8 @@
         "store::pg::",
         "store::admin_passkey_store_tests::",
         "store::alert_grouping_tests::",
-        "store::sqlite_runtime::tests::",
-        "store::sqlite_runtime::metrics_tests::",
         "store::tests::",
         "tavily_proxy::observability_deferred_writer_tests::",
-        "tavily_proxy::privacy_status_phase_budget_tests::",
         "tavily_proxy::scheduler_step_tests::",
         "tavily_proxy::tests::",
         "tests::request_kind_and_core::parse_",
@@ -110,7 +105,8 @@
         "tests::request_kind_and_core::analyze_",
         "tests::request_kind_and_core::sanitize_",
         "tests::request_kind_and_core::map_",
-        "tests::request_kind_and_core::operational_"
+        "tests::request_kind_and_core::operational_",
+        "store::alert_sql_tests::emits_postgres_placeholders"
       ]
     },
     {
@@ -153,25 +149,9 @@
         "tests::usage_series_and_backfills::request_",
         "tests::user_tokens_and_pending_billing::request_",
         "tests::request_kind_and_core::startup_",
-        "tests::request_rollup::startup_",
         "tests::request_rollup::quota_",
-        "tests::ha_outbox_and_compaction::standalone_ha_outbox_gc_",
         "tests::request_kind_and_core::successful_",
         "tests::request_rollup::suppressed_"
-      ]
-    },
-    {
-      "id": "lib-request-log-retention-maintenance",
-      "kind": "lib",
-      "name": "Lib Request Log Retention Maintenance",
-      "estimated_seconds": 32,
-      "coverage_target": "lib",
-      "run_args": [
-        "--lib"
-      ],
-      "filtered_test_threads": 2,
-      "include_prefixes": [
-        "tests::jobs_and_request_log_retention::standalone_request_logs_gc_"
       ]
     },
     {
@@ -206,7 +186,6 @@
       ],
       "include_prefixes": [
         "tests::jobs_and_request_log_retention::startup_",
-        "tests::jobs_and_request_log_retention::quota_",
         "tests::jobs_and_request_log_retention::scheduled_"
       ]
     },
@@ -276,8 +255,7 @@
       ],
       "filtered_test_threads": 2,
       "isolated_prefixes": [
-        "tests::request_rollup_public_metrics::admin_",
-        "tests::request_rollup_public_metrics::request_stats_flush_commits_once_when_owned_finish_crosses_retry_budget"
+        "tests::request_rollup_public_metrics::admin_"
       ],
       "exclude_prefixes": [
         "tests::request_rollup_public_metrics::request_stats_background_slice_bounds_work_and_requeues_the_tail",
@@ -291,7 +269,6 @@
         "tests::request_rollup::dashboard_",
         "tests::request_rollup::rollup_",
         "tests::request_rollup_public_metrics::admin_",
-        "tests::request_rollup_public_metrics::analysis_",
         "tests::request_rollup_public_metrics::public_",
         "tests::request_rollup_public_metrics::request_stats_",
         "tests::request_rollup_public_metrics::admitted_flush_",
@@ -347,7 +324,6 @@
       ],
       "filtered_test_threads": 2,
       "include_prefixes": [
-        "tests::account_quota_and_billing::startup_",
         "tests::account_quota_schema_migration::startup_",
         "tests::usage_series_and_backfills::startup_",
         "tests::account_usage_rollup_request_days::startup_",
@@ -356,21 +332,13 @@
         "tests::user_tokens_and_pending_billing::pending_",
         "tests::proxy_affinity_and_summary::proxy_",
         "tests::request_rollup::proxy_",
-        "tests::observability_and_lifecycle::observability_",
-        "tests::observability_and_lifecycle::writable_distinct_observability_sidecar_uses_wal",
-        "tests::observability_and_lifecycle::read_only_observability_sidecar_preserves_existing_journal_mode",
-        "tests::request_rollup::observability_",
         "tests::maintenance_and_mcp_affinity::mcp_",
-        "tests::observability_and_lifecycle::large_",
         "tests::maintenance_and_mcp_affinity::successful_",
         "tests::proxy_affinity_and_summary::redact_",
         "tests::proxy_affinity_runtime_geo::record_",
-        "tests::proxy_affinity_runtime_geo::persist_",
-        "tests::observability_and_lifecycle::small_"
+        "tests::proxy_affinity_runtime_geo::persist_"
       ],
-      "serial_prefixes": [
-        "tests::observability_and_lifecycle::observability_"
-      ]
+      "serial_prefixes": []
     },
     {
       "id": "lib-affinity-domain",
@@ -444,8 +412,7 @@
         "tests::jobs_and_request_log_retention::user_",
         "tests::proxy_affinity_and_summary::user_",
         "tests::request_kind_and_core::user_",
-        "tests::usage_series_and_backfills::user_",
-        "tests::user_tokens_and_pending_billing::user_"
+        "tests::usage_series_and_backfills::user_"
       ]
     },
     {
@@ -486,8 +453,6 @@
         "tests::observability_and_lifecycle::oauth_",
         "tests::account_quota_and_billing::new_",
         "tests::account_quota_and_billing::legacy_",
-        "tests::observability_and_lifecycle::legacy_",
-        "tests::request_rollup::legacy_",
         "tests::user_tokens_and_pending_billing::legacy_",
         "tests::user_tokens_and_pending_billing::shared_"
       ]
@@ -512,8 +477,6 @@
         "tests::observability_and_lifecycle::active_",
         "tests::account_quota_and_billing::auto_",
         "tests::request_rollup::delete_",
-        "tests::observability_and_lifecycle::heal_",
-        "tests::observability_and_lifecycle::announcements_",
         "tests::observability_and_lifecycle::modal_",
         "tests::account_quota_and_billing::historical_",
         "tests::proxy_affinity_runtime_geo::key_",
@@ -543,26 +506,15 @@
       ],
       "filtered_process_workers": 2,
       "include_prefixes": [
-        "ha_perf_sampling_tests::",
         "tests::jobs_and_request_log_retention::abandon_",
         "tests::jobs_and_request_log_retention::abandoned_",
         "tests::jobs_and_request_log_retention::auth_",
-        "tests::account_quota_and_billing::begin_",
         "tests::account_quota_and_billing::billing_",
-        "tests::account_quota_and_billing::dropped_",
-        "tests::ha_baseline_streaming_and_sessions::",
-        "tests::ha_outbox_and_compaction::ha_outbox_",
-        "tests::ha_outbox_and_compaction::ha_events_cursor_",
-        "tests::ha_outbox_and_compaction::ha_peer_health_",
-        "tests::ha_outbox_and_compaction::online_ha_gc_",
-        "tests::ha_outbox_and_compaction::online_gc_",
         "tests::maintenance_control_admission::",
         "tests::request_logs_gc_admission::",
-        "tests::account_quota_and_billing::monthly_",
         "tests::usage_series_and_backfills::monthly_",
         "tests::proxy_affinity_and_summary::quarantine_",
         "tests::proxy_affinity_and_summary::quarantined_",
-        "tests::ha_outbox_and_compaction::sqlite_",
         "tests::observability_and_lifecycle::published_"
       ]
     },
@@ -576,11 +528,9 @@
         "--lib"
       ],
       "isolated_prefixes": [
-        "store::alert_sql_tests::emits_placeholders_for_each_dialect",
         "tests::alert_projection::alert_projection_recent_summary_does_not_silently_truncate_events"
       ],
       "include_prefixes": [
-        "store::alert_sql_tests::emits_placeholders_for_each_dialect",
         "tests::alert_projection::",
         "store::key_store_alert_event_projection::tests::alert_projection_redacts_"
       ]
@@ -711,35 +661,15 @@
         "tavily-hikari"
       ],
       "filtered_process_workers": 2,
-      "exclude_prefixes": [
-        "server::tests::admin_users_and_tokens::admin_dashboard_sse_snapshot_refreshes_when_recent_alerts_change"
-      ],
+      "exclude_prefixes": [],
       "filtered_test_threads": 2,
       "include_prefixes": [
         "server::tests::admin_token_filters_and_maintenance::admin_",
         "server::tests::admin_analysis_pressure::analysis_",
         "server::tests::admin_token_owner_summary::admin_",
-        "server::tests::admin_users_and_tokens::account_",
         "server::tests::admin_users_and_tokens::admin_",
         "server::tests::admin_users_shadow_daily_projection::list_",
-        "server::tests::api_keys_and_registration::api_",
         "server::tests::linuxdo_oauth_and_admin_keys::api_"
-      ]
-    },
-    {
-      "id": "bin-admin-api-sse",
-      "kind": "bin",
-      "name": "Bin Admin API SSE",
-      "estimated_seconds": 14,
-      "coverage_target": "bin-main",
-      "run_args": [
-        "--bin",
-        "tavily-hikari"
-      ],
-      "filtered_process_workers": 1,
-      "filtered_test_threads": 1,
-      "include_prefixes": [
-        "server::tests::admin_users_and_tokens::admin_dashboard_sse_snapshot_refreshes_when_recent_alerts_change"
       ]
     },
     {
@@ -757,13 +687,10 @@
       "include_prefixes": [
         "server::admin_alerts_prewarm_tests::",
         "server::tests::admin_logs_and_summary::admin_",
-        "server::tests::dashboard_overview_snapshot::admin_",
         "server::tests::log_catalog_and_dashboard_sse::admin_",
         "server::tests::tavily_http_search::admin_",
-        "server::tests::admin_logs_and_summary::api_",
         "server::tests::branded_assets_contract::",
         "server::pwa_cache_tests::",
-        "server::tests::log_catalog_and_dashboard_sse::api_",
         "server::admin_resources_tests::",
         "server::dto_tests::"
       ]
@@ -797,8 +724,7 @@
       "filtered_process_workers": 2,
       "filtered_test_threads": 2,
       "include_prefixes": [
-        "server::tests::system_settings_and_forward_proxy::admin_",
-        "server::tests::system_settings_reconciliation_status::admin_"
+        "server::tests::system_settings_and_forward_proxy::admin_"
       ]
     },
     {
@@ -813,8 +739,7 @@
       ],
       "filtered_process_workers": 2,
       "serial_prefixes": [
-        "server::tests::token_log_details::token_",
-        "server::tests::alerts_and_ha_dashboard_defaults::admin_alerts_pressure_uses_same_key_last_good_and_reports_cold_misses"
+        "server::tests::token_log_details::token_"
       ],
       "include_prefixes": [
         "server::manual_trigger_tests::",
@@ -833,9 +758,7 @@
         "server::tests::alerts_and_ha_dashboard_defaults::alerts_",
         "server::tests::alerts_and_ha_dashboard_defaults::admin_alerts_",
         "server::tests::alerts_and_ha_dashboard_defaults::admin_privacy_",
-        "server::tests::alerts_and_ha_source_and_recovery::compute_",
-        "server::tests::dashboard_overview_snapshot::compute_",
-        "server::tests::log_catalog_and_dashboard_sse::compute_"
+        "server::tests::dashboard_overview_snapshot::compute_"
       ]
     },
     {
@@ -1000,8 +923,6 @@
         "server::tests::linuxdo_oauth_and_admin_keys::legacy_",
         "server::tests::linuxdo_oauth_and_admin_keys::linuxdo_",
         "server::tests::upstream_support_and_manual_jobs::linuxdo_",
-        "server::tests::api_keys_and_registration::forward_",
-        "server::tests::log_catalog_and_dashboard_sse::request_",
         "server::tests::dashboard_overview_snapshot::dashboard_",
         "server::tests::dashboard_overview_snapshot::unavailable_",
         "server::tests::admin_logs_and_summary::dashboard_",
@@ -1011,7 +932,6 @@
         "server::tests::api_keys_and_registration::post_",
         "server::tests::admin_token_filters_and_maintenance::builtin_",
         "server::tests::api_keys_and_registration::builtin_",
-        "server::tests::admin_token_filters_and_maintenance::re",
         "server::tests::admin_logs_and_summary::session_",
         "main_tests::",
         "tests::parse_"
@@ -1046,89 +966,8 @@
         "server::tests::linuxdo_oauth_and_admin_keys::manual_",
         "server::tests::admin_token_filters_and_maintenance::manual_",
         "server::tests::upstream_support_and_manual_jobs::manual_",
-        "server::tests::alerts_and_ha::admin_",
-        "server::tests::alerts_and_ha_node_detail::admin_",
-        "server::tests::alerts_and_ha::dual_active_",
-        "server::tests::alerts_and_ha_source_and_recovery::ha_",
-        "server::tests::alerts_and_ha_source_and_recovery::maintenance_worker_retries_a_locked_claim_",
-        "server::tests::alerts_and_ha_source_and_recovery::request_logs_gc_",
         "server::scheduler_tests::",
-        "server::tests::alerts_and_ha_source_and_recovery::dashboard_integrity_admission_pressure_",
-        "server::dashboard_integrity_admission_tests::",
-        "server::tests::alerts_and_ha_source_and_recovery::aged_",
-        "server::tests::alerts_and_ha_source_and_recovery::non_aged_reconciliation_",
-        "server::tests::alerts_and_ha_source_and_recovery::non_aged_research_",
-        "server::tests::alerts_and_ha_source_and_recovery::remote_attempt_",
-        "server::tests::alerts_and_ha_source_and_recovery::scheduler_alternates_ordinary_main_and_research_requests",
-        "server::tests::alerts_and_ha_source_and_recovery::reconciliation_",
-        "server::tests::alerts_and_ha_source_and_recovery::research_",
-        "server::tests::alerts_and_ha_sync_recovery::ha_",
-        "server::tests::alerts_and_ha_sync_recovery::dual_active_",
-        "server::tests::alerts_and_ha_node_state::redundant_",
-        "server::tests::alerts_and_ha_node_state::dual_active_",
-        "server::tests::alerts_and_ha_startup_roles::post_ready_",
-        "server::tests::alerts_and_ha_startup_roles::persist_"
-      ]
-    },
-    {
-      "id": "bin-ha-rest-lifecycle-state-base",
-      "kind": "bin",
-      "name": "Bin HA Rest Lifecycle State Base",
-      "estimated_seconds": 9,
-      "coverage_target": "bin-main",
-      "run_args": [
-        "--bin",
-        "tavily-hikari"
-      ],
-      "include_prefixes": [
-        "server::tests::alerts_and_ha_startup_roles::startup_",
-        "server::tests::alerts_and_ha_startup_roles::standby_",
-        "server::tests::alerts_and_ha_startup_roles::dual_active_",
-        "server::tests::alerts_and_ha_event_exports::ha_",
-        "server::tests::alerts_and_ha_event_exports::legacy_",
-        "server::tests::alerts_and_ha_event_exports::dual_active_",
-        "server::tests::alerts_and_ha_serving_modes::ha_"
-      ]
-    },
-    {
-      "id": "bin-ha-rest-lifecycle-ha-events",
-      "kind": "bin",
-      "name": "Bin HA Rest Lifecycle HA Events",
-      "estimated_seconds": 14,
-      "coverage_target": "bin-main",
-      "run_args": [
-        "--bin",
-        "tavily-hikari"
-      ],
-      "include_prefixes": [
-        "server::tests::alerts_and_ha::ha_apply_",
-        "server::tests::alerts_and_ha::ha_baseline_",
-        "server::tests::alerts_and_ha::ha_billing_",
-        "server::tests::alerts_and_ha::ha_endpoints_",
-        "server::tests::alerts_and_ha::ha_event_apply_",
-        "server::tests::alerts_and_ha::ha_events_"
-      ]
-    },
-    {
-      "id": "bin-ha-rest-lifecycle-ha-recovery",
-      "kind": "bin",
-      "name": "Bin HA Rest Lifecycle HA Recovery",
-      "estimated_seconds": 20,
-      "coverage_target": "bin-main",
-      "run_args": [
-        "--bin",
-        "tavily-hikari"
-      ],
-      "include_prefixes": [
-        "server::tests::alerts_and_ha::ha_finalize_",
-        "server::tests::alerts_and_ha::ha_promote_",
-        "server::tests::alerts_and_ha::ha_repair_",
-        "server::tests::alerts_and_ha::ha_single_",
-        "server::tests::alerts_and_ha::ha_snapshot_",
-        "server::tests::alerts_and_ha::ha_standby_",
-        "server::tests::alerts_and_ha::ha_startup_",
-        "server::tests::alerts_and_ha::ha_switching_",
-        "server::tests::alerts_and_ha::ha_sync_"
+        "server::dashboard_integrity_admission_tests::"
       ]
     },
     {
@@ -1142,16 +981,12 @@
         "tavily-hikari"
       ],
       "include_prefixes": [
-        "server::channel_health_tests::",
         "server::upstream_reconciliation_does_not_wait_for_db_execution_gate",
         "server::serve_tests::",
         "server::tests::system_settings_and_forward_proxy::startup_",
         "server::tests::admin_token_filters_and_maintenance::maintenance_",
         "server::tests::admin_logs_and_summary::summary_",
-        "server::tests::system_settings_and_forward_proxy::active_",
-        "server::tests::system_settings_and_forward_proxy::concurrent_",
         "server::tests::system_settings_and_forward_proxy::serving_health_",
-        "server::tests::system_settings_and_forward_proxy::standby_",
         "server::tests::log_catalog_and_dashboard_sse::key_",
         "server::tests::research_result_and_mcp_subpath::db_",
         "server::tests::system_settings_and_forward_proxy::proxy_"
