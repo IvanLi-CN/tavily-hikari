@@ -758,7 +758,8 @@
         "server::tests::alerts_and_ha_dashboard_defaults::alerts_",
         "server::tests::alerts_and_ha_dashboard_defaults::admin_alerts_",
         "server::tests::alerts_and_ha_dashboard_defaults::admin_privacy_",
-        "server::tests::dashboard_overview_snapshot::compute_"
+        "server::tests::dashboard_overview_snapshot::compute_",
+        "server::tests::admin_token_filters_and_maintenance::registration_paused_route_"
       ]
     },
     {
