@@ -161,6 +161,7 @@ prepare_context() {
   cp "$ROOT_DIR/Dockerfile" "$ROOT_DIR/.dockerignore" "$ROOT_DIR/Cargo.toml" \
     "$ROOT_DIR/Cargo.lock" "$ROOT_DIR/build.rs" "$ROOT_DIR/rust-toolchain.toml" "$output/"
   cp -a "$ROOT_DIR/src" "$output/src"
+  cp -a "$ROOT_DIR/crates" "$output/crates"
   cp "$ROOT_DIR/scripts/docker-entrypoint.sh" "$ROOT_DIR/scripts/docker-healthcheck.sh" "$output/scripts/"
   cp -a "$dist" "$output/web/dist"
   find "$output" -exec touch -h -d "@$epoch" {} +
