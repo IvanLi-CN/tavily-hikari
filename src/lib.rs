@@ -358,20 +358,19 @@ pub fn format_request_logs_gc_report_message(
 }
 
 pub async fn run_request_logs_gc_once(
-    database_path: &str,
+    database_url: &str,
     options: RequestLogsGcOptions,
 ) -> Result<RequestLogsGcReport, ProxyError> {
-    run_request_logs_gc_once_with_time(database_path, options, BackendTime::system()).await
+    run_request_logs_gc_once_with_time(database_url, options, BackendTime::system()).await
 }
 
 pub(crate) async fn run_request_logs_gc_once_with_time(
-    database_path: &str,
+    database_url: &str,
     options: RequestLogsGcOptions,
     backend_time: BackendTime,
 ) -> Result<RequestLogsGcReport, ProxyError> {
     let key_store =
-        crate::store::KeyStore::open_for_request_logs_gc_with_time(database_path, backend_time)
-            .await?;
+        crate::store::KeyStore::new_postgres_with_time(database_url, backend_time).await?;
     let settings = key_store.get_system_settings().await?;
     let retention_days = settings.request_log_retention.max_log_retention_days;
     let threshold = configured_request_logs_retention_threshold_utc_ts_at(
@@ -389,10 +388,10 @@ pub(crate) async fn run_request_logs_gc_once_with_time(
 }
 
 pub async fn run_request_statistics_recovery_once(
-    database_path: &str,
+    database_url: &str,
     options: RequestStatisticsRecoveryOptions,
 ) -> Result<RequestStatisticsRecoveryReport, ProxyError> {
-    run_request_statistics_recovery_once_with_time(database_path, options, BackendTime::system())
+    run_request_statistics_recovery_once_with_time(database_url, options, BackendTime::system())
         .await
 }
 
@@ -477,7 +476,7 @@ fn request_statistics_recovery_budget_report(
 }
 
 pub(crate) async fn run_request_statistics_recovery_once_with_time(
-    database_path: &str,
+    database_url: &str,
     options: RequestStatisticsRecoveryOptions,
     backend_time: BackendTime,
 ) -> Result<RequestStatisticsRecoveryReport, ProxyError> {
@@ -496,12 +495,17 @@ pub(crate) async fn run_request_statistics_recovery_once_with_time(
     let deadline =
         backend_time.deadline_after(Duration::from_secs(options.max_runtime_secs.max(1)));
     let target_day_end = next_local_day_start_utc_ts(options.target_day_start);
+    let _ownership = tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        crate::store::acquire_request_statistics_recovery_ownership(database_url),
+    )
+    .await
+    .map_err(|_| {
+        ProxyError::Other("request statistics recovery bootstrap exceeded its budget".to_string())
+    })??;
     let key_store = tokio::time::timeout(
         deadline.saturating_duration_since(Instant::now()),
-        crate::store::KeyStore::open_for_request_statistics_recovery_with_time(
-            database_path,
-            backend_time.clone(),
-        ),
+        crate::store::KeyStore::new_postgres_with_time(database_url, backend_time.clone()),
     )
     .await
     .map_err(|_| {

@@ -60,13 +60,21 @@ impl Drop for BackendGuard {
     }
 }
 
-fn spawn_backend_process(
+fn test_database_url() -> String {
+    let base = std::env::var("TAVILY_TEST_PG_URL")
+        .expect("TAVILY_TEST_PG_URL must name the test database");
+    tavily_hikari::with_test_search_path(&tavily_hikari::test_database_url_with_isolation(&base))
+}
+
+async fn spawn_backend_process(
     keys: &[String],
     upstream: &str,
     usage_base: &str,
     port: u16,
     db_path: &Path,
 ) -> BackendGuard {
+    let database_url = test_database_url();
+    tavily_hikari::ensure_test_database(&database_url).await;
     let mut cmd = Command::new(support_binaries::resolve_support_binary(
         "TAVILY_HIKARI_TEST_BIN",
         env!("CARGO_BIN_EXE_tavily-hikari"),
@@ -77,6 +85,9 @@ fn spawn_backend_process(
         .arg(port.to_string())
         .arg("--db-path")
         .arg(db_path)
+        .arg("--database-url")
+        .arg(&database_url)
+        .arg("--no-auto-migrate")
         .arg("--upstream")
         .arg(upstream)
         .arg("--usage-base")
@@ -121,8 +132,8 @@ async fn wait_for_health(port: u16) {
 }
 
 async fn connect_test_pool(_db_path: impl AsRef<std::path::Path>) -> sqlx::PgPool {
-    let url = std::env::var("TAVILY_TEST_PG_URL")
-        .expect("TAVILY_TEST_PG_URL must name the test database");
+    let url = test_database_url();
+    tavily_hikari::ensure_test_database(&url).await;
     sqlx::PgPool::connect(&url)
         .await
         .expect("connect the PostgreSQL test database")
@@ -631,7 +642,7 @@ async fn fetch_mcp_session_record(db_path: &Path, proxy_session_id: &str) -> Mcp
         r#"
         SELECT proxy_session_id, upstream_session_id, upstream_key_id, revoked_at
         FROM mcp_sessions
-        WHERE proxy_session_id = ?
+        WHERE proxy_session_id = $1
         LIMIT 1
         "#,
     )
@@ -693,7 +704,7 @@ async fn insert_user(pool: &sqlx::PgPool, user_id: &str) {
     sqlx::query(
         r#"
         INSERT INTO users (id, display_name, username, avatar_template, active, created_at, updated_at, last_login_at)
-        VALUES (?, ?, ?, NULL, 1, ?, ?, ?)
+        VALUES ($1, $2, $3, NULL, 1, $4, $5, $6)
         "#,
     )
     .bind(user_id)
@@ -721,7 +732,7 @@ async fn insert_default_account_quota_limits(pool: &sqlx::PgPool, user_id: &str)
             created_at,
             updated_at
         )
-        VALUES (?, ?, ?, ?, 5, 1, ?, ?)
+        VALUES ($1, $2, $3, $4, 5, 1, $5, $6)
         "#,
     )
     .bind(user_id)
@@ -742,7 +753,7 @@ async fn insert_bound_token(pool: &sqlx::PgPool, user_id: &str, token_id: &str, 
         INSERT INTO auth_tokens
             (id, secret, enabled, note, group_name, total_requests, created_at, last_used_at, deleted_at)
         VALUES
-            (?, ?, 1, ?, NULL, 0, ?, NULL, NULL)
+            ($1, $2, 1, $3, NULL, 0, $4, NULL, NULL)
         "#,
     )
     .bind(token_id)
@@ -756,7 +767,7 @@ async fn insert_bound_token(pool: &sqlx::PgPool, user_id: &str, token_id: &str, 
     sqlx::query(
         r#"
         INSERT INTO user_token_bindings (user_id, token_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?)
+        VALUES ($1, $2, $3, $4)
         "#,
     )
     .bind(user_id)
@@ -811,7 +822,7 @@ async fn mcp_session_affinity_settings_rebalance_new_sessions_without_breaking_e
     let upstream_url = format!("http://{}/mcp", upstream.addr);
     let usage_base = format!("http://{}", upstream.addr);
     let _backend =
-        spawn_backend_process(&upstream_keys, &upstream_url, &usage_base, port, &db_path);
+        spawn_backend_process(&upstream_keys, &upstream_url, &usage_base, port, &db_path).await;
     wait_for_health(port).await;
 
     let base_url = format!("http://127.0.0.1:{port}");
@@ -967,7 +978,7 @@ async fn mcp_session_affinity_prefers_user_subject_over_individual_token_subject
     let upstream_url = format!("http://{}/mcp", upstream.addr);
     let usage_base = format!("http://{}", upstream.addr);
     let _backend =
-        spawn_backend_process(&upstream_keys, &upstream_url, &usage_base, port, &db_path);
+        spawn_backend_process(&upstream_keys, &upstream_url, &usage_base, port, &db_path).await;
     wait_for_health(port).await;
 
     let base_url = format!("http://127.0.0.1:{port}");
@@ -1090,7 +1101,7 @@ async fn mcp_session_init_avoids_rate_limited_key_for_new_sessions_without_movin
     let upstream_url = format!("http://{}/mcp", upstream.addr);
     let usage_base = format!("http://{}", upstream.addr);
     let _backend =
-        spawn_backend_process(&upstream_keys, &upstream_url, &usage_base, port, &db_path);
+        spawn_backend_process(&upstream_keys, &upstream_url, &usage_base, port, &db_path).await;
     wait_for_health(port).await;
 
     let key_records = fetch_api_key_records(&db_path).await;
@@ -1147,7 +1158,7 @@ async fn mcp_session_init_avoids_rate_limited_key_for_new_sessions_without_movin
         r#"
         SELECT cooldown_until, retry_after_secs
         FROM api_key_transient_backoffs
-        WHERE key_id = ? AND scope = 'mcp_session_init'
+        WHERE key_id = $1 AND scope = 'mcp_session_init'
         LIMIT 1
         "#,
     )

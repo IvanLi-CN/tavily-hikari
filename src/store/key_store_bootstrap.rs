@@ -358,11 +358,7 @@ pub async fn ensure_test_database(database_url: &str) {
         return;
     }
 
-    let Ok(admin) = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&base)
-        .await
-    else {
+    let Ok(admin) = PgPoolOptions::new().max_connections(1).connect(&base).await else {
         return;
     };
 
@@ -375,15 +371,20 @@ pub async fn ensure_test_database(database_url: &str) {
     .await
     .unwrap_or(false);
     if !template_exists {
-        let _ = sqlx::query(&format!("CREATE DATABASE \"{TEMPLATE}\""))
+        if let Err(error) = sqlx::query(&format!("CREATE DATABASE \"{TEMPLATE}\""))
             .execute(&admin)
-            .await;
+            .await
+        {
+            eprintln!("test template create failed: {error}");
+        }
         if let Ok(pool) = PgPoolOptions::new()
             .max_connections(1)
             .connect(&with_test_database_name(&base, TEMPLATE))
             .await
         {
-            let _ = crate::store::pg::PgStore::run_migrations(&pool).await;
+            if let Err(error) = crate::store::pg::PgStore::run_migrations(&pool).await {
+                eprintln!("test template migration failed: {error}");
+            }
             pool.close().await;
         }
     }
@@ -395,12 +396,14 @@ pub async fn ensure_test_database(database_url: &str) {
     .fetch_one(&admin)
     .await
     .unwrap_or(false);
-    if !exists {
-        let _ = sqlx::query(&format!(
+    if !exists
+        && let Err(error) = sqlx::query(&format!(
             "CREATE DATABASE \"{database}\" TEMPLATE \"{TEMPLATE}\""
         ))
         .execute(&admin)
-        .await;
+        .await
+    {
+        eprintln!("test database clone failed: {error}");
     }
     admin.close().await;
 }

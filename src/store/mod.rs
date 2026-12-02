@@ -91,6 +91,32 @@ pub(crate) fn acquire_observability_service_exclusive_lock(
     Ok(file)
 }
 
+/// Process-exclusive ownership for the one-shot statistics recovery.
+///
+/// PostgreSQL has no sidecar file to flock, so the contract is carried by a
+/// session advisory lock that lives as long as the connection is held.
+pub(crate) async fn acquire_request_statistics_recovery_ownership(
+    database_url: &str,
+) -> Result<sqlx::PgConnection, ProxyError> {
+    use sqlx::Connection;
+
+    let mut connection = sqlx::PgConnection::connect(database_url)
+        .await
+        .map_err(ProxyError::Database)?;
+    let acquired: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtext('tavily_hikari.request_statistics_recovery'))",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .map_err(ProxyError::Database)?;
+    if !acquired {
+        return Err(ProxyError::Other(
+            "request statistics recovery requires exclusive database ownership; another process holds the recovery lock".to_string(),
+        ));
+    }
+    Ok(connection)
+}
+
 pub(crate) fn acquire_schema_startup_lock(database_path: &str) -> Result<File, ProxyError> {
     let lock_path = schema_startup_lock_sidecar_path(database_path);
     let file = open_observability_lock_file(&lock_path, true).map_err(|err| {

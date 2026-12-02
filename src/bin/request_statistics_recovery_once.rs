@@ -15,9 +15,9 @@ use tavily_hikari::{
     about = "Run one bounded, exclusive request statistics integrity and retention recovery pass"
 )]
 struct Cli {
-    /// SQLite database path to recover.
-    #[arg(long, env = "PROXY_DB_PATH", default_value = "data/tavily_proxy.db")]
-    db_path: String,
+    /// PostgreSQL connection string that holds the data to recover.
+    #[arg(long, env = "PROXY_DATABASE_URL", hide_env_values = true)]
+    database_url: String,
 
     /// Explicit local-day start in UTC seconds for the fixed recovery target.
     #[arg(long, value_parser = positive_i64)]
@@ -122,7 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         gc_max_batches: cli.gc_max_batches,
         gc_inter_batch_sleep_ms: cli.gc_inter_batch_sleep_ms,
     };
-    let exit_code = match run_request_statistics_recovery_once(&cli.db_path, options).await {
+    let exit_code = match run_request_statistics_recovery_once(&cli.database_url, options).await {
         Ok(report) => {
             if cli.json {
                 write_json(io::stdout().lock(), &report)?;
