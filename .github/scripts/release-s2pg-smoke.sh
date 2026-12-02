@@ -215,7 +215,8 @@ end_section
 print_section "load baseline plus fixture rows into PostgreSQL"
 run_migrator load \
   --snapshot /work/snapshot/sample.snapshot.db \
-  --database-url "${PG_URL}"
+  --database-url "${PG_URL}" \
+  --reset
 
 baseline_tables="$(count_matching_tables)"
 if [[ "${baseline_tables}" != "${EXPECTED_BASELINE_TABLES}" ]]; then
