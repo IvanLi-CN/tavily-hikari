@@ -174,6 +174,17 @@ try:
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        CREATE TABLE auth_tokens (
+            id TEXT PRIMARY KEY,
+            secret TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            note TEXT,
+            group_name TEXT,
+            total_requests INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            last_used_at INTEGER,
+            deleted_at INTEGER
+        );
         CREATE TABLE auth_token_quota (
             token_id TEXT PRIMARY KEY,
             month_start INTEGER NOT NULL,
@@ -181,6 +192,10 @@ try:
         );
         INSERT INTO meta (key, value) VALUES ('schema_version', 'release-smoke');
         INSERT INTO meta (key, value) VALUES ('release_smoke_payload', 'bytea-probe');
+        INSERT INTO auth_tokens (id, secret, created_at)
+            VALUES ('thsmoketoken0001', 'smoke-secret-0001', 1790000000);
+        INSERT INTO auth_tokens (id, secret, created_at)
+            VALUES ('thsmoketoken0002', 'smoke-secret-0002', 1790000000);
         INSERT INTO auth_token_quota (token_id, month_start, month_count)
             VALUES ('thsmoketoken0001', 20454, 7);
         INSERT INTO auth_token_quota (token_id, month_start, month_count)
