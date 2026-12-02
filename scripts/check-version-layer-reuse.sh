@@ -91,15 +91,16 @@ if [[ -n "$CODEX_THREAD_ID" ]]; then
 fi
 
 # The service refuses to start without a PostgreSQL DSN. The check publishes a
-# disposable server on loopback and reaches it through host-gateway, so the
-# container never depends on user-network DNS aliases.
+# disposable server on a random host port and reaches it through host-gateway.
+# The port must be bound on the bridge gateway, not on 127.0.0.1, or the
+# container sees the host only as a non-loopback address.
 PG_CONTAINER="${IMAGE_TAG_PREFIX}-pg"
 PG_DATABASE="hikari"
 PG_PORT=""
 PG_URL=""
 start_postgres() {
   docker run --detach --name "$PG_CONTAINER" \
-    --publish 127.0.0.1::5432 \
+    --publish 5432 \
     --env POSTGRES_PASSWORD=ci --env POSTGRES_DB="$PG_DATABASE" \
     "${DOCKER_LABEL_ARGS[@]}" postgres:18 >/dev/null
   for _ in $(seq 1 90); do
