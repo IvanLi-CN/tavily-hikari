@@ -115,7 +115,10 @@ class MigratorImageContractTests(unittest.TestCase):
         self.assertIn("ca-certificates", migrate)
 
         stages = re.findall(r"^FROM \S+ AS (\w[\w.-]*)", self.dockerfile, re.M)
-        self.assertEqual(stages[-1], "migrate")
+        # The default target must stay the service image: compose, the release
+        # build and the version-layer acceptance all build without --target.
+        self.assertEqual(stages[-1], "runtime")
+        self.assertIn("migrate", stages)
 
     def test_docker_native_builds_and_smokes_both_images(self):
         block = job_block(self.workflow, "docker-native")
