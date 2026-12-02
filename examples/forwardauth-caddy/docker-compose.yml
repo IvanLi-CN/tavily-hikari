@@ -62,7 +62,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      upstream-mock: {}
+      upstream-mock:
+        condition: service_started
 
 volumes:
   tavily-hikari-pg:
