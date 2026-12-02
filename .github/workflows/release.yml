@@ -476,6 +476,20 @@ jobs:
     if: ${{ needs.prepare.outputs.should_release == 'true' }}
     permissions:
       contents: read
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: smoke
+          POSTGRES_PASSWORD: smoke
+          POSTGRES_DB: smoke
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U smoke -d smoke"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
     strategy:
       fail-fast: false
       matrix:
@@ -562,6 +576,7 @@ jobs:
             --bind 127.0.0.1 \
             --port "${port}" \
             --db-path "${db_path}" \
+            --database-url "postgres://smoke:smoke@127.0.0.1:5432/smoke" \
             --dev-open-admin \
             >"${smoke_root}/stdout.log" \
             2>"${smoke_root}/stderr.log" &
@@ -620,6 +635,20 @@ jobs:
     if: ${{ needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.supports_portable == 'true' }}
     permissions:
       contents: read
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: smoke
+          POSTGRES_PASSWORD: smoke
+          POSTGRES_DB: smoke
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U smoke -d smoke"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
     strategy:
       fail-fast: false
       matrix:
@@ -745,6 +774,7 @@ jobs:
             --bind 127.0.0.1 \
             --port "${port}" \
             --db-path "${db_path}" \
+            --database-url "postgres://smoke:smoke@127.0.0.1:5432/smoke" \
             --dev-open-admin \
             >"${smoke_root}/stdout.log" \
             2>"${smoke_root}/stderr.log" &
