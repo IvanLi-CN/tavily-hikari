@@ -1,0 +1,20 @@
+[package]
+name = "s2pg"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+# The migration tool is the only crate that may depend on SQLite. The server crate must stay
+# free of `sqlx/sqlite` and `libsqlite3-sys` so its image ships no SQLite runtime at all
+# (REQ-PG-001 in docs/specs/sqlite-to-postgresql/SPEC.md).
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+chrono = { version = "0.4", features = ["clock"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.7", features = ["runtime-tokio", "sqlite", "postgres", "macros"] }
+tempfile = "3"
+thiserror = "1.0"
+tokio = { version = "1.37", features = ["macros", "rt-multi-thread"] }

@@ -28,7 +28,7 @@ async fn reconciliation_source_updates_rederive_current_group_identity() {
     let insert_usage = r#"INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, settlement_mode,
             period_start, period_end, request_count, first_used_at, last_used_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, 'shadow', ?, ?, 1, 1, 2, 3)"#;
+          ) VALUES ($1, $2, $3, $4, $5, 'shadow', $6, $7, 1, 1, 2, 3)"#;
     for (key_id, project_id, billing_subject, period_start, period_end) in [
         (
             &first_key_id,
@@ -53,30 +53,30 @@ async fn reconciliation_source_updates_rederive_current_group_identity() {
             .bind(billing_subject)
             .bind(period_start)
             .bind(period_end)
-            .execute(&proxy.key_store.pool)
+            .execute(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("insert reconciliation source row");
     }
 
     sqlx::query(
         "UPDATE upstream_reconciliation_usage SET token_id = 'source-identity-next-token' \
-         WHERE token_id = ? AND key_id = ? AND period_code = ?",
+         WHERE token_id = $1 AND key_id = $2 AND period_code = $3",
     )
     .bind(token_id)
     .bind(&first_key_id)
     .bind(period_code)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("move lexically first source row into a new token group");
 
     let old_group: (String, String, String, i64, i64, String, i64) = sqlx::query_as(
         "SELECT project_id, billing_subject, settlement_mode, period_start, period_end, \
          scheduling_key_id, work_generation FROM upstream_reconciliation_work \
-         WHERE token_id = ? AND period_code = ?",
+         WHERE token_id = $1 AND period_code = $2",
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read rederived old source group");
     assert_eq!(
@@ -94,10 +94,10 @@ async fn reconciliation_source_updates_rederive_current_group_identity() {
     let new_group: (String, String, String, i64, i64, String, i64) = sqlx::query_as(
         "SELECT project_id, billing_subject, settlement_mode, period_start, period_end, \
          scheduling_key_id, work_generation FROM upstream_reconciliation_work \
-         WHERE token_id = 'source-identity-next-token' AND period_code = ?",
+         WHERE token_id = 'source-identity-next-token' AND period_code = $1",
     )
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read rederived new source group");
     assert_eq!(
@@ -141,7 +141,7 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
     let insert_usage = r#"INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, settlement_mode,
             period_start, period_end, request_count, first_used_at, last_used_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, 'shadow', ?, ?, 1, 1, 2, 3)"#;
+          ) VALUES ($1, $2, $3, $4, $5, 'shadow', $6, $7, 1, 1, 2, 3)"#;
     for (key_id, project_id, billing_subject, period_start, period_end) in [
         (
             &first_key_id,
@@ -166,54 +166,54 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
             .bind(billing_subject)
             .bind(period_start)
             .bind(period_end)
-            .execute(&proxy.key_store.pool)
+            .execute(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("insert reconciliation source row");
     }
 
     let initial_generation: i64 = sqlx::query_scalar(
         "SELECT work_generation FROM upstream_reconciliation_work \
-         WHERE token_id = ? AND period_code = ?",
+         WHERE token_id = $1 AND period_code = $2",
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read initial work generation");
     for key_id in [&first_key_id, &second_key_id] {
         sqlx::query(
             "INSERT INTO upstream_reconciliation_key_observations (\
              token_id, period_code, work_generation, key_id, upstream_usage, observed_at\
-             ) VALUES (?, ?, ?, ?, 7, 3)",
+             ) VALUES ($1, $2, $3, $4, 7, 3)",
         )
         .bind(token_id)
         .bind(period_code)
         .bind(initial_generation)
         .bind(key_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("record prior-generation observation");
     }
 
     sqlx::query(
         "DELETE FROM upstream_reconciliation_usage \
-         WHERE token_id = ? AND key_id = ? AND period_code = ?",
+         WHERE token_id = $1 AND key_id = $2 AND period_code = $3",
     )
     .bind(token_id)
     .bind(&first_key_id)
     .bind(period_code)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("remove one source Key");
 
     let retained_group: (String, String, i64, i64, String, i64, i64) = sqlx::query_as(
         "SELECT project_id, billing_subject, period_start, period_end, scheduling_key_id, \
                 work_generation, next_attempt_at \
-         FROM upstream_reconciliation_work WHERE token_id = ? AND period_code = ?",
+         FROM upstream_reconciliation_work WHERE token_id = $1 AND period_code = $2",
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read rederived source group after key removal");
     assert_eq!(
@@ -232,12 +232,12 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
         "SELECT COUNT(*) FROM upstream_reconciliation_key_observations o \
          JOIN upstream_reconciliation_work w \
            ON w.token_id = o.token_id AND w.period_code = o.period_code \
-         WHERE o.token_id = ? AND o.period_code = ? \
+         WHERE o.token_id = $1 AND o.period_code = $2 \
            AND o.work_generation = w.work_generation",
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read current-generation observations");
     assert_eq!(
@@ -247,21 +247,21 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
 
     sqlx::query(
         "DELETE FROM upstream_reconciliation_usage \
-         WHERE token_id = ? AND key_id = ? AND period_code = ?",
+         WHERE token_id = $1 AND key_id = $2 AND period_code = $3",
     )
     .bind(token_id)
     .bind(&second_key_id)
     .bind(period_code)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("remove final source Key");
     let empty_group_generation: i64 = sqlx::query_scalar(
         "SELECT work_generation FROM upstream_reconciliation_work \
-         WHERE token_id = ? AND period_code = ?",
+         WHERE token_id = $1 AND period_code = $2",
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read fenced empty source group");
     assert_eq!(empty_group_generation, initial_generation + 2);
@@ -276,11 +276,11 @@ async fn reconciliation_source_key_removal_rederives_identity_and_fences_observa
     .expect("warm reopen preserves the delete trigger migration");
     let persisted_generation: i64 = sqlx::query_scalar(
         "SELECT work_generation FROM upstream_reconciliation_work \
-         WHERE token_id = ? AND period_code = ?",
+         WHERE token_id = $1 AND period_code = $2",
     )
     .bind(token_id)
     .bind(period_code)
-    .fetch_one(&reopened.key_store.pool)
+    .fetch_one(reopened.key_store.pg().expect("pg pool"))
     .await
     .expect("read fenced generation after restart");
     assert_eq!(persisted_generation, empty_group_generation);
@@ -325,7 +325,7 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
     let insert_usage = r#"INSERT INTO upstream_reconciliation_usage (
             token_id, key_id, period_code, project_id, billing_subject, settlement_mode,
             period_start, period_end, request_count, first_used_at, last_used_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, 'shadow', ?, ?, 1, 1, 2, 3)"#;
+          ) VALUES ($1, $2, $3, $4, $5, 'shadow', $6, $7, 1, 1, 2, 3)"#;
     for key_id in [&first_key_id, &second_key_id] {
         sqlx::query(insert_usage)
             .bind(&candidate.token_id)
@@ -335,17 +335,17 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
             .bind(&candidate.billing_subject)
             .bind(candidate.period_start)
             .bind(candidate.period_end)
-            .execute(&proxy.key_store.pool)
+            .execute(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("insert reconciliation source row");
     }
     let current_generation: i64 = sqlx::query_scalar(
         "SELECT work_generation FROM upstream_reconciliation_work \
-         WHERE token_id = ? AND period_code = ?",
+         WHERE token_id = $1 AND period_code = $2",
     )
     .bind(&candidate.token_id)
     .bind(&candidate.period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read initial work generation");
     proxy
@@ -373,21 +373,21 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
 
     sqlx::query(
         "UPDATE upstream_reconciliation_usage SET request_count = request_count + 1 \
-         WHERE token_id = ? AND key_id = ? AND period_code = ?",
+         WHERE token_id = $1 AND key_id = $2 AND period_code = $3",
     )
     .bind(&candidate.token_id)
     .bind(&first_key_id)
     .bind(&candidate.period_code)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("change one Key's logical source identity");
     let next_generation: i64 = sqlx::query_scalar(
         "SELECT work_generation FROM upstream_reconciliation_work \
-         WHERE token_id = ? AND period_code = ?",
+         WHERE token_id = $1 AND period_code = $2",
     )
     .bind(&candidate.token_id)
     .bind(&candidate.period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read reopened work generation");
     assert_eq!(next_generation, current_generation + 1);
@@ -423,16 +423,16 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
         .bind(&candidate.billing_subject)
         .bind(candidate.period_start)
         .bind(candidate.period_end)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("add a Key to the logical source set");
     let key_set_generation: i64 = sqlx::query_scalar(
         "SELECT work_generation FROM upstream_reconciliation_work \
-         WHERE token_id = ? AND period_code = ?",
+         WHERE token_id = $1 AND period_code = $2",
     )
     .bind(&candidate.token_id)
     .bind(&candidate.period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read work generation after Key set change");
     assert_eq!(key_set_generation, next_generation + 1);
@@ -456,13 +456,13 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
 
     let changed_billing_subject = "token:key-source-identity-next";
     sqlx::query(
-        "UPDATE upstream_reconciliation_usage SET billing_subject = ? \
-         WHERE token_id = ? AND period_code = ?",
+        "UPDATE upstream_reconciliation_usage SET billing_subject = $1 \
+         WHERE token_id = $2 AND period_code = $3",
     )
     .bind(changed_billing_subject)
     .bind(&candidate.token_id)
     .bind(&candidate.period_code)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("change the candidate-global logical source identity");
     let globally_changed_candidate = UpstreamReconciliationCandidate {
@@ -471,11 +471,11 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
     };
     let global_generation: i64 = sqlx::query_scalar(
         "SELECT work_generation FROM upstream_reconciliation_work \
-         WHERE token_id = ? AND period_code = ?",
+         WHERE token_id = $1 AND period_code = $2",
     )
     .bind(&candidate.token_id)
     .bind(&candidate.period_code)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read work generation after candidate identity change");
     assert!(
@@ -518,12 +518,12 @@ async fn reconciliation_key_source_identity_reuses_unchanged_keys() {
         .expect("persist a current observation before simulating v31 state");
     sqlx::query(
         "UPDATE upstream_reconciliation_key_observations SET candidate_identity = '' \
-         WHERE token_id = ? AND period_code = ? AND key_id = ?",
+         WHERE token_id = $1 AND period_code = $2 AND key_id = $3",
     )
     .bind(&candidate.token_id)
     .bind(&candidate.period_code)
     .bind(&third_key_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("simulate a legacy observation without source identity");
     let legacy_observations = proxy

@@ -11,7 +11,6 @@ use argon2::{
     Argon2,
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
 };
-use async_compression::tokio::{bufread::ZstdDecoder, write::ZstdEncoder};
 use async_stream::stream;
 use axum::http::header::{
     CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, SET_COOKIE, TRANSFER_ENCODING,
@@ -21,7 +20,7 @@ use axum::response::{AppendHeaders, IntoResponse};
 use axum::{
     Router,
     body::{self, Body, Bytes},
-    extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, RawQuery, State},
+    extract::{ConnectInfo, Form, Path, Query, RawQuery, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode},
     response::{Json, Redirect},
     routing::{any, delete, get, patch, post, put},
@@ -33,13 +32,11 @@ use futures_util::{Stream, StreamExt};
 use nanoid::nanoid;
 use rand::Rng;
 use rand::rngs::OsRng;
-use reqwest::Client;
 use reqwest::header::{HeaderMap as ReqHeaderMap, HeaderValue as ReqHeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Component;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use url::form_urlencoded;
 use uuid::Uuid;
 use webauthn_rs::prelude::{
@@ -56,13 +53,11 @@ use tavily_hikari::{
     AdminTokenEnabledFilter, AdminTokenListFilters, AdminTokenOwnerFilter, AdminUserIdentity,
     AdminUserSortedPageRequest, AdminUserUsageSeriesKind, AlertCatalog, AnalysisPressureSnapshot,
     ApiKeyMetrics, ApiKeyStickyNode, ApiKeyStickyUser, ApiKeyUserUsageBucket, AuthToken,
-    BusinessCalls1hLimitVerdict, ClientIpInfo, DB_COMPACTION_COOLDOWN_SECS,
-    DB_COMPACTION_MIN_RECLAIMABLE_BYTES, DB_COMPACTION_MIN_RECLAIMABLE_RATIO,
-    ForwardProxyHourlyBucketResponse, ForwardProxyStatsResponse,
-    ForwardProxyWeightHourlyBucketResponse, JobLog, LogFacetOption, OAuthAccountProfile,
-    PaginatedAlertEvents, PaginatedAlertGroups, PendingBillingSettleOutcome, ProxyError,
-    ProxyRequest, ProxyResponse, ProxySummary, PublicBlogRuntimeData, QUOTA_SYNC_JOB_TIMEOUT_SECS,
-    QueuedScheduledJob, ReconciliationTurn, ReconciliationTurnKind,
+    BusinessCalls1hLimitVerdict, ClientIpInfo, ForwardProxyHourlyBucketResponse,
+    ForwardProxyStatsResponse, ForwardProxyWeightHourlyBucketResponse, JobLog, LogFacetOption,
+    OAuthAccountProfile, PaginatedAlertEvents, PaginatedAlertGroups, PendingBillingSettleOutcome,
+    ProxyError, ProxyRequest, ProxyResponse, ProxySummary, PublicBlogRuntimeData,
+    QUOTA_SYNC_JOB_TIMEOUT_SECS, QueuedScheduledJob, ReconciliationTurn, ReconciliationTurnKind,
     RemoteAttemptAdmissionController, RequestLogBodiesRecord, RequestLogRecord, RequestLogsCatalog,
     RequestLogsCursor, RequestLogsCursorDirection, RequestLogsCursorPage, RequestLogsGcOptions,
     RequestLogsGcReport, StickyCreditsWindow, TavilyProxy, TokenHourlyBucket,
@@ -78,7 +73,7 @@ use tavily_hikari::{
     extract_usage_credits_total_from_json_bytes, format_request_logs_gc_report_message,
     mcp_response_has_any_error, mcp_response_has_any_success, normalize_operational_class_filter,
     operational_class_for_token_log, request_rate_limit, request_rate_limit_window_minutes,
-    research_response_is_terminal, resolve_client_ip_info, run_db_compaction_once,
+    research_response_is_terminal, resolve_client_ip_info,
     token_request_kind_billing_group_for_token_log, token_request_kind_protocol_group,
 };
 use tokio::signal;
@@ -87,7 +82,6 @@ use tokio::signal::unix::{SignalKind, signal as unix_signal};
 #[cfg(test)]
 use tokio::sync::Notify;
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
-use tokio_util::io::{ReaderStream, StreamReader};
 include!("state.rs");
 include!("schedulers.rs");
 include!("spa.rs");
@@ -98,7 +92,7 @@ include!("handlers/admin_auth.rs");
 include!("handlers/user.rs");
 include!("handlers/admin_resources.rs");
 include!("serve.rs");
-include!("ha_peer_lookup.rs");
+include!("local_lookup.rs");
 include!("dto.rs");
 include!("proxy.rs");
 include!("tests.rs");

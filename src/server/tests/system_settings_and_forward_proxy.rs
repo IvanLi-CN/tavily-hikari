@@ -295,305 +295,8 @@ use super::upstream_support_and_manual_jobs::*;
         let _ = std::fs::remove_file(db_path);
     }
 
-    #[tokio::test]
-    async fn standby_health_skips_xray_readiness_when_active_standby_role_is_not_serving() {
-        let share_link =
-            "vless://0688fa59-e971-4278-8c03-4b35821a71dc@standby-health.example.com:443?encryption=none#Standby";
-        let db_path = temp_db_path("health-xray-standby");
-        let db_str = db_path.to_string_lossy().to_string();
-        let upstream_addr = spawn_forward_proxy_probe_upstream().await;
-        let upstream = format!("http://{}/mcp", upstream_addr);
-        let mut options = tavily_hikari::TavilyProxyOptions::from_database_path(&db_str);
-        options.xray_binary = "/tmp/tavily-hikari-missing-xray".to_string();
-        options.health_readiness_grace_period = Duration::from_secs(0);
-        let proxy = TavilyProxy::with_options_in_ha_mode::<Vec<String>, String>(
-            Vec::new(),
-            &upstream,
-            &db_str,
-            options,
-            tavily_hikari::HaMode::ActiveStandby,
-        )
-        .await
-        .expect("create standby proxy");
-        proxy
-            .update_forward_proxy_settings(
-                ForwardProxySettings {
-                    proxy_urls: vec![share_link.to_string()],
-                    subscription_urls: Vec::new(),
-                    subscription_update_interval_secs: 3600,
-                    insert_direct: false,
-                    egress_socks5_enabled: false,
-                    egress_socks5_url: String::new(),
-                },
-                true,
-            )
-            .await
-            .expect("save standby xray relay settings");
-
-        let standby_ha = tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig {
-            mode: tavily_hikari::HaMode::ActiveStandby,
-            ..tavily_hikari::HaConfig::default()
-        });
-        let addr = spawn_proxy_server_with_dev_and_ha(
-            proxy,
-            format!("http://{}", upstream_addr),
-            false,
-            standby_ha,
-        )
-        .await;
-        let response = Client::new()
-            .get(format!("http://{addr}/health"))
-            .send()
-            .await
-            .expect("call standby health");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.text().await.expect("standby health body"), "ok");
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn active_standby_health_still_requires_xray_readiness_when_serving() {
-        let share_link =
-            "vless://0688fa59-e971-4278-8c03-4b35821a71dc@active-health.example.com:443?encryption=none#Active";
-        let db_path = temp_db_path("health-xray-active-standby");
-        let db_str = db_path.to_string_lossy().to_string();
-        let upstream_addr = spawn_forward_proxy_probe_upstream().await;
-        let upstream = format!("http://{}/mcp", upstream_addr);
-        let mut options = tavily_hikari::TavilyProxyOptions::from_database_path(&db_str);
-        options.xray_binary = "/tmp/tavily-hikari-missing-xray".to_string();
-        options.health_readiness_grace_period = Duration::from_secs(0);
-        let proxy = TavilyProxy::with_options_in_ha_mode::<Vec<String>, String>(
-            Vec::new(),
-            &upstream,
-            &db_str,
-            options,
-            tavily_hikari::HaMode::ActiveStandby,
-        )
-        .await
-        .expect("create active-standby proxy");
-        proxy
-            .update_forward_proxy_settings(
-                ForwardProxySettings {
-                    proxy_urls: vec![share_link.to_string()],
-                    subscription_urls: Vec::new(),
-                    subscription_update_interval_secs: 3600,
-                    insert_direct: false,
-                    egress_socks5_enabled: false,
-                    egress_socks5_url: String::new(),
-                },
-                true,
-            )
-            .await
-            .expect("save active xray relay settings");
-
-        proxy
-            .ensure_forward_proxy_runtime_started()
-            .await
-            .expect("active role startup should initialize runtime state");
-
-        let active_ha = tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default());
-        let addr = spawn_proxy_server_with_dev_and_ha(
-            proxy,
-            format!("http://{}", upstream_addr),
-            false,
-            active_ha,
-        )
-        .await;
-        let response = Client::new()
-            .get(format!("http://{addr}/health"))
-            .send()
-            .await
-            .expect("call active health");
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.text().await.expect("active health body"), "xray not ready");
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn standby_runtime_start_flag_recovers_after_failed_start_retry() {
-        let share_link =
-            "vless://0688fa59-e971-4278-8c03-4b35821a71dc@retry-xray.example.com:443?encryption=none#Retry";
-        let db_path = temp_db_path("standby-runtime-start-retry");
-        let db_str = db_path.to_string_lossy().to_string();
-        let upstream_addr = spawn_forward_proxy_probe_upstream().await;
-        let upstream = format!("http://{}/mcp", upstream_addr);
-        let mut options = tavily_hikari::TavilyProxyOptions::from_database_path(&db_str);
-        options.health_readiness_grace_period = Duration::from_secs(0);
-        options.xray_binary = "/tmp/tavily-hikari-missing-xray".to_string();
-        let proxy = TavilyProxy::with_options_in_ha_mode::<Vec<String>, String>(
-            Vec::new(),
-            &upstream,
-            &db_str,
-            options,
-            tavily_hikari::HaMode::ActiveStandby,
-        )
-        .await
-        .expect("create standby proxy");
-        proxy
-            .update_forward_proxy_settings(
-                ForwardProxySettings {
-                    proxy_urls: vec![share_link.to_string()],
-                    subscription_urls: Vec::new(),
-                    subscription_update_interval_secs: 3600,
-                    insert_direct: false,
-                    egress_socks5_enabled: false,
-                    egress_socks5_url: String::new(),
-                },
-                true,
-            )
-            .await
-            .expect("save standby runtime settings");
-
-        let (core_db_path, _observability_db_path) = sqlite_test_layout(&db_str);
-        let mut lock_conn = sqlx::SqliteConnection::connect_with(
-            &SqliteConnectOptions::new()
-                .filename(&core_db_path)
-                .create_if_missing(false)
-                .journal_mode(SqliteJournalMode::Wal)
-                .busy_timeout(Duration::from_millis(1)),
-        )
-        .await
-        .expect("open lock connection");
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut lock_conn)
-            .await
-            .expect("lock sqlite writes");
-
-        let first_err = proxy
-            .ensure_forward_proxy_runtime_started()
-            .await
-            .expect_err("first runtime start should fail while sqlite is locked");
-        let first_err_text = first_err.to_string();
-        assert!(
-            first_err_text.contains("database is locked")
-                || first_err_text.contains("database table is locked"),
-            "unexpected first start error: {first_err_text}"
-        );
-        assert!(
-            !proxy.is_forward_proxy_xray_ready().await,
-            "failed runtime start must not report xray ready before a successful retry"
-        );
-
-        sqlx::query("ROLLBACK")
-            .execute(&mut lock_conn)
-            .await
-            .expect("release sqlite write lock");
-        lock_conn.close().await.expect("close lock connection");
-
-        proxy
-            .ensure_forward_proxy_runtime_started()
-            .await
-            .expect("second runtime start should retry successfully");
-        assert!(
-            !proxy.is_forward_proxy_xray_ready().await,
-            "successful retry should actually attempt runtime startup and expose missing xray readiness"
-        );
-
-        proxy
-            .shutdown_forward_proxy_runtime()
-            .await
-            .expect("shutdown runtime after retry");
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn concurrent_runtime_start_waits_for_failed_attempt_before_returning() {
-        let share_link =
-            "vless://0688fa59-e971-4278-8c03-4b35821a71dc@retry-xray.example.com:443?encryption=none#ConcurrentRetry";
-        let db_path = temp_db_path("standby-runtime-start-concurrent-retry");
-        let db_str = db_path.to_string_lossy().to_string();
-        let upstream_addr = spawn_forward_proxy_probe_upstream().await;
-        let upstream = format!("http://{}/mcp", upstream_addr);
-        let mut options = tavily_hikari::TavilyProxyOptions::from_database_path(&db_str);
-        options.health_readiness_grace_period = Duration::from_secs(0);
-        options.xray_binary = "/tmp/tavily-hikari-missing-xray".to_string();
-        let proxy = TavilyProxy::with_options_in_ha_mode::<Vec<String>, String>(
-            Vec::new(),
-            &upstream,
-            &db_str,
-            options,
-            tavily_hikari::HaMode::ActiveStandby,
-        )
-        .await
-        .expect("create standby proxy");
-        proxy
-            .update_forward_proxy_settings(
-                ForwardProxySettings {
-                    proxy_urls: vec![share_link.to_string()],
-                    subscription_urls: Vec::new(),
-                    subscription_update_interval_secs: 3600,
-                    insert_direct: false,
-                    egress_socks5_enabled: false,
-                    egress_socks5_url: String::new(),
-                },
-                true,
-            )
-            .await
-            .expect("save standby runtime settings");
-
-        let (core_db_path, _observability_db_path) = sqlite_test_layout(&db_str);
-        let mut lock_conn = sqlx::SqliteConnection::connect_with(
-            &SqliteConnectOptions::new()
-                .filename(&core_db_path)
-                .create_if_missing(false)
-                .journal_mode(SqliteJournalMode::Wal)
-                .busy_timeout(Duration::from_millis(1)),
-        )
-        .await
-        .expect("open lock connection");
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut lock_conn)
-            .await
-            .expect("lock sqlite writes");
-
-        let first_proxy = proxy.clone();
-        let second_proxy = proxy.clone();
-        let (first_result, second_result) = tokio::join!(
-            async move { first_proxy.ensure_forward_proxy_runtime_started().await },
-            async move { second_proxy.ensure_forward_proxy_runtime_started().await }
-        );
-
-        for (attempt, result) in [first_result, second_result].into_iter().enumerate() {
-            let err = result.expect_err("concurrent runtime start should not succeed");
-            let err_text = err.to_string();
-            assert!(
-                err_text.contains("database is locked")
-                    || err_text.contains("database table is locked"),
-                "unexpected concurrent start error on attempt {}: {err_text}",
-                attempt + 1
-            );
-        }
-        assert!(
-            !proxy.is_forward_proxy_xray_ready().await,
-            "failed concurrent runtime start must not report xray ready"
-        );
-
-        sqlx::query("ROLLBACK")
-            .execute(&mut lock_conn)
-            .await
-            .expect("release sqlite write lock");
-        lock_conn.close().await.expect("close lock connection");
-
-        proxy
-            .ensure_forward_proxy_runtime_started()
-            .await
-            .expect("runtime start should retry successfully after concurrent failure");
-        assert!(
-            !proxy.is_forward_proxy_xray_ready().await,
-            "successful retry should still expose missing xray readiness"
-        );
-
-        proxy
-            .shutdown_forward_proxy_runtime()
-            .await
-            .expect("shutdown runtime after concurrent retry");
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
+    
+    
     #[tokio::test]
     async fn startup_restores_subscription_runtime_before_refreshing_slow_subscription() {
         let db_path = temp_db_path("startup-restore-subscription-runtime");
@@ -703,13 +406,13 @@ use super::upstream_support_and_manual_jobs::*;
                     .await
                     .expect("create proxy schema");
             drop(proxy);
-            let pool = connect_sqlite_test_pool(&db_str).await;
+            let pool = connect_test_pool(&db_str).await;
             sqlx::query(
                 r#"
                 UPDATE forward_proxy_settings
-                SET subscription_urls_json = ?1,
+                SET subscription_urls_json = $1,
                     insert_direct = 0,
-                    updated_at = strftime('%s', 'now')
+                    updated_at = EXTRACT(EPOCH FROM now())::bigint
                 WHERE id = 1
                 "#,
             )
@@ -2383,7 +2086,7 @@ use super::upstream_support_and_manual_jobs::*;
             "invalid rebalance tool args should never hit upstream"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let rows = super::observability_audit_support::wait_for_rebalance_audit_count(
             &pool,
             1 + invalid_case_count,
@@ -2538,7 +2241,7 @@ use super::upstream_support_and_manual_jobs::*;
             "unknown rebalance tool should never hit upstream"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let row = super::observability_audit_support::wait_for_rebalance_audit_with_fallback(
             &pool,
             "unknown_tool",
@@ -2703,7 +2406,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("create access token");
         let now = proxy.backend_time().now_ts();
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"
             INSERT INTO mcp_sessions (
@@ -2727,7 +2430,7 @@ use super::upstream_support_and_manual_jobs::*;
                 expires_at,
                 revoked_at,
                 revoke_reason
-            ) VALUES (?, ?, NULL, ?, NULL, '2025-03-26', NULL, ?, 'control', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, NULL)
+            ) VALUES ($1, $2, NULL, $3, NULL, '2025-03-26', NULL, $4, 'control', NULL, NULL, NULL, NULL, NULL, NULL, $5, $6, $7, NULL, NULL)
             "#,
         )
         .bind("sess-status-upstream-active")
@@ -2804,7 +2507,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("create access token");
         let now = proxy.backend_time().now_ts();
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         for (
             proxy_session_id,
             upstream_session_id,
@@ -2879,7 +2582,7 @@ use super::upstream_support_and_manual_jobs::*;
                     expires_at,
                     revoked_at,
                     revoke_reason
-                ) VALUES (?, ?, NULL, ?, NULL, '2025-03-26', NULL, ?, 'control', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)
+                ) VALUES ($1, $2, NULL, $3, NULL, '2025-03-26', NULL, $4, 'control', NULL, NULL, NULL, NULL, NULL, NULL, $5, $6, $7, $8, $9)
                 "#,
             )
             .bind(proxy_session_id)
@@ -3031,7 +2734,7 @@ use super::upstream_support_and_manual_jobs::*;
         );
 
         let rebalance_revoked_at = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT revoked_at FROM mcp_sessions WHERE proxy_session_id = ? LIMIT 1",
+            "SELECT revoked_at FROM mcp_sessions WHERE proxy_session_id = $1 LIMIT 1",
         )
         .bind("sess-rebalance-active")
         .fetch_one(&pool)

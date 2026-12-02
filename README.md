@@ -9,7 +9,7 @@
 
 ![Tavily Hikari social preview](docs/assets/tavily-hikari-social-preview.png)
 
-Tavily Hikari is a Rust + Axum proxy for Tavily's MCP endpoint. It multiplexes multiple API keys, anonymizes upstream traffic, stores full audit logs in SQLite, and ships with a React + Vite web console for realtime visibility.
+Tavily Hikari is a Rust + Axum proxy for Tavily's MCP endpoint. It multiplexes multiple API keys, anonymizes upstream traffic, stores full audit logs in PostgreSQL, and ships with a React + Vite web console for realtime visibility.
 
 > Looking for the Chinese documentation? Check [`README.zh-CN.md`](README.zh-CN.md).
 
@@ -30,7 +30,7 @@ Tavily Hikari is a Rust + Axum proxy for Tavily's MCP endpoint. It multiplexes m
 
 ## Why Tavily Hikari
 
-- **Key pool with fairness** – SQLite keeps last-used timestamps and assigns each access token a short‑lived “home” key; new or expired affinities are resolved via least‑recently‑used selection across active keys to keep wear balanced.
+- **Key pool with fairness** – PostgreSQL keeps last-used timestamps and assigns each access token a short‑lived “home” key; new or expired affinities are resolved via least‑recently‑used selection across active keys to keep wear balanced.
 - **Short IDs and secret isolation** – every Tavily key receives a 4-char nanoid. The real token is only retrievable via admin APIs/UI.
 - **Health-aware routing** – status code 432 automatically marks keys as `exhausted` until the next UTC month or manual recovery.
 - **High-anonymity forwarding** – outbound Tavily HTTP, Rebalance MCP HTTP, and Control MCP requests now share strict header allowlists; Tavily HTTP strips `User-Agent`, `X-Project-ID` is policy-controlled (`accessToken` by default), and Control MCP only sends a configured `User-Agent` when the administrator explicitly sets one. See [`docs/high-anonymity-proxy.md`](docs/high-anonymity-proxy.md).
@@ -47,12 +47,12 @@ Tavily Hikari is a Rust + Axum proxy for Tavily's MCP endpoint. It multiplexes m
 
 ```
 Client → Tavily Hikari (Axum) ──┬─> Tavily upstream (/mcp)
-                                ├─> SQLite (api_keys, request_logs)
+                                ├─> PostgreSQL (core + observability schemas)
                                 └─> Web SPA (React/Vite)
 ```
 
 - **Backend**: Rust 2024 edition, Axum, SQLx, Tokio, Clap.
-- **Data**: SQLite single-file DB with `api_keys` + `request_logs`.
+- **Data**: PostgreSQL 18 with `core` and `observability` schemas; no SQLite path remains.
 - **Frontend**: React 18, TanStack Router, Tailwind CSS, shadcn/ui (Radix), Vite 5 (served from `web/dist` or via Vite dev server).
 
 ## Quick Start
@@ -92,11 +92,11 @@ intercepts `/api/*` and `/mcp` inside the browser.
 ```bash
 docker run --rm \
   -p 8787:8787 \
-  -v $(pwd)/data:/srv/app/data \
+  -e PROXY_DATABASE_URL='postgres://user:pass@host:5432/tavily_hikari?sslmode=disable' \
   ghcr.io/ivanli-cn/tavily-hikari:latest
 ```
 
-The container listens on `0.0.0.0:8787`, serves `web/dist`, and persists data in `/srv/app/data/tavily_proxy.db`. Once it is up, register keys via the admin API/console.
+The container listens on `0.0.0.0:8787`, serves `web/dist`, and stores all state in the PostgreSQL database named by `PROXY_DATABASE_URL`; without it the process exits with a startup error. Once it is up, register keys via the admin API/console.
 
 ### Binary release
 
@@ -123,7 +123,8 @@ The stock [`docker-compose.yml`](docker-compose.yml) exposes port 8787 and mount
 | `--upstream` / `TAVILY_UPSTREAM`                                                    | Tavily MCP upstream endpoint (default `https://mcp.tavily.com/mcp`); path-prefixed reverse-proxy URLs are supported. |
 | `--bind` / `PROXY_BIND`                                                             | Listen address (default `127.0.0.1`).                                                                                |
 | `--port` / `PROXY_PORT`                                                             | Listen port (default `8787`).                                                                                        |
-| `--db-path` / `PROXY_DB_PATH`                                                       | SQLite file path (default `tavily_proxy.db`).                                                                        |
+| `--database-url` / `PROXY_DATABASE_URL`                                             | Required PostgreSQL DSN. Any other scheme is rejected at startup.                                                    |
+| `--db-path` / `PROXY_DB_PATH`                                                       | Directory anchor for the forwarded-proxy runtime (default `tavily_proxy.db`); no data is stored in a file.            |
 | `--log-format` / `RUNTIME_LOG_FORMAT`                                               | Runtime log formatter (`json` by default, `text` for fallback grep workflows).                                       |
 | `--low-quota-depletion-threshold` / `LOW_QUOTA_DEPLETION_THRESHOLD`                 | Remaining-credit threshold for keeping 432-exhausted upstream keys out of normal monthly pools (default `15`).       |
 | `--static-dir` / `WEB_STATIC_DIR`                                                   | Directory for static assets; auto-detected if `web/dist` exists.                                                     |
@@ -464,7 +465,7 @@ Releases are label-driven:
 1. Only expose `/mcp`, `/api/*`, and static assets; everything else returns 404.
 2. Protect admin APIs/UI with passkey login or another trusted admin boundary so regular users never see real keys.
 3. Follow the header sanitization guidance in [`docs/high-anonymity-proxy.md`](docs/high-anonymity-proxy.md) when operating in high-anonymity environments.
-4. Persist `tavily_proxy.db` via volumes or external storage and export `request_logs` for compliance if needed.
+4. Keep the PostgreSQL database backed up and export `observability.request_logs` for compliance if needed.
 
 ## License
 

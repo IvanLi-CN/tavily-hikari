@@ -64,7 +64,7 @@ pub(crate) enum AlertProjectionSliceOutcome {
         dashboard_dirty: bool,
     },
     Idle,
-    Deferred { reason: SqliteAdmissionDeferReason },
+    Deferred { reason: AdmissionDeferReason },
 }
 
 impl KeyStore {
@@ -76,72 +76,16 @@ impl KeyStore {
 
     pub(crate) fn try_admit_alert_projection(
         &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
-            .try_admit_maintenance_bulk(SqliteOperation::AlertProjection)
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        self.admit_maintenance_bulk_for_backend(DbOperation::AlertProjection)
     }
 
     async fn alert_projection_source_state(
         &self,
         lane: AlertProjectionLane,
     ) -> Result<Option<AlertProjectionSourceState>, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
-            .await?;
-        let query = match lane {
-            AlertProjectionLane::RecentTail => {
-                r#"SELECT source_kind, cursor_occurred_at, cursor_row_sort_id,
-                          fence_occurred_at, fence_row_sort_id, generation, phase
-                     FROM observability.dashboard_alert_projection_state
-                    ORDER BY
-                      CASE WHEN phase = 'catching_up' THEN 0 ELSE 1 END,
-                      generation ASC,
-                      source_kind ASC
-                    LIMIT 1"#
-            }
-            AlertProjectionLane::History => {
-                r#"SELECT source_kind, cursor_occurred_at, cursor_row_sort_id,
-                          fence_occurred_at, fence_row_sort_id, generation, phase
-                     FROM observability.dashboard_alert_projection_history_state
-                    WHERE phase = 'catching_up'
-                    ORDER BY generation ASC, source_kind ASC
-                    LIMIT 1"#
-            }
-        };
-        let query = sqlx::query_as::<_, (
-            String,
-            i64,
-            String,
-            Option<i64>,
-            Option<String>,
-            i64,
-            String,
-        )>(query);
-        let result = query.fetch_optional(&mut *conn).await;
-        let row = conn.complete_query(result).await?;
-        let Some((
-            source_kind,
-            cursor_occurred_at,
-            cursor_row_sort_id,
-            fence_occurred_at,
-            fence_row_sort_id,
-            generation,
-            phase,
-        )) = row
-        else {
-            return Ok(None);
-        };
-        Ok(Some(AlertProjectionSourceState {
-            source_kind,
-            cursor_occurred_at,
-            cursor_row_sort_id,
-            fence_occurred_at,
-            fence_row_sort_id,
-            generation,
-            phase,
-            lane,
-        }))
+        // SQLite branch removed; always use PostgreSQL implementation.
+        return self.alert_projection_source_state_pg(lane).await;
     }
 
     async fn alert_projection_source_state_for_kind(
@@ -149,113 +93,18 @@ impl KeyStore {
         lane: AlertProjectionLane,
         source_kind: &str,
     ) -> Result<Option<AlertProjectionSourceState>, ProxyError> {
-        let table = match lane {
-            AlertProjectionLane::RecentTail => {
-                "observability.dashboard_alert_projection_state"
-            }
-            AlertProjectionLane::History => {
-                "observability.dashboard_alert_projection_history_state"
-            }
-        };
-        let query = format!(
-            "SELECT source_kind, cursor_occurred_at, cursor_row_sort_id, \
-                    fence_occurred_at, fence_row_sort_id, generation, phase \
-               FROM {table} WHERE source_kind = ?"
-        );
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
-            .await?;
-        let result = sqlx::query_as::<_, (
-            String,
-            i64,
-            String,
-            Option<i64>,
-            Option<String>,
-            i64,
-            String,
-        )>(&query)
-        .bind(source_kind)
-        .fetch_optional(&mut *conn)
-        .await;
-        let row = conn.complete_query(result).await?;
-        Ok(row.map(
-            |(
-                source_kind,
-                cursor_occurred_at,
-                cursor_row_sort_id,
-                fence_occurred_at,
-                fence_row_sort_id,
-                generation,
-                phase,
-            )| AlertProjectionSourceState {
-                source_kind,
-                cursor_occurred_at,
-                cursor_row_sort_id,
-                fence_occurred_at,
-                fence_row_sort_id,
-                generation,
-                phase,
-                lane,
-            },
-        ))
+        // SQLite branch removed; always use PostgreSQL implementation.
+        return self
+            .alert_projection_source_state_for_kind_pg(lane, source_kind)
+            .await;
     }
 
     async fn alert_projection_source_fence(
         &self,
         source_kind: &str,
     ) -> Result<Option<(i64, String)>, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
-            .await?;
-        let retention_since = self.alert_projection_retention_since();
-        let result = match source_kind {
-            ALERT_SOURCE_AUTH_TOKEN_LOG => sqlx::query_as::<_, (i64, i64)>(
-                r#"SELECT created_at, id
-                     FROM auth_token_logs
-                    WHERE (failure_kind = 'upstream_rate_limited_429'
-                           OR result_status = 'quota_exhausted')
-                      AND created_at >= ?
-                    ORDER BY created_at DESC, id DESC
-                    LIMIT 1"#,
-            )
-            .bind(retention_since)
-            .fetch_optional(&mut *conn)
-            .await
-            .map(|row| row.map(|(occurred_at, id)| (occurred_at, format!("atl:{id:020}")))),
-            ALERT_SOURCE_API_KEY_MAINTENANCE_RECORD => sqlx::query_as::<_, (i64, String)>(
-                r#"SELECT created_at, id
-                     FROM api_key_maintenance_records
-                    WHERE (COALESCE(reason_code, '') IN ('account_deactivated', 'key_revoked', 'invalid_api_key')
-                           OR (source = 'system'
-                               AND operation_code = 'auto_mark_exhausted'
-                               AND reason_code = 'quota_exhausted'))
-                      AND created_at >= ?
-                    ORDER BY created_at DESC, id DESC
-                    LIMIT 1"#,
-            )
-            .bind(retention_since)
-            .fetch_optional(&mut *conn)
-            .await
-            .map(|row| row.map(|(occurred_at, source_id)| (occurred_at, format!("maint:{source_id}")))),
-            ALERT_SOURCE_SCHEDULED_JOB => sqlx::query_as::<_, (i64, i64)>(
-                r#"SELECT COALESCE(finished_at, started_at, queued_at), id
-                     FROM scheduled_jobs
-                    WHERE LOWER(TRIM(status)) IN ('error', 'failed')
-                      AND COALESCE(finished_at, started_at, queued_at) >= ?
-                    ORDER BY COALESCE(finished_at, started_at, queued_at) DESC, id DESC
-                    LIMIT 1"#,
-            )
-            .bind(retention_since)
-            .fetch_optional(&mut *conn)
-            .await
-            .map(|row| row.map(|(occurred_at, id)| (occurred_at, format!("job:{id:020}")))),
-            other => Err(sqlx::Error::Protocol(format!(
-                "unknown alert projection source: {other}"
-            ))),
-        };
-        conn.complete_query(result).await
+        // SQLite branch removed; always use PostgreSQL implementation.
+        return self.alert_projection_source_fence_pg(source_kind).await;
     }
 
     fn alert_projection_source_cursor_id(source_kind: &str, row_sort_id: &str) -> String {
@@ -284,316 +133,10 @@ impl KeyStore {
         cursor: (i64, &str),
         fence: (i64, &str),
     ) -> Result<Vec<AlertProjectionSourceKey>, ProxyError> {
-        let cursor_id = Self::alert_projection_source_cursor_id(source_kind, cursor.1);
-        let fence_id = Self::alert_projection_source_cursor_id(source_kind, fence.1);
-        let retention_since = self.alert_projection_retention_since();
-        let ranges = if cursor.0 == fence.0 {
-            vec![AlertProjectionCandidateRange::CursorSecond]
-        } else {
-            vec![
-                AlertProjectionCandidateRange::CursorSecond,
-                AlertProjectionCandidateRange::Middle,
-                AlertProjectionCandidateRange::FenceSecond,
-            ]
-        };
-        let mut candidates = Vec::new();
-        match source_kind {
-            ALERT_SOURCE_AUTH_TOKEN_LOG => {
-                let cursor_id = cursor_id.parse::<i64>().unwrap_or_default();
-                let fence_id = fence_id.parse::<i64>().unwrap_or_default();
-                for range in ranges {
-                    let mut conn = self
-                        .sqlite_runtime
-                        .acquire_operation_connection(SqliteOperation::AlertProjection)
-                        .await?;
-                    let result = match range {
-                        AlertProjectionCandidateRange::CursorSecond if cursor.0 == fence.0 => {
-                            sqlx::query_as::<_, (i64, i64)>(
-                                r#"SELECT created_at, id
-                                     FROM auth_token_logs
-                                    WHERE (failure_kind = 'upstream_rate_limited_429'
-                                           OR result_status = 'quota_exhausted')
-                                      AND created_at >= ?
-                                      AND created_at = ?
-                                      AND id > ? AND id <= ?
-                                    ORDER BY created_at ASC, id ASC
-                                    LIMIT ?"#,
-                            )
-                            .bind(retention_since)
-                            .bind(cursor.0)
-                            .bind(cursor_id)
-                            .bind(fence_id)
-                            .bind(ALERT_PROJECTION_BATCH_ROWS)
-                            .fetch_all(&mut *conn)
-                            .await
-                        }
-                        AlertProjectionCandidateRange::CursorSecond => {
-                            sqlx::query_as::<_, (i64, i64)>(
-                                r#"SELECT created_at, id
-                                     FROM auth_token_logs
-                                    WHERE (failure_kind = 'upstream_rate_limited_429'
-                                           OR result_status = 'quota_exhausted')
-                                      AND created_at >= ?
-                                      AND created_at = ? AND id > ?
-                                    ORDER BY created_at ASC, id ASC
-                                    LIMIT ?"#,
-                            )
-                            .bind(retention_since)
-                            .bind(cursor.0)
-                            .bind(cursor_id)
-                            .bind(ALERT_PROJECTION_BATCH_ROWS)
-                            .fetch_all(&mut *conn)
-                            .await
-                        }
-                        AlertProjectionCandidateRange::Middle => {
-                            sqlx::query_as::<_, (i64, i64)>(
-                                r#"SELECT created_at, id
-                                     FROM auth_token_logs
-                                    WHERE (failure_kind = 'upstream_rate_limited_429'
-                                           OR result_status = 'quota_exhausted')
-                                      AND created_at >= ?
-                                      AND created_at > ? AND created_at < ?
-                                    ORDER BY created_at ASC, id ASC
-                                    LIMIT ?"#,
-                            )
-                            .bind(retention_since)
-                            .bind(cursor.0)
-                            .bind(fence.0)
-                            .bind(ALERT_PROJECTION_BATCH_ROWS)
-                            .fetch_all(&mut *conn)
-                            .await
-                        }
-                        AlertProjectionCandidateRange::FenceSecond => {
-                            sqlx::query_as::<_, (i64, i64)>(
-                                r#"SELECT created_at, id
-                                     FROM auth_token_logs
-                                    WHERE (failure_kind = 'upstream_rate_limited_429'
-                                           OR result_status = 'quota_exhausted')
-                                      AND created_at >= ?
-                                      AND created_at = ? AND id <= ?
-                                    ORDER BY created_at ASC, id ASC
-                                    LIMIT ?"#,
-                            )
-                            .bind(retention_since)
-                            .bind(fence.0)
-                            .bind(fence_id)
-                            .bind(ALERT_PROJECTION_BATCH_ROWS)
-                            .fetch_all(&mut *conn)
-                            .await
-                        }
-                    };
-                    let rows = conn.complete_query(result).await?;
-                    candidates.extend(rows.into_iter().map(|(occurred_at, id)| {
-                        AlertProjectionSourceKey {
-                            source_id: id.to_string(),
-                            occurred_at,
-                            row_sort_id: format!("atl:{id:020}"),
-                        }
-                    }));
-                }
-            }
-            ALERT_SOURCE_API_KEY_MAINTENANCE_RECORD => {
-                for range in ranges {
-                    let mut conn = self
-                        .sqlite_runtime
-                        .acquire_operation_connection(SqliteOperation::AlertProjection)
-                        .await?;
-                    let result = match range {
-                        AlertProjectionCandidateRange::CursorSecond if cursor.0 == fence.0 => {
-                            sqlx::query_as::<_, (i64, String)>(
-                                r#"SELECT created_at, id
-                                     FROM api_key_maintenance_records
-                                    WHERE (COALESCE(reason_code, '') IN ('account_deactivated', 'key_revoked', 'invalid_api_key')
-                                           OR (source = 'system'
-                                               AND operation_code = 'auto_mark_exhausted'
-                                               AND reason_code = 'quota_exhausted'))
-                                      AND created_at >= ?
-                                      AND created_at = ?
-                                      AND id > ? AND id <= ?
-                                    ORDER BY created_at ASC, id ASC
-                                    LIMIT ?"#,
-                            )
-                            .bind(retention_since)
-                            .bind(cursor.0)
-                            .bind(&cursor_id)
-                            .bind(&fence_id)
-                            .bind(ALERT_PROJECTION_BATCH_ROWS)
-                            .fetch_all(&mut *conn)
-                            .await
-                        }
-                        AlertProjectionCandidateRange::CursorSecond => {
-                            sqlx::query_as::<_, (i64, String)>(
-                                r#"SELECT created_at, id
-                                     FROM api_key_maintenance_records
-                                    WHERE (COALESCE(reason_code, '') IN ('account_deactivated', 'key_revoked', 'invalid_api_key')
-                                           OR (source = 'system'
-                                               AND operation_code = 'auto_mark_exhausted'
-                                               AND reason_code = 'quota_exhausted'))
-                                      AND created_at >= ?
-                                      AND created_at = ? AND id > ?
-                                    ORDER BY created_at ASC, id ASC
-                                    LIMIT ?"#,
-                            )
-                            .bind(retention_since)
-                            .bind(cursor.0)
-                            .bind(&cursor_id)
-                            .bind(ALERT_PROJECTION_BATCH_ROWS)
-                            .fetch_all(&mut *conn)
-                            .await
-                        }
-                        AlertProjectionCandidateRange::Middle => {
-                            sqlx::query_as::<_, (i64, String)>(
-                                r#"SELECT created_at, id
-                                     FROM api_key_maintenance_records
-                                    WHERE (COALESCE(reason_code, '') IN ('account_deactivated', 'key_revoked', 'invalid_api_key')
-                                           OR (source = 'system'
-                                               AND operation_code = 'auto_mark_exhausted'
-                                               AND reason_code = 'quota_exhausted'))
-                                      AND created_at >= ?
-                                      AND created_at > ? AND created_at < ?
-                                    ORDER BY created_at ASC, id ASC
-                                    LIMIT ?"#,
-                            )
-                            .bind(retention_since)
-                            .bind(cursor.0)
-                            .bind(fence.0)
-                            .bind(ALERT_PROJECTION_BATCH_ROWS)
-                            .fetch_all(&mut *conn)
-                            .await
-                        }
-                        AlertProjectionCandidateRange::FenceSecond => {
-                            sqlx::query_as::<_, (i64, String)>(
-                                r#"SELECT created_at, id
-                                     FROM api_key_maintenance_records
-                                    WHERE (COALESCE(reason_code, '') IN ('account_deactivated', 'key_revoked', 'invalid_api_key')
-                                           OR (source = 'system'
-                                               AND operation_code = 'auto_mark_exhausted'
-                                               AND reason_code = 'quota_exhausted'))
-                                      AND created_at >= ?
-                                      AND created_at = ? AND id <= ?
-                                    ORDER BY created_at ASC, id ASC
-                                    LIMIT ?"#,
-                            )
-                            .bind(retention_since)
-                            .bind(fence.0)
-                            .bind(&fence_id)
-                            .bind(ALERT_PROJECTION_BATCH_ROWS)
-                            .fetch_all(&mut *conn)
-                            .await
-                        }
-                    };
-                    let rows = conn.complete_query(result).await?;
-                    candidates.extend(rows.into_iter().map(|(occurred_at, source_id)| {
-                        AlertProjectionSourceKey {
-                            row_sort_id: format!("maint:{source_id}"),
-                            source_id,
-                            occurred_at,
-                        }
-                    }));
-                }
-            }
-            ALERT_SOURCE_SCHEDULED_JOB => {
-                let cursor_id = cursor_id.parse::<i64>().unwrap_or_default();
-                let fence_id = fence_id.parse::<i64>().unwrap_or_default();
-                for range in ranges {
-                    let mut conn = self
-                        .sqlite_runtime
-                        .acquire_operation_connection(SqliteOperation::AlertProjection)
-                        .await?;
-                    let result = match range {
-                        AlertProjectionCandidateRange::CursorSecond if cursor.0 == fence.0 => {
-                            sqlx::query_as::<_, (i64, i64)>(
-                                r#"SELECT COALESCE(finished_at, started_at, queued_at), id
-                                     FROM scheduled_jobs
-                                    WHERE LOWER(TRIM(status)) IN ('error', 'failed')
-                                      AND COALESCE(finished_at, started_at, queued_at) >= ?
-                                      AND COALESCE(finished_at, started_at, queued_at) = ?
-                                      AND id > ? AND id <= ?
-                                    ORDER BY id ASC
-                                    LIMIT ?"#,
-                            )
-                            .bind(retention_since)
-                            .bind(cursor.0)
-                            .bind(cursor_id)
-                            .bind(fence_id)
-                            .bind(ALERT_PROJECTION_BATCH_ROWS)
-                            .fetch_all(&mut *conn)
-                            .await
-                        }
-                        AlertProjectionCandidateRange::CursorSecond => {
-                            sqlx::query_as::<_, (i64, i64)>(
-                                r#"SELECT COALESCE(finished_at, started_at, queued_at), id
-                                     FROM scheduled_jobs
-                                    WHERE LOWER(TRIM(status)) IN ('error', 'failed')
-                                      AND COALESCE(finished_at, started_at, queued_at) >= ?
-                                      AND COALESCE(finished_at, started_at, queued_at) = ? AND id > ?
-                                    ORDER BY id ASC
-                                    LIMIT ?"#,
-                            )
-                            .bind(retention_since)
-                            .bind(cursor.0)
-                            .bind(cursor_id)
-                            .bind(ALERT_PROJECTION_BATCH_ROWS)
-                            .fetch_all(&mut *conn)
-                            .await
-                        }
-                        AlertProjectionCandidateRange::Middle => {
-                            sqlx::query_as::<_, (i64, i64)>(
-                                r#"SELECT COALESCE(finished_at, started_at, queued_at), id
-                                     FROM scheduled_jobs
-                                    WHERE LOWER(TRIM(status)) IN ('error', 'failed')
-                                      AND COALESCE(finished_at, started_at, queued_at) >= ?
-                                      AND COALESCE(finished_at, started_at, queued_at) > ?
-                                      AND COALESCE(finished_at, started_at, queued_at) < ?
-                                    ORDER BY COALESCE(finished_at, started_at, queued_at) ASC, id ASC
-                                    LIMIT ?"#,
-                            )
-                            .bind(retention_since)
-                            .bind(cursor.0)
-                            .bind(fence.0)
-                            .bind(ALERT_PROJECTION_BATCH_ROWS)
-                            .fetch_all(&mut *conn)
-                            .await
-                        }
-                        AlertProjectionCandidateRange::FenceSecond => {
-                            sqlx::query_as::<_, (i64, i64)>(
-                                r#"SELECT COALESCE(finished_at, started_at, queued_at), id
-                                     FROM scheduled_jobs
-                                    WHERE LOWER(TRIM(status)) IN ('error', 'failed')
-                                      AND COALESCE(finished_at, started_at, queued_at) >= ?
-                                      AND COALESCE(finished_at, started_at, queued_at) = ? AND id <= ?
-                                    ORDER BY id ASC
-                                    LIMIT ?"#,
-                            )
-                            .bind(retention_since)
-                            .bind(fence.0)
-                            .bind(fence_id)
-                            .bind(ALERT_PROJECTION_BATCH_ROWS)
-                            .fetch_all(&mut *conn)
-                            .await
-                        }
-                    };
-                    let rows = conn.complete_query(result).await?;
-                    candidates.extend(rows.into_iter().map(|(occurred_at, id)| {
-                        AlertProjectionSourceKey {
-                            source_id: id.to_string(),
-                            occurred_at,
-                            row_sort_id: format!("job:{id:020}"),
-                        }
-                    }));
-                }
-            }
-            other => {
-                return Err(ProxyError::Other(format!(
-                    "unknown alert projection source: {other}"
-                )));
-            }
-        }
-        candidates.sort_unstable_by(|left, right| {
-            (left.occurred_at, &left.row_sort_id).cmp(&(right.occurred_at, &right.row_sort_id))
-        });
-        candidates.truncate(ALERT_PROJECTION_BATCH_ROWS as usize);
-        Ok(candidates)
+        // SQLite branch removed; always use PostgreSQL implementation.
+        return self
+            .alert_projection_source_keys_pg(source_kind, cursor, fence)
+            .await;
     }
 
     async fn alert_projection_hydrate_source_keys(
@@ -604,147 +147,43 @@ impl KeyStore {
         if source_keys.is_empty() {
             return Ok(Vec::new());
         }
-        let filters = AlertEventFilters {
-            alert_type: None,
-            since: None,
-            until: None,
-            user_id: None,
-            token_id: None,
-            key_id: None,
-            request_kinds: &[],
-        };
-        let mut query = QueryBuilder::new("");
-        let source_ids = source_keys
-            .iter()
-            .map(|key| key.source_id.clone())
-            .collect::<Vec<_>>();
-        Self::push_alert_events_cte_for_projection_source_keys(
-            &mut query,
-            filters,
-            source_kind,
-            &source_ids,
-        );
-        query.push(" SELECT * FROM alerts ORDER BY occurred_at ASC, row_sort_id ASC LIMIT ");
-        query.push_bind(ALERT_PROJECTION_BATCH_ROWS);
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
-            .await?;
-        let result = query.build().fetch_all(&mut *conn).await;
-        let rows = conn.complete_query(result).await?;
-        rows.into_iter()
-            .map(Self::decode_alert_event_projection_row)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(ProxyError::from)
+        // SQLite branch removed; always use PostgreSQL implementation.
+        return self
+            .alert_projection_hydrate_source_keys_pg(source_kind, source_keys)
+            .await;
     }
 
     async fn prune_expired_alert_projection_slice(&self) -> Result<bool, ProxyError> {
-        let retention_since = self.alert_projection_retention_since();
-        let observed_at = self.backend_time.now_ts();
-        self.sqlite_runtime
-            .run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
-                Box::pin(async move {
-                    let deleted = sqlx::query(
-                        r#"DELETE FROM observability.dashboard_alert_projection_events
-                            WHERE rowid IN (
-                                SELECT rowid
-                                  FROM observability.dashboard_alert_projection_events
-                                 WHERE occurred_at < ?
-                                 ORDER BY occurred_at ASC, rowid ASC
-                                 LIMIT ?
-                            )"#,
-                    )
-                    .bind(retention_since)
-                    .bind(ALERT_PROJECTION_BATCH_ROWS)
-                    .execute(&mut **tx)
-                    .await?
-                    .rows_affected();
-                    if deleted > 0 {
-                        sqlx::query(
-                            "UPDATE observability.dashboard_alert_projection_revision_state \
-                             SET revision = revision + 1 WHERE singleton = 1",
-                        )
-                        .execute(&mut **tx)
-                        .await?;
-                        // Retention changes the canonical Groups input just as
-                        // a newly projected event does. Advance both source
-                        // generations in the same transaction so a warm
-                        // Groups build cannot publish counts from before the
-                        // prune boundary.
-                        sqlx::query(
-                            "UPDATE observability.dashboard_alert_projection_state \
-                             SET generation = generation + 1, observed_at = ?, stale_reason = 'retention_pruned'",
-                        )
-                        .bind(observed_at)
-                        .execute(&mut **tx)
-                        .await?;
-                        sqlx::query(
-                            "UPDATE observability.dashboard_alert_projection_history_state \
-                             SET generation = generation + 1",
-                        )
-                        .execute(&mut **tx)
-                        .await?;
-                    }
-                    Ok::<_, ProxyError>(deleted > 0)
-                })
-            })
-            .await
+        // SQLite branch removed; always use PostgreSQL implementation.
+        return self.prune_expired_alert_projection_slice_pg().await;
     }
 
     pub(crate) async fn advance_alert_projection_slice(
         &self,
     ) -> Result<AlertProjectionSliceOutcome, ProxyError> {
-        // A lazy pool can have a foreground connection checked out before the
-        // projection worker starts. Let the runtime-owned capacity warm grow
-        // unopened slots within its bounded budget before admission decides
-        // whether the slice can run.
-        self.sqlite_runtime
-            .prewarm_maintenance_bulk_capacity()
-            .await?;
-        let _admission = match self.try_admit_alert_projection() {
-            Ok(permit) => permit,
-            Err(reason) => {
-                tracing::debug!(
-                    component = "dashboard_alert_projection",
-                    event = "deferred",
-                    defer_reason = reason.as_str(),
-                    "deferred an alert projection slice before SQLite acquisition"
-                );
-                return Ok(AlertProjectionSliceOutcome::Deferred { reason });
-            }
-        };
         match self.advance_admitted_alert_projection_slice().await {
             Ok(outcome) => Ok(outcome),
             Err(ProxyError::Deferred { .. }) => {
-                // The bounded source read owns an SQLite-native deadline.
-                // Its cursor has not committed, so report the result as a
-                // normal slice defer instead of escalating it to scheduler
-                // failure logging.
-                self.sqlite_runtime.record_deferred(
-                    SqliteOperation::AlertProjection,
-                    SqliteAdmissionDeferReason::QueryDeadline,
-                );
+                // The bounded source read hit its own deadline. Its cursor has not
+                // committed, so report the result as a normal slice defer instead of
+                // escalating it to scheduler failure logging.
                 Ok(AlertProjectionSliceOutcome::Deferred {
-                    reason: SqliteAdmissionDeferReason::QueryDeadline,
+                    reason: AdmissionDeferReason::QueryDeadline,
                 })
             }
-            Err(err) if crate::is_transient_sqlite_write_error(&err) => {
+            Err(err) if crate::is_transient_write_error(&err) => {
                 // No cursor update has committed, so a later scheduler wake
                 // can replay this exact fenced page. Treat all bounded slice
                 // contention uniformly; an acquire/read timeout is just as
                 // recoverable as a contended final write.
-                self.sqlite_runtime.record_deferred(
-                    SqliteOperation::AlertProjection,
-                    SqliteAdmissionDeferReason::RecentContention,
-                );
                 tracing::debug!(
                     component = "dashboard_alert_projection",
                     event = "deferred",
-                    defer_reason = "sqlite_contention",
-                    "deferred an alert projection slice after SQLite contention"
+                    defer_reason = "write_contention",
+                    "deferred an alert projection slice after write contention"
                 );
                 Ok(AlertProjectionSliceOutcome::Deferred {
-                    reason: SqliteAdmissionDeferReason::RecentContention,
+                    reason: AdmissionDeferReason::RecentContention,
                 })
             }
             Err(err) => Err(err),
@@ -754,30 +193,18 @@ impl KeyStore {
     pub(crate) async fn refresh_alert_projection_observation(
         &self,
     ) -> Result<bool, ProxyError> {
-        let _admission = match self.try_admit_alert_projection() {
-            Ok(permit) => permit,
-            Err(_) => return Ok(false),
-        };
         let now = self.backend_time.now_ts();
-        let rows_affected = self
-            .sqlite_runtime
-            .run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
-                Box::pin(async move {
-            let changed = sqlx::query(
-                r#"UPDATE observability.dashboard_alert_projection_state
-                       SET observed_at = ?, stale_reason = NULL
-                     WHERE phase = 'idle'
-                       AND (observed_at IS NULL OR observed_at < ?)"#,
-            )
-            .bind(now)
-            .bind(now.saturating_sub(ALERT_PROJECTION_STALE_SECS / 2))
-            .execute(&mut **tx)
-            .await?;
-                    Ok::<_, ProxyError>(changed.rows_affected())
-                })
-            })
-            .await?;
-        Ok(rows_affected > 0)
+        let changed = sqlx::query(
+            r#"UPDATE observability.dashboard_alert_projection_state
+                   SET observed_at = $1, stale_reason = NULL
+                 WHERE phase = 'idle'
+                   AND (observed_at IS NULL OR observed_at < $2)"#,
+        )
+        .bind(now)
+        .bind(now.saturating_sub(ALERT_PROJECTION_STALE_SECS / 2))
+        .execute(self.pg()?)
+        .await?;
+        Ok(changed.rows_affected() > 0)
     }
 
     async fn advance_admitted_alert_projection_slice(
@@ -947,227 +374,31 @@ impl KeyStore {
         complete: bool,
         observed_at: i64,
     ) -> Result<(), ProxyError> {
-        let next_cursor = next_cursor
-            .unwrap_or_else(|| (state.cursor_occurred_at, state.cursor_row_sort_id.clone()));
-        let state = state.clone();
-        let fence = fence.cloned();
-        let rows = rows.to_vec();
-        self.sqlite_runtime
-            .run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
-                Box::pin(async move {
-            let (build_generation, build_projection_revision) = sqlx::query_as::<_, (i64, i64)>(
-                "SELECT build_generation, build_projection_revision \
-                 FROM observability.admin_alert_canonical_groups_state \
-                 WHERE singleton = 1 AND build_generation > 0",
+        // SQLite branch removed; always use PostgreSQL implementation.
+        return self
+            .persist_alert_projection_slice_pg(
+                state,
+                fence,
+                rows,
+                next_cursor,
+                complete,
+                observed_at,
             )
-            .fetch_optional(&mut **tx)
-            .await?
-            .unwrap_or_default();
-            let projection_revision = if rows.is_empty() {
-                sqlx::query_scalar::<_, i64>(
-                    "SELECT revision FROM observability.dashboard_alert_projection_revision_state \
-                     WHERE singleton = 1",
-                )
-                .fetch_one(&mut **tx)
-                .await?
-            } else {
-                sqlx::query_scalar::<_, i64>(
-                    "UPDATE observability.dashboard_alert_projection_revision_state \
-                     SET revision = revision + 1 WHERE singleton = 1 RETURNING revision",
-                )
-                .fetch_one(&mut **tx)
-                .await?
-            };
-            for source_row in &rows {
-                let row = source_row.clone();
-                let payload_json = serialize_alert_event_projection_payload(row.clone())?;
-                if build_generation > 0 {
-                    // A canonical Groups build owns a fixed projection revision. Preserve the
-                    // pre-update row once so its independently-budgeted read slices continue
-                    // to see that snapshot while projection writes advance normally.
-                    sqlx::query(
-                        r#"INSERT OR IGNORE INTO observability.admin_alert_canonical_group_overrides
-                               (build_generation, source_kind, source_id, occurred_at, row_sort_id, payload_json)
-                           SELECT ?, source_kind, source_id, occurred_at, row_sort_id, payload_json
-                             FROM observability.dashboard_alert_projection_events
-                            WHERE source_kind = ? AND source_id = ? AND projection_revision <= ?"#,
-                    )
-                    .bind(build_generation)
-                    .bind(&row.source_kind)
-                    .bind(&row.source_id)
-                    .bind(build_projection_revision)
-                    .execute(&mut **tx)
-                    .await?;
-                }
-                sqlx::query(
-                    r#"INSERT INTO observability.dashboard_alert_projection_events
-                        (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at,
-                         projection_revision)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(source_kind, source_id) DO UPDATE SET
-                         occurred_at = excluded.occurred_at,
-                         row_sort_id = excluded.row_sort_id,
-                         payload_json = excluded.payload_json,
-                         projected_at = excluded.projected_at,
-                         projection_revision = excluded.projection_revision"#,
-                )
-                .bind(&row.source_kind)
-                .bind(&row.source_id)
-                .bind(row.occurred_at)
-                .bind(&row.row_sort_id)
-                .bind(payload_json)
-                .bind(observed_at)
-                .bind(projection_revision)
-                .execute(&mut **tx)
-                .await?;
-            }
-            let (fence_occurred_at, fence_row_sort_id, phase) = if complete {
-                (None, None, "idle")
-            } else {
-                    let (occurred_at, row_sort_id) = fence.as_ref().ok_or_else(|| {
-                        ProxyError::Other("alert projection slice is missing source fence".to_string())
-                    })?;
-                (Some(*occurred_at), Some(row_sort_id.clone()), "catching_up")
-            };
-            let changed = match state.lane {
-                AlertProjectionLane::RecentTail => sqlx::query(
-                    r#"UPDATE observability.dashboard_alert_projection_state
-                        SET cursor_occurred_at = ?, cursor_row_sort_id = ?,
-                            fence_occurred_at = ?, fence_row_sort_id = ?,
-                            generation = generation + 1, phase = ?, observed_at = ?, stale_reason = NULL
-                      WHERE source_kind = ? AND generation = ?"#,
-                )
-                .bind(next_cursor.0)
-                .bind(next_cursor.1)
-                .bind(fence_occurred_at)
-                .bind(fence_row_sort_id)
-                .bind(phase)
-                .bind(observed_at)
-                .bind(&state.source_kind)
-                .bind(state.generation)
-                .execute(&mut **tx)
-                .await?,
-                AlertProjectionLane::History => sqlx::query(
-                    r#"UPDATE observability.dashboard_alert_projection_history_state
-                        SET cursor_occurred_at = ?, cursor_row_sort_id = ?,
-                            fence_occurred_at = ?, fence_row_sort_id = ?,
-                            generation = generation + 1, phase = ?
-                      WHERE source_kind = ? AND generation = ?"#,
-                )
-                .bind(next_cursor.0)
-                .bind(next_cursor.1)
-                .bind(fence_occurred_at)
-                .bind(fence_row_sort_id)
-                .bind(phase)
-                .bind(&state.source_kind)
-                .bind(state.generation)
-                .execute(&mut **tx)
-                .await?,
-            };
-            if changed.rows_affected() != 1 {
-                return Err(ProxyError::Other(
-                    "alert projection state changed while a slice was in flight".to_string(),
-                ));
-            }
-            Ok::<(), ProxyError>(())
-                })
-            })
-            .await
+            .await;
+    }
+
+    /// Test-only driver for one projection slice on the attached backend. The production advancer
+    /// also runs admission and dashboard bookkeeping; this exposes the slice alone so the
+    /// `pg-write-paths` job can prove the read/hydrate/write chain end to end.
+    #[cfg(test)]
+    pub(crate) async fn advance_alert_projection_slice_for_test(
+        &self,
+    ) -> Result<AlertProjectionSliceOutcome, ProxyError> {
+        self.advance_admitted_alert_projection_slice().await
     }
 
     pub(crate) async fn alert_projection_status(&self) -> Result<AlertProjectionStatus, ProxyError> {
-        let now = self.backend_time.now_ts();
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
-            .await?;
-        let result = sqlx::query_as::<_, (i64, Option<i64>, i64, i64, Option<String>, i64, i64)>(
-            r#"SELECT COUNT(tail.source_kind), MIN(tail.observed_at),
-                      SUM(CASE WHEN tail.phase = 'idle' THEN 1 ELSE 0 END),
-                      SUM(CASE WHEN tail.observed_at IS NOT NULL AND tail.observed_at >= ? THEN 1 ELSE 0 END),
-                      MAX(tail.stale_reason),
-                      COUNT(history.source_kind),
-                      SUM(CASE WHEN history.phase = 'idle' THEN 1 ELSE 0 END)
-                 FROM observability.dashboard_alert_projection_state AS tail
-                 LEFT JOIN observability.dashboard_alert_projection_history_state AS history
-                   ON history.source_kind = tail.source_kind"#,
-        )
-        .bind(now.saturating_sub(ALERT_PROJECTION_STALE_SECS))
-            .fetch_one(&mut *conn)
-        .await;
-        let (
-            sources,
-            observed_at,
-            idle_sources,
-            fresh_sources,
-            stale_reason,
-            history_sources,
-            idle_history_sources,
-        ) =
-            conn.complete_query(result).await?;
-        let observations_expired = sources == ALERT_PROJECTION_SOURCES.len() as i64
-            && idle_sources == sources
-            && fresh_sources != sources;
-        let mut recent_coverage = if sources == ALERT_PROJECTION_SOURCES.len() as i64
-            && idle_sources == sources
-            && fresh_sources == sources
-        {
-            "ok"
-        } else if stale_reason.is_some() || observations_expired {
-            "stale"
-        } else {
-            "projecting"
-        };
-        // A newly created sidecar has no observation timestamps yet. It is
-        // nevertheless safe for Dashboard to serve an empty recent-alert
-        // view when every unfinished tail source has an empty direct
-        // watermark. This uses three bounded source seeks, not the raw alert
-        // CTE, and avoids turning a cold no-alert database into a 5xx.
-        if recent_coverage == "projecting" && stale_reason.is_none() {
-            let mut conn = self
-                .sqlite_runtime
-                .acquire_operation_connection(SqliteOperation::AlertProjection)
-                .await?;
-            let result = sqlx::query_scalar::<_, String>(
-                r#"SELECT source_kind
-                     FROM observability.dashboard_alert_projection_state
-                    WHERE phase <> 'idle'
-                    ORDER BY source_kind ASC"#,
-            )
-            .fetch_all(&mut *conn)
-            .await;
-            let incomplete_sources = conn.complete_query(result).await?;
-            if !incomplete_sources.is_empty() {
-                let mut sources_have_events = false;
-                for source_kind in incomplete_sources {
-                    if self.alert_projection_source_fence(&source_kind).await?.is_some() {
-                        sources_have_events = true;
-                        break;
-                    }
-                }
-                if !sources_have_events {
-                    recent_coverage = "ok";
-                }
-            }
-        }
-        let coverage = if recent_coverage == "ok"
-            && history_sources == ALERT_PROJECTION_SOURCES.len() as i64
-            && idle_history_sources == history_sources
-        {
-            "ok"
-        } else if recent_coverage == "stale" {
-            "stale"
-        } else {
-            "projecting"
-        };
-        Ok(AlertProjectionStatus {
-            coverage: coverage.to_string(),
-            recent_coverage: recent_coverage.to_string(),
-            observed_at,
-            stale_reason: stale_reason.or_else(|| {
-                observations_expired.then(|| "observation_expired".to_string())
-            }),
-        })
+        self.alert_projection_status_pg().await
     }
 
     pub(crate) async fn fetch_projected_recent_alerts_summary(
@@ -1199,12 +430,6 @@ impl KeyStore {
     }
 
     pub(crate) async fn refresh_dashboard_alert_projection_summary(&self) -> Result<bool, ProxyError> {
-        self.sqlite_runtime
-            .prewarm_maintenance_bulk_capacity()
-            .await?;
-        let Ok(_permit) = self.try_admit_alert_projection() else {
-            return Ok(false);
-        };
         let window_hours = ALERT_PROJECTION_DASHBOARD_WINDOW_HOURS;
         let now = self.backend_time.now_ts();
         let status = self.alert_projection_status().await?;
@@ -1236,77 +461,49 @@ impl KeyStore {
     }
 
     async fn alert_projection_recent_generation(&self) -> Result<i64, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
-            .await?;
-        let result = sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(SUM(generation), 0) FROM observability.dashboard_alert_projection_state",
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(SUM(generation), 0)::bigint FROM observability.dashboard_alert_projection_state",
         )
-        .fetch_one(&mut *conn)
-        .await;
-        conn.complete_query(result).await
+        .fetch_one(self.pg()?)
+        .await
+        .map_err(Into::into)
     }
 
     async fn materialized_projected_recent_alerts_summary_metadata(
         &self,
         window_hours: i64,
     ) -> Result<Option<(i64, i64)>, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
-            .await?;
-        let result = sqlx::query_as::<_, (i64, i64)>(
+        sqlx::query_as::<_, (i64, i64)>(
             r#"SELECT source_generation, computed_at
                  FROM observability.dashboard_alert_projection_recent_summaries
-                WHERE window_hours = ?"#,
+                WHERE window_hours = $1"#,
         )
         .bind(window_hours)
-        .fetch_optional(&mut *conn)
-        .await;
-        conn.complete_query(result).await
+        .fetch_optional(self.pg()?)
+        .await
+        .map_err(Into::into)
     }
 
     async fn load_materialized_projected_recent_alerts_summary_with_generation(
         &self,
         window_hours: i64,
     ) -> Result<(i64, Option<(i64, RecentAlertsSummary)>), ProxyError> {
-        let mut snapshot = self
-            .sqlite_runtime
-            .begin_read_snapshot(SqliteOperation::AlertProjection)
+        let (source_generation, payload_generation, payload_json) =
+            sqlx::query_as::<_, (i64, Option<i64>, Option<String>)>(
+                r#"SELECT state.source_generation,
+                          summary.source_generation,
+                          summary.summary_json
+                     FROM (
+                         SELECT COALESCE(SUM(generation), 0)::bigint AS source_generation
+                           FROM observability.dashboard_alert_projection_state
+                     ) AS state
+                     LEFT JOIN observability.dashboard_alert_projection_recent_summaries AS summary
+                       ON summary.window_hours = $1"#,
+            )
+            .bind(window_hours)
+            .fetch_one(self.pg()?)
             .await?;
-        let result = async {
-            let (source_generation, payload_generation, payload_json) =
-                sqlx::query_as::<_, (i64, Option<i64>, Option<String>)>(
-                    r#"SELECT state.source_generation,
-                              summary.source_generation,
-                              summary.summary_json
-                         FROM (
-                             SELECT COALESCE(SUM(generation), 0) AS source_generation
-                               FROM observability.dashboard_alert_projection_state
-                         ) AS state
-                         LEFT JOIN observability.dashboard_alert_projection_recent_summaries AS summary
-                           ON summary.window_hours = ?"#,
-                )
-                .bind(window_hours)
-                .fetch_one(&mut *snapshot)
-                .await?;
-            Ok::<_, sqlx::Error>((
-                source_generation,
-                payload_generation.zip(payload_json),
-            ))
-        }
-        .await;
-        let outcome = snapshot.complete_native_read(result).await?;
-        let (source_generation, payload) = match outcome {
-            crate::store::sqlite_runtime::SqliteCooperativeQueryOutcome::Completed(value) => value,
-            crate::store::sqlite_runtime::SqliteCooperativeQueryOutcome::DeadlineExceeded => {
-                return Err(ProxyError::Deferred {
-                    operation: "alert_projection",
-                    reason: "read_budget".to_string(),
-                });
-            }
-        };
+        let (source_generation, payload) = (source_generation, payload_generation.zip(payload_json));
         let summary = payload
             .map(|(source_generation, payload)| {
                 serde_json::from_str(&payload).map_err(|err| {
@@ -1335,28 +532,22 @@ impl KeyStore {
             ProxyError::Other(format!("serialize materialized recent alert summary: {err}"))
         })?;
         let computed_at = self.backend_time.now_ts();
-        self.sqlite_runtime
-            .run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
-                Box::pin(async move {
-            sqlx::query(
-                r#"INSERT INTO observability.dashboard_alert_projection_recent_summaries
-                    (window_hours, source_generation, computed_at, summary_json)
-               VALUES (?, ?, ?, ?)
-               ON CONFLICT(window_hours) DO UPDATE SET
-                   source_generation = excluded.source_generation,
-                   computed_at = excluded.computed_at,
-                   summary_json = excluded.summary_json"#,
-            )
-            .bind(window_hours)
-            .bind(source_generation)
-            .bind(computed_at)
-            .bind(payload)
-            .execute(&mut **tx)
-            .await?;
-            Ok::<(), ProxyError>(())
-                })
-            })
-            .await
+        sqlx::query(
+            r#"INSERT INTO observability.dashboard_alert_projection_recent_summaries
+                (window_hours, source_generation, computed_at, summary_json)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT(window_hours) DO UPDATE SET
+               source_generation = excluded.source_generation,
+               computed_at = excluded.computed_at,
+               summary_json = excluded.summary_json"#,
+        )
+        .bind(window_hours)
+        .bind(source_generation)
+        .bind(computed_at)
+        .bind(payload)
+        .execute(self.pg()?)
+        .await?;
+        Ok(())
     }
 
     fn apply_alert_projection_status(
@@ -1409,14 +600,8 @@ impl KeyStore {
             key_id: None,
             request_kinds: &[],
         };
-        let (top_groups, grouped_count) = self
-            .fetch_projected_alert_group_page_for_operation(
-                filters,
-                1,
-                10,
-                SqliteOperation::AlertProjection,
-            )
-            .await?;
+        let top_groups_page = self.fetch_admin_alert_groups_page_pg(filters, 1, 10).await?;
+        let (top_groups, grouped_count) = (top_groups_page.items, top_groups_page.total);
         let mut grouped_count_windows = Vec::with_capacity(3);
         for window_hours in [1_i64, 24, 24 * 7] {
             let grouped_since = now.saturating_sub(window_hours.saturating_mul(3600));
@@ -1434,7 +619,7 @@ impl KeyStore {
             } else {
                 self.fetch_projected_alert_group_count_for_operation(
                     grouped_filters,
-                    SqliteOperation::AlertProjection,
+                    DbOperation::AlertProjection,
                 )
                 .await?
             };
@@ -1444,29 +629,33 @@ impl KeyStore {
             });
         }
         let mut count_query = QueryBuilder::new(
-            "SELECT json_extract(payload_json, '$.alert_type') AS alert_type, COUNT(*) AS count \
+            "SELECT payload_json::jsonb ->> 'alert_type' AS alert_type, COUNT(*) AS count \
              FROM observability.dashboard_alert_projection_events WHERE occurred_at >= ",
         );
         count_query.push_bind(since);
-        count_query.push(" GROUP BY json_extract(payload_json, '$.alert_type')");
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
+        count_query.push(" GROUP BY payload_json::jsonb ->> 'alert_type'");
+        let count_rows: Vec<(Option<String>, i64)> = count_query
+            .build_query_as()
+            .fetch_all(self.pg()?)
             .await?;
-        let result = count_query.build().fetch_all(&mut *conn).await;
-        let count_rows = conn.complete_query(result).await?;
-        let counts_by_type = Self::summarize_alert_type_count_rows(count_rows);
-        let mut total_conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::AlertProjection)
-            .await?;
-        let total_result = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM observability.dashboard_alert_projection_events WHERE occurred_at >= ?",
+        let mut counts_by_type = default_alert_type_counts();
+        let index_by_type: HashMap<String, usize> = counts_by_type
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.alert_type.clone(), index))
+            .collect();
+        for (alert_type, count) in count_rows {
+            let Some(alert_type) = alert_type else { continue };
+            if let Some(index) = index_by_type.get(&alert_type).copied() {
+                counts_by_type[index].count = count;
+            }
+        }
+        let total_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM observability.dashboard_alert_projection_events WHERE occurred_at >= $1",
         )
         .bind(since)
-        .fetch_one(&mut *total_conn)
-        .await;
-        let total_events = total_conn.complete_query(total_result).await?;
+        .fetch_one(self.pg()?)
+        .await?;
         Ok(RecentAlertsSummary {
             window_hours: clamped_window_hours,
             total_events,

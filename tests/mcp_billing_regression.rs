@@ -13,10 +13,7 @@ use axum::{Json, Router, extract::Query, http::StatusCode, routing::any};
 use nanoid::nanoid;
 use reqwest::Client;
 use serde_json::{Value, json};
-use sqlx::{
-    Row,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
-};
+use sqlx::Row;
 use tokio::net::TcpListener;
 
 #[path = "common/support_binaries.rs"]
@@ -33,30 +30,12 @@ fn reserve_local_port() -> u16 {
     port
 }
 
-async fn connect_sqlite_test_pool(db_path: &str) -> sqlx::SqlitePool {
-    let observability_db_path = sqlite_observability_db_path(Path::new(db_path));
-    let options = SqliteConnectOptions::new()
-        .filename(db_path)
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .busy_timeout(Duration::from_secs(5));
-    SqlitePoolOptions::new()
-        .after_connect(move |conn, _meta| {
-            let observability_db_path = observability_db_path.clone();
-            Box::pin(async move {
-                let attach_sql = format!(
-                    "ATTACH DATABASE '{}' AS observability",
-                    observability_db_path.to_string_lossy().replace('\'', "''")
-                );
-                sqlx::query(&attach_sql).execute(conn).await?;
-                Ok(())
-            })
-        })
-        .min_connections(1)
-        .max_connections(5)
-        .connect_with(options)
+async fn connect_test_pool(_db_path: &str) -> sqlx::PgPool {
+    let url = test_database_url();
+    tavily_hikari::ensure_test_database(&url).await;
+    sqlx::PgPool::connect(&url)
         .await
-        .expect("connect sqlite pool")
+        .expect("connect the PostgreSQL test database")
 }
 
 fn sqlite_observability_db_path(db_path: &Path) -> PathBuf {
@@ -80,7 +59,15 @@ impl Drop for ProxyProcess {
     }
 }
 
-fn spawn_proxy_process(db_path: &str, upstream: &str, port: u16) -> ProxyProcess {
+fn test_database_url() -> String {
+    let base = std::env::var("TAVILY_TEST_PG_URL")
+        .expect("TAVILY_TEST_PG_URL must name the test database");
+    tavily_hikari::with_test_search_path(&tavily_hikari::test_database_url_with_isolation(&base))
+}
+
+async fn spawn_proxy_process(db_path: &str, upstream: &str, port: u16) -> ProxyProcess {
+    let database_url = test_database_url();
+    tavily_hikari::ensure_test_database(&database_url).await;
     let child = Command::new(support_binaries::resolve_support_binary(
         "TAVILY_HIKARI_TEST_BIN",
         env!("CARGO_BIN_EXE_tavily-hikari"),
@@ -90,7 +77,9 @@ fn spawn_proxy_process(db_path: &str, upstream: &str, port: u16) -> ProxyProcess
     .env("TAVILY_USAGE_BASE", upstream.trim_end_matches("/mcp"))
     .env("PROXY_BIND", "127.0.0.1")
     .env("PROXY_PORT", port.to_string())
+    .arg("--no-auto-migrate")
     .env("PROXY_DB_PATH", db_path)
+    .env("PROXY_DATABASE_URL", database_url)
     .env("DEV_OPEN_ADMIN", "true")
     .env("RUST_LOG", "warn,tavily_hikari=info,sqlx::query=error")
     .stdout(Stdio::null())
@@ -143,9 +132,9 @@ fn token_id_from_secret(token: &str) -> &str {
         .expect("token id embedded in secret")
 }
 
-async fn fetch_latest_token_log_credits(pool: &sqlx::SqlitePool, token_id: &str) -> Option<i64> {
+async fn fetch_latest_token_log_credits(pool: &sqlx::PgPool, token_id: &str) -> Option<i64> {
     let row = sqlx::query(
-        "SELECT business_credits FROM auth_token_logs WHERE token_id = ? ORDER BY id DESC LIMIT 1",
+        "SELECT business_credits FROM auth_token_logs WHERE token_id = $1 ORDER BY id DESC LIMIT 1",
     )
     .bind(token_id)
     .fetch_one(pool)
@@ -156,9 +145,9 @@ async fn fetch_latest_token_log_credits(pool: &sqlx::SqlitePool, token_id: &str)
         .expect("read business_credits")
 }
 
-async fn fetch_latest_request_body(pool: &sqlx::SqlitePool, token_id: &str) -> Value {
+async fn fetch_latest_request_body(pool: &sqlx::PgPool, token_id: &str) -> Value {
     let row = sqlx::query(
-        "SELECT request_body FROM observability.request_logs WHERE auth_token_id = ? ORDER BY id DESC LIMIT 1",
+        "SELECT request_body FROM observability.request_logs WHERE auth_token_id = $1 ORDER BY id DESC LIMIT 1",
     )
     .bind(token_id)
     .fetch_one(pool)
@@ -171,17 +160,17 @@ async fn fetch_latest_request_body(pool: &sqlx::SqlitePool, token_id: &str) -> V
     serde_json::from_slice::<Value>(&request_body).expect("decode request body json")
 }
 
-async fn fetch_request_log_count(pool: &sqlx::SqlitePool, token_id: &str) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM observability.request_logs WHERE auth_token_id = ?")
+async fn fetch_request_log_count(pool: &sqlx::PgPool, token_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM observability.request_logs WHERE auth_token_id = $1")
         .bind(token_id)
         .fetch_one(pool)
         .await
         .expect("fetch request log count")
 }
 
-async fn fetch_token_monthly_used(pool: &sqlx::SqlitePool, token_id: &str) -> i64 {
+async fn fetch_token_monthly_used(pool: &sqlx::PgPool, token_id: &str) -> i64 {
     sqlx::query(
-        "SELECT COALESCE((SELECT month_count FROM auth_token_quota WHERE token_id = ? LIMIT 1), 0) AS month_count",
+        "SELECT COALESCE((SELECT month_count FROM auth_token_quota WHERE token_id = $1 LIMIT 1), 0) AS month_count",
     )
         .bind(token_id)
         .fetch_one(pool)
@@ -287,7 +276,7 @@ async fn mcp_search_with_underscore_tool_forwards_without_usage_and_bills() {
         spawn_mock_mcp_upstream_for_tool("tvly-test-key".to_string(), "tavily_search", true).await;
     let port = reserve_local_port();
     let upstream = format!("http://{upstream_addr}/mcp");
-    let _proxy = spawn_proxy_process(&db_str, &upstream, port);
+    let _proxy = spawn_proxy_process(&db_str, &upstream, port).await;
     wait_for_health(port).await;
 
     let base_url = format!("http://127.0.0.1:{port}");
@@ -321,7 +310,7 @@ async fn mcp_search_with_underscore_tool_forwards_without_usage_and_bills() {
 
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let credits = fetch_latest_token_log_credits(&pool, token_id).await;
     let request_body = fetch_latest_request_body(&pool, token_id).await;
     let request_log_count = fetch_request_log_count(&pool, token_id).await;
@@ -350,7 +339,7 @@ async fn mcp_search_with_underscore_tool_uses_missing_usage_fallback() {
         spawn_mock_mcp_upstream_for_tool("tvly-test-key".to_string(), "tavily_search", false).await;
     let port = reserve_local_port();
     let upstream = format!("http://{upstream_addr}/mcp");
-    let _proxy = spawn_proxy_process(&db_str, &upstream, port);
+    let _proxy = spawn_proxy_process(&db_str, &upstream, port).await;
     wait_for_health(port).await;
 
     let base_url = format!("http://127.0.0.1:{port}");
@@ -381,7 +370,7 @@ async fn mcp_search_with_underscore_tool_uses_missing_usage_fallback() {
 
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let credits = fetch_latest_token_log_credits(&pool, token_id).await;
     let request_body = fetch_latest_request_body(&pool, token_id).await;
     let request_log_count = fetch_request_log_count(&pool, token_id).await;
@@ -407,7 +396,7 @@ async fn mcp_extract_with_underscore_tool_skips_missing_usage_charge_without_sha
             .await;
     let port = reserve_local_port();
     let upstream = format!("http://{upstream_addr}/mcp");
-    let _proxy = spawn_proxy_process(&db_str, &upstream, port);
+    let _proxy = spawn_proxy_process(&db_str, &upstream, port).await;
     wait_for_health(port).await;
 
     let base_url = format!("http://127.0.0.1:{port}");
@@ -437,7 +426,7 @@ async fn mcp_extract_with_underscore_tool_skips_missing_usage_charge_without_sha
 
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let credits = fetch_latest_token_log_credits(&pool, token_id).await;
     let request_body = fetch_latest_request_body(&pool, token_id).await;
     let request_log_count = fetch_request_log_count(&pool, token_id).await;

@@ -120,22 +120,13 @@ impl KeyStore {
         partition_key: &str,
         child_ordinal: i64,
     ) -> Result<i64, ProxyError> {
-        let mut session = self
-            .begin_admin_alerts_read_session_for_operation(SqliteOperation::AdminAlertsCacheWarm)
-            .await?;
-        let result = sqlx::query_scalar::<_, i64>(
-            r#"SELECT COALESCE(SUM(length(event_json)), 0)
-                  FROM observability.admin_alert_canonical_group_reduction_events
-                 WHERE build_generation = ? AND partition_key = ? AND child_ordinal = ?"#,
-        )
-        .bind(snapshot.build_generation)
-        .bind(partition_key)
-        .bind(child_ordinal)
-        .fetch_one(&mut *session)
-        .await;
-        let value = session.query(result).await;
-        session.finish().await?;
-        value
+        self
+            .admin_alert_canonical_semantic_child_event_bytes_pg(
+                snapshot,
+                partition_key,
+                child_ordinal,
+            )
+            .await
     }
 
     async fn advance_admin_alert_canonical_semantic_reduction(
@@ -440,245 +431,17 @@ impl KeyStore {
         children: Vec<SemanticChildReduction>,
         mothers: Vec<SemanticMotherReduction>,
     ) -> Result<(), ProxyError> {
-        let partition = state.build_partition_key.clone();
-        let prior_progress_json = state.build_partition_events_json.clone();
-        self.ensure_admin_alerts_cache_warm_write_admitted()?;
-        self.sqlite_runtime
-            .run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
-                Box::pin(async move {
-                    for (event_position, child_ordinal, event_json) in staged_events {
-                        sqlx::query(
-                            r#"INSERT OR REPLACE INTO observability.admin_alert_canonical_group_reduction_events
-                                   (build_generation, partition_key, event_position, child_ordinal, event_json)
-                               VALUES (?, ?, ?, ?, ?)"#,
-                        )
-                        .bind(snapshot.build_generation)
-                        .bind(&partition)
-                        .bind(event_position)
-                        .bind(child_ordinal)
-                        .bind(event_json)
-                        .execute(&mut **tx)
-                        .await?;
-                    }
-                    for child in children {
-                        sqlx::query(
-                            r#"INSERT OR REPLACE INTO observability.admin_alert_canonical_group_reduction_children
-                                   (build_generation, partition_key, child_ordinal, mother_ordinal,
-                                    first_event_position, last_event_position, first_seen, last_seen,
-                                    event_count, latest_event_json, semantic_kind,
-                                    semantic_window_minutes, semantic_window_start, semantic_window_end,
-                                    semantic_window_key)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
-                        )
-                        .bind(snapshot.build_generation)
-                        .bind(&partition)
-                        .bind(child.ordinal)
-                        .bind(child.mother_ordinal)
-                        .bind(child.first_event_position)
-                        .bind(child.last_event_position)
-                        .bind(child.first_seen)
-                        .bind(child.last_seen)
-                        .bind(child.event_count)
-                        .bind(serialize_alert_event_record_for_projection(child.latest_event.clone())?.1)
-                        .bind(child.semantic_kind)
-                        .bind(child.semantic_window_minutes)
-                        .bind(child.semantic_window_start)
-                        .bind(child.semantic_window_end)
-                        .bind(child.semantic_window_key)
-                        .execute(&mut **tx)
-                        .await?;
-                    }
-                    for mother in mothers {
-                        sqlx::query(
-                            r#"INSERT OR REPLACE INTO observability.admin_alert_canonical_group_reduction_mothers
-                                   (build_generation, partition_key, mother_ordinal,
-                                    first_child_ordinal, last_child_ordinal, first_seen, last_seen,
-                                    event_count, child_count, latest_event_json, semantic_kind,
-                                    semantic_window_minutes, semantic_window_start, semantic_window_end,
-                                    semantic_window_key)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
-                        )
-                        .bind(snapshot.build_generation)
-                        .bind(&partition)
-                        .bind(mother.ordinal)
-                        .bind(mother.first_child_ordinal)
-                        .bind(mother.last_child_ordinal)
-                        .bind(mother.first_seen)
-                        .bind(mother.last_seen)
-                        .bind(mother.event_count)
-                        .bind(mother.child_count)
-                        .bind(serialize_alert_event_record_for_projection(mother.latest_event.clone())?.1)
-                        .bind(mother.semantic_kind.clone())
-                        .bind(mother.semantic_window_minutes)
-                        .bind(mother.semantic_window_start)
-                        .bind(mother.semantic_window_end)
-                        .bind(mother.semantic_window_key.clone())
-                        .execute(&mut **tx)
-                        .await?;
-
-                        // Keep the in-flight generation observable for reclaim and restart
-                        // recovery. Its payload remains unpublished until output chunks exist.
-                        let group = Self::semantic_mother_group_record(&mother);
-                        sqlx::query(
-                            r#"INSERT OR REPLACE INTO observability.admin_alert_canonical_groups
-                                   (build_generation, position, last_seen, total_count,
-                                    alert_type, group_id, payload_json)
-                               VALUES (?, ?, ?, ?, ?, ?, '')"#,
-                        )
-                        .bind(snapshot.build_generation)
-                        .bind(state.build_next_position + mother.ordinal - 1)
-                        .bind(group.last_seen)
-                        .bind(group.count)
-                        .bind(group.alert_type)
-                        .bind(group.id)
-                        .execute(&mut **tx)
-                        .await?;
-                    }
-                    let changed = sqlx::query(
-                        r#"UPDATE observability.admin_alert_canonical_groups_state
-                              SET build_partition_events_json = ?,
-                                  build_partition_finalize_fragment_position = ?
-                            WHERE singleton = 1 AND build_generation = ?
-                              AND build_projection_revision = ? AND build_phase = 'aggregating'
-                              AND build_partition_key = ?
-                              AND build_partition_finalize_fragment_position = ?
-                              AND build_partition_events_json = ?
-                              AND build_source_recent_generation = (
-                                  SELECT COALESCE(SUM(generation), 0)
-                                    FROM observability.dashboard_alert_projection_state
-                              )
-                              AND build_source_history_generation = (
-                                  SELECT COALESCE(SUM(generation), 0)
-                                    FROM observability.dashboard_alert_projection_history_state
-                              )"#,
-                    )
-                    .bind(progress_json)
-                    .bind(next_fragment_position)
-                    .bind(snapshot.build_generation)
-                    .bind(snapshot.projection_revision)
-                    .bind(&partition)
-                    .bind(state.build_partition_finalize_fragment_position)
-                    .bind(prior_progress_json)
-                    .execute(&mut **tx)
-                    .await?;
-                    if changed.rows_affected() != 1 {
-                        return Err(ProxyError::Deferred {
-                            operation: "admin_alerts_cache_warm",
-                            reason: "groups_build_replaced".to_string(),
-                        });
-                    }
-                    Ok::<_, ProxyError>(())
-                })
-            })
-            .await?;
-        self.record_admin_alerts_warm_slice();
-        self.sqlite_runtime
-            .record_admin_alerts_canonical_group_reduction_slice();
-        Ok(())
-    }
-
-    async fn read_admin_alert_canonical_semantic_child(
-        &self,
-        snapshot: AdminAlertsCanonicalSnapshot,
-        partition_key: &str,
-        ordinal: i64,
-    ) -> Result<Option<SemanticChildReduction>, ProxyError> {
-        let mut session = self
-            .begin_admin_alerts_read_session_for_operation(SqliteOperation::AdminAlertsCacheWarm)
-            .await?;
-        let result = sqlx::query(
-            r#"SELECT child_ordinal, mother_ordinal, first_event_position, last_event_position,
-                       first_seen, last_seen, event_count, latest_event_json, semantic_kind,
-                       semantic_window_minutes, semantic_window_start, semantic_window_end,
-                       semantic_window_key
-                  FROM observability.admin_alert_canonical_group_reduction_children
-                 WHERE build_generation = ? AND partition_key = ? AND child_ordinal = ?"#,
-        )
-        .bind(snapshot.build_generation)
-        .bind(partition_key)
-        .bind(ordinal)
-        .fetch_optional(&mut *session)
-        .await;
-        let row = session.query(result).await?;
-        session.finish().await?;
-        row.map(|row| {
-            let latest_event_json: String = row.try_get("latest_event_json")?;
-            let latest_event = serde_json::from_str(&latest_event_json).map_err(|_| {
-                ProxyError::Other("invalid semantic child latest event".to_string())
-            })?;
-            let semantic_kind: String = row.try_get("semantic_kind")?;
-            let first_seen: i64 = row.try_get("first_seen")?;
-            let last_seen: i64 = row.try_get("last_seen")?;
-            Ok(SemanticChildReduction {
-                ordinal: row.try_get("child_ordinal")?,
-                mother_ordinal: row.try_get("mother_ordinal")?,
-                first_event_position: row.try_get("first_event_position")?,
-                last_event_position: row.try_get("last_event_position")?,
-                first_seen,
-                last_seen,
-                event_count: row.try_get("event_count")?,
-                latest_event,
-                semantic_kind: semantic_kind.clone(),
-                semantic_window_minutes: row.try_get("semantic_window_minutes")?,
-                semantic_window_start: row.try_get("semantic_window_start")?,
-                semantic_window_end: row.try_get("semantic_window_end")?,
-                semantic_window_key: row.try_get("semantic_window_key")?,
-                window_group_key: row
-                    .try_get::<Option<String>, _>("semantic_window_key")?
-                    .unwrap_or_else(|| format!("{semantic_kind}:{first_seen}")),
-            })
-        })
-        .transpose()
-    }
-
-    async fn read_admin_alert_canonical_semantic_mother(
-        &self,
-        snapshot: AdminAlertsCanonicalSnapshot,
-        partition_key: &str,
-        ordinal: i64,
-    ) -> Result<Option<SemanticMotherReduction>, ProxyError> {
-        let mut session = self
-            .begin_admin_alerts_read_session_for_operation(SqliteOperation::AdminAlertsCacheWarm)
-            .await?;
-        let result = sqlx::query(
-            r#"SELECT mother_ordinal, first_child_ordinal, last_child_ordinal,
-                       first_seen, last_seen, event_count, child_count, latest_event_json,
-                       semantic_kind, semantic_window_minutes, semantic_window_start,
-                       semantic_window_end, semantic_window_key
-                  FROM observability.admin_alert_canonical_group_reduction_mothers
-                 WHERE build_generation = ? AND partition_key = ? AND mother_ordinal = ?"#,
-        )
-        .bind(snapshot.build_generation)
-        .bind(partition_key)
-        .bind(ordinal)
-        .fetch_optional(&mut *session)
-        .await;
-        let row = session.query(result).await?;
-        session.finish().await?;
-        row.map(|row| {
-            let latest_event_json: String = row.try_get("latest_event_json")?;
-            let latest_event = serde_json::from_str(&latest_event_json).map_err(|_| {
-                ProxyError::Other("invalid semantic mother latest event".to_string())
-            })?;
-            let last_seen: i64 = row.try_get("last_seen")?;
-            Ok(SemanticMotherReduction {
-                ordinal: row.try_get("mother_ordinal")?,
-                first_child_ordinal: row.try_get("first_child_ordinal")?,
-                last_child_ordinal: row.try_get("last_child_ordinal")?,
-                first_seen: row.try_get("first_seen")?,
-                last_seen,
-                event_count: row.try_get("event_count")?,
-                child_count: row.try_get("child_count")?,
-                latest_event,
-                semantic_kind: row.try_get("semantic_kind")?,
-                semantic_window_minutes: row.try_get("semantic_window_minutes")?,
-                semantic_window_start: row.try_get("semantic_window_start")?,
-                semantic_window_end: row.try_get("semantic_window_end")?,
-                semantic_window_key: row.try_get("semantic_window_key")?,
-                last_child_boundary_end: last_seen,
-            })
-        })
-        .transpose()
+        self
+            .commit_admin_alert_canonical_semantic_classification_pg(
+                snapshot,
+                state,
+                progress_json,
+                next_fragment_position,
+                staged_events,
+                children,
+                mothers,
+            )
+            .await
     }
 
     fn normalized_semantic_latest_event(
@@ -799,25 +562,20 @@ impl KeyStore {
         child_ordinal: i64,
         next_event_position: i64,
     ) -> Result<Vec<(i64, AlertEventRecord, String)>, ProxyError> {
-        let mut session = self
-            .begin_admin_alerts_read_session_for_operation(SqliteOperation::AdminAlertsCacheWarm)
-            .await?;
-        let result = sqlx::query_as::<_, (i64, String)>(
+        let rows = sqlx::query_as::<_, (i64, String)>(
             r#"SELECT event_position, event_json
                   FROM observability.admin_alert_canonical_group_reduction_events
-                 WHERE build_generation = ? AND partition_key = ? AND child_ordinal = ?
-                   AND event_position <= ?
-                 ORDER BY event_position DESC LIMIT ?"#,
+                 WHERE build_generation = $1 AND partition_key = $2 AND child_ordinal = $3
+                   AND event_position <= $4
+                 ORDER BY event_position DESC LIMIT $5"#,
         )
         .bind(snapshot.build_generation)
         .bind(partition_key)
         .bind(child_ordinal)
         .bind(next_event_position)
         .bind(ADMIN_ALERT_CANONICAL_SEMANTIC_OUTPUT_EVENT_ROWS)
-        .fetch_all(&mut *session)
-        .await;
-        let rows = session.query(result).await?;
-        session.finish().await?;
+        .fetch_all(self.pg()?)
+        .await?;
         rows.into_iter()
             .map(|(position, event_json)| {
             serde_json::from_str(&event_json)
@@ -836,7 +594,7 @@ impl KeyStore {
         let partition = &state.build_partition_key;
         let write_position = progress.output_position;
         let Some(mother) = self
-            .read_admin_alert_canonical_semantic_mother(snapshot, partition, progress.mother_ordinal)
+            .read_admin_alert_canonical_semantic_mother_pg(snapshot, partition, progress.mother_ordinal)
             .await?
         else {
             return self
@@ -884,7 +642,7 @@ impl KeyStore {
             }
             "child_header" => {
                 let child = self
-                    .read_admin_alert_canonical_semantic_child(
+                    .read_admin_alert_canonical_semantic_child_pg(
                         snapshot,
                         partition,
                         progress.child_ordinal,
@@ -928,7 +686,7 @@ impl KeyStore {
             }
             "child_events" => {
                 let child = self
-                    .read_admin_alert_canonical_semantic_child(
+                    .read_admin_alert_canonical_semantic_child_pg(
                         snapshot,
                         partition,
                         progress.child_ordinal,
@@ -1050,7 +808,7 @@ impl KeyStore {
         chunks: Vec<String>,
         accepted_group: Option<AlertGroupRecord>,
         write_position: i64,
-        finish_partition: bool,
+        _finish_partition: bool,
         stage_complete: bool,
     ) -> Result<(), ProxyError> {
         let partition = state.build_partition_key.clone();
@@ -1095,138 +853,108 @@ impl KeyStore {
         ))
         .map_err(|error| ProxyError::Other(format!("serialize semantic output progress: {error}")))?;
         self.ensure_admin_alerts_cache_warm_write_admitted()?;
-        self.sqlite_runtime
-            .run_owned_immediate(SqliteOperation::AlertProjection, move |tx| {
-                Box::pin(async move {
-                    let mut chunk_position = chunk_start_position;
-                    for payload_chunk in chunks
-                        .into_iter()
-                        .take(ADMIN_ALERT_CANONICAL_SEMANTIC_OUTPUT_CHUNKS_PER_TX)
-                    {
-                        sqlx::query(
-                            r#"INSERT OR REPLACE INTO observability.admin_alert_canonical_group_payload_chunks
-                                   (build_generation, position, chunk_position, payload_chunk)
-                               VALUES (?, ?, ?, ?)"#,
-                        )
-                        .bind(snapshot.build_generation)
-                        .bind(write_position)
-                        .bind(chunk_position)
-                        .bind(payload_chunk)
-                        .execute(&mut **tx)
-                        .await?;
-                        chunk_position += 1;
-                    }
-                    if let Some(group) = accepted_group {
-                        sqlx::query(
-                            r#"INSERT OR REPLACE INTO observability.admin_alert_canonical_groups
-                                   (build_generation, position, last_seen, total_count,
-                                    alert_type, group_id, payload_json)
-                               VALUES (?, ?, ?, ?, ?, ?, ?)"#,
-                        )
-                        .bind(snapshot.build_generation)
-                        .bind(write_position)
-                        .bind(group.last_seen)
-                        .bind(group.count)
-                        .bind(group.alert_type)
-                        .bind(group.id)
-                        .bind("")
-                        .execute(&mut **tx)
-                        .await?;
-                    }
-                    let changed = if partial {
-                        sqlx::query(
-                            r#"UPDATE observability.admin_alert_canonical_groups_state
-                                  SET build_partition_events_json = ?
-                                WHERE singleton = 1 AND build_generation = ?
-                                  AND build_projection_revision = ? AND build_phase = 'aggregating'
-                                  AND build_partition_key = ?
-                                  AND build_partition_events_json = ?
-                                  AND build_source_recent_generation = (
-                                      SELECT COALESCE(SUM(generation), 0)
-                                        FROM observability.dashboard_alert_projection_state
-                                  )
-                                  AND build_source_history_generation = (
-                                      SELECT COALESCE(SUM(generation), 0)
-                                        FROM observability.dashboard_alert_projection_history_state
-                                  )"#,
-                        )
-                        .bind(next_progress_json)
-                        .bind(snapshot.build_generation)
-                        .bind(snapshot.projection_revision)
-                        .bind(&partition)
-                        .bind(&prior_progress_json)
-                        .execute(&mut **tx)
-                        .await?
-                    } else if finish_partition {
-                        sqlx::query(
-                            r#"UPDATE observability.admin_alert_canonical_groups_state
-                                  SET build_partition_key = '', build_partition_after_key = ?,
-                                      build_partition_cursor_occurred_at = -9223372036854775808,
-                                      build_partition_cursor_row_sort_id = '',
-                                      build_partition_events_json = '[]',
-                                      build_partition_source_complete = 0,
-                                      build_partition_fragment_next_position = 1,
-                                      build_partition_finalize_fragment_position = 1,
-                                      build_next_position = ?
-                                WHERE singleton = 1 AND build_generation = ?
-                                  AND build_projection_revision = ? AND build_phase = 'aggregating'
-                                  AND build_partition_key = ?
-                                  AND build_partition_events_json = ?
-                                  AND build_source_recent_generation = (
-                                      SELECT COALESCE(SUM(generation), 0)
-                                        FROM observability.dashboard_alert_projection_state
-                                  )
-                                  AND build_source_history_generation = (
-                                      SELECT COALESCE(SUM(generation), 0)
-                                        FROM observability.dashboard_alert_projection_history_state
-                                  )"#,
-                        )
-                        .bind(&partition)
-                        .bind(progress.output_position)
-                        .bind(snapshot.build_generation)
-                        .bind(snapshot.projection_revision)
-                        .bind(&partition)
-                        .bind(&prior_progress_json)
-                        .execute(&mut **tx)
-                        .await?
-                    } else {
-                        sqlx::query(
-                            r#"UPDATE observability.admin_alert_canonical_groups_state
-                                  SET build_partition_events_json = ?
-                                WHERE singleton = 1 AND build_generation = ?
-                                  AND build_projection_revision = ? AND build_phase = 'aggregating'
-                                  AND build_partition_key = ?
-                                  AND build_partition_events_json = ?
-                                  AND build_source_recent_generation = (
-                                      SELECT COALESCE(SUM(generation), 0)
-                                        FROM observability.dashboard_alert_projection_state
-                                  )
-                                  AND build_source_history_generation = (
-                                      SELECT COALESCE(SUM(generation), 0)
-                                        FROM observability.dashboard_alert_projection_history_state
-                                  )"#,
-                        )
-                        .bind(next_progress_json)
-                        .bind(snapshot.build_generation)
-                        .bind(snapshot.projection_revision)
-                        .bind(&partition)
-                        .bind(&prior_progress_json)
-                        .execute(&mut **tx)
-                        .await?
-                    };
-                    if changed.rows_affected() != 1 {
-                        return Err(ProxyError::Deferred {
-                            operation: "admin_alerts_cache_warm",
-                            reason: "groups_build_replaced".to_string(),
-                        });
-                    }
-                    Ok::<_, ProxyError>(())
-                })
-            })
+        let mut tx = self.pg()?.begin().await.map_err(ProxyError::Database)?;
+        let mut chunk_position = chunk_start_position;
+        for payload_chunk in chunks
+            .into_iter()
+            .take(ADMIN_ALERT_CANONICAL_SEMANTIC_OUTPUT_CHUNKS_PER_TX)
+        {
+            sqlx::query(
+                r#"INSERT INTO observability.admin_alert_canonical_group_payload_chunks
+                       (build_generation, position, chunk_position, payload_chunk)
+                   VALUES ($1, $2, $3, $4)
+                   ON CONFLICT (build_generation, position, chunk_position) DO UPDATE
+                       SET payload_chunk = excluded.payload_chunk"#,
+            )
+            .bind(snapshot.build_generation)
+            .bind(write_position)
+            .bind(chunk_position)
+            .bind(payload_chunk)
+            .execute(&mut *tx)
             .await?;
+            chunk_position += 1;
+        }
+        if let Some(group) = accepted_group {
+            sqlx::query(
+                r#"INSERT INTO observability.admin_alert_canonical_groups
+                       (build_generation, position, last_seen, total_count,
+                        alert_type, group_id, payload_json)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7)
+                   ON CONFLICT (build_generation, position) DO UPDATE SET
+                       last_seen = excluded.last_seen,
+                       total_count = excluded.total_count,
+                       alert_type = excluded.alert_type,
+                       group_id = excluded.group_id,
+                       payload_json = excluded.payload_json"#,
+            )
+            .bind(snapshot.build_generation)
+            .bind(write_position)
+            .bind(group.last_seen)
+            .bind(group.count)
+            .bind(group.alert_type)
+            .bind(group.id)
+            .bind("")
+            .execute(&mut *tx)
+            .await?;
+        }
+        let changed = if partial {
+            sqlx::query(
+                r#"UPDATE observability.admin_alert_canonical_groups_state
+                      SET build_partition_events_json = $1
+                    WHERE singleton = 1 AND build_generation = $2
+                      AND build_projection_revision = $3 AND build_phase = 'aggregating'
+                      AND build_partition_key = $4
+                      AND build_partition_events_json = $5
+                      AND build_source_recent_generation = (
+                          SELECT COALESCE(SUM(generation), 0)::BIGINT
+                            FROM observability.dashboard_alert_projection_state
+                      )
+                      AND build_source_history_generation = (
+                          SELECT COALESCE(SUM(generation), 0)::BIGINT
+                            FROM observability.dashboard_alert_projection_history_state
+                      )"#,
+            )
+            .bind(&next_progress_json)
+            .bind(snapshot.build_generation)
+            .bind(snapshot.projection_revision)
+            .bind(&partition)
+            .bind(&prior_progress_json)
+            .execute(&mut *tx)
+            .await?
+        } else {
+            sqlx::query(
+                r#"UPDATE observability.admin_alert_canonical_groups_state
+                      SET build_partition_events_json = $1
+                    WHERE singleton = 1 AND build_generation = $2
+                      AND build_projection_revision = $3 AND build_phase = 'aggregating'
+                      AND build_partition_key = $4
+                      AND build_partition_events_json = $5
+                      AND build_source_recent_generation = (
+                          SELECT COALESCE(SUM(generation), 0)::BIGINT
+                            FROM observability.dashboard_alert_projection_state
+                      )
+                      AND build_source_history_generation = (
+                          SELECT COALESCE(SUM(generation), 0)::BIGINT
+                            FROM observability.dashboard_alert_projection_history_state
+                      )"#,
+            )
+            .bind(next_progress_json)
+            .bind(snapshot.build_generation)
+            .bind(snapshot.projection_revision)
+            .bind(&partition)
+            .bind(&prior_progress_json)
+            .execute(&mut *tx)
+            .await?
+        };
+        if changed.rows_affected() != 1 {
+            tx.rollback().await.ok();
+            return Err(ProxyError::Deferred {
+                operation: "admin_alerts_cache_warm",
+                reason: "groups_build_replaced".to_string(),
+            });
+        }
+        tx.commit().await.map_err(ProxyError::Database)?;
         self.record_admin_alerts_warm_slice();
-        self.sqlite_runtime
-            .record_admin_alerts_canonical_group_reduction_slice();
-        Ok(())
+                Ok(())
     }
 }

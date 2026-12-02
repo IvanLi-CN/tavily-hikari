@@ -11,29 +11,33 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock build.rs ./
 # Prepare a temporary stub target so `cargo fetch` doesn't fail on CI builders
 # that require at least one target in the manifest resolution phase.
+# The workspace member manifest must exist too, or fetch cannot resolve it.
+COPY crates/s2pg/Cargo.toml ./crates/s2pg/Cargo.toml
 RUN mkdir -p src \
     && printf 'fn main() {}\n' > src/main.rs \
+    && mkdir -p crates/s2pg/src \
+    && printf 'fn main() {}\n' > crates/s2pg/src/main.rs \
     && cargo fetch
 
 COPY src ./src
+COPY crates ./crates
 
 FROM builder AS maintenance-builder
 RUN cargo build --release --locked \
-    --bin billing_ledger_audit \
     --bin monthly_quota_rebase \
-    --bin mcp_search_billing_repair \
-    --bin mcp_request_log_retry_repair \
-    --bin observability_sidecar_migrate \
-    --bin observability_lock_holder \
-    --bin db_compaction_once \
-    --bin request_logs_gc_once \
-    --bin ha_outbox_cleanup_once \
-    --bin ha_trigger_repair_once
+    --bin request_logs_gc_once
 
 FROM maintenance-builder AS app-builder
 ARG APP_EFFECTIVE_VERSION
 RUN test -n "${APP_EFFECTIVE_VERSION}" \
     && APP_EFFECTIVE_VERSION="${APP_EFFECTIVE_VERSION}" cargo build --release --locked --bin tavily-hikari
+
+# The migrator reads SQLite and writes PostgreSQL, and its releases are versioned by
+# image tag only: ADR 0007 keeps version-dependent layers at two, so this stage must
+# stay independent of APP_EFFECTIVE_VERSION. It reuses the maintenance target
+# directory so only the migrator crate itself is compiled here.
+FROM maintenance-builder AS migrator-builder
+RUN cargo build --release --locked -p s2pg --bin s2pg
 
 ########## Stage 1b: audit the allowlisted build context ##########
 FROM builder AS context-audit
@@ -44,7 +48,7 @@ RUN test ! -e /context/.env \
     && test -z "$(find /context -type f \( -name '*.db' -o -name '*.db-*' \) -print -quit)" \
     && test -z "$(find /context -mindepth 1 -print | sed 's#^/context/##' | while IFS= read -r path; do \
       case "${path}" in \
-        Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|src|src/*|scripts|scripts/docker-entrypoint.sh|scripts/docker-healthcheck.sh|web|web/dist|web/dist/*) ;; \
+        Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|src|src/*|crates|crates/*|scripts|scripts/docker-entrypoint.sh|scripts/docker-healthcheck.sh|web|web/dist|web/dist/*) ;; \
         *) printf '%s\n' "${path}" ;; \
       esac; \
     done)"
@@ -69,16 +73,8 @@ RUN mkdir -p \
 COPY --from=xray-downloader /usr/local/bin/xray /payload/xray/bin/xray
 COPY --from=xray-downloader /usr/local/share/xray/ /payload/xray/share/
 
-COPY --from=maintenance-builder /app/target/release/billing_ledger_audit /payload/bin/billing_ledger_audit
 COPY --from=maintenance-builder /app/target/release/monthly_quota_rebase /payload/bin/monthly_quota_rebase
-COPY --from=maintenance-builder /app/target/release/mcp_search_billing_repair /payload/bin/mcp_search_billing_repair
-COPY --from=maintenance-builder /app/target/release/mcp_request_log_retry_repair /payload/bin/mcp_request_log_retry_repair
-COPY --from=maintenance-builder /app/target/release/observability_sidecar_migrate /payload/bin/observability_sidecar_migrate
-COPY --from=maintenance-builder /app/target/release/observability_lock_holder /payload/bin/observability_lock_holder
-COPY --from=maintenance-builder /app/target/release/db_compaction_once /payload/bin/db_compaction_once
 COPY --from=maintenance-builder /app/target/release/request_logs_gc_once /payload/bin/request_logs_gc_once
-COPY --from=maintenance-builder /app/target/release/ha_outbox_cleanup_once /payload/bin/ha_outbox_cleanup_once
-COPY --from=maintenance-builder /app/target/release/ha_trigger_repair_once /payload/bin/ha_trigger_repair_once
 COPY --from=app-builder /app/target/release/tavily-hikari /payload/bin/tavily-hikari
 
 COPY scripts/docker-entrypoint.sh /payload/runtime-scripts/docker-entrypoint.sh
@@ -97,27 +93,54 @@ RUN set -eux; \
     find /payload -type f -exec chmod 0644 {} +; \
     chmod 0755 \
       /payload/bin/tavily-hikari \
-      /payload/bin/billing_ledger_audit \
       /payload/bin/monthly_quota_rebase \
-      /payload/bin/mcp_search_billing_repair \
-      /payload/bin/mcp_request_log_retry_repair \
-      /payload/bin/observability_sidecar_migrate \
-      /payload/bin/observability_lock_holder \
-      /payload/bin/db_compaction_once \
       /payload/bin/request_logs_gc_once \
-      /payload/bin/ha_outbox_cleanup_once \
-      /payload/bin/ha_trigger_repair_once \
       /payload/runtime-scripts/docker-entrypoint.sh \
       /payload/runtime-scripts/docker-healthcheck.sh \
       /payload/xray/bin/xray; \
     find /payload -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
-########## Stage 4: final runtime image ##########
+########## Stage 3b: normalize the migrator payload ##########
+FROM builder AS migrator-payload-normalizer
+ARG SOURCE_DATE_EPOCH=0
+
+RUN mkdir -p /payload/bin
+
+COPY --from=migrator-builder /app/target/release/s2pg /payload/bin/s2pg
+
+RUN set -eux; \
+    find /payload -type d -exec chown 0:0 {} +; \
+    find /payload -type f -exec chown 0:0 {} +; \
+    find /payload -type d -exec chmod 0755 {} +; \
+    find /payload -type f -exec chmod 0644 {} +; \
+    chmod 0755 /payload/bin/s2pg; \
+    find /payload -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+
+########## Stage 4: migrator runtime image ##########
+# Only the SQLite -> PostgreSQL migrator plus its TLS trust store. SQLite itself is
+# linked statically: sqlx-sqlite enables libsqlite3-sys/bundled, so the binary needs
+# no libsqlite3.so at runtime (verified with ldd on the built image). No web payload,
+# no runtime scripts, no release label.
+FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241 AS migrate
+ARG SOURCE_DATE_EPOCH=0
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN --mount=type=bind,from=migrator-payload-normalizer,source=/payload/bin/s2pg,target=/tmp/s2pg,ro \
+    install -m 0755 -o 0 -g 0 /tmp/s2pg /usr/local/bin/s2pg \
+    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/s2pg /usr/local/bin /etc /tmp
+
+ENTRYPOINT ["/usr/local/bin/s2pg"]
+CMD ["--help"]
+
+########## Stage 5: final runtime image ##########
 FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241 AS runtime
 ARG SOURCE_DATE_EPOCH=0
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl libsqlite3-0 \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /srv/app
@@ -135,36 +158,12 @@ RUN --mount=type=bind,from=payload-normalizer,source=/payload/xray/share,target=
 RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/tavily-hikari,target=/tmp/tavily-hikari,ro \
     install -m 0755 -o 0 -g 0 /tmp/tavily-hikari /usr/local/bin/tavily-hikari \
     && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/tavily-hikari /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/billing_ledger_audit,target=/tmp/billing_ledger_audit,ro \
-    install -m 0755 -o 0 -g 0 /tmp/billing_ledger_audit /usr/local/bin/billing_ledger_audit \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/billing_ledger_audit /usr/local/bin /etc /tmp
 RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/monthly_quota_rebase,target=/tmp/monthly_quota_rebase,ro \
     install -m 0755 -o 0 -g 0 /tmp/monthly_quota_rebase /usr/local/bin/monthly_quota_rebase \
     && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/monthly_quota_rebase /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/mcp_search_billing_repair,target=/tmp/mcp_search_billing_repair,ro \
-    install -m 0755 -o 0 -g 0 /tmp/mcp_search_billing_repair /usr/local/bin/mcp_search_billing_repair \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/mcp_search_billing_repair /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/mcp_request_log_retry_repair,target=/tmp/mcp_request_log_retry_repair,ro \
-    install -m 0755 -o 0 -g 0 /tmp/mcp_request_log_retry_repair /usr/local/bin/mcp_request_log_retry_repair \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/mcp_request_log_retry_repair /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/observability_sidecar_migrate,target=/tmp/observability_sidecar_migrate,ro \
-    install -m 0755 -o 0 -g 0 /tmp/observability_sidecar_migrate /usr/local/bin/observability_sidecar_migrate \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/observability_sidecar_migrate /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/observability_lock_holder,target=/tmp/observability_lock_holder,ro \
-    install -m 0755 -o 0 -g 0 /tmp/observability_lock_holder /usr/local/bin/observability_lock_holder \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/observability_lock_holder /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/db_compaction_once,target=/tmp/db_compaction_once,ro \
-    install -m 0755 -o 0 -g 0 /tmp/db_compaction_once /usr/local/bin/db_compaction_once \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/db_compaction_once /usr/local/bin /etc /tmp
 RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/request_logs_gc_once,target=/tmp/request_logs_gc_once,ro \
     install -m 0755 -o 0 -g 0 /tmp/request_logs_gc_once /usr/local/bin/request_logs_gc_once \
     && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/request_logs_gc_once /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/ha_outbox_cleanup_once,target=/tmp/ha_outbox_cleanup_once,ro \
-    install -m 0755 -o 0 -g 0 /tmp/ha_outbox_cleanup_once /usr/local/bin/ha_outbox_cleanup_once \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/ha_outbox_cleanup_once /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/ha_trigger_repair_once,target=/tmp/ha_trigger_repair_once,ro \
-    install -m 0755 -o 0 -g 0 /tmp/ha_trigger_repair_once /usr/local/bin/ha_trigger_repair_once \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/ha_trigger_repair_once /usr/local/bin /etc /tmp
 RUN --mount=type=bind,from=payload-normalizer,source=/payload/runtime-scripts/docker-entrypoint.sh,target=/tmp/docker-entrypoint.sh,ro \
     install -m 0755 -o 0 -g 0 /tmp/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh \
     && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/docker-entrypoint.sh /usr/local/bin /etc /tmp

@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 #[macro_use]
 mod runtime_logging;
 mod admin_mcp_session_bindings;
@@ -54,11 +55,13 @@ pub use runtime_logging::{
     LegacyStdIoLevel, RuntimeLogFormat, RuntimeMemorySnapshot, RuntimePerfScope,
     capture_runtime_memory_snapshot, emit_legacy_stdio_event, init_runtime_logging,
 };
+pub use store::pg::{PgConfigError, PgStartupPlan, PgStore};
 pub use store::{
-    DbLogStatus, HaApplyResult, HaBaselineApplyMode, HaBaselineApplySession, HaEventsApplySession,
-    HaEventsReadSession, PerfLogScope, emit_low_memory_protection_decision, emit_perf_log,
-    emit_sampled_perf_log, is_transient_sqlite_write_error,
+    DbLogStatus, PerfLogScope, emit_low_memory_protection_decision, emit_perf_log,
+    emit_sampled_perf_log, is_transient_write_error,
 };
+#[doc(hidden)]
+pub use store::{ensure_test_database, test_database_url_with_isolation, with_test_search_path};
 pub use tavily_proxy::*;
 pub use upstream_privacy::*;
 pub use upstream_privacy_status::*;
@@ -66,11 +69,11 @@ pub use upstream_privacy_status::*;
 use std::{
     cell::Cell,
     cmp::min,
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
-        Arc, Mutex as StdMutex, OnceLock, Weak,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering as AtomicOrdering},
     },
     time::Duration,
@@ -87,8 +90,7 @@ use reqwest::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Executor, QueryBuilder, Sqlite, SqlitePool, Transaction};
+use sqlx::{Executor, QueryBuilder, Transaction};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use tokio::time::Instant;
@@ -96,235 +98,6 @@ use url::form_urlencoded;
 
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HaPerfSampling {
-    pub emit_info: bool,
-    pub capture_heavy_stats: bool,
-}
-
-static HA_PERF_INFO_SAMPLE_WINDOWS: OnceLock<StdMutex<HashMap<(String, String), Instant>>> =
-    OnceLock::new();
-static HA_PERF_HEAVY_SAMPLE_WINDOWS: OnceLock<StdMutex<HashMap<String, Instant>>> = OnceLock::new();
-static HA_PERF_GC_INFO_SAMPLE_WINDOWS: OnceLock<StdMutex<HashMap<(String, String), Instant>>> =
-    OnceLock::new();
-
-pub fn sample_ha_perf_event(
-    event: &str,
-    channel: HaSyncChannel,
-    elapsed: Duration,
-) -> HaPerfSampling {
-    sample_ha_perf_event_mode(event, channel, elapsed, true)
-}
-
-pub fn sample_ha_perf_event_windowed(event: &str, channel: HaSyncChannel) -> HaPerfSampling {
-    let windows = HA_PERF_GC_INFO_SAMPLE_WINDOWS.get_or_init(|| StdMutex::new(HashMap::new()));
-    let mut windows = windows
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    sample_ha_perf_event_windowed_at(&mut windows, event, channel, Instant::now())
-}
-
-fn sample_ha_perf_event_windowed_at(
-    windows: &mut HashMap<(String, String), Instant>,
-    event: &str,
-    channel: HaSyncChannel,
-    now: Instant,
-) -> HaPerfSampling {
-    const HA_PERF_INFO_SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
-    let key = (event.to_string(), channel.as_str().to_string());
-    let last_info = windows.entry(key).or_insert(now);
-    let emit_info = now.duration_since(*last_info) >= HA_PERF_INFO_SAMPLE_INTERVAL;
-    if emit_info {
-        *last_info = now;
-    }
-    HaPerfSampling {
-        emit_info,
-        capture_heavy_stats: false,
-    }
-}
-
-fn sample_ha_perf_event_mode(
-    event: &str,
-    channel: HaSyncChannel,
-    elapsed: Duration,
-    immediate_slow: bool,
-) -> HaPerfSampling {
-    let info_windows = HA_PERF_INFO_SAMPLE_WINDOWS.get_or_init(|| StdMutex::new(HashMap::new()));
-    let heavy_windows = HA_PERF_HEAVY_SAMPLE_WINDOWS.get_or_init(|| StdMutex::new(HashMap::new()));
-    let mut info_windows = info_windows
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut heavy_windows = heavy_windows
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    sample_ha_perf_event_at(
-        &mut info_windows,
-        &mut heavy_windows,
-        event,
-        channel,
-        elapsed,
-        Instant::now(),
-        immediate_slow,
-    )
-}
-
-fn sample_ha_perf_event_at(
-    info_windows: &mut HashMap<(String, String), Instant>,
-    heavy_windows: &mut HashMap<String, Instant>,
-    event: &str,
-    channel: HaSyncChannel,
-    elapsed: Duration,
-    now: Instant,
-    immediate_slow: bool,
-) -> HaPerfSampling {
-    const HA_PERF_INFO_SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
-    const HA_PERF_HEAVY_SAMPLE_INTERVAL: Duration = Duration::from_secs(5 * 60);
-    const HA_PERF_SLOW_OPERATION_THRESHOLD: Duration = Duration::from_secs(1);
-
-    if immediate_slow && elapsed >= HA_PERF_SLOW_OPERATION_THRESHOLD {
-        return HaPerfSampling {
-            emit_info: true,
-            capture_heavy_stats: true,
-        };
-    }
-
-    let channel = channel.as_str().to_string();
-    let info_key = (event.to_string(), channel.clone());
-    let last_info = info_windows.entry(info_key).or_insert(now);
-    let emit_info = now.duration_since(*last_info) >= HA_PERF_INFO_SAMPLE_INTERVAL;
-    if emit_info {
-        *last_info = now;
-    }
-
-    let last_heavy_stats = heavy_windows.entry(channel).or_insert(now);
-    let capture_heavy_stats =
-        now.duration_since(*last_heavy_stats) >= HA_PERF_HEAVY_SAMPLE_INTERVAL;
-    if capture_heavy_stats {
-        *last_heavy_stats = now;
-    }
-    HaPerfSampling {
-        emit_info,
-        capture_heavy_stats,
-    }
-}
-
-#[cfg(test)]
-mod ha_perf_sampling_tests {
-    use super::*;
-
-    #[test]
-    fn ha_perf_sampling_limits_heavy_stats_per_channel() {
-        let now = Instant::now();
-        let mut info_windows = HashMap::new();
-        let mut heavy_windows = HashMap::new();
-
-        let first = sample_ha_perf_event_at(
-            &mut info_windows,
-            &mut heavy_windows,
-            "events_export_completed",
-            HaSyncChannel::Control,
-            Duration::ZERO,
-            now,
-            true,
-        );
-        assert_eq!(
-            first,
-            HaPerfSampling {
-                emit_info: false,
-                capture_heavy_stats: false,
-            }
-        );
-
-        let info_sample = sample_ha_perf_event_at(
-            &mut info_windows,
-            &mut heavy_windows,
-            "events_export_completed",
-            HaSyncChannel::Control,
-            Duration::ZERO,
-            now + Duration::from_secs(60),
-            true,
-        );
-        assert!(info_sample.emit_info);
-        assert!(!info_sample.capture_heavy_stats);
-
-        let heavy_sample = sample_ha_perf_event_at(
-            &mut info_windows,
-            &mut heavy_windows,
-            "baseline_export_completed",
-            HaSyncChannel::Control,
-            Duration::ZERO,
-            now + Duration::from_secs(5 * 60),
-            true,
-        );
-        assert!(heavy_sample.capture_heavy_stats);
-
-        let other_channel = sample_ha_perf_event_at(
-            &mut info_windows,
-            &mut heavy_windows,
-            "baseline_export_completed",
-            HaSyncChannel::Billing,
-            Duration::ZERO,
-            now + Duration::from_secs(5 * 60),
-            true,
-        );
-        assert!(!other_channel.capture_heavy_stats);
-
-        let slow_operation = sample_ha_perf_event_at(
-            &mut info_windows,
-            &mut heavy_windows,
-            "events_export_completed",
-            HaSyncChannel::Billing,
-            Duration::from_secs(1),
-            now + Duration::from_secs(5 * 60),
-            true,
-        );
-        assert!(slow_operation.emit_info);
-        assert!(slow_operation.capture_heavy_stats);
-
-        let mut windowed_info = HashMap::new();
-        let mut windowed_heavy = HashMap::new();
-        let first_windowed = sample_ha_perf_event_at(
-            &mut windowed_info,
-            &mut windowed_heavy,
-            "gc_aggregate",
-            HaSyncChannel::Runtime,
-            Duration::from_secs(1),
-            now,
-            false,
-        );
-        assert!(!first_windowed.emit_info);
-        assert!(!first_windowed.capture_heavy_stats);
-        let second_windowed = sample_ha_perf_event_at(
-            &mut windowed_info,
-            &mut windowed_heavy,
-            "gc_aggregate",
-            HaSyncChannel::Runtime,
-            Duration::from_secs(1),
-            now + Duration::from_secs(60),
-            false,
-        );
-        assert!(second_windowed.emit_info);
-
-        let mut gc_info = HashMap::new();
-        let first_gc = sample_ha_perf_event_windowed_at(
-            &mut gc_info,
-            "gc_aggregate",
-            HaSyncChannel::Runtime,
-            now,
-        );
-        assert!(!first_gc.emit_info);
-        assert!(!first_gc.capture_heavy_stats);
-        let second_gc = sample_ha_perf_event_windowed_at(
-            &mut gc_info,
-            "gc_aggregate",
-            HaSyncChannel::Runtime,
-            now + Duration::from_secs(60),
-        );
-        assert!(second_gc.emit_info);
-        assert!(!second_gc.capture_heavy_stats);
-    }
-}
 
 pub fn emit_db_operation_slow_log(operation: &str, elapsed: Duration, context: Option<&str>) {
     store::log_slow_db_operation(operation, elapsed, context);
@@ -554,71 +327,6 @@ pub struct RequestStatisticsRecoveryReport {
     pub time_since_effective_progress_ms: u128,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DbCompactionReport {
-    pub skipped: bool,
-    pub forced: bool,
-    pub reason: Option<String>,
-    pub min_reclaimable_bytes: u64,
-    pub min_reclaimable_ratio: f64,
-    pub before: SqliteDbStats,
-    pub after: SqliteDbStats,
-    pub elapsed_ms: u128,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObservabilitySidecarMigrationReport {
-    pub dry_run: bool,
-    pub offline_lock_acquired: bool,
-    pub sibling_lock_path: String,
-    pub sqlite_write_probe_ok: bool,
-    pub core_path: String,
-    pub sidecar_path: String,
-    pub attached_observability_path: String,
-    pub legacy_request_logs_exists: bool,
-    pub legacy_api_key_usage_buckets_exists: bool,
-    pub legacy_dashboard_request_rollup_buckets_exists: bool,
-    pub legacy_request_log_catalog_rollups_exists: bool,
-    pub large_legacy_fallback_active: bool,
-    pub large_legacy_fallback_threshold_bytes: u64,
-    pub core_file_bytes: u64,
-    pub sidecar_file_bytes_before: u64,
-    pub sidecar_file_bytes_after: u64,
-    pub available_bytes_before: u64,
-    pub available_bytes_after: u64,
-    pub source_min_request_log_id: Option<i64>,
-    pub source_max_request_log_id: Option<i64>,
-    pub source_request_log_rows: i64,
-    pub sidecar_request_log_rows_before: i64,
-    pub sidecar_request_log_rows_after: i64,
-    pub copied_request_logs: i64,
-    pub resumed_copy: bool,
-    pub already_migrated: bool,
-    pub dropped_main_request_logs: bool,
-    pub dropped_legacy_api_key_usage_buckets: bool,
-    pub dropped_legacy_dashboard_request_rollup_buckets: bool,
-    pub dropped_legacy_request_log_catalog_rollups: bool,
-    pub reset_api_key_usage_buckets_meta: bool,
-    pub reset_dashboard_request_rollup_buckets_meta: bool,
-    pub reset_request_log_catalog_rollup_meta: bool,
-    pub rebuilt_api_key_usage_buckets: bool,
-    pub rebuilt_dashboard_request_rollup_buckets: bool,
-    pub rebuilt_request_log_catalog_rollups: bool,
-    pub marked_api_key_usage_buckets_meta_complete: bool,
-    pub marked_dashboard_request_rollup_buckets_meta_complete: bool,
-    pub marked_request_log_catalog_rollup_meta_complete: bool,
-    pub startup_reopen_verified: bool,
-    pub startup_rebuild_required: bool,
-    pub derived_rebuild_elapsed_ms: u128,
-    pub child_reference_checks_passed: bool,
-    pub batch_size: i64,
-    pub batches: i64,
-    pub completed: bool,
-    pub elapsed_ms: u128,
-}
-
 pub fn format_request_logs_gc_report_message(
     report: &RequestLogsGcReport,
     passes: usize,
@@ -650,20 +358,19 @@ pub fn format_request_logs_gc_report_message(
 }
 
 pub async fn run_request_logs_gc_once(
-    database_path: &str,
+    database_url: &str,
     options: RequestLogsGcOptions,
 ) -> Result<RequestLogsGcReport, ProxyError> {
-    run_request_logs_gc_once_with_time(database_path, options, BackendTime::system()).await
+    run_request_logs_gc_once_with_time(database_url, options, BackendTime::system()).await
 }
 
 pub(crate) async fn run_request_logs_gc_once_with_time(
-    database_path: &str,
+    database_url: &str,
     options: RequestLogsGcOptions,
     backend_time: BackendTime,
 ) -> Result<RequestLogsGcReport, ProxyError> {
     let key_store =
-        crate::store::KeyStore::open_for_request_logs_gc_with_time(database_path, backend_time)
-            .await?;
+        crate::store::KeyStore::new_postgres_with_time(database_url, backend_time).await?;
     let settings = key_store.get_system_settings().await?;
     let retention_days = settings.request_log_retention.max_log_retention_days;
     let threshold = configured_request_logs_retention_threshold_utc_ts_at(
@@ -681,10 +388,10 @@ pub(crate) async fn run_request_logs_gc_once_with_time(
 }
 
 pub async fn run_request_statistics_recovery_once(
-    database_path: &str,
+    database_url: &str,
     options: RequestStatisticsRecoveryOptions,
 ) -> Result<RequestStatisticsRecoveryReport, ProxyError> {
-    run_request_statistics_recovery_once_with_time(database_path, options, BackendTime::system())
+    run_request_statistics_recovery_once_with_time(database_url, options, BackendTime::system())
         .await
 }
 
@@ -706,8 +413,8 @@ where
         Ok(result) => result.map(Some),
         Err(_) => {
             crate::store::wait_for_owned_finishes(&[
-                crate::store::SqliteOperation::DashboardIntegrityWrite,
-                crate::store::SqliteOperation::RequestLogsGc,
+                crate::store::DbOperation::DashboardIntegrityWrite,
+                crate::store::DbOperation::RequestLogsGc,
             ])
             .await;
             Ok(None)
@@ -730,8 +437,8 @@ where
         Ok(result) => result.map(Some),
         Err(_) => {
             crate::store::wait_for_owned_finishes(&[
-                crate::store::SqliteOperation::DashboardIntegrityWrite,
-                crate::store::SqliteOperation::RequestLogsGc,
+                crate::store::DbOperation::DashboardIntegrityWrite,
+                crate::store::DbOperation::RequestLogsGc,
             ])
             .await;
             Ok(None)
@@ -769,7 +476,7 @@ fn request_statistics_recovery_budget_report(
 }
 
 pub(crate) async fn run_request_statistics_recovery_once_with_time(
-    database_path: &str,
+    database_url: &str,
     options: RequestStatisticsRecoveryOptions,
     backend_time: BackendTime,
 ) -> Result<RequestStatisticsRecoveryReport, ProxyError> {
@@ -788,12 +495,17 @@ pub(crate) async fn run_request_statistics_recovery_once_with_time(
     let deadline =
         backend_time.deadline_after(Duration::from_secs(options.max_runtime_secs.max(1)));
     let target_day_end = next_local_day_start_utc_ts(options.target_day_start);
+    let _ownership = tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        crate::store::acquire_request_statistics_recovery_ownership(database_url),
+    )
+    .await
+    .map_err(|_| {
+        ProxyError::Other("request statistics recovery bootstrap exceeded its budget".to_string())
+    })??;
     let key_store = tokio::time::timeout(
         deadline.saturating_duration_since(Instant::now()),
-        crate::store::KeyStore::open_for_request_statistics_recovery_with_time(
-            database_path,
-            backend_time.clone(),
-        ),
+        crate::store::KeyStore::new_postgres_with_time(database_url, backend_time.clone()),
     )
     .await
     .map_err(|_| {
@@ -893,7 +605,7 @@ pub(crate) async fn run_request_statistics_recovery_once_with_time(
                             deadline,
                         )
                         .await;
-                    drop(_permit);
+                    let _ = &_permit;
                     result
                 }
                 Err(reason) => {
@@ -921,7 +633,7 @@ pub(crate) async fn run_request_statistics_recovery_once_with_time(
                     true
                 }
                 Err(err) => {
-                    let transient = is_transient_sqlite_write_error(&err);
+                    let transient = is_transient_write_error(&err);
                     if transient {
                         last_defer_reason =
                             Some("transient_sqlite_resource_exhaustion".to_string());
@@ -995,7 +707,7 @@ pub(crate) async fn run_request_statistics_recovery_once_with_time(
             let gc_report = match gc_report {
                 Ok(report) => report,
                 Err(err) => {
-                    let transient = is_transient_sqlite_write_error(&err);
+                    let transient = is_transient_write_error(&err);
                     if transient {
                         last_defer_reason =
                             Some("transient_sqlite_resource_exhaustion".to_string());
@@ -1160,311 +872,27 @@ pub const USAGE_PROBE_TIMEOUT_SECS: u64 = 8;
 pub const QUOTA_SYNC_FETCH_TIMEOUT_SECS: u64 = USAGE_PROBE_TIMEOUT_SECS;
 pub const QUOTA_SYNC_JOB_TIMEOUT_SECS: u64 = 20;
 pub const QUOTA_SYNC_STALE_RUNNING_SECS: i64 = 40;
-pub const DB_COMPACTION_MIN_RECLAIMABLE_BYTES: u64 = 512 * 1024 * 1024;
-pub const DB_COMPACTION_MIN_RECLAIMABLE_RATIO: f64 = 0.20;
-pub const DB_COMPACTION_COOLDOWN_SECS: u64 = 24 * 60 * 60;
-pub const HA_OUTBOX_GC_DEFAULT_BATCH_SIZE: i64 = 20_000;
-pub const HA_OUTBOX_GC_DEFAULT_MAX_BATCHES: i64 = 8;
-pub const HA_OUTBOX_GC_DEFAULT_MAX_RUNTIME_SECS: u64 = 20;
 
-pub async fn run_db_compaction_once(
-    database_path: &str,
-    force: bool,
-) -> Result<DbCompactionReport, ProxyError> {
-    let key_store = crate::store::KeyStore::open_for_request_logs_gc(database_path).await?;
-    let started = Instant::now();
-    let before = key_store.sqlite_db_stats().await?;
+/// Foreground request rate above which background maintenance yields.
+pub const FOREGROUND_PRESSURE_RPS: i64 = 5;
 
-    if !force
-        && (before.reclaimable_bytes < DB_COMPACTION_MIN_RECLAIMABLE_BYTES
-            || before.reclaimable_ratio < DB_COMPACTION_MIN_RECLAIMABLE_RATIO)
-    {
-        return Ok(DbCompactionReport {
-            skipped: true,
-            forced: false,
-            reason: Some(format!(
-                "reclaimable space below threshold (bytes={} ratio={:.6})",
-                before.reclaimable_bytes, before.reclaimable_ratio
-            )),
-            min_reclaimable_bytes: DB_COMPACTION_MIN_RECLAIMABLE_BYTES,
-            min_reclaimable_ratio: DB_COMPACTION_MIN_RECLAIMABLE_RATIO,
-            before: before.clone(),
-            after: before,
-            elapsed_ms: started.elapsed().as_millis(),
-        });
-    }
-
-    let after = key_store.compact_sqlite_database().await?;
-    Ok(DbCompactionReport {
-        skipped: false,
-        forced: force,
-        reason: None,
-        min_reclaimable_bytes: DB_COMPACTION_MIN_RECLAIMABLE_BYTES,
-        min_reclaimable_ratio: DB_COMPACTION_MIN_RECLAIMABLE_RATIO,
-        before,
-        after,
-        elapsed_ms: started.elapsed().as_millis(),
-    })
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct HaOutboxGcOptions {
-    pub batch_size: i64,
-    pub max_batches: i64,
-    pub max_runtime_secs: u64,
-    pub inter_batch_sleep_ms: u64,
-}
-
-impl Default for HaOutboxGcOptions {
-    fn default() -> Self {
-        Self {
-            batch_size: HA_OUTBOX_GC_DEFAULT_BATCH_SIZE,
-            max_batches: HA_OUTBOX_GC_DEFAULT_MAX_BATCHES,
-            max_runtime_secs: HA_OUTBOX_GC_DEFAULT_MAX_RUNTIME_SECS,
-            inter_batch_sleep_ms: 0,
-        }
-    }
-}
-
-impl HaOutboxGcOptions {
-    /// Bounds used by the in-process scheduler. The standalone maintenance
-    /// command intentionally keeps the larger default window.
-    pub const fn online() -> Self {
-        Self {
-            batch_size: 250,
-            max_batches: 4,
-            max_runtime_secs: 1,
-            inter_batch_sleep_ms: 100,
-        }
-    }
-}
-
-pub const HA_OUTBOX_GC_MIN_BATCH_SIZE: i64 = 25;
-pub const HA_OUTBOX_GC_MAX_ONLINE_BATCH_SIZE: i64 = 250;
-pub const HA_OUTBOX_GC_ACTIVE_BUDGET_MS: u128 = 50;
-pub const HA_OUTBOX_GC_FAST_CONTINUATION_DELAY_SECS: i64 = 5;
-pub const HA_OUTBOX_GC_DEFERRED_CONTINUATION_DELAY_SECS: i64 = 30;
-pub const HA_OUTBOX_GC_LEGACY_SCAN_CONTINUATION_DELAY_SECS: i64 = 5 * 60;
-pub const HA_OUTBOX_GC_RECOVERY_CONTINUATION_DELAY_SECS: i64 = 1;
-pub const HA_OUTBOX_GC_IDLE_DISCOVERY_SECS: i64 = 5 * 60;
-pub const HA_OUTBOX_GC_LOW_PRESSURE_RPS: i64 = 5;
-pub const HA_OUTBOX_GC_LOW_PRESSURE_WINDOW_SECS: i64 = 5 * 60;
-pub const HA_OUTBOX_GC_RECOVERY_SLO_SECS: i64 = 24 * 60 * 60;
-
-pub fn ha_outbox_gc_continuation_delay_secs_for_pressure(
-    has_more: bool,
-    slowest_batch_elapsed_ms: u128,
-    recovery_mode: bool,
-    foreground_rps: i64,
-) -> Option<i64> {
-    if !has_more {
-        return None;
-    }
-    if foreground_rps > HA_OUTBOX_GC_LOW_PRESSURE_RPS
-        || slowest_batch_elapsed_ms > HA_OUTBOX_GC_ACTIVE_BUDGET_MS
-    {
-        return Some(HA_OUTBOX_GC_DEFERRED_CONTINUATION_DELAY_SECS);
-    }
-    if recovery_mode {
-        return Some(HA_OUTBOX_GC_RECOVERY_CONTINUATION_DELAY_SECS);
-    }
-    Some(HA_OUTBOX_GC_FAST_CONTINUATION_DELAY_SECS)
-}
-
-/// Chooses the next online continuation without counting outbox rows. A fast
-/// productive slice may catch up quickly, while any individual database-work
-/// batch that exceeded its budget yields long enough for foreground writes to
-/// win. The total active time is intentionally diagnostic only: a full slice
-/// may contain several healthy micro-batches.
-pub fn ha_outbox_gc_continuation_delay_secs(
-    has_more: bool,
-    slowest_batch_elapsed_ms: u128,
-) -> Option<i64> {
-    has_more.then_some(
-        if slowest_batch_elapsed_ms <= HA_OUTBOX_GC_ACTIVE_BUDGET_MS {
-            HA_OUTBOX_GC_FAST_CONTINUATION_DELAY_SECS
-        } else {
-            HA_OUTBOX_GC_DEFERRED_CONTINUATION_DELAY_SECS
-        },
-    )
-}
-
-pub fn next_ha_outbox_gc_batch_size(
-    current_batch_size: i64,
-    maximum_batch_size: i64,
-    slowest_batch_elapsed_ms: u128,
-) -> i64 {
-    let maximum_batch_size = maximum_batch_size.clamp(
-        HA_OUTBOX_GC_MIN_BATCH_SIZE,
-        HA_OUTBOX_GC_MAX_ONLINE_BATCH_SIZE,
-    );
-    let current_batch_size =
-        current_batch_size.clamp(HA_OUTBOX_GC_MIN_BATCH_SIZE, maximum_batch_size);
-    if slowest_batch_elapsed_ms > HA_OUTBOX_GC_ACTIVE_BUDGET_MS {
-        (current_batch_size / 2).max(HA_OUTBOX_GC_MIN_BATCH_SIZE)
-    } else if slowest_batch_elapsed_ms.saturating_mul(2) < HA_OUTBOX_GC_ACTIVE_BUDGET_MS {
-        (current_batch_size + HA_OUTBOX_GC_MIN_BATCH_SIZE).min(maximum_batch_size)
-    } else {
-        current_batch_size
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HaOutboxGcChannelReport {
-    pub channel: HaSyncChannel,
-    pub retention_secs: i64,
-    pub threshold: i64,
-    pub invalid_legacy_deleted_rows: i64,
-    pub retention_deleted_rows: i64,
-    pub deleted_rows: i64,
-    pub batches: i64,
-    pub has_more: bool,
-    pub debt_mode: String,
-    pub oldest_deletable_age_secs: Option<i64>,
-    pub deleted_rows_per_minute: f64,
-    pub recovery_deadline_at: Option<i64>,
-    pub slo_state: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub slo_state_transition: Option<String>,
-    pub foreground_rps: i64,
-    pub observed_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HaOutboxGcReport {
-    pub batch_size: i64,
-    pub max_batches: i64,
-    pub deleted_rows: i64,
-    pub batches: i64,
-    pub completed: bool,
-    pub has_more: bool,
-    pub channels: Vec<HaOutboxGcChannelReport>,
-    pub wal_checkpoint_busy: bool,
-    pub wal_checkpoint_log_frames: i64,
-    pub wal_checkpoint_checkpointed_frames: i64,
-    pub wal_checkpoint_observability_busy: bool,
-    pub wal_checkpoint_observability_log_frames: i64,
-    pub wal_checkpoint_observability_checkpointed_frames: i64,
-    pub active_elapsed_ms: u128,
-    pub max_batch_elapsed_ms: u128,
-    pub elapsed_ms: u128,
-    pub continuation_delay_secs: Option<i64>,
-}
-
-pub fn format_ha_outbox_gc_report_message(report: &HaOutboxGcReport, passes: usize) -> String {
-    format!(
-        "deleted_rows={} completed={} has_more={} channels={} batches={} passes={} wal_busy={} wal_log_frames={} wal_checkpointed_frames={} observability_wal_busy={} observability_wal_log_frames={} observability_wal_checkpointed_frames={} active_elapsed_ms={} max_batch_elapsed_ms={} elapsed_ms={} continuation_delay_secs={:?}",
-        report.deleted_rows,
-        report.completed,
-        report.has_more,
-        report
-            .channels
-            .iter()
-            .map(|channel| format!(
-                "{}:{}:{}:{}:{}:{}:{}",
-                channel.channel.as_str(),
-                channel.deleted_rows,
-                channel.invalid_legacy_deleted_rows,
-                channel.retention_deleted_rows,
-                channel.retention_secs,
-                channel.batches,
-                channel.has_more
-            ))
-            .collect::<Vec<_>>()
-            .join(","),
-        report.batches,
-        passes,
-        report.wal_checkpoint_busy,
-        report.wal_checkpoint_log_frames,
-        report.wal_checkpoint_checkpointed_frames,
-        report.wal_checkpoint_observability_busy,
-        report.wal_checkpoint_observability_log_frames,
-        report.wal_checkpoint_observability_checkpointed_frames,
-        report.active_elapsed_ms,
-        report.max_batch_elapsed_ms,
-        report.elapsed_ms,
-        report.continuation_delay_secs,
-    )
-}
-
-/// Resource names that the bounded outbox GC retains for a channel.
-pub fn ha_outbox_gc_allowed_resources(channel: HaSyncChannel) -> &'static [&'static str] {
-    crate::store::ha_outbox_gc_allowed_resources(channel)
-}
-
-pub async fn run_ha_outbox_gc_once(
-    database_path: &str,
-    options: HaOutboxGcOptions,
-) -> Result<HaOutboxGcReport, ProxyError> {
-    let key_store = crate::store::KeyStore::open_for_request_logs_gc(database_path).await?;
-    key_store.gc_ha_outbox_with_options(options).await
-}
-
-pub async fn run_observability_sidecar_migrate(
-    database_path: &str,
-    batch_size: i64,
-    dry_run: bool,
-) -> Result<ObservabilitySidecarMigrationReport, ProxyError> {
-    crate::store::KeyStore::run_observability_sidecar_migrate(database_path, batch_size, dry_run)
-        .await
-}
-
-pub async fn verify_observability_sidecar_reopen(database_path: &str) -> Result<(), ProxyError> {
-    let _store = crate::store::KeyStore::new_with_time(database_path, BackendTime::system())
-        .await
-        .map_err(|err| {
-            ProxyError::Other(format!(
-                "observability sidecar migration completed but reopen verification failed: {err}"
-            ))
-        })?;
-    Ok(())
-}
-
-pub async fn configure_ha_write_mode(database_path: &str, mode: HaMode) -> Result<(), ProxyError> {
-    let store = crate::store::KeyStore::new_with_time(database_path, BackendTime::system()).await?;
-    store.configure_ha_event_writes(mode).await
-}
-
+/// `database_url` selects PostgreSQL; without it the call keeps the SQLite path that older
+/// single-node deployments still use.
 pub async fn create_admin_passkey_reset_token_for_database(
     database_path: &str,
+    database_url: Option<&str>,
     scope: &AdminPasskeyScope,
     ttl_secs: i64,
 ) -> Result<AdminPasskeyResetTokenRecord, ProxyError> {
-    let store = crate::store::KeyStore::new_with_time(database_path, BackendTime::system()).await?;
+    let backend_time = BackendTime::system();
+    let store = match database_url {
+        Some(url) => crate::store::KeyStore::new_postgres_with_time(url, backend_time).await?,
+        None => crate::store::KeyStore::new_with_time(database_path, backend_time).await?,
+    };
     store.ensure_admin_passkey_scope(scope).await?;
     store
         .create_admin_passkey_reset_token(scope, ttl_secs)
         .await
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HaTriggerRepairChannelReport {
-    pub channel: HaSyncChannel,
-    pub legacy_triggers_dropped: i64,
-    pub current_triggers_dropped: i64,
-    pub triggers_created: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HaTriggerRepairReport {
-    pub mode: HaMode,
-    pub legacy_triggers_dropped: i64,
-    pub current_triggers_dropped: i64,
-    pub triggers_created: i64,
-    pub channels: Vec<HaTriggerRepairChannelReport>,
-    pub elapsed_ms: u128,
-}
-
-pub async fn repair_ha_triggers_once(
-    database_path: &str,
-    mode: HaMode,
-) -> Result<HaTriggerRepairReport, ProxyError> {
-    let store = crate::store::KeyStore::new_with_time(database_path, BackendTime::system()).await?;
-    store.repair_ha_triggers(mode).await
 }
 
 impl ForwardProxyProgressEvent {
@@ -1874,8 +1302,6 @@ const META_KEY_REQUEST_LOG_EFFECT_BUCKET_MIGRATION_V1_DONE: &str =
 const META_KEY_REQUEST_LOG_CATALOG_ROLLUP_V1_DONE: &str = "request_log_catalog_rollup_v1_done";
 const META_KEY_REQUEST_LOG_CATALOG_ROLLUP_V1_RETENTION_DAYS: &str =
     "request_log_catalog_rollup_v1_retention_days";
-const META_KEY_OBSERVABILITY_SIDECAR_EXPLICIT_CUTOVER_V1_DONE: &str =
-    "observability_sidecar_explicit_cutover_v1_done";
 const META_KEY_ACCOUNT_QUOTA_BACKFILL_V1: &str = "account_quota_backfill_v1";
 const META_KEY_ACCOUNT_QUOTA_INHERITS_DEFAULTS_BACKFILL_V1: &str =
     "account_quota_inherits_defaults_backfill_v1";
@@ -2060,33 +1486,6 @@ const API_KEY_UPSERT_TRANSIENT_RETRY_BACKOFF_MS: [u64; 2] = [20, 50];
 const API_KEY_UPSERT_RETRY_BUDGET: Duration = Duration::from_millis(250);
 const ACCESS_TOKEN_CREATE_RETRY_BUDGET: Duration = Duration::from_millis(250);
 const TOKEN_USAGE_ROLLUP_TRANSIENT_RETRY_BACKOFF_MS: [u64; 3] = [20, 50, 100];
-
-pub async fn run_request_kind_canonical_backfill(
-    database_path: &str,
-    batch_size: i64,
-    dry_run: bool,
-) -> Result<RequestKindCanonicalBackfillReport, ProxyError> {
-    let pool = store::open_sqlite_pool(database_path, true, false).await?;
-    let backend_time = BackendTime::system();
-    store::run_request_kind_canonical_backfill_with_pool(
-        &pool,
-        batch_size,
-        dry_run,
-        None,
-        None,
-        &backend_time,
-    )
-    .await
-}
-
-pub async fn run_request_user_id_backfill(
-    database_path: &str,
-    batch_size: i64,
-) -> Result<RequestUserIdBackfillReport, ProxyError> {
-    let pool = store::open_sqlite_pool(database_path, true, false).await?;
-    let backend_time = BackendTime::system();
-    store::run_request_user_id_backfill_with_pool(&pool, batch_size, &backend_time).await
-}
 
 fn token_limit_from_env(var: &str, default: i64) -> i64 {
     match std::env::var(var) {

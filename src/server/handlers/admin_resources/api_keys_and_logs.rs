@@ -187,9 +187,6 @@ async fn create_api_key(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
     }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
 
     let CreateKeyRequest {
         api_key,
@@ -234,7 +231,7 @@ async fn create_api_key(
         .await
     {
         Ok((id, _)) => Ok((StatusCode::CREATED, Json(CreateKeyResponse { id })).into_response()),
-        Err(err) if err.is_deferred() || tavily_hikari::is_transient_sqlite_write_error(&err) => {
+        Err(err) if err.is_deferred() || tavily_hikari::is_transient_write_error(&err) => {
             Ok((StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")]).into_response())
         }
         Err(err) => {
@@ -252,10 +249,6 @@ async fn create_api_keys_batch(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
     }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-
     let BatchCreateKeysRequest {
         api_keys,
         items,

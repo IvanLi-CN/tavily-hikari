@@ -8,7 +8,7 @@ pub(crate) struct AppState {
     admin_passkey: AdminPasskeyOptions,
     linuxdo_oauth: LinuxDoOAuthOptions,
     linuxdo_credit: LinuxDoCreditOptions,
-    ha: tavily_hikari::HaRuntime,
+    node_id: String,
     dev_open_admin: bool,
     usage_base: String,
     api_key_ip_geo_origin: String,
@@ -256,6 +256,7 @@ pub(crate) struct AdminAlertsWarmPause {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 impl AdminAlertsWarmPause {
     fn new() -> Self {
         Self {
@@ -648,6 +649,7 @@ async fn record_admin_alerts_last_good_at_generation(
     }
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn expire_admin_alerts_canonical_last_good_for_test(
     state: &AppState,
@@ -1044,7 +1046,7 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                     return;
                 }
                 Err(error)
-                    if tavily_hikari::is_transient_sqlite_write_error(&error)
+                    if tavily_hikari::is_transient_write_error(&error)
                         || error.is_deferred() =>
                 {
                     state.proxy.record_admin_alerts_warm_defer();
@@ -1218,7 +1220,7 @@ async fn spawn_admin_alerts_canonical_groups_reclaimer(state: Arc<AppState>) {
                 }
                 Err(error)
                     if error.is_deferred()
-                        || tavily_hikari::is_transient_sqlite_write_error(&error) =>
+                        || tavily_hikari::is_transient_write_error(&error) =>
                 {
                     defers = defers.saturating_add(1);
                     let delay = if defers < 3 { 5 } else { 30 };
@@ -1260,6 +1262,7 @@ async fn spawn_admin_alerts_canonical_groups_reclaimer(state: Arc<AppState>) {
     cache.lock().await.admin_alerts_groups_reclaimer_task = Some(task);
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn install_admin_alerts_warm_after_catalog_pause_for_test(
     state: &AppState,
@@ -1272,6 +1275,7 @@ pub(crate) async fn install_admin_alerts_warm_after_catalog_pause_for_test(
     pause
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn install_admin_alerts_warm_after_groups_pause_for_test(
     state: &AppState,
@@ -1284,6 +1288,7 @@ pub(crate) async fn install_admin_alerts_warm_after_groups_pause_for_test(
     pause
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn install_admin_alerts_warm_before_projection_fence_pause_for_test(
     state: &AppState,
@@ -1296,6 +1301,7 @@ pub(crate) async fn install_admin_alerts_warm_before_projection_fence_pause_for_
     pause
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn rearm_admin_alerts_prewarm_for_test(state: &AppState) {
     dashboard_overview_cache_for_state(state)
@@ -1361,6 +1367,7 @@ async fn pause_admin_alerts_warm_for_test(pause: AdminAlertsWarmPause) {
     }
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn admin_privacy_status_cached(
     state: &AppState,
@@ -1371,6 +1378,7 @@ pub(crate) async fn admin_privacy_status_cached(
     Some((entry.value.clone(), entry.observed_at))
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn admin_privacy_status_prewarm_deferred_signal_for_test(
     state: &AppState,
@@ -1383,6 +1391,7 @@ pub(crate) async fn admin_privacy_status_prewarm_deferred_signal_for_test(
         .clone()
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 pub(crate) async fn admin_privacy_status_last_good_published_signal_for_test(
     state: &AppState,
@@ -1510,7 +1519,7 @@ async fn finish_admin_privacy_status_refresh(
         }
         Err(error) => {
             cache.admin_privacy_status.last_refresh_reason = Some(
-                if tavily_hikari::is_transient_sqlite_write_error(&error) || error.is_deferred() {
+                if tavily_hikari::is_transient_write_error(&error) || error.is_deferred() {
                     "sqlite_pressure"
                 } else {
                     "refresh_failed"
@@ -1895,50 +1904,6 @@ mod db_maintenance_gate_tests {
         assert!(!db_maintenance_gated_path("/favicon.svg"));
     }
 
-}
-
-async fn ensure_ha_allows_basic_business(
-    state: &Arc<AppState>,
-    path: &str,
-) -> Result<(), Response<Body>> {
-    let status = state.ha.status().await;
-    if status.allows_basic_business {
-        return Ok(());
-    }
-
-    let payload = json!({
-        "error": "ha_role_not_serving",
-        "message": format!(
-            "HA role {} does not serve external business traffic",
-            status.role.as_str()
-        ),
-        "role": status.role,
-        "path": path,
-    });
-    let response = Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header(CONTENT_TYPE, "application/json; charset=utf-8")
-        .body(Body::from(payload.to_string()))
-        .unwrap_or_else(|_| Response::builder().status(503).body(Body::empty()).unwrap());
-    Err(response)
-}
-
-async fn ensure_ha_allows_basic_business_status(
-    state: &Arc<AppState>,
-    path: &str,
-) -> Result<(), (StatusCode, String)> {
-    let status = state.ha.status().await;
-    if status.allows_basic_business {
-        return Ok(());
-    }
-
-    Err((
-        StatusCode::SERVICE_UNAVAILABLE,
-        format!(
-            "HA role {} does not serve external business traffic at {path}",
-            status.role.as_str()
-        ),
-    ))
 }
 
 #[derive(Clone, Debug)]
@@ -2745,13 +2710,6 @@ async fn classify_admin_request_authentication(
     AdminRequestAuthentication::InMemory(false)
 }
 
-async fn require_full_master_write(state: &AppState) -> Result<(), (StatusCode, String)> {
-    if let Some(reason) = state.ha.block_full_write_reason().await {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, reason));
-    }
-    Ok(())
-}
-
 async fn resolve_user_session(
     state: &AppState,
     headers: &HeaderMap,
@@ -3022,10 +2980,6 @@ async fn debug_is_admin(
 }
 
 async fn health_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let status = state.ha.status().await;
-    if status.mode == tavily_hikari::HaMode::ActiveStandby && !status.allows_basic_business {
-        return (StatusCode::OK, "ok");
-    }
     if state.proxy.is_forward_proxy_xray_ready_strict().await {
         (StatusCode::OK, "ok")
     } else {

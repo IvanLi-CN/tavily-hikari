@@ -42,6 +42,7 @@ cleanup() {
         docker rm -f "$container_id" >/dev/null 2>&1 || true
       done < <(docker ps -aq --filter "label=codex.testbox.run=$INVOCATION_ID" 2>/dev/null || true)
     fi
+    docker rm -f "${PG_CONTAINER:-}" >/dev/null 2>&1 || true
     for image_index in "${!IMAGE_TAGS[@]}"; do
       image_tag="${IMAGE_TAGS[$image_index]}"
       expected_image_id="${IMAGE_IDS[$image_index]}"
@@ -88,6 +89,33 @@ DOCKER_LABEL_ARGS=(--label "codex.testbox.run=$INVOCATION_ID")
 if [[ -n "$CODEX_THREAD_ID" ]]; then
   DOCKER_LABEL_ARGS+=(--label "codex.testbox.agent=$CODEX_THREAD_ID")
 fi
+
+# The service refuses to start without a PostgreSQL DSN. The check publishes a
+# disposable server on a random host port and reaches it through host-gateway.
+# The port must be bound on the bridge gateway, not on 127.0.0.1, or the
+# container sees the host only as a non-loopback address.
+PG_CONTAINER="${IMAGE_TAG_PREFIX}-pg"
+PG_DATABASE="hikari"
+PG_PORT=""
+PG_URL=""
+start_postgres() {
+  docker run --detach --name "$PG_CONTAINER" \
+    --publish 5432 \
+    --env POSTGRES_PASSWORD=ci --env POSTGRES_DB="$PG_DATABASE" \
+    "${DOCKER_LABEL_ARGS[@]}" postgres:18 >/dev/null
+  for _ in $(seq 1 90); do
+    if PG_PORT="$(docker port "$PG_CONTAINER" 5432/tcp 2>/dev/null | sed -n 's/.*://p' | head -n 1)" \
+      && [[ -n "$PG_PORT" ]] \
+      && docker exec "$PG_CONTAINER" pg_isready -U postgres -d "$PG_DATABASE" >/dev/null 2>&1; then
+      PG_URL="postgres://postgres:ci@host.docker.internal:${PG_PORT}/${PG_DATABASE}?sslmode=disable"
+      return 0
+    fi
+    sleep 1
+  done
+  docker logs "$PG_CONTAINER" >&2 || true
+  echo "postgres did not become ready for the runtime contract check" >&2
+  exit 1
+}
 
 IFS=, read -r -a PLATFORM_LIST <<< "$PLATFORMS"
 if ((${#PLATFORM_LIST[@]} == 0)); then
@@ -161,6 +189,7 @@ prepare_context() {
   cp "$ROOT_DIR/Dockerfile" "$ROOT_DIR/.dockerignore" "$ROOT_DIR/Cargo.toml" \
     "$ROOT_DIR/Cargo.lock" "$ROOT_DIR/build.rs" "$ROOT_DIR/rust-toolchain.toml" "$output/"
   cp -a "$ROOT_DIR/src" "$output/src"
+  cp -a "$ROOT_DIR/crates" "$output/crates"
   cp "$ROOT_DIR/scripts/docker-entrypoint.sh" "$ROOT_DIR/scripts/docker-healthcheck.sh" "$output/scripts/"
   cp -a "$dist" "$output/web/dist"
   find "$output" -exec touch -h -d "@$epoch" {} +
@@ -226,14 +255,34 @@ check_image_contract() {
 
   docker run --detach \
     --name "$container_name" \
+    --add-host=host.docker.internal:host-gateway \
     "${DOCKER_LABEL_ARGS[@]}" \
     --publish 127.0.0.1::8787 \
+    --env PROXY_DATABASE_URL="$PG_URL" \
     --env PROXY_BIND=0.0.0.0 \
     --env TAVILY_API_KEYS=tvly-ci-layer-check \
     --env TAVILY_UPSTREAM=http://127.0.0.1:9/mcp \
     --env DEV_OPEN_ADMIN=true \
     "$image" >/dev/null
-  port="$(docker port "$container_name" 8787/tcp | sed -n 's/.*://p' | head -n 1)"
+  port=""
+  for _ in $(seq 1 30); do
+    if ! port="$(docker port "$container_name" 8787/tcp 2>/dev/null | sed -n 's/.*://p' | head -n 1)" \
+      || [[ -z "$port" ]]; then
+      if [[ "$(docker inspect --format '{{.State.Running}}' "$container_name" 2>/dev/null)" != "true" ]]; then
+        docker logs "$container_name" >&2 || true
+        echo "$image exited before publishing its service port" >&2
+        return 1
+      fi
+      sleep 1
+      continue
+    fi
+    break
+  done
+  if [[ -z "$port" ]]; then
+    docker logs "$container_name" >&2 || true
+    echo "$image never published its service port" >&2
+    return 1
+  fi
 
   local api_ok=false
   api_response=""
@@ -470,6 +519,8 @@ cat > "$REPORT_PATH" <<EOF
 | Platform | Filesystem layers | Same-version mtime comparison | SemVer layer changes |
 | --- | ---: | --- | --- |
 EOF
+
+start_postgres
 
 first_platform="${PLATFORM_LIST[0]}"
 audit_tag="${IMAGE_TAG_PREFIX}-context-audit"

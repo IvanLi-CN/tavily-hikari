@@ -1,10 +1,15 @@
 impl KeyStore {
-    fn push_admin_mcp_session_binding_filters(
-        builder: &mut QueryBuilder<'_, Sqlite>,
+    fn push_admin_mcp_session_binding_filters<DB>(
+        builder: &mut QueryBuilder<'_, DB>,
         query: &AdminMcpSessionBindingsQuery,
         now: i64,
         active_only: bool,
-    ) {
+    ) where
+        DB: sqlx::Database,
+        for<'a> &'a str: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+        for<'a> i64: sqlx::Encode<'a, DB>,
+        i64: sqlx::Type<DB>,
+    {
         builder.push("gateway_mode = ");
         builder.push_bind(MCP_GATEWAY_MODE_UPSTREAM);
 
@@ -56,21 +61,23 @@ impl KeyStore {
             .acquire()
             .await
             .expect("admin heavy read semaphore is never closed");
+        let pool = self.pg()?;
         let now = self.backend_time.now_ts();
         let page = query.page.max(1);
         let per_page = query.per_page.clamp(1, 100);
         let offset = (page - 1) * per_page;
 
         let mut total_builder =
-            QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM mcp_sessions WHERE ");
+            QueryBuilder::<sqlx::Postgres>::new("SELECT COUNT(*) FROM core.mcp_sessions WHERE ");
         Self::push_admin_mcp_session_binding_filters(&mut total_builder, query, now, false);
         let total = total_builder
             .build_query_scalar::<i64>()
-            .fetch_one(&self.pool)
+            .fetch_one(pool)
             .await?;
 
-        let mut active_matching_builder =
-            QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM mcp_sessions WHERE ");
+        let mut active_matching_builder = QueryBuilder::<sqlx::Postgres>::new(
+            "SELECT COUNT(*) FROM core.mcp_sessions WHERE ",
+        );
         Self::push_admin_mcp_session_binding_filters(
             &mut active_matching_builder,
             query,
@@ -79,13 +86,13 @@ impl KeyStore {
         );
         let active_matching_count = active_matching_builder
             .build_query_scalar::<i64>()
-            .fetch_one(&self.pool)
+            .fetch_one(pool)
             .await?;
 
-        let mut rows_builder = QueryBuilder::<Sqlite>::new(
+        let mut rows_builder = QueryBuilder::<sqlx::Postgres>::new(
             "SELECT proxy_session_id, auth_token_id, user_id, upstream_key_id, \
              created_at, updated_at, expires_at, revoked_at, revoke_reason \
-             FROM mcp_sessions WHERE ",
+             FROM core.mcp_sessions WHERE ",
         );
         Self::push_admin_mcp_session_binding_filters(&mut rows_builder, query, now, false);
         rows_builder.push(" ORDER BY updated_at DESC, proxy_session_id DESC LIMIT ");
@@ -104,7 +111,7 @@ impl KeyStore {
                 Option<i64>,
                 Option<String>,
             )>()
-            .fetch_all(&self.pool)
+            .fetch_all(pool)
             .await?;
 
         Ok(AdminMcpSessionBindingsPage {
@@ -156,14 +163,14 @@ impl KeyStore {
         proxy_session_ids: &[String],
         reason: &str,
     ) -> Result<i64, ProxyError> {
+        let pool = self.pg()?;
         if proxy_session_ids.is_empty() {
             return Ok(0);
         }
 
         let now = self.backend_time.now_ts();
-        let mut builder = QueryBuilder::<Sqlite>::new(
-            "UPDATE mcp_sessions SET revoked_at = ",
-        );
+        let mut builder =
+            QueryBuilder::<sqlx::Postgres>::new("UPDATE core.mcp_sessions SET revoked_at = ");
         builder.push_bind(now);
         builder.push(", revoke_reason = ");
         builder.push_bind(reason);
@@ -182,7 +189,7 @@ impl KeyStore {
         }
         builder.push(")");
 
-        Ok(builder.build().execute(&self.pool).await?.rows_affected() as i64)
+        Ok(builder.build().execute(pool).await?.rows_affected() as i64)
     }
 
     pub(crate) async fn revoke_admin_filtered_mcp_session_bindings(
@@ -190,17 +197,17 @@ impl KeyStore {
         query: &AdminMcpSessionBindingsQuery,
         reason: &str,
     ) -> Result<i64, ProxyError> {
+        let pool = self.pg()?;
         let now = self.backend_time.now_ts();
-        let mut builder = QueryBuilder::<Sqlite>::new(
-            "UPDATE mcp_sessions SET revoked_at = ",
-        );
+        let mut builder =
+            QueryBuilder::<sqlx::Postgres>::new("UPDATE core.mcp_sessions SET revoked_at = ");
         builder.push_bind(now);
         builder.push(", revoke_reason = ");
         builder.push_bind(reason);
         builder.push(", updated_at = ");
-        builder.push_bind(now);
+        builder.push(now);
         builder.push(" WHERE ");
         Self::push_admin_mcp_session_binding_filters(&mut builder, query, now, true);
-        Ok(builder.build().execute(&self.pool).await?.rows_affected() as i64)
+        Ok(builder.build().execute(pool).await?.rows_affected() as i64)
     }
 }

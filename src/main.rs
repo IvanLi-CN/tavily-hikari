@@ -35,11 +35,11 @@ use argon2::password_hash::PasswordHash;
 use clap::{Parser, Subcommand};
 use dotenvy::dotenv;
 use tavily_hikari::{
-    AdminPasskeyScope, DEFAULT_UPSTREAM, HaConfig, HaMode, LOW_QUOTA_DEPLETION_THRESHOLD_DEFAULT,
-    RuntimeLogFormat, TavilyProxy, TavilyProxyOptions,
+    AdminPasskeyScope, DEFAULT_UPSTREAM, HaMode, LOW_QUOTA_DEPLETION_THRESHOLD_DEFAULT,
+    PgConfigError, PgStartupPlan, PgStore, RuntimeLogFormat, TavilyProxy, TavilyProxyOptions,
     create_admin_passkey_reset_token_for_database,
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -75,6 +75,14 @@ struct Cli {
     /// SQLite 数据库存储路径
     #[arg(long, env = "PROXY_DB_PATH", default_value = "data/tavily_proxy.db")]
     db_path: String,
+
+    /// PostgreSQL 连接串；留空时启动直接拒绝（服务端只支持 PostgreSQL）
+    #[arg(long, env = "PROXY_DATABASE_URL", hide_env_values = true)]
+    database_url: Option<String>,
+
+    /// 跳过启动时的 PostgreSQL 自动迁移，只校验结构（缺表即拒绝启动）
+    #[arg(long, default_value_t = false)]
+    no_auto_migrate: bool,
 
     /// Xray binary path used for share-link based forward proxies.
     #[arg(long, env = "XRAY_BINARY", default_value = "xray")]
@@ -289,94 +297,13 @@ struct Cli {
     )]
     linuxdo_credit_test_price_enabled: bool,
 
-    /// HA mode: single or active_standby.
+    /// Compatibility switch. Only `single` is supported; any other value fails startup.
     #[arg(long, env = "HA_MODE", default_value = "single")]
     ha_mode: String,
 
-    /// Stable node id for HA state and audit messages.
+    /// Stable node id used for the node-local admin passkey scope.
     #[arg(long, env = "NODE_ID", default_value = "single")]
     node_id: String,
-
-    /// Default HA source kind for this instance: direct or origin_group.
-    #[arg(long, env = "HA_SOURCE_KIND")]
-    ha_source_kind: Option<String>,
-
-    /// Default EdgeOne origin group id for this instance.
-    #[arg(long, env = "HA_SOURCE_ORIGIN_GROUP_ID")]
-    ha_source_origin_group_id: Option<String>,
-
-    /// Allow standby nodes to serve core business traffic in origin-group dual-active mode.
-    #[arg(
-        long,
-        env = "HA_CORE_DUAL_ACTIVE",
-        default_value_t = false,
-        value_parser = parse_bool_flag
-    )]
-    ha_core_dual_active: bool,
-
-    /// Public EdgeOne origin scheme for this node: http, https, or follow.
-    #[arg(long, env = "NODE_PUBLIC_SCHEME")]
-    node_public_scheme: Option<String>,
-
-    /// Public EdgeOne origin host for this node.
-    #[arg(long, env = "NODE_PUBLIC_HOST")]
-    node_public_host: Option<String>,
-
-    /// Public EdgeOne origin port for this node. Defaults from NODE_PUBLIC_SCHEME when omitted.
-    #[arg(long, env = "NODE_PUBLIC_PORT")]
-    node_public_port: Option<u16>,
-
-    /// Tencent EdgeOne zone id.
-    #[arg(long, env = "EDGEONE_ZONE_ID")]
-    edgeone_zone_id: Option<String>,
-
-    /// Tencent EdgeOne acceleration domain.
-    #[arg(long, env = "EDGEONE_DOMAIN")]
-    edgeone_domain: Option<String>,
-
-    /// Expected previous EdgeOne origin scheme before non-force promotion: http, https, or follow.
-    #[arg(long, env = "EDGEONE_EXPECTED_ORIGIN_SCHEME")]
-    edgeone_expected_origin_scheme: Option<String>,
-
-    /// Expected previous EdgeOne origin host before non-force promotion.
-    #[arg(long, env = "EDGEONE_EXPECTED_ORIGIN_HOST")]
-    edgeone_expected_origin_host: Option<String>,
-
-    /// Expected previous EdgeOne origin port before non-force promotion.
-    #[arg(long, env = "EDGEONE_EXPECTED_ORIGIN_PORT")]
-    edgeone_expected_origin_port: Option<u16>,
-
-    /// Tencent Cloud secret id for EdgeOne API.
-    #[arg(long, env = "EDGEONE_SECRET_ID", hide_env_values = true)]
-    edgeone_secret_id: Option<String>,
-
-    /// Tencent Cloud secret key for EdgeOne API.
-    #[arg(long, env = "EDGEONE_SECRET_KEY", hide_env_values = true)]
-    edgeone_secret_key: Option<String>,
-
-    /// Tencent EdgeOne API endpoint.
-    #[arg(
-        long,
-        env = "EDGEONE_API_ENDPOINT",
-        default_value = "https://teo.intl.tencentcloudapi.com"
-    )]
-    edgeone_api_endpoint: String,
-
-    /// Direct active/admin source URL used by standby pull-based HA sync.
-    #[arg(long, env = "HA_SYNC_SOURCE_URL")]
-    ha_sync_source_url: Option<String>,
-
-    /// Shared internal token for node-to-node HA sync calls.
-    #[arg(long, env = "HA_INTERNAL_TOKEN", hide_env_values = true)]
-    ha_internal_token: Option<String>,
-
-    /// HA standby pull sync interval in seconds, clamped to 5-15.
-    #[arg(long, env = "HA_SYNC_INTERVAL_SECS", default_value_t = 15)]
-    ha_sync_interval_secs: u64,
-
-    /// Static HA peer inventory JSON used by the admin control plane.
-    #[arg(long, env = "HA_PEER_NODES_JSON")]
-    ha_peer_nodes_json: Option<String>,
 
     /// Runtime log formatter (`json` by default, `text` for fallback grep workflows).
     #[arg(long, env = "RUNTIME_LOG_FORMAT", value_enum, default_value_t = RuntimeLogFormat::Json)]
@@ -427,7 +354,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenv().ok();
     let cli = Cli::parse();
     tavily_hikari::init_runtime_logging(cli.log_format);
-    reject_legacy_ha_origin_env_vars()?;
+    let ha_mode = HaMode::parse(&cli.ha_mode);
+    if ha_mode != HaMode::Single {
+        return Err(format!(
+            "HA_MODE={} is no longer supported; this build serves single-node only",
+            ha_mode.as_str()
+        )
+        .into());
+    }
 
     // Ensure parent directory for database exists when using nested path like data/tavily_proxy.db
     let db_path = Path::new(&cli.db_path);
@@ -449,10 +383,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let admin_passkey_rp_id =
-        trim_optional(cli.admin_passkey_rp_id.clone()).or_else(|| infer_admin_passkey_rp_id(&cli));
-    let admin_passkey_rp_origin = trim_optional(cli.admin_passkey_rp_origin.clone())
-        .or_else(|| infer_admin_passkey_rp_origin(&cli));
+    // PostgreSQL is the only storage backend, so the handle for this probe stays alive for
+    // the process lifetime and the pool it opened serves the request path.
+    let _postgres_store = match start_postgres_gate_if_configured(&cli).await {
+        Ok(store) => store,
+        Err(err) => {
+            // Print the `Display` message (missing relations, connection cause) instead of
+            // the derived `Debug` that `main` would emit for a boxed error.
+            error!(
+                component = "startup",
+                event = "pg_startup_gate_failed",
+                err = %err,
+                "postgresql startup gate failed; refusing to start"
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let admin_passkey_rp_id = trim_optional(cli.admin_passkey_rp_id.clone());
+    let admin_passkey_rp_origin = trim_optional(cli.admin_passkey_rp_origin.clone());
 
     let proxy_options = TavilyProxyOptions {
         xray_binary: cli.xray_binary,
@@ -466,16 +415,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "LOW_QUOTA_DEPLETION_THRESHOLD",
         ),
         health_readiness_grace_period: std::time::Duration::from_secs(90),
+        database_url: cli.database_url.clone(),
     };
-    let ha_mode = HaMode::parse(&cli.ha_mode);
-    let proxy = TavilyProxy::with_options_in_ha_mode(
-        cli.keys,
-        &cli.upstream,
-        &cli.db_path,
-        proxy_options,
-        ha_mode,
-    )
-    .await?;
+    let proxy =
+        TavilyProxy::with_options(cli.keys, &cli.upstream, &cli.db_path, proxy_options).await?;
     let addr: SocketAddr = format!("{}:{}", cli.bind, cli.port).parse()?;
 
     let forward_auth_header = parse_header_name(cli.forward_auth_header, "FORWARD_AUTH_HEADER")?;
@@ -669,41 +612,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|value| !value.is_empty()),
         test_price_enabled: cli.linuxdo_credit_test_price_enabled,
     };
-    let ha_peer_nodes = cli
-        .ha_peer_nodes_json
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(tavily_hikari::parse_ha_peer_nodes_json)
-        .transpose()?
-        .unwrap_or_default();
-    let ha_config = HaConfig {
-        mode: ha_mode,
-        node_id: cli.node_id.trim().to_string(),
-        database_path: Some(cli.db_path.clone()),
-        source_kind: cli
-            .ha_source_kind
-            .as_deref()
-            .and_then(tavily_hikari::parse_ha_source_kind),
-        source_origin_group_id: trim_optional(cli.ha_source_origin_group_id),
-        core_dual_active: cli.ha_core_dual_active,
-        node_public_scheme: trim_optional(cli.node_public_scheme),
-        node_public_host: trim_optional(cli.node_public_host),
-        node_public_port: cli.node_public_port,
-        edgeone_zone_id: trim_optional(cli.edgeone_zone_id),
-        edgeone_domain: trim_optional(cli.edgeone_domain),
-        edgeone_expected_origin_scheme: trim_optional(cli.edgeone_expected_origin_scheme),
-        edgeone_expected_origin_host: trim_optional(cli.edgeone_expected_origin_host),
-        edgeone_expected_origin_port: cli.edgeone_expected_origin_port,
-        edgeone_secret_id: trim_optional(cli.edgeone_secret_id),
-        edgeone_secret_key: trim_optional(cli.edgeone_secret_key),
-        edgeone_api_endpoint: cli.edgeone_api_endpoint.trim().to_string(),
-        sync_source_url: trim_optional(cli.ha_sync_source_url),
-        internal_token: trim_optional(cli.ha_internal_token),
-        sync_interval_secs: cli.ha_sync_interval_secs,
-        peer_nodes: ha_peer_nodes,
-    };
-
     let static_dir = cli.static_dir.or_else(|| {
         let default = PathBuf::from("web/dist");
         if default.exists() {
@@ -722,13 +630,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.dev_open_admin,
         cli.usage_base,
         cli.api_key_ip_geo_origin,
-        ha_config,
+        cli.node_id.trim().to_string(),
         linuxdo_oauth,
         linuxdo_credit,
     )
     .await?;
 
     Ok(())
+}
+
+/// Resolves the startup storage mode from CLI/env inputs.
+///
+/// `--no-auto-migrate` only inverts the migration step; it never selects PostgreSQL.
+fn resolve_storage_plan(cli: &Cli) -> Result<PgStartupPlan, PgConfigError> {
+    PgStartupPlan::resolve(cli.database_url.as_deref(), !cli.no_auto_migrate)
+}
+
+/// Connects to PostgreSQL, applies migrations unless disabled, and asserts the baseline
+/// schema. A missing database URL is a startup error: PostgreSQL is the only backend.
+async fn start_postgres_gate_if_configured(
+    cli: &Cli,
+) -> Result<Option<PgStore>, Box<dyn std::error::Error>> {
+    let PgStartupPlan::Postgres(config) = resolve_storage_plan(cli)?;
+
+    let auto_migrate = config.auto_migrate();
+    let database = config.redacted_url();
+    let store = PgStore::connect_with(config).await?;
+    if auto_migrate {
+        let report = PgStore::run_migrations(store.pool()).await?;
+        info!(
+            component = "startup",
+            event = "pg_startup_gate",
+            database = %database,
+            applied_migrations = report.applied_count(),
+            applied_versions = ?report.applied_versions(),
+            "postgresql startup gate: migrations applied"
+        );
+    } else {
+        info!(
+            component = "startup",
+            event = "pg_auto_migrate_disabled",
+            database = %database,
+            "postgresql startup gate: skipping migrations because --no-auto-migrate was set"
+        );
+    }
+    PgStore::assert_schema_present(store.pool()).await?;
+    warn!(
+        component = "startup",
+        event = "pg_runtime_started",
+        database = %database,
+        "postgresql runtime started; every storage path serves from this pool"
+    );
+    Ok(Some(store))
 }
 
 async fn handle_cli_command(
@@ -761,9 +714,13 @@ async fn print_admin_passkey_reset_url(
             "--base-url origin must exactly match the effective admin passkey RP origin".into(),
         );
     }
-    let token =
-        create_admin_passkey_reset_token_for_database(&cli.db_path, &scope, command.ttl_secs)
-            .await?;
+    let token = create_admin_passkey_reset_token_for_database(
+        &cli.db_path,
+        cli.database_url.as_deref(),
+        &scope,
+        command.ttl_secs,
+    )
+    .await?;
     let raw_token = token
         .token
         .as_deref()
@@ -775,10 +732,8 @@ async fn print_admin_passkey_reset_url(
 
 fn admin_passkey_scope_for_cli(cli: &Cli) -> Result<AdminPasskeyScope, Box<dyn std::error::Error>> {
     let rp_id = trim_optional(cli.admin_passkey_rp_id.clone())
-        .or_else(|| infer_admin_passkey_rp_id(cli))
         .ok_or("admin passkey RP ID is not configured")?;
     let rp_origin = trim_optional(cli.admin_passkey_rp_origin.clone())
-        .or_else(|| infer_admin_passkey_rp_origin(cli))
         .ok_or("admin passkey RP origin is not configured")?;
     AdminPasskeyScope::new(&cli.node_id, &rp_id, &rp_origin)
         .map_err(|err| format!("invalid admin passkey scope: {err}").into())
@@ -818,31 +773,13 @@ fn admin_password_settings_has_enabled_hash(
             .is_some_and(|hash| !hash.is_empty())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AdminPasskeyRpHostSource {
-    EdgeOneDomain,
-    NodePublicHost,
-}
-
-fn preferred_admin_passkey_rp_host(
-    edgeone_domain: Option<String>,
-    node_public_host: Option<String>,
-) -> Option<(String, AdminPasskeyRpHostSource)> {
-    trim_optional(node_public_host)
-        .map(|host| (host, AdminPasskeyRpHostSource::NodePublicHost))
-        .or_else(|| {
-            trim_optional(edgeone_domain)
-                .map(|host| (host, AdminPasskeyRpHostSource::EdgeOneDomain))
-        })
-}
-
 #[cfg(test)]
 mod main_tests {
     use super::{
-        AdminPasskeyRpHostSource, Cli, builtin_admin_requires_startup_secret,
-        effective_forward_auth_enabled, preferred_admin_passkey_rp_host,
+        Cli, PgConfigError, PgStartupPlan, builtin_admin_requires_startup_secret,
+        effective_forward_auth_enabled,
     };
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
 
     #[test]
     fn cli_version_uses_the_embedded_product_version() {
@@ -850,6 +787,55 @@ mod main_tests {
             Cli::command().get_version(),
             Some(env!("APP_EFFECTIVE_VERSION"))
         );
+    }
+
+    #[test]
+    fn startup_plan_without_database_url_is_rejected() {
+        let cli = Cli::parse_from(["tavily-hikari"]);
+        assert!(super::resolve_storage_plan(&cli).is_err());
+    }
+
+    #[test]
+    fn startup_plan_with_database_url_enables_auto_migration() {
+        let cli = Cli::parse_from([
+            "tavily-hikari",
+            "--database-url",
+            "postgres://app@db.internal:5432/hikari",
+        ]);
+        let PgStartupPlan::Postgres(config) =
+            super::resolve_storage_plan(&cli).expect("valid database url");
+        assert!(config.auto_migrate());
+    }
+
+    #[test]
+    fn startup_plan_with_no_auto_migrate_only_asserts_the_schema() {
+        let cli = Cli::parse_from([
+            "tavily-hikari",
+            "--database-url",
+            "postgres://app@db.internal:5432/hikari",
+            "--no-auto-migrate",
+        ]);
+        assert!(cli.no_auto_migrate);
+        let PgStartupPlan::Postgres(config) =
+            super::resolve_storage_plan(&cli).expect("valid database url");
+        assert!(!config.auto_migrate());
+    }
+
+    #[test]
+    fn startup_plan_rejects_a_non_postgresql_database_url() {
+        let cli = Cli::parse_from([
+            "tavily-hikari",
+            "--database-url",
+            "sqlite:///var/lib/hikari.db",
+        ]);
+        let err = super::resolve_storage_plan(&cli).expect_err("sqlite url must be rejected");
+        assert_eq!(
+            err,
+            PgConfigError::UnsupportedScheme {
+                scheme: "sqlite".to_owned()
+            }
+        );
+        assert!(err.to_string().contains("postgres://"));
     }
 
     #[test]
@@ -907,83 +893,6 @@ mod main_tests {
             }
         ));
     }
-
-    #[test]
-    fn passkey_rp_host_prefers_node_public_host() {
-        assert_eq!(
-            preferred_admin_passkey_rp_host(
-                Some(" hikari.example.com ".to_string()),
-                Some("origin.internal".to_string()),
-            ),
-            Some((
-                "origin.internal".to_string(),
-                AdminPasskeyRpHostSource::NodePublicHost,
-            )),
-        );
-        assert_eq!(
-            preferred_admin_passkey_rp_host(None, Some(" origin.internal ".to_string())),
-            Some((
-                "origin.internal".to_string(),
-                AdminPasskeyRpHostSource::NodePublicHost,
-            )),
-        );
-    }
-}
-
-fn infer_admin_passkey_rp_id(cli: &Cli) -> Option<String> {
-    preferred_admin_passkey_rp_host(cli.edgeone_domain.clone(), cli.node_public_host.clone())
-        .map(|(host, _)| host)
-}
-
-fn infer_admin_passkey_rp_origin(cli: &Cli) -> Option<String> {
-    let (host, source) =
-        preferred_admin_passkey_rp_host(cli.edgeone_domain.clone(), cli.node_public_host.clone())?;
-    let scheme = if source == AdminPasskeyRpHostSource::EdgeOneDomain {
-        "https".to_string()
-    } else {
-        trim_optional(cli.node_public_scheme.clone())
-            .filter(|value| value != "follow")
-            .unwrap_or_else(|| "https".to_string())
-    };
-    let port = (source == AdminPasskeyRpHostSource::NodePublicHost)
-        .then_some(cli.node_public_port)
-        .flatten();
-    let default_port = match scheme.as_str() {
-        "http" => Some(80),
-        "https" => Some(443),
-        _ => None,
-    };
-    let port_suffix = port
-        .filter(|port| Some(*port) != default_port)
-        .map(|port| format!(":{port}"))
-        .unwrap_or_default();
-    Some(format!("{scheme}://{host}{port_suffix}"))
-}
-
-fn reject_legacy_ha_origin_env_vars() -> Result<(), Box<dyn std::error::Error>> {
-    let legacy_vars = [
-        "NODE_PUBLIC_ORIGIN",
-        "EDGEONE_EXPECTED_ORIGIN",
-        "HA_SYNC_PEER_URL",
-    ];
-    let configured = legacy_vars
-        .into_iter()
-        .filter(|name| {
-            std::env::var(name)
-                .ok()
-                .is_some_and(|value| !value.trim().is_empty())
-        })
-        .collect::<Vec<_>>();
-
-    if configured.is_empty() {
-        return Ok(());
-    }
-
-    Err(format!(
-        "{} are no longer supported; use NODE_PUBLIC_SCHEME, NODE_PUBLIC_HOST, NODE_PUBLIC_PORT, EDGEONE_EXPECTED_ORIGIN_SCHEME, EDGEONE_EXPECTED_ORIGIN_HOST, EDGEONE_EXPECTED_ORIGIN_PORT, and HA_SYNC_SOURCE_URL",
-        configured.join(", ")
-    )
-    .into())
 }
 
 fn parse_header_name(
@@ -997,16 +906,6 @@ fn parse_header_name(
     match raw.parse::<axum::http::HeaderName>() {
         Ok(parsed) => Ok(Some(parsed)),
         Err(err) => Err(format!("invalid header name for {field}: {err}").into()),
-    }
-}
-
-fn parse_bool_flag(raw: &str) -> Result<bool, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(format!(
-            "invalid boolean value '{raw}' (expected one of: 1, 0, true, false, yes, no, on, off)"
-        )),
     }
 }
 
@@ -1073,17 +972,6 @@ mod tests {
         assert_eq!(parse_hhmm("6:20"), None);
         assert_eq!(parse_hhmm("24:00"), None);
         assert_eq!(parse_hhmm("06:60"), None);
-    }
-
-    #[test]
-    fn parse_bool_flag_accepts_numeric_and_text_forms() {
-        assert!(parse_bool_flag("1").unwrap());
-        assert!(!parse_bool_flag("0").unwrap());
-        assert!(parse_bool_flag("true").unwrap());
-        assert!(!parse_bool_flag("false").unwrap());
-        assert!(parse_bool_flag("yes").unwrap());
-        assert!(!parse_bool_flag("off").unwrap());
-        assert!(parse_bool_flag("maybe").is_err());
     }
 
     #[test]

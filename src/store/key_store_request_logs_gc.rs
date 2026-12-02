@@ -49,14 +49,14 @@ where
 {
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        crate::store::wait_for_owned_finishes(&[crate::store::SqliteOperation::RequestLogsGc])
+        crate::store::wait_for_owned_finishes(&[crate::store::DbOperation::RequestLogsGc])
             .await;
         return Ok(None);
     }
     match tokio::time::timeout(remaining, future).await {
         Ok(result) => result.map(Some),
         Err(_) => {
-            crate::store::wait_for_owned_finishes(&[crate::store::SqliteOperation::RequestLogsGc])
+            crate::store::wait_for_owned_finishes(&[crate::store::DbOperation::RequestLogsGc])
                 .await;
             Ok(None)
         }
@@ -112,61 +112,57 @@ fn request_value_bucket_for_stored_request_log(
 impl KeyStore {
     pub(crate) fn try_admit_request_logs_gc(
         &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
-            .try_admit_maintenance_bulk(SqliteOperation::RequestLogsGc)
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        self.admit_maintenance_bulk_for_backend(DbOperation::RequestLogsGc)
     }
 
     pub(crate) fn try_admit_request_logs_gc_recovery(
         &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
-            .try_admit_bounded_recovery_bulk(SqliteOperation::RequestLogsGc)
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        self.admit_bounded_recovery_bulk_for_backend(DbOperation::RequestLogsGc)
     }
 
     pub(crate) fn try_admit_request_logs_gc_exclusive_recovery(
         &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
-            .try_admit_exclusive_recovery_bulk(SqliteOperation::RequestLogsGc)
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        self.admit_exclusive_recovery_bulk_for_backend(DbOperation::RequestLogsGc)
     }
 
     pub(crate) fn request_logs_gc_continue_defer_reason(
         &self,
-    ) -> Option<SqliteAdmissionDeferReason> {
-        self.sqlite_runtime.maintenance_bulk_continue_reason()
+    ) -> Option<AdmissionDeferReason> {
+        // PostgreSQL has no writer lock, so a maintenance slice never reports a continue reason.
+        None
     }
 
     pub(crate) async fn ensure_request_logs_gc_support_indexes(&self) -> Result<(), ProxyError> {
-        for (table, sql) in [
-            (
-                "auth_token_logs",
-                r#"CREATE INDEX IF NOT EXISTS idx_token_logs_request_log_id
-                   ON auth_token_logs(request_log_id)"#,
-            ),
-            (
-                "api_key_maintenance_records",
-                r#"CREATE INDEX IF NOT EXISTS idx_api_key_maintenance_records_request_log
-                   ON api_key_maintenance_records(request_log_id)"#,
-            ),
-            (
-                "api_key_transient_backoffs",
-                r#"CREATE INDEX IF NOT EXISTS idx_api_key_transient_backoffs_source_request_log
-                   ON api_key_transient_backoffs(source_request_log_id)"#,
-            ),
-            (
-                "request_logs",
-                r#"CREATE INDEX IF NOT EXISTS observability.idx_request_logs_time
-                   ON request_logs(created_at DESC, id DESC)"#,
-            ),
-        ] {
-            if !self.table_exists(table).await? {
-                continue;
-            }
-            sqlx::query(sql).execute(&self.pool).await?;
-        }
+        self.ensure_request_logs_gc_support_indexes_pg().await
+    }
 
-        Ok(())
+    pub(crate) async fn ensure_request_logs_gc_support_indexes_pg(&self) -> Result<(), ProxyError> {
+        let missing: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT required.rel
+            FROM unnest($1::text[]) AS required(rel)
+            WHERE to_regclass(required.rel) IS NULL
+            ORDER BY required.rel
+            LIMIT 1
+            "#,
+        )
+        .bind(vec![
+            "core.idx_token_logs_request_log_id",
+            "core.idx_api_key_maintenance_records_request_log",
+            "core.idx_api_key_transient_backoffs_source_request_log",
+            "observability.idx_request_logs_time",
+        ])
+        .fetch_optional(self.pg()?)
+        .await?;
+        match missing {
+            None => Ok(()),
+            Some(relation) => Err(ProxyError::Other(format!(
+                "postgresql baseline is missing {relation}; apply src/store/pg/migrations first"
+            ))),
+        }
     }
 
     async fn delete_old_request_logs_batch_fenced(
@@ -175,18 +171,25 @@ impl KeyStore {
         batch_size: i64,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<FencedRequestLogDelete, ProxyError> {
-        let has_auth_token_logs = self.table_exists("auth_token_logs").await?;
-        let has_maintenance_records = self.table_exists("api_key_maintenance_records").await?;
-        let has_transient_backoffs = self.table_exists("api_key_transient_backoffs").await?;
-        let mut tx = if let Some(deadline) = deadline {
-            self.sqlite_runtime
-                .begin_immediate_before(SqliteOperation::RequestLogsGc, deadline.into_std())
-                .await?
-        } else {
-            self.sqlite_runtime
-                .begin_immediate(SqliteOperation::RequestLogsGc)
-                .await?
-        };
+        self.delete_old_request_logs_batch_fenced_pg(guard, batch_size, deadline).await
+    }
+
+    async fn delete_old_request_logs_batch_fenced_pg(
+        &self,
+        guard: DashboardRollupRequestLogGcGuard,
+        batch_size: i64,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<FencedRequestLogDelete, ProxyError> {
+        // SQLite relied on its immediate-write lock (a database-wide lock) to keep the
+        // fence check and the delete in one serialized critical section. In PostgreSQL
+        // this batch takes the request-log GC advisory lock for the whole transaction,
+        // so concurrent GC passes serialize, and the fence/version equality checks below
+        // still prove the day was sealed before any row is removed.
+        let mut tx = self.pg()?.begin().await?;
+        if let Some(deadline) = deadline {
+            Self::set_gc_statement_budget_pg(&mut tx, deadline).await?;
+        }
+        Self::lock_request_log_gc_batch_pg(&mut tx).await?;
         let result = async {
             sqlx::query(
                 "UPDATE observability.dashboard_rollup_gc_delete_state SET active = 1 WHERE id = 1",
@@ -194,7 +197,7 @@ impl KeyStore {
             .execute(&mut *tx)
             .await?;
             let current_fence: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(MAX(id), 0) FROM observability.request_logs WHERE visibility = ? AND created_at >= ? AND created_at < ?",
+                "SELECT COALESCE(MAX(id), 0) FROM observability.request_logs WHERE visibility = $1 AND created_at >= $2 AND created_at < $3",
             )
             .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
             .bind(guard.day_start)
@@ -202,7 +205,7 @@ impl KeyStore {
             .fetch_one(&mut *tx)
             .await?;
             let current_durable_source_version: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(revision), 0) FROM observability.dashboard_rollup_source_revisions WHERE bucket_start >= ? AND bucket_start < ?",
+                "SELECT COALESCE(SUM(revision), 0)::bigint FROM observability.dashboard_rollup_source_revisions WHERE bucket_start >= $1 AND bucket_start < $2",
             )
             .bind(guard.day_start)
             .bind(guard.day_end)
@@ -233,9 +236,9 @@ impl KeyStore {
                 SELECT created_at, visibility, result_status, failure_kind, request_kind_key,
                        request_body, path, business_credits, counts_business_quota
                 FROM observability.request_logs
-                WHERE created_at >= ? AND created_at < ?
+                WHERE created_at >= $1 AND created_at < $2
                 ORDER BY CASE WHEN visibility = 'visible' THEN 1 ELSE 0 END ASC, id ASC
-                LIMIT ?
+                LIMIT $3
                 "#,
             )
             .bind(guard.day_start)
@@ -288,7 +291,7 @@ impl KeyStore {
             }
             for (bucket_start, counts) in deleted_source_counts {
                 let existing_json: Option<String> = sqlx::query_scalar(
-                    "SELECT counts_json FROM observability.dashboard_rollup_gc_deleted_source_contributions WHERE bucket_start = ?",
+                    "SELECT counts_json FROM observability.dashboard_rollup_gc_deleted_source_contributions WHERE bucket_start = $1",
                 )
                 .bind(bucket_start)
                 .fetch_optional(&mut *tx)
@@ -309,7 +312,7 @@ impl KeyStore {
                     r#"
                     INSERT INTO observability.dashboard_rollup_gc_deleted_source_contributions (
                         bucket_start, counts_json, updated_at
-                    ) VALUES (?, ?, ?)
+                    ) VALUES ($1, $2, $3)
                     ON CONFLICT(bucket_start) DO UPDATE SET
                         counts_json = excluded.counts_json,
                         updated_at = excluded.updated_at
@@ -321,52 +324,47 @@ impl KeyStore {
                 .execute(&mut *tx)
                 .await?;
             }
-            for (table, sql) in [
-                (
-                    has_auth_token_logs,
-                    r#"
-                    UPDATE auth_token_logs
+            for sql in [
+                r#"
+                    UPDATE core.auth_token_logs
                     SET request_log_id = NULL
                     WHERE request_log_id IN (
                         SELECT id FROM observability.request_logs
-                        WHERE created_at >= ? AND created_at < ?
-                        ORDER BY CASE WHEN visibility = 'visible' THEN 1 ELSE 0 END ASC, id ASC LIMIT ?
+                        WHERE created_at >= $1 AND created_at < $2
+                        ORDER BY CASE WHEN visibility = 'visible' THEN 1 ELSE 0 END ASC, id ASC LIMIT $3
                     )
                     "#,
-                ),
-                (
-                    has_maintenance_records,
-                    r#"
-                    UPDATE api_key_maintenance_records
+                r#"
+                    UPDATE core.api_key_maintenance_records
                     SET request_log_id = NULL
                     WHERE request_log_id IN (
                         SELECT id FROM observability.request_logs
-                        WHERE created_at >= ? AND created_at < ?
-                        ORDER BY CASE WHEN visibility = 'visible' THEN 1 ELSE 0 END ASC, id ASC LIMIT ?
+                        WHERE created_at >= $1 AND created_at < $2
+                        ORDER BY CASE WHEN visibility = 'visible' THEN 1 ELSE 0 END ASC, id ASC LIMIT $3
                     )
                     "#,
-                ),
-                (
-                    has_transient_backoffs,
-                    r#"
-                    UPDATE api_key_transient_backoffs
+                r#"
+                    UPDATE core.api_key_transient_backoffs
                     SET source_request_log_id = NULL
                     WHERE source_request_log_id IN (
                         SELECT id FROM observability.request_logs
-                        WHERE created_at >= ? AND created_at < ?
-                        ORDER BY CASE WHEN visibility = 'visible' THEN 1 ELSE 0 END ASC, id ASC LIMIT ?
+                        WHERE created_at >= $1 AND created_at < $2
+                        ORDER BY CASE WHEN visibility = 'visible' THEN 1 ELSE 0 END ASC, id ASC LIMIT $3
                     )
                     "#,
-                ),
             ] {
-                if table {
-                    sqlx::query(sql)
-                        .bind(guard.day_start)
-                        .bind(guard.day_end)
-                        .bind(batch_size)
-                        .execute(&mut *tx)
-                        .await?;
-                }
+                sqlx::query(sql)
+                    .bind(guard.day_start)
+                    .bind(guard.day_end)
+                    .bind(batch_size)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| {
+                        ProxyError::Other(format!(
+                            "gc statement failed: {err}; sql: {}",
+                            sql.split_whitespace().collect::<Vec<_>>().join(" ")
+                        ))
+                    })?;
             }
             let deleted = sqlx::query(
                 r#"
@@ -374,9 +372,9 @@ impl KeyStore {
                 WHERE id IN (
                     SELECT id
                     FROM observability.request_logs
-                    WHERE created_at >= ? AND created_at < ?
+                    WHERE created_at >= $1 AND created_at < $2
                     ORDER BY CASE WHEN visibility = 'visible' THEN 1 ELSE 0 END ASC, id ASC
-                    LIMIT ?
+                    LIMIT $3
                 )
                 "#,
             )
@@ -397,13 +395,12 @@ impl KeyStore {
         .await;
         match result {
             Ok(result) => {
-                tx.make_cancel_safe_on_drop();
-                tx.finish_in_place(Ok(())).await?;
+                tx.commit().await?;
                 Ok(result)
             }
             Err(err) => {
-                tx.make_cancel_safe_on_drop();
-                tx.finish_in_place(Err(err)).await.map(|_| unreachable!())
+                tx.rollback().await?;
+                Err(err)
             }
         }
     }
@@ -414,69 +411,63 @@ impl KeyStore {
         batch_size: i64,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<i64, ProxyError> {
-        let has_auth_token_logs = self.table_exists("auth_token_logs").await?;
-        let has_maintenance_records = self.table_exists("api_key_maintenance_records").await?;
-        let has_transient_backoffs = self.table_exists("api_key_transient_backoffs").await?;
-        let mut tx = if let Some(deadline) = deadline {
-            self.sqlite_runtime
-                .begin_immediate_before(SqliteOperation::RequestLogsGc, deadline.into_std())
-                .await?
-        } else {
-            self.sqlite_runtime
-                .begin_immediate(SqliteOperation::RequestLogsGc)
-                .await?
-        };
+        self.delete_old_request_logs_batch_hidden_only_pg(threshold, batch_size, deadline).await
+    }
+
+    async fn delete_old_request_logs_batch_hidden_only_pg(
+        &self,
+        threshold: i64,
+        batch_size: i64,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<i64, ProxyError> {
+        // Same serialization contract as the sealed-day batch: the GC advisory lock holds
+        // the unlink + delete critical section that the SQLite immediate-write lock used to
+        // provide.
+        let mut tx = self.pg()?.begin().await?;
+        if let Some(deadline) = deadline {
+            Self::set_gc_statement_budget_pg(&mut tx, deadline).await?;
+        }
+        Self::lock_request_log_gc_batch_pg(&mut tx).await?;
         let result = async {
             sqlx::query(
                 "UPDATE observability.dashboard_rollup_gc_delete_state SET active = 1 WHERE id = 1",
             )
             .execute(&mut *tx)
             .await?;
-            for (table, sql) in [
-                (
-                    has_auth_token_logs,
-                    r#"
-                    UPDATE auth_token_logs
+            for sql in [
+                r#"
+                    UPDATE core.auth_token_logs
                     SET request_log_id = NULL
                     WHERE request_log_id IN (
                         SELECT id FROM observability.request_logs
-                        WHERE visibility <> 'visible' AND created_at < ?
-                        ORDER BY id ASC LIMIT ?
+                        WHERE visibility <> 'visible' AND created_at < $1
+                        ORDER BY id ASC LIMIT $2
                     )
                     "#,
-                ),
-                (
-                    has_maintenance_records,
-                    r#"
-                    UPDATE api_key_maintenance_records
+                r#"
+                    UPDATE core.api_key_maintenance_records
                     SET request_log_id = NULL
                     WHERE request_log_id IN (
                         SELECT id FROM observability.request_logs
-                        WHERE visibility <> 'visible' AND created_at < ?
-                        ORDER BY id ASC LIMIT ?
+                        WHERE visibility <> 'visible' AND created_at < $1
+                        ORDER BY id ASC LIMIT $2
                     )
                     "#,
-                ),
-                (
-                    has_transient_backoffs,
-                    r#"
-                    UPDATE api_key_transient_backoffs
+                r#"
+                    UPDATE core.api_key_transient_backoffs
                     SET source_request_log_id = NULL
                     WHERE source_request_log_id IN (
                         SELECT id FROM observability.request_logs
-                        WHERE visibility <> 'visible' AND created_at < ?
-                        ORDER BY id ASC LIMIT ?
+                        WHERE visibility <> 'visible' AND created_at < $1
+                        ORDER BY id ASC LIMIT $2
                     )
                     "#,
-                ),
             ] {
-                if table {
-                    sqlx::query(sql)
-                        .bind(threshold)
-                        .bind(batch_size)
-                        .execute(&mut *tx)
-                        .await?;
-                }
+                sqlx::query(sql)
+                    .bind(threshold)
+                    .bind(batch_size)
+                    .execute(&mut *tx)
+                    .await?;
             }
             let deleted = sqlx::query(
                 r#"
@@ -484,9 +475,9 @@ impl KeyStore {
                 WHERE id IN (
                     SELECT id
                     FROM observability.request_logs
-                    WHERE visibility <> 'visible' AND created_at < ?
+                    WHERE visibility <> 'visible' AND created_at < $1
                     ORDER BY id ASC
-                    LIMIT ?
+                    LIMIT $2
                 )
                 "#,
             )
@@ -502,13 +493,15 @@ impl KeyStore {
             Ok::<_, ProxyError>(deleted.rows_affected() as i64)
         }
         .await;
-        tx.make_cancel_safe_on_drop();
         match result {
             Ok(deleted) => {
-                tx.finish_in_place(Ok(())).await?;
+                tx.commit().await?;
                 Ok(deleted)
             }
-            Err(err) => tx.finish_in_place(Err(err)).await.map(|_| unreachable!()),
+            Err(err) => {
+                tx.rollback().await?;
+                Err(err)
+            }
         }
     }
 
@@ -518,27 +511,58 @@ impl KeyStore {
         batch_size: i64,
         target_day: Option<(i64, i64)>,
     ) -> Result<i64, ProxyError> {
-        if !self.table_exists("request_log_catalog_rollups").await? {
+        self.delete_old_request_log_rollups_batch_pg(threshold, batch_size, target_day).await
+    }
+
+    async fn delete_old_request_log_rollups_batch_pg(
+        &self,
+        threshold: i64,
+        batch_size: i64,
+        target_day: Option<(i64, i64)>,
+    ) -> Result<i64, ProxyError> {
+        let rollup_table_exists: bool = sqlx::query_scalar(
+            "SELECT to_regclass('observability.request_log_catalog_rollups') IS NOT NULL",
+        )
+        .fetch_one(self.pg()?)
+        .await?;
+        if !rollup_table_exists {
             return Ok(0);
         }
         let deadline = self.backend_time.deadline_after(Duration::from_secs(10));
         let mut retry_attempt = 0usize;
         loop {
-            let mut conn = self
-                .sqlite_runtime
-                .acquire_operation_connection(SqliteOperation::RequestLogsGc)
-                .await?;
             let result = match target_day {
                 Some((day_start, day_end)) => {
                     sqlx::query(
                         r#"
                         DELETE FROM observability.request_log_catalog_rollups
-                        WHERE rowid IN (
-                            SELECT rowid
+                        WHERE (
+                            bucket_start,
+                            request_kind_key,
+                            request_kind_label,
+                            result_bucket,
+                            key_effect_code,
+                            binding_effect_code,
+                            selection_effect_code,
+                            auth_token_id,
+                            api_key_id,
+                            operational_class
+                        ) IN (
+                            SELECT
+                                bucket_start,
+                                request_kind_key,
+                                request_kind_label,
+                                result_bucket,
+                                key_effect_code,
+                                binding_effect_code,
+                                selection_effect_code,
+                                auth_token_id,
+                                api_key_id,
+                                operational_class
                             FROM observability.request_log_catalog_rollups
-                            WHERE bucket_start >= ? AND bucket_start < ? AND bucket_start < ?
+                            WHERE bucket_start >= $1 AND bucket_start < $2 AND bucket_start < $3
                             ORDER BY bucket_start ASC
-                            LIMIT ?
+                            LIMIT $4
                         )
                         "#,
                     )
@@ -546,36 +570,55 @@ impl KeyStore {
                     .bind(day_end)
                     .bind(threshold)
                     .bind(batch_size)
-                    .execute(&mut *conn)
+                    .execute(self.pg()?)
                     .await
                 }
                 None => {
                     sqlx::query(
                         r#"
                         DELETE FROM observability.request_log_catalog_rollups
-                        WHERE rowid IN (
-                            SELECT rowid
+                        WHERE (
+                            bucket_start,
+                            request_kind_key,
+                            request_kind_label,
+                            result_bucket,
+                            key_effect_code,
+                            binding_effect_code,
+                            selection_effect_code,
+                            auth_token_id,
+                            api_key_id,
+                            operational_class
+                        ) IN (
+                            SELECT
+                                bucket_start,
+                                request_kind_key,
+                                request_kind_label,
+                                result_bucket,
+                                key_effect_code,
+                                binding_effect_code,
+                                selection_effect_code,
+                                auth_token_id,
+                                api_key_id,
+                                operational_class
                             FROM observability.request_log_catalog_rollups
-                            WHERE bucket_start < ?
+                            WHERE bucket_start < $1
                             ORDER BY bucket_start ASC
-                            LIMIT ?
+                            LIMIT $2
                         )
                         "#,
                     )
                     .bind(threshold)
                     .bind(batch_size)
-                    .execute(&mut *conn)
+                    .execute(self.pg()?)
                     .await
                 }
             };
             match result
             {
                 Ok(result) => {
-                    conn.close().await?;
                     return Ok(result.rows_affected() as i64);
                 }
                 Err(err) => {
-                    drop(conn);
                     let err = ProxyError::Database(err);
                     if sleep_before_sqlite_transient_write_retry(
                         &self.backend_time,
@@ -600,31 +643,26 @@ impl KeyStore {
         threshold: i64,
         target_day: Option<(i64, i64)>,
     ) -> Result<bool, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::RequestLogsGc)
-            .await?;
         let exists = match target_day {
             Some((day_start, day_end)) => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM observability.request_logs WHERE created_at >= ? AND created_at < ? AND created_at < ? LIMIT 1",
+                    "SELECT 1::bigint FROM observability.request_logs WHERE created_at >= $1 AND created_at < $2 AND created_at < $3 LIMIT 1",
                 )
                 .bind(day_start)
                 .bind(day_end)
                 .bind(threshold)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(self.pg()?)
                 .await?
             }
             None => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM observability.request_logs WHERE created_at < ? LIMIT 1",
+                    "SELECT 1::bigint FROM observability.request_logs WHERE created_at < $1 LIMIT 1",
                 )
                 .bind(threshold)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(self.pg()?)
                 .await?
             }
         };
-        conn.close().await?;
         Ok(exists.is_some())
     }
 
@@ -633,46 +671,39 @@ impl KeyStore {
         threshold: i64,
         target_day: Option<(i64, i64)>,
     ) -> Result<bool, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::RequestLogsGc)
-            .await?;
-        let rollup_table_exists: i64 = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM observability.sqlite_master WHERE type = 'table' AND name = ?)",
+        let rollup_table_exists: bool = sqlx::query_scalar(
+            "SELECT to_regclass('observability.request_log_catalog_rollups') IS NOT NULL",
         )
-        .bind("request_log_catalog_rollups")
-        .fetch_one(&mut *conn)
+        .fetch_one(self.pg()?)
         .await?;
-        if rollup_table_exists == 0 {
-            conn.close().await?;
+        if !rollup_table_exists {
             return Ok(false);
         }
         let exists = match target_day {
             Some((day_start, day_end)) => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM observability.request_log_catalog_rollups WHERE bucket_start >= ? AND bucket_start < ? AND bucket_start < ? LIMIT 1",
+                    "SELECT 1::bigint FROM observability.request_log_catalog_rollups WHERE bucket_start >= $1 AND bucket_start < $2 AND bucket_start < $3 LIMIT 1",
                 )
                 .bind(day_start)
                 .bind(day_end)
                 .bind(threshold)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(self.pg()?)
                 .await?
             }
             None => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM observability.request_log_catalog_rollups WHERE bucket_start < ? LIMIT 1",
+                    "SELECT 1::bigint FROM observability.request_log_catalog_rollups WHERE bucket_start < $1 LIMIT 1",
                 )
                 .bind(threshold)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(self.pg()?)
                 .await?
             }
         };
-        conn.close().await?;
         Ok(exists.is_some())
     }
 
     fn map_request_log_body_gc_candidate(
-        row: sqlx::sqlite::SqliteRow,
+        row: sqlx::postgres::PgRow,
     ) -> Result<RequestLogBodyGcCandidate, sqlx::Error> {
         Ok(RequestLogBodyGcCandidate {
             id: row.try_get("id")?,
@@ -694,19 +725,15 @@ impl KeyStore {
         after: Option<(i64, i64)>,
         row_retention_threshold: i64,
     ) -> Result<RequestLogBodyGcCandidatePage, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::RequestLogsGc)
-            .await?;
         let scan_window: Vec<(i64, i64)> = if let Some((created_at, id)) = after {
             sqlx::query_as(
                 r#"
                 SELECT id, created_at
-                FROM observability.request_logs INDEXED BY idx_request_logs_time
-                WHERE created_at >= ?
-                  AND (created_at > ? OR (created_at = ? AND id > ?))
+                FROM observability.request_logs
+                WHERE created_at >= $1
+                  AND (created_at > $2 OR (created_at = $3 AND id > $4))
                 ORDER BY created_at ASC, id ASC
-                LIMIT ?
+                LIMIT $5
                 "#,
             )
             .bind(row_retention_threshold)
@@ -714,25 +741,24 @@ impl KeyStore {
             .bind(created_at)
             .bind(id)
             .bind(scan_limit)
-            .fetch_all(&mut *conn)
+            .fetch_all(self.pg()?)
             .await?
         } else {
             sqlx::query_as(
                 r#"
                 SELECT id, created_at
-                FROM observability.request_logs INDEXED BY idx_request_logs_time
-                WHERE created_at >= ?
+                FROM observability.request_logs
+                WHERE created_at >= $1
                 ORDER BY created_at ASC, id ASC
-                LIMIT ?
+                LIMIT $2
                 "#,
             )
             .bind(row_retention_threshold)
             .bind(scan_limit)
-            .fetch_all(&mut *conn)
+            .fetch_all(self.pg()?)
             .await?
         };
         let Some(&(last_id, last_created_at)) = scan_window.last() else {
-            conn.close().await?;
             return Ok(RequestLogBodyGcCandidatePage {
                 candidates: Vec::new(),
                 scanned: 0,
@@ -745,10 +771,10 @@ impl KeyStore {
                 r#"
                 SELECT id, created_at, request_user_id, result_status, request_kind_key,
                        request_kind_label, request_kind_detail, path, request_body, response_body
-                FROM observability.request_logs INDEXED BY idx_request_logs_time
-                WHERE created_at >= ?
-                  AND (created_at > ? OR (created_at = ? AND id > ?))
-                  AND (created_at < ? OR (created_at = ? AND id <= ?))
+                FROM observability.request_logs
+                WHERE created_at >= $1
+                  AND (created_at > $2 OR (created_at = $3 AND id > $4))
+                  AND (created_at < $5 OR (created_at = $6 AND id <= $7))
                   AND (request_body IS NOT NULL OR response_body IS NOT NULL)
                 ORDER BY created_at ASC, id ASC
                 "#,
@@ -760,16 +786,16 @@ impl KeyStore {
             .bind(last_created_at)
             .bind(last_created_at)
             .bind(last_id)
-            .fetch_all(&mut *conn)
+            .fetch_all(self.pg()?)
             .await?
         } else {
             sqlx::query(
                 r#"
                 SELECT id, created_at, request_user_id, result_status, request_kind_key,
                        request_kind_label, request_kind_detail, path, request_body, response_body
-                FROM observability.request_logs INDEXED BY idx_request_logs_time
-                WHERE created_at >= ?
-                  AND (created_at < ? OR (created_at = ? AND id <= ?))
+                FROM observability.request_logs
+                WHERE created_at >= $1
+                  AND (created_at < $2 OR (created_at = $3 AND id <= $4))
                   AND (request_body IS NOT NULL OR response_body IS NOT NULL)
                 ORDER BY created_at ASC, id ASC
                 "#,
@@ -778,10 +804,9 @@ impl KeyStore {
             .bind(last_created_at)
             .bind(last_created_at)
             .bind(last_id)
-            .fetch_all(&mut *conn)
+            .fetch_all(self.pg()?)
             .await?
         };
-        conn.close().await?;
         let candidates = rows
             .into_iter()
             .map(Self::map_request_log_body_gc_candidate)
@@ -820,17 +845,12 @@ impl KeyStore {
     async fn get_request_log_body_gc_cursor(
         &self,
     ) -> Result<Option<RequestLogBodyGcCursor>, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::RequestLogsGc)
-            .await?;
         let value = sqlx::query_scalar::<_, String>(
-            "SELECT value FROM meta WHERE key = ? LIMIT 1",
+            "SELECT value FROM core.meta WHERE key = $1 LIMIT 1",
         )
         .bind(META_KEY_REQUEST_LOG_BODY_GC_CURSOR_V1)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(self.pg()?)
         .await?;
-        conn.close().await?;
         let Some(value) = value else {
             return Ok(None);
         };
@@ -859,10 +879,17 @@ impl KeyStore {
         &self,
         cursor: Option<RequestLogBodyGcCursor>,
     ) -> Result<(), ProxyError> {
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::RequestLogsGc)
-            .await?;
+        self.set_request_log_body_gc_cursor_pg(cursor).await
+    }
+
+    async fn set_request_log_body_gc_cursor_pg(
+        &self,
+        cursor: Option<RequestLogBodyGcCursor>,
+    ) -> Result<(), ProxyError> {
+        // The cursor row is the only durable fence for the body scan; the GC advisory
+        // lock serializes concurrent GC passes now that there is no database-wide writer.
+        let mut tx = self.pg()?.begin().await?;
+        Self::lock_request_log_gc_batch_pg(&mut tx).await?;
         let result = if let Some(cursor) = cursor {
             let value = if let Some(restart_at) = cursor.restart_at {
                 format!("{}:{}:{}", cursor.created_at, cursor.id, restart_at)
@@ -871,25 +898,30 @@ impl KeyStore {
             };
             sqlx::query(
                 r#"
-                INSERT INTO meta (key, value)
-                VALUES (?, ?)
+                INSERT INTO core.meta (key, value)
+                VALUES ($1, $2)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 "#,
             )
             .bind(META_KEY_REQUEST_LOG_BODY_GC_CURSOR_V1)
             .bind(value)
-                .execute(&mut *tx)
-                .await
+            .execute(&mut *tx)
+            .await
         } else {
-            sqlx::query("DELETE FROM meta WHERE key = ?")
+            sqlx::query("DELETE FROM core.meta WHERE key = $1")
                 .bind(META_KEY_REQUEST_LOG_BODY_GC_CURSOR_V1)
                 .execute(&mut *tx)
                 .await
         };
-        tx.make_cancel_safe_on_drop();
         match result {
-            Ok(_) => tx.finish_in_place(Ok(())).await,
-            Err(err) => tx.finish_in_place(Err(ProxyError::Database(err))).await,
+            Ok(_) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(err) => {
+                tx.rollback().await?;
+                Err(ProxyError::Database(err))
+            }
         }
     }
 
@@ -1015,28 +1047,24 @@ impl KeyStore {
                 let mut retry_attempt = 0usize;
                 let write_started = self.backend_time.instant_now();
                 let result = loop {
-                    let mut conn = self
-                        .sqlite_runtime
-                        .acquire_operation_connection(SqliteOperation::RequestLogsGc)
-                        .await?;
                     let result = sqlx::query(
                         r#"
                         UPDATE observability.request_logs
                         SET request_body = NULL,
                             response_body = NULL,
-                            request_kind_key = ?,
-                            request_kind_label = ?,
-                            request_kind_detail = ?,
-                            counts_business_quota = COALESCE(counts_business_quota, ?),
-                            request_body_bytes = COALESCE(request_body_bytes, ?),
-                            response_body_bytes = COALESCE(response_body_bytes, ?),
-                            request_body_sha256 = COALESCE(request_body_sha256, ?),
-                            response_body_sha256 = COALESCE(response_body_sha256, ?),
-                            body_retention_days = ?,
-                            body_retention_profile = ?,
-                            body_cleaned_reason = ?,
-                            body_cleaned_at = ?
-                        WHERE id = ? AND (request_body IS NOT NULL OR response_body IS NOT NULL)
+                            request_kind_key = $1,
+                            request_kind_label = $2,
+                            request_kind_detail = $3,
+                            counts_business_quota = COALESCE(counts_business_quota, $4),
+                            request_body_bytes = COALESCE(request_body_bytes, $5),
+                            response_body_bytes = COALESCE(response_body_bytes, $6),
+                            request_body_sha256 = COALESCE(request_body_sha256, $7),
+                            response_body_sha256 = COALESCE(response_body_sha256, $8),
+                            body_retention_days = $9,
+                            body_retention_profile = $10,
+                            body_cleaned_reason = $11,
+                            body_cleaned_at = $12
+                        WHERE id = $13 AND (request_body IS NOT NULL OR response_body IS NOT NULL)
                         "#,
                     )
                     .bind(&request_kind_key)
@@ -1052,15 +1080,13 @@ impl KeyStore {
                     .bind(reason)
                     .bind(now)
                     .bind(candidate.id)
-                    .execute(&mut *conn)
+                    .execute(self.pg()?)
                     .await;
                     match result {
                         Ok(result) => {
-                            conn.close().await?;
                             break result;
                         }
                         Err(err) => {
-                            drop(conn);
                             let err = ProxyError::Database(err);
                             if sleep_before_sqlite_transient_write_retry(
                                 &self.backend_time,
@@ -1385,15 +1411,6 @@ impl KeyStore {
         } else {
             "incomplete_zero_progress"
         };
-        let committed_range_rows = cleaned_request_log_bodies
-            .saturating_add(deleted_request_logs)
-            .saturating_add(deleted_rollups)
-            .max(0) as u64;
-        self.sqlite_runtime.record_committed_maintenance_progress(
-            body_scan_cursor_advanced,
-            committed_range_rows,
-            !has_more,
-        );
         tracing::debug!(
             component = "request_logs_gc",
             event = "bounded_pass_completed",

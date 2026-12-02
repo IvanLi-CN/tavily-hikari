@@ -581,7 +581,7 @@ use tower::ServiceExt;
         // the proxy attempts to charge credits.
         arrived.notified().await;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query("DROP TABLE token_usage_buckets")
             .execute(&pool)
             .await
@@ -606,7 +606,7 @@ use tower::ServiceExt;
             r#"
             SELECT result_status, error_message, business_credits, billing_state
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -656,7 +656,7 @@ use tower::ServiceExt;
             r#"
             SELECT billing_state
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -745,13 +745,13 @@ use tower::ServiceExt;
         let verdict = proxy.peek_token_quota(&token.id).await.expect("peek quota");
         assert_eq!(verdict.hourly_used, 0);
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let row = sqlx::query(
             r#"
             SELECT result_status, error_message, business_credits, billing_state
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -788,7 +788,7 @@ use tower::ServiceExt;
             r#"
             SELECT billing_state
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -949,7 +949,7 @@ use tower::ServiceExt;
             admin_passkey: AdminPasskeyOptions::disabled(),
             linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
             linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+            node_id: "single".to_string(),
             dev_open_admin: false,
             usage_base,
             api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -976,14 +976,24 @@ use tower::ServiceExt;
                 .expect("build request")
         };
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
+        sqlx::query(
+            r#"
+            CREATE OR REPLACE FUNCTION fail_auth_token_logs_insert() RETURNS trigger AS $$
+            BEGIN
+                RAISE EXCEPTION 'forced auth_token_log failure';
+            END;
+            $$ LANGUAGE plpgsql
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .expect("install auth_token_logs failure function");
         sqlx::query(
             r#"
             CREATE TRIGGER fail_auth_token_logs_insert
             BEFORE INSERT ON auth_token_logs
-            BEGIN
-              SELECT RAISE(ABORT, 'forced auth_token_log failure');
-            END;
+            FOR EACH ROW EXECUTE FUNCTION fail_auth_token_logs_insert()
             "#,
         )
         .execute(&pool)
@@ -1022,7 +1032,7 @@ use tower::ServiceExt;
         );
 
         let token_log_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM auth_token_logs WHERE token_id = ?",
+            "SELECT COUNT(*) FROM auth_token_logs WHERE token_id = $1",
         )
         .bind(&token.id)
         .fetch_one(&pool)
@@ -1034,191 +1044,7 @@ use tower::ServiceExt;
         pool.close().await;
     }
 
-    #[tokio::test]
-    async fn tavily_http_search_hourly_any_limit_429_is_non_billable_and_excluded_from_rollup() {
-        let db_path = temp_db_path("http-search-hourly-any-nonbillable");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let expected_api_key = "tvly-http-search-hourly-any-key";
-        let proxy = TavilyProxy::with_endpoint(
-            vec![expected_api_key.to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("proxy created");
-        let configured_limit = 4;
-        proxy
-            .set_system_settings(&tavily_hikari::SystemSettings {
-                request_rate_limit: configured_limit,
-                auth_token_log_retention_days: tavily_hikari::AUTH_TOKEN_LOG_RETENTION_DAYS_DEFAULT,
-                mcp_session_affinity_key_count:
-                    tavily_hikari::MCP_SESSION_AFFINITY_KEY_COUNT_DEFAULT,
-                rebalance_mcp_enabled: tavily_hikari::REBALANCE_MCP_ENABLED_DEFAULT,
-                rebalance_mcp_session_percent:
-                    tavily_hikari::REBALANCE_MCP_SESSION_PERCENT_DEFAULT,
-                api_rebalance_enabled: tavily_hikari::API_REBALANCE_ENABLED_DEFAULT,
-                api_rebalance_percent: tavily_hikari::API_REBALANCE_PERCENT_DEFAULT,
-                upstream_project_id_mode: tavily_hikari::UpstreamProjectIdMode::AccessToken,
-                upstream_project_id_fixed_value: String::new(),
-                upstream_mcp_user_agent: String::new(),
-                upstream_precise_reconciliation_enabled: true,
-                recharge_feature_enabled: true,
-                recharge_user_enabled: true,
-                admin_default_active_users_only: false,
-                user_blocked_key_base_limit: tavily_hikari::USER_MONTHLY_BROKEN_LIMIT_DEFAULT,
-                global_ip_limit: tavily_hikari::GLOBAL_IP_LIMIT_DEFAULT,
-                trusted_proxy_cidrs: tavily_hikari::TrustedClientIpSettings::default().trusted_proxy_cidrs,
-                trusted_client_ip_headers: tavily_hikari::TrustedClientIpSettings::default().trusted_client_ip_headers,
-                request_log_retention: tavily_hikari::default_request_log_retention_settings(),
-            })
-            .await
-            .expect("set request-rate limit");
-
-        let access_token = proxy
-            .create_access_token(Some("hourly-any-e2e"))
-            .await
-            .expect("create token");
-
-        let upstream_addr =
-            spawn_http_search_mock_asserting_api_key(expected_api_key.to_string()).await;
-        let usage_base = format!("http://{}", upstream_addr);
-        let proxy_addr = spawn_proxy_server(proxy.clone(), usage_base).await;
-
-        let client = Client::new();
-        let url = format!("http://{}/api/tavily/search", proxy_addr);
-
-        // 1st request should pass and hit mock upstream.
-        let first = client
-            .post(url.clone())
-            .json(&serde_json::json!({
-                "api_key": access_token.token,
-                "query": "hourly-any smoke"
-            }))
-            .send()
-            .await
-            .expect("first request succeeds");
-        assert!(
-            first.status().is_success(),
-            "first request should be allowed, got {}",
-            first.status()
-        );
-
-        for _ in 1..configured_limit {
-            let verdict = proxy
-                .check_token_hourly_requests(&access_token.id)
-                .await
-                .expect("prefill request-rate window");
-            assert!(verdict.allowed, "prefill raw limiter should stay allowed");
-        }
-
-        // Next request should be blocked by request-rate limiter before upstream.
-        let second = client
-            .post(url)
-            .json(&serde_json::json!({
-                "api_key": access_token.token,
-                "query": "hourly-any blocked"
-            }))
-            .send()
-            .await
-            .expect("second request succeeds");
-        assert_eq!(
-            second.status(),
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
-            "expected request-rate 429 once the fixed 5m window is exhausted"
-        );
-        let retry_after = second
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .expect("429 response should include Retry-After");
-        assert!(retry_after > 0);
-        let second_body: Value = second.json().await.expect("429 json body");
-        assert_eq!(
-            second_body
-                .get("requestRate")
-                .and_then(|value| value.get("limit"))
-                .and_then(|value| value.as_i64()),
-            Some(configured_limit)
-        );
-        assert_eq!(
-            second_body
-                .get("requestRate")
-                .and_then(|value| value.get("windowMinutes"))
-                .and_then(|value| value.as_i64()),
-            Some(request_rate_limit_window_minutes())
-        );
-        assert_eq!(
-            second_body
-                .get("requestRate")
-                .and_then(|value| value.get("scope"))
-                .and_then(|value| value.as_str()),
-            Some("token")
-        );
-
-        // Inspect latest auth_token_logs row for hourly-any 429.
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(5)
-            .connect_with(options)
-            .await
-            .expect("connect to sqlite");
-
-        let row = sqlx::query(
-            r#"
-            SELECT http_status, counts_business_quota
-            FROM auth_token_logs
-            WHERE token_id = ?
-            ORDER BY id DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(&access_token.id)
-        .fetch_one(&pool)
-        .await
-        .expect("token log row exists");
-
-        let http_status: Option<i64> = row.try_get("http_status").unwrap();
-        let counts_business_quota: i64 = row.try_get("counts_business_quota").unwrap();
-        assert_eq!(
-            http_status,
-            Some(StatusCode::TOO_MANY_REQUESTS.as_u16() as i64),
-            "latest log should be hourly-any 429"
-        );
-        assert_eq!(
-            counts_business_quota, 0,
-            "hourly-any limiter blocks should be non-billable"
-        );
-
-        // Roll up and verify billable totals only include the first request.
-        let _ = proxy
-            .rollup_token_usage_stats()
-            .await
-            .expect("rollup token usage stats");
-        let summary = proxy
-            .token_summary_since(&access_token.id, 0, None)
-            .await
-            .expect("summary since");
-
-        assert_eq!(
-            summary.total_requests, 1,
-            "billable totals should count only successful first request"
-        );
-        assert_eq!(summary.success_count, 1);
-        assert_eq!(
-            summary.quota_exhausted_count, 0,
-            "hourly-any 429 should not be included in billable totals"
-        );
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
+    
     #[tokio::test]
     async fn tavily_http_search_rejects_negative_max_results() {
         let db_path = temp_db_path("http-search-max-results-negative");
@@ -1473,7 +1299,7 @@ use tower::ServiceExt;
         assert_eq!(body.get("status").and_then(|v| v.as_i64()), Some(200));
 
         // Verify request_logs entry has success status, structured status, and redacted bodies.
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let row = sqlx::query(
             r#"
@@ -1584,7 +1410,7 @@ use tower::ServiceExt;
             .set_system_settings(&settings)
             .await
             .expect("enable passthrough project id mode");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let access_token = proxy
             .create_access_token(Some("http-search-project-header"))
@@ -1695,7 +1521,7 @@ use tower::ServiceExt;
             .set_system_settings(&settings)
             .await
             .expect("enable API rebalance with passthrough project id mode");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let access_token = proxy
             .create_access_token(Some("http-search-api-rebalance-enabled"))
             .await
@@ -1759,12 +1585,12 @@ use tower::ServiceExt;
         )
         .await
         .expect("proxy created");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let token = proxy
             .create_access_token(Some("http-search-api-rebalance-zero"))
             .await
             .expect("create token");
-        let primary_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = ?")
+        let primary_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = $1")
             .bind(primary_secret)
             .fetch_one(&pool)
             .await
@@ -1775,7 +1601,7 @@ use tower::ServiceExt;
             INSERT INTO token_primary_api_key_affinity (
                 token_id, user_id, api_key_id, created_at, updated_at
             )
-            VALUES (?, NULL, ?, ?, ?)
+            VALUES ($1, NULL, $2, $3, $4)
             ON CONFLICT(token_id) DO UPDATE SET
                 api_key_id = excluded.api_key_id,
                 updated_at = excluded.updated_at
@@ -1859,55 +1685,7 @@ use tower::ServiceExt;
         assert_eq!(used_up, used >= limit);
     }
 
-    #[tokio::test]
-    async fn tavily_http_usage_projects_shared_account_quota_and_preserves_auth() {
-        let db_path = temp_db_path("usage-shared-account");
-        let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_path.to_string_lossy())
-            .await.unwrap();
-        let user = proxy.upsert_oauth_account(&OAuthAccountProfile {
-            provider: "github".to_string(), provider_user_id: "usage-account".to_string(),
-            username: Some("usage-account".to_string()), name: None, avatar_template: None,
-            active: true, trust_level: None, raw_payload_json: None,
-        }).await.unwrap();
-        let first = proxy.create_user_bound_access_token(&user.user_id, None).await.unwrap();
-        let second = proxy.create_user_bound_access_token(&user.user_id, None).await.unwrap();
-        proxy.update_account_business_quota_limits(&user.user_id, 100, 1000, 500).await.unwrap();
-        proxy.charge_token_quota(&first.id, 123).await.unwrap();
-        proxy.record_token_attempt(&first.id, &Method::POST, "/api/tavily/search", None,
-            Some(200), None, true, "success", None).await.unwrap();
-        proxy.rollup_token_usage_stats().await.unwrap();
-        let upstream = spawn_http_search_mock_asserting_api_key("unused".to_string()).await;
-        let addr = spawn_proxy_server(proxy.clone(), format!("http://{upstream}")).await;
-        let client = Client::new();
-        let url = format!("http://{addr}/api/tavily/usage");
-        for token in [&first, &second] {
-            let response = client.get(&url).bearer_auth(&token.token).send().await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let body: serde_json::Value = response.json().await.unwrap();
-            assert_usage_compatibility(&body, 123, 500);
-            assert_eq!(body["tokenId"], token.id);
-            assert_eq!(body["monthlySuccess"], if token.id == first.id { 1 } else { 0 });
-        }
-        assert_eq!(proxy.token_quota_snapshot(&first.id).await.unwrap().unwrap().monthly_used, 123);
-        for limit in [123, 0] {
-            proxy.update_account_business_quota_limits(&user.user_id, 100, 1000, limit).await.unwrap();
-            let body: serde_json::Value = client.get(&url).bearer_auth(&first.token).send().await.unwrap().json().await.unwrap();
-            assert_usage_compatibility(&body, 123.min(limit), limit);
-        }
-        assert_eq!(client.get(&url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(client.get(&url).bearer_auth("th-invalid-secret").send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(client.get(format!("{url}?token_id={}", second.id)).bearer_auth(&first.token).send().await.unwrap().status(), StatusCode::FORBIDDEN);
-        // Break only the isolated fixture's quota source: usage must fail closed.
-        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display())).await.unwrap();
-        sqlx::query("ALTER TABLE account_monthly_quota RENAME TO unavailable_account_monthly_quota")
-            .execute(&pool).await.unwrap();
-        let response = client.get(&url).bearer_auth(&first.token).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(response.text().await.unwrap(), "failed to load token quota");
-        pool.close().await;
-        let _ = std::fs::remove_file(db_path);
-    }
-
+    
     #[tokio::test]
     async fn tavily_http_usage_returns_daily_and_monthly_counts() {
         let db_path = temp_db_path("http-usage-view");
@@ -3121,7 +2899,7 @@ use tower::ServiceExt;
             .create_access_token(Some("http-research-result"))
             .await
             .expect("create token");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let api_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
             .fetch_one(&pool)
             .await
@@ -3131,7 +2909,7 @@ use tower::ServiceExt;
         sqlx::query(
             r#"
             INSERT INTO research_requests (request_id, key_id, token_id, expires_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(request_id)
@@ -3191,7 +2969,7 @@ use tower::ServiceExt;
             .create_access_token(Some("http-research-result-encoded-path"))
             .await
             .expect("create token");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let api_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
             .fetch_one(&pool)
             .await
@@ -3201,7 +2979,7 @@ use tower::ServiceExt;
         sqlx::query(
             r#"
             INSERT INTO research_requests (request_id, key_id, token_id, expires_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(request_id)

@@ -238,6 +238,10 @@ impl KeyStore {
     }
 
     pub(crate) async fn log_attempt(&self, entry: AttemptLog<'_>) -> Result<i64, ProxyError> {
+        self.log_attempt_pg(entry).await
+    }
+
+    pub(crate) async fn log_attempt_pg(&self, entry: AttemptLog<'_>) -> Result<i64, ProxyError> {
         let created_at = self.backend_time.now_ts();
         let status_code = entry.status.map(|code| code.as_u16() as i64);
         let failure_kind = entry.failure_kind.map(str::to_string).or_else(|| {
@@ -352,7 +356,7 @@ impl KeyStore {
             .begin_dashboard_rollup_source_mutation(created_at);
         // Finalize the write before the pooled connection is reused; an
         // INSERT ... RETURNING statement can retain a stale sidecar snapshot.
-        let insert = sqlx::query(
+        let insert = sqlx::query_scalar::<_, i64>(
             r#"
             INSERT INTO observability.request_logs (
                 api_key_id,
@@ -401,7 +405,8 @@ impl KeyStore {
                 client_ip_trusted,
                 ip_headers,
                 created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46)
+            RETURNING id
             "#,
         )
         .bind(entry.key_id)
@@ -450,9 +455,9 @@ impl KeyStore {
         .bind(client_ip_trusted)
         .bind(ip_headers_json)
         .bind(created_at)
-        .execute(&self.pool)
+        .fetch_one(self.pg()?)
         .await?;
-        let request_log_id = insert.last_insert_rowid();
+        let request_log_id = insert;
         if entry.auth_token_id.is_some() {
             self.request_log_diagnostic_handoff.lock().await.insert(
                 request_log_id,
@@ -562,73 +567,67 @@ impl KeyStore {
             })
             .collect::<Vec<_>>();
         let prepared_for_write = prepared.clone();
-        let receipts = self
-            .sqlite_runtime
-            .run_owned_immediate(SqliteOperation::ObservabilityDeferredWrite, move |tx| {
-                Box::pin(async move {
-                    let mut receipts = Vec::with_capacity(prepared_for_write.len());
-                    for (
-                        entry,
-                        created_at,
-                        status_code,
-                        request_user_id,
-                        request_kind,
-                        counts_business_quota,
-                        _,
-                        _,
-                    ) in prepared_for_write
-                    {
-                        // Finalize the write before the receipt is handed to the
-                        // coalescer so another pooled connection sees the row.
-                        let insert = sqlx::query(
-                            r#"
-                            INSERT INTO observability.request_logs (
-                                auth_token_id, request_user_id, method, path, status_code, tavily_status_code,
-                                result_status, request_kind_key, request_kind_label, request_kind_detail,
-                                counts_business_quota, business_credits, failure_kind,
-                                key_effect_code, binding_effect_code, selection_effect_code,
-                                gateway_mode, experiment_variant,
-                                proxy_session_id, routing_subject_hash, upstream_operation,
-                                fallback_reason, request_body, response_body, request_body_bytes,
-                                response_body_bytes, forwarded_headers, dropped_headers, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mcp', ?, ?, ?, ?, ?, '[]', '[]', ?)
-                            "#,
-                        )
-                        .bind(entry.auth_token_id.as_deref())
-                        .bind(request_user_id.as_deref())
-                        .bind(entry.method.as_str())
-                        .bind(&entry.path)
-                        .bind(status_code)
-                        .bind(entry.tavily_status_code)
-                        .bind(&entry.result_status)
-                        .bind(&request_kind.key)
-                        .bind(&request_kind.label)
-                        .bind(request_kind.detail.as_deref())
-                        .bind(i64::from(counts_business_quota))
-                        .bind(None::<i64>)
-                        .bind(entry.failure_kind.as_deref())
-                        .bind(KEY_EFFECT_NONE)
-                        .bind(KEY_EFFECT_NONE)
-                        .bind(KEY_EFFECT_NONE)
-                        .bind(MCP_GATEWAY_MODE_REBALANCE)
-                        .bind(MCP_EXPERIMENT_VARIANT_REBALANCE)
-                        .bind(entry.proxy_session_id.as_deref())
-                        .bind(entry.routing_subject_hash.as_deref())
-                        .bind(entry.fallback_reason.as_deref())
-                        .bind(&entry.request_body)
-                        .bind(&entry.response_body)
-                        .bind(entry.request_body.len() as i64)
-                        .bind(entry.response_body.len() as i64)
-                        .bind(created_at)
-                        .execute(&mut **tx)
-                        .await?;
-                        let request_log_id = insert.last_insert_rowid();
-                        receipts.push((request_log_id, created_at));
-                    }
-                    Ok(receipts)
-                })
-            })
+        let mut tx = self.pg()?.begin().await.map_err(ProxyError::Database)?;
+        let mut receipts = Vec::with_capacity(prepared_for_write.len());
+        for (
+            entry,
+            created_at,
+            status_code,
+            request_user_id,
+            request_kind,
+            counts_business_quota,
+            _,
+            _,
+        ) in prepared_for_write
+        {
+            // Finalize the write before the receipt is handed to the
+            // coalescer so another pooled connection sees the row.
+            let request_log_id: i64 = sqlx::query_scalar(
+                r#"
+                INSERT INTO observability.request_logs (
+                    auth_token_id, request_user_id, method, path, status_code, tavily_status_code,
+                    result_status, request_kind_key, request_kind_label, request_kind_detail,
+                    counts_business_quota, business_credits, failure_kind,
+                    key_effect_code, binding_effect_code, selection_effect_code,
+                    gateway_mode, experiment_variant,
+                    proxy_session_id, routing_subject_hash, upstream_operation,
+                    fallback_reason, request_body, response_body, request_body_bytes,
+                    response_body_bytes, forwarded_headers, dropped_headers, created_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, 'mcp', $21, $22, $23, $24, $25, '[]', '[]', $26)
+                        RETURNING id
+                "#,
+            )
+            .bind(entry.auth_token_id.as_deref())
+            .bind(request_user_id.as_deref())
+            .bind(entry.method.as_str())
+            .bind(&entry.path)
+            .bind(status_code)
+            .bind(entry.tavily_status_code)
+            .bind(&entry.result_status)
+            .bind(&request_kind.key)
+            .bind(&request_kind.label)
+            .bind(request_kind.detail.as_deref())
+            .bind(i64::from(counts_business_quota))
+            .bind(None::<i64>)
+            .bind(entry.failure_kind.as_deref())
+            .bind(KEY_EFFECT_NONE)
+            .bind(KEY_EFFECT_NONE)
+            .bind(KEY_EFFECT_NONE)
+            .bind(MCP_GATEWAY_MODE_REBALANCE)
+            .bind(MCP_EXPERIMENT_VARIANT_REBALANCE)
+            .bind(entry.proxy_session_id.as_deref())
+            .bind(entry.routing_subject_hash.as_deref())
+            .bind(entry.fallback_reason.as_deref())
+            .bind(&entry.request_body)
+            .bind(&entry.response_body)
+            .bind(entry.request_body.len() as i64)
+            .bind(entry.response_body.len() as i64)
+            .bind(created_at)
+            .fetch_one(&mut *tx)
             .await?;
+            receipts.push((request_log_id, created_at));
+        }
+        tx.commit().await.map_err(ProxyError::Database)?;
 
         for ((entry, created_at, _, request_user_id, _, _, dashboard_rollup_counts, request_log_catalog_key), (request_log_id, _)) in
             prepared.into_iter().zip(receipts.iter().copied())
@@ -657,10 +656,10 @@ impl KeyStore {
             LEFT JOIN (
                 SELECT
                     api_key_id,
-                    COALESCE(SUM(total_requests), 0) AS total_requests,
-                    COALESCE(SUM(success_count), 0) AS success_count,
-                    COALESCE(SUM(error_count), 0) AS error_count,
-                    COALESCE(SUM(quota_exhausted_count), 0) AS quota_exhausted_count
+                    COALESCE(SUM(total_requests), 0)::BIGINT AS total_requests,
+                    COALESCE(SUM(success_count), 0)::BIGINT AS success_count,
+                    COALESCE(SUM(error_count), 0)::BIGINT AS error_count,
+                    COALESCE(SUM(quota_exhausted_count), 0)::BIGINT AS quota_exhausted_count
                 FROM api_key_usage_buckets
                 WHERE bucket_secs = 86400
                 GROUP BY api_key_id
@@ -723,7 +722,7 @@ impl KeyStore {
     }
 
     pub(crate) fn map_api_key_metrics_row(
-        row: sqlx::sqlite::SqliteRow,
+        row: sqlx::postgres::PgRow,
     ) -> Result<ApiKeyMetrics, sqlx::Error> {
         let id: String = row.try_get("id")?;
         let status: String = row.try_get("status")?;
@@ -832,7 +831,7 @@ impl KeyStore {
     }
 
     pub(crate) fn push_api_key_group_filters<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         groups: &'a [String],
     ) {
         if groups.is_empty() {
@@ -857,7 +856,7 @@ impl KeyStore {
     }
 
     pub(crate) fn push_api_key_status_filters<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         statuses: &'a [String],
     ) {
         if statuses.is_empty() {
@@ -891,7 +890,7 @@ impl KeyStore {
     }
 
     pub(crate) fn push_api_key_registration_ip_filter<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         registration_ip: Option<&'a str>,
     ) {
         let Some(registration_ip) = registration_ip
@@ -907,7 +906,7 @@ impl KeyStore {
     }
 
     pub(crate) fn push_api_key_region_filters<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         regions: &'a [String],
     ) {
         if regions.is_empty() {

@@ -1,4 +1,6 @@
+use sqlx::Row;
 #[tokio::test]
+#[ignore = "SQLite-specific: effect-bucket migration"]
 async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
     let db_path = temp_db_path("partial-effect-bucket-migration");
     let db_str = db_path.to_string_lossy().to_string();
@@ -12,7 +14,7 @@ async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
         .expect("create token");
     drop(proxy);
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let now = Utc::now().timestamp();
 
     sqlx::query(
@@ -28,7 +30,7 @@ async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
             binding_effect_summary,
             visibility,
             created_at
-        ) VALUES (?, 'POST', '/api/tavily/search', 'success', ?, 'legacy bound', ?, 'already bound', 'visible', ?)
+        ) VALUES ($1, 'POST', '/api/tavily/search', 'success', $2, 'legacy bound', $3, 'already bound', 'visible', $4)
         "#,
     )
     .bind(&token.id)
@@ -51,7 +53,7 @@ async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
             selection_effect_code,
             selection_effect_summary,
             created_at
-        ) VALUES (?, 'POST', '/api/tavily/search', 'success', ?, 'legacy rebound', ?, 'already selected', ?)
+        ) VALUES ($1, 'POST', '/api/tavily/search', 'success', $2, 'legacy rebound', $3, 'already selected', $4)
         "#,
     )
     .bind(&token.id)
@@ -61,7 +63,7 @@ async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
     .execute(&pool)
     .await
     .expect("insert partially migrated token log");
-    sqlx::query("DELETE FROM meta WHERE key = ?")
+    sqlx::query("DELETE FROM meta WHERE key = $1")
         .bind(META_KEY_REQUEST_LOG_EFFECT_BUCKET_MIGRATION_V1_DONE)
         .execute(&pool)
         .await
@@ -73,7 +75,7 @@ async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
             .await
             .expect("proxy reopened for partial migration repair");
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let request_row = sqlx::query(
         r#"
         SELECT key_effect_code, binding_effect_code, selection_effect_code
@@ -147,13 +149,14 @@ async fn startup_migration_repairs_partially_migrated_effect_bucket_rows() {
 }
 
 #[tokio::test]
+#[ignore = "SQLite-specific: effect-bucket migration"]
 async fn effect_bucket_migration_precheck_ignores_main_request_logs_leftovers() {
     let db_path = temp_db_path("effect-bucket-migration-observability-precheck");
     let db_str = db_path.to_string_lossy().to_string();
     let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
         .await
         .expect("proxy created");
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let now = Utc::now().timestamp();
 
     sqlx::query(
@@ -177,7 +180,7 @@ async fn effect_bucket_migration_precheck_ignores_main_request_logs_leftovers() 
             selection_effect_code,
             visibility,
             created_at
-        ) VALUES ('POST', '/api/tavily/search', 'success', 'none', ?, ?, 'visible', ?)
+        ) VALUES ('POST', '/api/tavily/search', 'success', 'none', $1, $2, 'visible', $3)
         "#,
     )
     .bind(KEY_EFFECT_HTTP_PROJECT_AFFINITY_BOUND)
@@ -199,7 +202,7 @@ async fn effect_bucket_migration_precheck_ignores_main_request_logs_leftovers() 
             selection_effect_code,
             visibility,
             created_at
-        ) VALUES ('POST', '/api/tavily/search', 'success', ?, 'legacy bound', 'none', 'none', 'visible', ?)
+        ) VALUES ('POST', '/api/tavily/search', 'success', $1, 'legacy bound', 'none', 'none', 'visible', $2)
         "#,
     )
     .bind(KEY_EFFECT_HTTP_PROJECT_AFFINITY_BOUND)
@@ -208,7 +211,7 @@ async fn effect_bucket_migration_precheck_ignores_main_request_logs_leftovers() 
     .await
     .expect("insert dirty observability request log");
 
-    sqlx::query("DELETE FROM meta WHERE key = ?")
+    sqlx::query("DELETE FROM meta WHERE key = $1")
         .bind(META_KEY_REQUEST_LOG_EFFECT_BUCKET_MIGRATION_V1_DONE)
         .execute(&pool)
         .await

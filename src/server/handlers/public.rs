@@ -598,8 +598,6 @@ async fn tavily_http_usage(
     headers: HeaderMap,
     Query(q): Query<TavilyUsageQuery>,
 ) -> Result<Json<TavilyUsageView>, (StatusCode, String)> {
-    ensure_ha_allows_basic_business_status(&state, "/api/tavily/usage").await?;
-
     let daily_window = parse_public_today_window_query(&PublicTodayWindowQuery {
         today_start: q.today_start.clone(),
         today_end: q.today_end.clone(),
@@ -2480,6 +2478,13 @@ async fn refresh_dashboard_overview_snapshot_with_reason(
                 degraded: Some("rebuilt"),
                 ..Default::default()
             },
+        );
+    } else if let Err(error) = result.as_ref() {
+        tracing::warn!(
+            component = "admin_read",
+            event = "dashboard_overview_build_failed",
+            err = %error,
+            "dashboard overview rebuild failed and no snapshot was published"
         );
     }
     cache.notify.notify_waiters();

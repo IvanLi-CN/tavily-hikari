@@ -2705,6 +2705,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d3b2b1366ec20994f1fd18c3c594f05c5dd4bc44d8bb0c1c632c8d6829481f"
 
 [[package]]
+name = "s2pg"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "salsa20"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3121,6 +3137,7 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx-core",
  "sqlx-mysql",
+ "sqlx-postgres",
  "sqlx-sqlite",
  "syn 1.0.109",
  "tempfile",
@@ -3340,8 +3357,8 @@ dependencies = [
  "futures-util",
  "html-escape",
  "httpdate",
+ "iana-time-zone",
  "libc",
- "libsqlite3-sys",
  "log",
  "md5",
  "mime_guess",

@@ -16,8 +16,8 @@ use tavily_hikari::{
 )]
 struct Cli {
     /// SQLite database path to mutate.
-    #[arg(long, env = "PROXY_DB_PATH", default_value = "data/tavily_proxy.db")]
-    db_path: String,
+    #[arg(long, env = "PROXY_DATABASE_URL", hide_env_values = true)]
+    database_url: String,
 
     /// Maximum request_logs and rollup rows to delete per batch.
     #[arg(long, default_value_t = RequestLogsGcOptions::default().batch_size, value_parser = positive_i64)]
@@ -207,7 +207,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut reports = Vec::new();
 
     loop {
-        let report = run_request_logs_gc_once(&cli.db_path, options).await?;
+        let report = run_request_logs_gc_once(&cli.database_url, options).await?;
         let completed = report.completed;
         reports.push(report);
         if completed || !cli.run_until_complete {

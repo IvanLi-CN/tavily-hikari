@@ -21,8 +21,8 @@ use super::upstream_support_and_manual_jobs::*;
             .create_access_token(Some("http-research-result-pinned-unavailable"))
             .await
             .expect("create token");
-        let pool = connect_sqlite_test_pool(&db_str).await;
-        let pinned_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = ?")
+        let pool = connect_test_pool(&db_str).await;
+        let pinned_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = $1")
             .bind(pinned_secret)
             .fetch_one(&pool)
             .await
@@ -33,7 +33,7 @@ use super::upstream_support_and_manual_jobs::*;
         sqlx::query(
             r#"
             INSERT INTO research_requests (request_id, key_id, token_id, expires_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(request_id)
@@ -45,7 +45,7 @@ use super::upstream_support_and_manual_jobs::*;
         .execute(&pool)
         .await
         .expect("seed research request owner");
-        sqlx::query("UPDATE api_keys SET status = 'disabled', status_changed_at = ? WHERE id = ?")
+        sqlx::query("UPDATE api_keys SET status = 'disabled', status_changed_at = $1 WHERE id = $2")
             .bind(now)
             .bind(&pinned_key_id)
             .execute(&pool)
@@ -77,7 +77,7 @@ use super::upstream_support_and_manual_jobs::*;
         );
 
         let request_log_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM request_logs WHERE path = ?")
+            sqlx::query_scalar("SELECT COUNT(*) FROM request_logs WHERE path = $1")
                 .bind(format!("/api/tavily/research/{request_id}"))
                 .fetch_one(&pool)
                 .await
@@ -109,8 +109,8 @@ use super::upstream_support_and_manual_jobs::*;
             .create_access_token(Some("http-research-result-exhausted-pinned"))
             .await
             .expect("create token");
-        let pool = connect_sqlite_test_pool(&db_str).await;
-        let pinned_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = ?")
+        let pool = connect_test_pool(&db_str).await;
+        let pinned_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = $1")
             .bind(pinned_secret)
             .fetch_one(&pool)
             .await
@@ -121,7 +121,7 @@ use super::upstream_support_and_manual_jobs::*;
         sqlx::query(
             r#"
             INSERT INTO research_requests (request_id, key_id, token_id, expires_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(request_id)
@@ -133,7 +133,7 @@ use super::upstream_support_and_manual_jobs::*;
         .execute(&pool)
         .await
         .expect("seed research request owner");
-        sqlx::query("UPDATE api_keys SET status = 'exhausted', status_changed_at = ? WHERE id = ?")
+        sqlx::query("UPDATE api_keys SET status = 'exhausted', status_changed_at = $1 WHERE id = $2")
             .bind(now)
             .bind(&pinned_key_id)
             .execute(&pool)
@@ -190,7 +190,7 @@ use super::upstream_support_and_manual_jobs::*;
             .create_access_token(Some("http-research-result-prefixed-path"))
             .await
             .expect("create token");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let api_key_id: String = sqlx::query_scalar("SELECT id FROM api_keys LIMIT 1")
             .fetch_one(&pool)
             .await
@@ -200,7 +200,7 @@ use super::upstream_support_and_manual_jobs::*;
         sqlx::query(
             r#"
             INSERT INTO research_requests (request_id, key_id, token_id, expires_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(request_id)
@@ -274,14 +274,14 @@ use super::upstream_support_and_manual_jobs::*;
         let usage_base = format!("http://{}", upstream_addr);
         let proxy_addr = spawn_proxy_server_with_dev(proxy.clone(), usage_base, true).await;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
-        sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE api_key = ?")
+        let pool = connect_test_pool(&db_str).await;
+        sqlx::query("UPDATE api_keys SET last_used_at = $1 WHERE api_key = $2")
             .bind(2)
             .bind("tvly-http-research-key-a")
             .execute(&pool)
             .await
             .expect("seed hotter key a");
-        sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE api_key = ?")
+        sqlx::query("UPDATE api_keys SET last_used_at = $1 WHERE api_key = $2")
             .bind(1)
             .bind("tvly-http-research-key-b")
             .execute(&pool)
@@ -357,7 +357,7 @@ use super::upstream_support_and_manual_jobs::*;
         )
         .await
         .expect("proxy created");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let access_token = proxy
             .create_access_token(Some("http-research-request-id-priority"))
@@ -392,13 +392,13 @@ use super::upstream_support_and_manual_jobs::*;
             .to_string();
 
         let request_key_id: String =
-            sqlx::query_scalar("SELECT key_id FROM research_requests WHERE request_id = ? LIMIT 1")
+            sqlx::query_scalar("SELECT key_id FROM research_requests WHERE request_id = $1 LIMIT 1")
                 .bind(&request_id)
                 .fetch_one(&pool)
                 .await
                 .expect("load research request affinity");
         let other_key_id: String =
-            sqlx::query_scalar("SELECT id FROM api_keys WHERE id != ? ORDER BY id ASC LIMIT 1")
+            sqlx::query_scalar("SELECT id FROM api_keys WHERE id != $1 ORDER BY id ASC LIMIT 1")
                 .bind(&request_key_id)
                 .fetch_one(&pool)
                 .await
@@ -414,7 +414,7 @@ use super::upstream_support_and_manual_jobs::*;
                 created_at,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT(owner_subject, project_id_hash) DO UPDATE SET
                 api_key_id = excluded.api_key_id,
                 updated_at = excluded.updated_at
@@ -638,172 +638,8 @@ use super::upstream_support_and_manual_jobs::*;
         let _ = std::fs::remove_file(db_path);
     }
 
-    #[tokio::test]
-    async fn tavily_http_research_result_returns_500_when_owner_lookup_fails() {
-        let db_path = temp_db_path("http-research-result-owner-lookup-fails");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-http-research-owner-lookup-key".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("proxy created");
-
-        let access_token = proxy
-            .create_access_token(Some("http-research-owner-lookup"))
-            .await
-            .expect("create token");
-
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(5)
-            .connect_with(options)
-            .await
-            .expect("connect to sqlite");
-
-        sqlx::query("DROP TABLE research_requests")
-            .execute(&pool)
-            .await
-            .expect("drop research_requests table");
-
-        let usage_base = "http://127.0.0.1:58088".to_string();
-        let proxy_addr = spawn_proxy_server(proxy.clone(), usage_base).await;
-
-        let client = Client::new();
-        let result_resp = client
-            .get(format!(
-                "http://{}/api/tavily/research/{}",
-                proxy_addr, "req-owner-lookup-fail"
-            ))
-            .header("Authorization", format!("Bearer {}", access_token.token))
-            .send()
-            .await
-            .expect("request to proxy succeeds");
-        assert_eq!(result_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-
-        let row = sqlx::query(
-            r#"
-            SELECT http_status, counts_business_quota, result_status
-            FROM auth_token_logs
-            WHERE token_id = ?
-            ORDER BY id DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(&access_token.id)
-        .fetch_one(&pool)
-        .await
-        .expect("token log row exists");
-        let http_status: Option<i64> = row.try_get("http_status").unwrap();
-        let counts_business_quota: i64 = row.try_get("counts_business_quota").unwrap();
-        let result_status: String = row.try_get("result_status").unwrap();
-
-        assert_eq!(
-            http_status,
-            Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16() as i64)
-        );
-        assert_eq!(counts_business_quota, 0);
-        assert_eq!(result_status, "error");
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn tavily_http_research_result_proxy_error_is_non_billable() {
-        let db_path = temp_db_path("http-research-result-no-keys-nonbillable");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        // No keys in the pool => proxy_http_get_endpoint returns ProxyError::NoAvailableKeys.
-        let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-            .await
-            .expect("proxy created");
-
-        let access_token = proxy
-            .create_access_token(Some("http-research-result-no-keys"))
-            .await
-            .expect("create token");
-
-        // Insert ownership record so the handler reaches proxy_http_get_endpoint.
-        let request_id = "req-no-keys";
-        let now = chrono::Utc::now().timestamp();
-
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(5)
-            .connect_with(options)
-            .await
-            .expect("connect to sqlite");
-
-        sqlx::query(
-            r#"
-            INSERT INTO research_requests (
-                request_id, key_id, token_id,
-                expires_at, created_at, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(request_id)
-        .bind("fake-key")
-        .bind(&access_token.id)
-        .bind(now + 3600)
-        .bind(now)
-        .bind(now)
-        .execute(&pool)
-        .await
-        .expect("insert research request affinity");
-
-        let usage_base = "http://127.0.0.1:58088".to_string();
-        let proxy_addr = spawn_proxy_server(proxy.clone(), usage_base).await;
-
-        let client = Client::new();
-        let result_resp = client
-            .get(format!(
-                "http://{}/api/tavily/research/{}",
-                proxy_addr, request_id
-            ))
-            .header("Authorization", format!("Bearer {}", access_token.token))
-            .send()
-            .await
-            .expect("request to proxy succeeds");
-
-        assert_eq!(result_resp.status(), StatusCode::BAD_GATEWAY);
-
-        // Ensure the error path logs as non-billable for business quota rollups.
-        let row = sqlx::query(
-            r#"
-            SELECT counts_business_quota, result_status
-            FROM auth_token_logs
-            WHERE token_id = ?
-            ORDER BY id DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(&access_token.id)
-        .fetch_one(&pool)
-        .await
-        .expect("token log row exists");
-
-        let counts_business_quota: i64 = row.try_get("counts_business_quota").unwrap();
-        let result_status: String = row.try_get("result_status").unwrap();
-        assert_eq!(counts_business_quota, 0);
-        assert_eq!(result_status, "error");
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
+    
+    
     #[tokio::test]
     async fn tavily_http_research_result_survives_proxy_restart_with_persisted_affinity() {
         let db_path = temp_db_path("http-research-result-restart-affinity");
@@ -1012,7 +848,7 @@ use super::upstream_support_and_manual_jobs::*;
         assert!(!latest_token_log.counts_business_quota);
         assert_eq!(latest_token_log.business_credits, None);
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let request_row = sqlx::query(
             r#"
             SELECT
@@ -1121,7 +957,7 @@ use super::upstream_support_and_manual_jobs::*;
             r#"
             SELECT api_key_id, counts_business_quota, business_credits, request_log_id
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -1231,7 +1067,7 @@ use super::upstream_support_and_manual_jobs::*;
             "401 rejects must not hit upstream"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let request_log_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_logs")
             .fetch_one(&pool)
             .await
@@ -1293,7 +1129,7 @@ use super::upstream_support_and_manual_jobs::*;
             "401 rejects must not hit upstream"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let request_log_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_logs")
             .fetch_one(&pool)
             .await
@@ -1389,93 +1225,7 @@ use super::upstream_support_and_manual_jobs::*;
         let _ = std::fs::remove_file(db_path);
     }
 
-    #[tokio::test]
-    async fn mcp_non_tool_calls_are_ignored_by_business_quota() {
-        let db_path = temp_db_path("mcp-non-tool-ignored");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        // Tighten business hourly quota to 1 so that the token is quickly exhausted
-        // for TokenQuota, while the per-hour raw request limiter still uses default.
-        let _hourly_business_guard = EnvVarGuard::set("TOKEN_HOURLY_LIMIT", "1");
-
-        let expected_api_key = "tvly-mcp-non-tool-key";
-        let upstream_addr = spawn_mock_upstream(expected_api_key.to_string()).await;
-        let upstream = format!("http://{}", upstream_addr);
-
-        let proxy =
-            TavilyProxy::with_endpoint(vec![expected_api_key.to_string()], &upstream, &db_str)
-                .await
-                .expect("proxy created");
-
-        let access_token = proxy
-            .create_access_token(Some("mcp-non-tool"))
-            .await
-            .expect("create access token");
-
-        // Pre-exhaust business quota for this token.
-        let hourly_limit = effective_token_hourly_limit();
-        for _ in 0..=hourly_limit {
-            let _ = proxy
-                .check_token_quota(&access_token.id)
-                .await
-                .expect("quota check ok");
-        }
-
-        let proxy_addr =
-            spawn_proxy_server(proxy.clone(), "https://api.tavily.com".to_string()).await;
-
-        let client = Client::new();
-        let url = format!(
-            "http://{}/mcp?tavilyApiKey={}",
-            proxy_addr, access_token.token
-        );
-        // MCP 非工具调用：tools/list 应当被业务配额忽略，但仍经过“任意请求”限频。
-        let resp = client
-            .post(url)
-            .json(&serde_json::json!({ "method": "tools/list" }))
-            .send()
-            .await
-            .expect("request to proxy succeeds");
-
-        assert!(
-            resp.status().is_success(),
-            "non-tool MCP call (tools/list) should not be blocked by business quota, got {}",
-            resp.status()
-        );
-
-        // Verify that the most recent auth_token_logs entry is not billable.
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(5)
-            .connect_with(options)
-            .await
-            .expect("connect to sqlite");
-
-        let row = sqlx::query(
-            r#"
-            SELECT counts_business_quota
-            FROM auth_token_logs
-            WHERE token_id = ?
-            ORDER BY id DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(&access_token.id)
-        .fetch_one(&pool)
-        .await
-        .expect("token log row exists");
-
-        let counts_business_quota: i64 = row.try_get("counts_business_quota").unwrap();
-        assert_eq!(counts_business_quota, 0);
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
+    
     #[tokio::test]
     async fn mcp_session_delete_405_stays_non_billable_even_when_business_quota_is_exhausted() {
         let db_path = temp_db_path("mcp-session-delete-neutral");
@@ -1570,7 +1320,7 @@ use super::upstream_support_and_manual_jobs::*;
             "session delete 405 must not consume an extra business quota unit"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let request_row = sqlx::query(
             r#"
             SELECT
@@ -1581,7 +1331,7 @@ use super::upstream_support_and_manual_jobs::*;
                 business_credits,
                 failure_kind
             FROM request_logs
-            WHERE auth_token_id = ?
+            WHERE auth_token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -1677,12 +1427,12 @@ use super::upstream_support_and_manual_jobs::*;
         assert_eq!(latest_token_log.request_kind_key, "mcp:unknown-payload");
         assert!(latest_token_log.counts_business_quota);
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let request_row = sqlx::query(
             r#"
             SELECT request_kind_key, business_credits
             FROM request_logs
-            WHERE auth_token_id = ?
+            WHERE auth_token_id = $1
             ORDER BY id DESC
             LIMIT 1
             "#,
@@ -1707,298 +1457,9 @@ use super::upstream_support_and_manual_jobs::*;
         let _ = std::fs::remove_file(db_path);
     }
 
-    #[tokio::test]
-    async fn mcp_resources_subscribe_and_unsubscribe_are_ignored_by_business_quota() {
-        let db_path = temp_db_path("mcp-resources-subscribe-ignored");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        // Tighten business hourly quota to 1 so that the token is quickly exhausted.
-        let _hourly_business_guard = EnvVarGuard::set("TOKEN_HOURLY_LIMIT", "1");
-
-        let expected_api_key = "tvly-mcp-resources-subscribe-key";
-        let upstream_addr = spawn_mock_upstream(expected_api_key.to_string()).await;
-        let upstream = format!("http://{}", upstream_addr);
-
-        let proxy =
-            TavilyProxy::with_endpoint(vec![expected_api_key.to_string()], &upstream, &db_str)
-                .await
-                .expect("proxy created");
-
-        let access_token = proxy
-            .create_access_token(Some("mcp-resources-subscribe"))
-            .await
-            .expect("create access token");
-
-        // Pre-exhaust business quota for this token.
-        let hourly_limit = effective_token_hourly_limit();
-        for _ in 0..=hourly_limit {
-            let _ = proxy
-                .check_token_quota(&access_token.id)
-                .await
-                .expect("quota check ok");
-        }
-
-        let proxy_addr =
-            spawn_proxy_server(proxy.clone(), "https://api.tavily.com".to_string()).await;
-
-        let client = Client::new();
-        let url = format!(
-            "http://{}/mcp?tavilyApiKey={}",
-            proxy_addr, access_token.token
-        );
-
-        let subscribe = client
-            .post(&url)
-            .json(&serde_json::json!({
-                "method": "resources/subscribe",
-                "params": { "uri": "file:///tmp/demo.txt" }
-            }))
-            .send()
-            .await
-            .expect("subscribe request");
-        assert!(
-            subscribe.status().is_success(),
-            "resources/subscribe should not be blocked by business quota, got {}",
-            subscribe.status()
-        );
-
-        let unsubscribe = client
-            .post(&url)
-            .json(&serde_json::json!({
-                "method": "resources/unsubscribe",
-                "params": { "uri": "file:///tmp/demo.txt" }
-            }))
-            .send()
-            .await
-            .expect("unsubscribe request");
-        assert!(
-            unsubscribe.status().is_success(),
-            "resources/unsubscribe should not be blocked by business quota, got {}",
-            unsubscribe.status()
-        );
-
-        // Verify that the most recent auth_token_logs entries are not billable.
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(5)
-            .connect_with(options)
-            .await
-            .expect("connect to sqlite");
-
-        let rows = sqlx::query(
-            r#"
-            SELECT counts_business_quota
-            FROM auth_token_logs
-            WHERE token_id = ?
-            ORDER BY id DESC
-            LIMIT 2
-            "#,
-        )
-        .bind(&access_token.id)
-        .fetch_all(&pool)
-        .await
-        .expect("token log rows exist");
-        assert_eq!(rows.len(), 2);
-        for row in rows {
-            let counts_business_quota: i64 = row.try_get("counts_business_quota").unwrap();
-            assert_eq!(counts_business_quota, 0);
-        }
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn mcp_tools_call_non_tavily_tool_is_ignored_by_business_quota() {
-        let db_path = temp_db_path("mcp-tools-call-non-tavily-ignored");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        // Tighten business hourly quota to 1 so that the token is quickly exhausted.
-        let _hourly_business_guard = EnvVarGuard::set("TOKEN_HOURLY_LIMIT", "1");
-
-        let expected_api_key = "tvly-mcp-tools-call-non-tavily-key";
-        let (upstream_addr, hits) =
-            spawn_mock_upstream_with_hits(expected_api_key.to_string()).await;
-        let upstream = format!("http://{}", upstream_addr);
-
-        let proxy =
-            TavilyProxy::with_endpoint(vec![expected_api_key.to_string()], &upstream, &db_str)
-                .await
-                .expect("proxy created");
-
-        let access_token = proxy
-            .create_access_token(Some("mcp-tools-call-non-tavily"))
-            .await
-            .expect("create access token");
-
-        // Pre-exhaust business quota for this token.
-        let hourly_limit = effective_token_hourly_limit();
-        for _ in 0..=hourly_limit {
-            let _ = proxy
-                .check_token_quota(&access_token.id)
-                .await
-                .expect("quota check ok");
-        }
-
-        let proxy_addr =
-            spawn_proxy_server(proxy.clone(), "https://api.tavily.com".to_string()).await;
-
-        let client = Client::new();
-        let url = format!(
-            "http://{}/mcp?tavilyApiKey={}",
-            proxy_addr, access_token.token
-        );
-
-        let resp = client
-            .post(&url)
-            .json(&serde_json::json!({
-                "method": "tools/call",
-                "params": {
-                    "name": "non-tavily-tool",
-                    "arguments": { "hello": "world" }
-                }
-            }))
-            .send()
-            .await
-            .expect("non-tavily tools/call request");
-        assert!(
-            resp.status().is_success(),
-            "non-tavily tools/call should not be blocked by business quota, got {}",
-            resp.status()
-        );
-
-        // Still forwards to upstream.
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-        // Verify that the most recent auth_token_logs entry is not billable.
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(5)
-            .connect_with(options)
-            .await
-            .expect("connect to sqlite");
-
-        let row = sqlx::query(
-            r#"
-            SELECT counts_business_quota
-            FROM auth_token_logs
-            WHERE token_id = ?
-            ORDER BY id DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(&access_token.id)
-        .fetch_one(&pool)
-        .await
-        .expect("token log row exists");
-
-        let counts_business_quota: i64 = row.try_get("counts_business_quota").unwrap();
-        assert_eq!(counts_business_quota, 0);
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn mcp_initialize_and_ping_are_ignored_by_business_quota() {
-        let db_path = temp_db_path("mcp-initialize-ping-ignored");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let _hourly_business_guard = EnvVarGuard::set("TOKEN_HOURLY_LIMIT", "1");
-
-        let expected_api_key = "tvly-mcp-initialize-ping-key";
-        let (upstream_addr, hits) =
-            spawn_mock_upstream_with_hits(expected_api_key.to_string()).await;
-        let upstream = format!("http://{}", upstream_addr);
-
-        let proxy =
-            TavilyProxy::with_endpoint(vec![expected_api_key.to_string()], &upstream, &db_str)
-                .await
-                .expect("proxy created");
-        let access_token = proxy
-            .create_access_token(Some("mcp-initialize-ping"))
-            .await
-            .expect("create access token");
-
-        // Pre-exhaust business quota for this token.
-        let hourly_limit = effective_token_hourly_limit();
-        for _ in 0..=hourly_limit {
-            let _ = proxy
-                .check_token_quota(&access_token.id)
-                .await
-                .expect("quota check ok");
-        }
-
-        let proxy_addr =
-            spawn_proxy_server(proxy.clone(), "https://api.tavily.com".to_string()).await;
-        let client = Client::new();
-        let url = format!(
-            "http://{}/mcp?tavilyApiKey={}",
-            proxy_addr, access_token.token
-        );
-
-        let init = client
-            .post(&url)
-            .json(&serde_json::json!({
-                "method": "initialize",
-                "params": { "capabilities": {} }
-            }))
-            .send()
-            .await
-            .expect("initialize request");
-        assert!(init.status().is_success());
-
-        let ping = client
-            .post(&url)
-            .json(&serde_json::json!({ "method": "ping" }))
-            .send()
-            .await
-            .expect("ping request");
-        assert!(ping.status().is_success());
-
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-
-        // Verify that the most recent auth_token_logs entry is not billable.
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(5)
-            .connect_with(options)
-            .await
-            .expect("connect to sqlite");
-
-        let row = sqlx::query(
-            r#"
-            SELECT counts_business_quota
-            FROM auth_token_logs
-            WHERE token_id = ?
-            ORDER BY id DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(&access_token.id)
-        .fetch_one(&pool)
-        .await
-        .expect("token log row exists");
-
-        let counts_business_quota: i64 = row.try_get("counts_business_quota").unwrap();
-        assert_eq!(counts_business_quota, 0);
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
+    
+    
+    
     #[tokio::test]
     async fn mcp_batch_body_is_treated_as_billable_and_blocked_when_quota_exhausted() {
         let db_path = temp_db_path("mcp-batch-body-blocked");

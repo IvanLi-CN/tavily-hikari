@@ -3,92 +3,6 @@ use super::core_support_and_parsing::*;
 use super::linuxdo_oauth_and_admin_keys::*;
 use super::upstream_support_and_manual_jobs::*;
 
-async fn create_legacy_meta_table(pool: &sqlx::SqlitePool) {
-    sqlx::query(
-        r#"
-        CREATE TABLE meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        )
-        "#,
-    )
-    .execute(pool)
-    .await
-    .expect("create legacy meta");
-}
-
-async fn create_legacy_adoption_source_tables(pool: &sqlx::SqlitePool) {
-    for statement in [
-        r#"
-        CREATE TABLE billing_ledger (
-            auth_token_log_id INTEGER PRIMARY KEY,
-            token_id TEXT NOT NULL,
-            billing_subject TEXT,
-            billing_state TEXT NOT NULL DEFAULT 'none',
-            business_credits INTEGER,
-            request_user_id TEXT,
-            api_key_id TEXT,
-            request_log_id INTEGER,
-            result_status TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            settled_at INTEGER,
-            error_message TEXT
-        )
-        "#,
-    ] {
-        sqlx::query(statement)
-            .execute(pool)
-            .await
-            .expect("create legacy schema adoption source");
-    }
-}
-
-async fn create_legacy_identity_source_tables(pool: &sqlx::SqlitePool) {
-    for statement in [
-        r#"
-        CREATE TABLE users (
-            id TEXT PRIMARY KEY,
-            display_name TEXT,
-            username TEXT,
-            avatar_template TEXT,
-            active INTEGER NOT NULL DEFAULT 1,
-            debug_info_shared INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            last_login_at INTEGER
-        )
-        "#,
-        r#"
-        CREATE TABLE auth_tokens (
-            id TEXT PRIMARY KEY,
-            secret TEXT NOT NULL,
-            enabled INTEGER NOT NULL DEFAULT 1,
-            note TEXT,
-            group_name TEXT,
-            total_requests INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL,
-            last_used_at INTEGER,
-            deleted_at INTEGER
-        )
-        "#,
-    ] {
-        sqlx::query(statement)
-            .execute(pool)
-            .await
-            .expect("create legacy identity source");
-    }
-}
-
-async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
-    sqlx::query(
-        "CREATE TABLE request_logs (id INTEGER PRIMARY KEY, method TEXT NOT NULL, path TEXT NOT NULL, created_at INTEGER NOT NULL)",
-    )
-    .execute(pool)
-    .await
-    .expect("create legacy request logs source");
-}
-
     #[tokio::test]
     async fn key_and_token_logs_catalog_scope_and_cache_ttl_work() {
         let db_path = temp_db_path("key-token-logs-catalog");
@@ -126,7 +40,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         let until = Utc::now() + ChronoDuration::minutes(5);
         let token_since = since.to_rfc3339();
         let token_until = until.to_rfc3339();
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let empty_key_catalog_resp = client
             .get(format!(
@@ -300,10 +214,12 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             .send()
             .await
             .expect("filtered token catalog");
-        assert_eq!(
-            filtered_token_catalog_resp.status(),
-            reqwest::StatusCode::OK
-        );
+        let filtered_status = filtered_token_catalog_resp.status();
+        if filtered_status != reqwest::StatusCode::OK {
+            let url = filtered_token_catalog_resp.url().clone();
+            let body = filtered_token_catalog_resp.text().await.unwrap_or_default();
+            panic!("filtered token catalog failed: {filtered_status} {url} {body}");
+        }
         let filtered_token_catalog: serde_json::Value = filtered_token_catalog_resp
             .json()
             .await
@@ -361,9 +277,9 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 request_log_id,
                 created_at
             ) VALUES
-                (?, 'POST', '/mcp', 'seed=a', 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 1, 'charged', ?, NULL, ?),
-                (?, 'POST', '/mcp', 'seed=b', 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 1, 'charged', ?, NULL, ?),
-                (?, 'POST', '/mcp', 'seed=c', 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 1, 'charged', ?, NULL, ?)
+                ($1, 'POST', '/mcp', 'seed=a', 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 1, 'charged', $2, NULL, $3),
+                ($4, 'POST', '/mcp', 'seed=b', 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 1, 'charged', $5, NULL, $6),
+                ($7, 'POST', '/mcp', 'seed=c', 200, 200, 'mcp:search', 'MCP | search', NULL, 'success', NULL, NULL, 'none', NULL, 1, 1, 'charged', $8, NULL, $9)
             "#,
         )
         .bind(&token.id)
@@ -402,7 +318,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             .expect("token next cursor")
             .to_string();
 
-        sqlx::query("DELETE FROM auth_token_logs WHERE token_id = ? AND query = 'seed=a'")
+        sqlx::query("DELETE FROM auth_token_logs WHERE token_id = $1 AND query = 'seed=a'")
             .bind(&token.id)
             .execute(&pool)
             .await
@@ -509,7 +425,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         let admin_password = "compound-effect-filters-password";
         let admin_addr = spawn_builtin_keys_admin_server(proxy, admin_password).await;
         let (client, admin_cookie) = login_builtin_admin_cookie(admin_addr, admin_password).await;
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let binding_effect = "http_project_affinity_rebound";
         let selection_effect = "http_project_affinity_cooldown_avoided";
@@ -542,7 +458,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 dropped_headers,
                 visibility,
                 created_at
-            ) VALUES (?, ?, 'POST', '/api/tavily/search', 'q=compound', 200, 200, NULL, 'success', 'api:search', 'API | search', 'none', ?, ?, X'7B7D', X'5B5D', '[]', '[]', 'visible', ?)
+            ) VALUES ($1, $2, 'POST', '/api/tavily/search', 'q=compound', 200, 200, NULL, 'success', 'api:search', 'API | search', 'none', $3, $4, decode('7B7D', 'hex'), decode('5B5D', 'hex'), '[]', '[]', 'visible', $5)
             RETURNING id
             "#,
         )
@@ -573,7 +489,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 api_key_id,
                 request_log_id,
                 created_at
-            ) VALUES (?, 'POST', '/api/tavily/search', 'q=compound', 200, 200, 'api:search', 'API | search', 'success', 'none', ?, ?, ?, ?, ?)
+            ) VALUES ($1, 'POST', '/api/tavily/search', 'q=compound', 200, 200, 'api:search', 'API | search', 'success', 'none', $2, $3, $4, $5, $6)
             "#,
         )
         .bind(&token.id)
@@ -734,7 +650,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             .expect("seeded key exists")
             .id;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let created_at = chrono::Utc::now().timestamp();
         let request_log_id: i64 = sqlx::query_scalar(
             r#"
@@ -761,7 +677,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 dropped_headers,
                 visibility,
                 created_at
-            ) VALUES (?, 'tok-admin-key-detail', 'POST', '/api/tavily/search', NULL, 200, 200, NULL, 'success', 'api:search', 'API | search', NULL, 2, NULL, 'none', NULL, ?, ?, '["x-request-id"]', '["authorization"]', 'visible', ?)
+            ) VALUES ($1, 'tok-admin-key-detail', 'POST', '/api/tavily/search', NULL, 200, 200, NULL, 'success', 'api:search', 'API | search', NULL, 2, NULL, 'none', NULL, $2, $3, '["x-request-id"]', '["authorization"]', 'visible', $4)
             RETURNING id
             "#,
         )
@@ -965,7 +881,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
             .expect("seeded key exists")
             .id;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let now = chrono::Utc::now().timestamp();
         sqlx::query(
             r#"
@@ -990,8 +906,8 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 dropped_headers,
                 created_at
             ) VALUES
-                (?, 'token-backfilled-billable', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, 'mcp:search', 'MCP | search', X'6E6F742D6A736F6E', X'5B5D', '[]', '[]', ?),
-                (?, 'token-backfilled-neutral', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, 'mcp:notifications/initialized', 'MCP | notifications/initialized', X'6E6F742D6A736F6E', X'5B5D', '[]', '[]', ?)
+                ($1, 'token-backfilled-billable', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, 'mcp:search', 'MCP | search', decode('6E6F742D6A736F6E', 'hex'), decode('5B5D', 'hex'), '[]', '[]', $2),
+                ($3, 'token-backfilled-neutral', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, 'mcp:notifications/initialized', 'MCP | notifications/initialized', decode('6E6F742D6A736F6E', 'hex'), decode('5B5D', 'hex'), '[]', '[]', $4)
             "#,
         )
         .bind(&key_id)
@@ -1110,124 +1026,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         let _ = std::fs::remove_file(db_path);
     }
 
-    #[tokio::test]
-    async fn api_keys_schema_upgrade_backfills_created_at_best_effort() {
-        let db_path = temp_db_path("api-keys-created-at-upgrade");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("open db pool");
-        create_legacy_meta_table(&pool).await;
-        create_legacy_adoption_source_tables(&pool).await;
-        create_legacy_identity_source_tables(&pool).await;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE api_keys (
-                id TEXT PRIMARY KEY,
-                api_key TEXT NOT NULL UNIQUE,
-                status TEXT NOT NULL DEFAULT 'active',
-                status_changed_at INTEGER,
-                last_used_at INTEGER NOT NULL DEFAULT 0,
-                quota_limit INTEGER,
-                quota_remaining INTEGER,
-                quota_synced_at INTEGER,
-                deleted_at INTEGER
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create legacy api_keys");
-
-        sqlx::query(
-            r#"
-            INSERT INTO api_keys (
-                id, api_key, status, status_changed_at, last_used_at, quota_limit, quota_remaining, quota_synced_at, deleted_at
-            ) VALUES (?, ?, 'active', ?, ?, NULL, NULL, ?, NULL)
-            "#,
-        )
-        .bind("k123")
-        .bind("tvly-created-at-legacy")
-        .bind(360_i64)
-        .bind(420_i64)
-        .bind(540_i64)
-        .execute(&pool)
-        .await
-        .expect("insert legacy api key");
-
-        sqlx::query(
-            r#"
-            CREATE TABLE request_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                api_key_id TEXT NOT NULL,
-                auth_token_id TEXT,
-                method TEXT NOT NULL,
-                path TEXT NOT NULL,
-                query TEXT,
-                status_code INTEGER,
-                tavily_status_code INTEGER,
-                error_message TEXT,
-                result_status TEXT NOT NULL DEFAULT 'unknown',
-                request_body BLOB,
-                response_body BLOB,
-                forwarded_headers TEXT,
-                dropped_headers TEXT,
-                created_at INTEGER NOT NULL
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create legacy request_logs");
-
-        sqlx::query(
-            r#"
-            INSERT INTO request_logs (
-                api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
-                error_message, result_status, request_body, response_body, forwarded_headers,
-                dropped_headers, created_at
-            ) VALUES (?, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
-            "#,
-        )
-        .bind("k123")
-        .bind(180_i64)
-        .execute(&pool)
-        .await
-        .expect("insert legacy request log");
-        drop(pool);
-
-        let _proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-created-at-upgrade".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("upgrade proxy");
-
-        let upgraded_pool = connect_sqlite_test_pool(&db_str).await;
-
-        let created_at =
-            sqlx::query_scalar::<_, i64>("SELECT created_at FROM api_keys WHERE id = ? LIMIT 1")
-                .bind("k123")
-                .fetch_one(&upgraded_pool)
-                .await
-                .expect("read created_at");
-
-        assert_eq!(created_at, 180);
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
+    
     #[tokio::test]
     async fn admin_dashboard_sse_snapshot_includes_overview_segments() {
         let db_path = temp_db_path("admin-dashboard-snapshot-overview");
@@ -1240,7 +1039,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         .await
         .expect("proxy created");
         let summary_windows = proxy.summary_windows().await.expect("summary windows");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"
             INSERT INTO dashboard_request_rollup_buckets (
@@ -1262,7 +1061,7 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
                 api_billable,
                 local_estimated_credits,
                 updated_at
-            ) VALUES (?, 86400, ?, ?, ?, 0, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, 0, ?)
+            ) VALUES ($1, 86400, $2, $3, $4, 0, $5, $6, 0, 0, 0, 0, 0, 0, 0, $7, 0, $8)
             "#,
         )
         .bind(summary_windows.previous_month_start)
@@ -1503,918 +1302,9 @@ async fn create_legacy_request_logs_source(pool: &sqlx::SqlitePool) {
         let _ = std::fs::remove_file(db_path);
     }
 
-    #[tokio::test]
-    async fn request_logs_legacy_api_key_migration_preserves_request_log_foreign_keys() {
-        let db_path = temp_db_path("request-logs-legacy-fk-safe-migration");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("open legacy db pool");
-        create_legacy_meta_table(&pool).await;
-        create_legacy_adoption_source_tables(&pool).await;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE api_keys (
-                id TEXT PRIMARY KEY,
-                api_key TEXT NOT NULL UNIQUE,
-                status TEXT NOT NULL DEFAULT 'active',
-                status_changed_at INTEGER,
-                last_used_at INTEGER NOT NULL DEFAULT 0,
-                quota_limit INTEGER,
-                quota_remaining INTEGER,
-                quota_synced_at INTEGER,
-                deleted_at INTEGER
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create legacy api_keys");
-
-        sqlx::query(
-            r#"
-            INSERT INTO api_keys (
-                id, api_key, status, status_changed_at, last_used_at, quota_limit, quota_remaining, quota_synced_at, deleted_at
-            ) VALUES (?, ?, 'active', NULL, ?, NULL, NULL, NULL, NULL)
-            "#,
-        )
-        .bind("k-legacy")
-        .bind("tvly-legacy-ref")
-        .bind(420_i64)
-        .execute(&pool)
-        .await
-        .expect("insert legacy api key");
-
-        sqlx::query(
-            r#"
-            CREATE TABLE request_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                api_key TEXT NOT NULL,
-                method TEXT NOT NULL,
-                path TEXT NOT NULL,
-                query TEXT,
-                status_code INTEGER,
-                error_message TEXT,
-                request_body BLOB,
-                response_body BLOB,
-                created_at INTEGER NOT NULL
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create legacy request_logs");
-
-        let request_log_id: i64 = sqlx::query_scalar(
-            r#"
-            INSERT INTO request_logs (
-                api_key, method, path, query, status_code, error_message, request_body, response_body, created_at
-            ) VALUES (?, 'POST', '/search', NULL, 200, NULL, NULL, NULL, ?)
-            RETURNING id
-            "#,
-        )
-        .bind("tvly-legacy-ref")
-        .bind(180_i64)
-        .fetch_one(&pool)
-        .await
-        .expect("insert legacy request log");
-
-        create_request_log_reference_tables(&pool).await;
-        insert_request_log_reference_rows(&pool, "k-legacy", request_log_id).await;
-        drop(pool);
-
-        let _proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-legacy-ref-upgrade".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("upgrade proxy");
-
-        let upgraded_pool = connect_sqlite_test_pool(&db_str).await;
-
-        let request_row = sqlx::query(
-            "SELECT id, api_key_id, auth_token_id, visibility, key_effect_code FROM request_logs WHERE id = ?",
-        )
-        .bind(request_log_id)
-        .fetch_one(&upgraded_pool)
-        .await
-        .expect("read migrated request log");
-        assert_eq!(request_row.try_get::<i64, _>("id").unwrap(), request_log_id);
-        assert_eq!(
-            request_row
-                .try_get::<Option<String>, _>("api_key_id")
-                .unwrap(),
-            Some("k-legacy".to_string())
-        );
-        assert_eq!(
-            request_row
-                .try_get::<Option<String>, _>("auth_token_id")
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            request_row.try_get::<String, _>("visibility").unwrap(),
-            "visible"
-        );
-        assert_eq!(
-            request_row.try_get::<String, _>("key_effect_code").unwrap(),
-            "none"
-        );
-        assert!(
-            !sqlite_column_exists(&upgraded_pool, "request_logs", "legacy_request_kind_key").await,
-            "request_logs should drop legacy_request_kind_key during api_key rebuild"
-        );
-        assert!(
-            !sqlite_column_exists(&upgraded_pool, "request_logs", "legacy_request_kind_label")
-                .await,
-            "request_logs should drop legacy_request_kind_label during api_key rebuild"
-        );
-        assert!(
-            !sqlite_column_exists(&upgraded_pool, "request_logs", "legacy_request_kind_detail")
-                .await,
-            "request_logs should drop legacy_request_kind_detail during api_key rebuild"
-        );
-
-        assert_eq!(
-            sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT request_log_id FROM auth_token_logs ORDER BY id DESC LIMIT 1",
-            )
-            .fetch_one(&upgraded_pool)
-            .await
-            .expect("read auth_token_logs reference"),
-            Some(request_log_id)
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT request_log_id FROM api_key_maintenance_records WHERE id = 'maint-ref'",
-            )
-            .fetch_one(&upgraded_pool)
-            .await
-            .expect("read maintenance reference"),
-            Some(request_log_id)
-        );
-
-        let fk_violations = sqlx::query("PRAGMA foreign_key_check")
-            .fetch_all(&upgraded_pool)
-            .await
-            .expect("run foreign_key_check");
-        assert!(
-            fk_violations.is_empty(),
-            "migration should preserve all request_log references"
-        );
-
-        let api_key_column_still_exists =
-            sqlite_column_exists(&upgraded_pool, "request_logs", "api_key").await;
-        assert!(
-            !api_key_column_still_exists,
-            "legacy api_key column should be removed after rebuild"
-        );
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn request_logs_legacy_api_key_migration_rolls_back_when_fk_check_fails() {
-        let db_path = temp_db_path("request-logs-legacy-fk-safe-migration-rollback");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("open rollback db pool");
-        create_legacy_meta_table(&pool).await;
-        create_legacy_adoption_source_tables(&pool).await;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE api_keys (
-                id TEXT PRIMARY KEY,
-                api_key TEXT NOT NULL UNIQUE,
-                status TEXT NOT NULL DEFAULT 'active',
-                status_changed_at INTEGER,
-                last_used_at INTEGER NOT NULL DEFAULT 0,
-                quota_limit INTEGER,
-                quota_remaining INTEGER,
-                quota_synced_at INTEGER,
-                deleted_at INTEGER
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create rollback api_keys");
-
-        sqlx::query(
-            r#"
-            INSERT INTO api_keys (
-                id, api_key, status, status_changed_at, last_used_at, quota_limit, quota_remaining, quota_synced_at, deleted_at
-            ) VALUES (?, ?, 'active', NULL, ?, NULL, NULL, NULL, NULL)
-            "#,
-        )
-        .bind("k-rollback")
-        .bind("tvly-rollback-ref")
-        .bind(512_i64)
-        .execute(&pool)
-        .await
-        .expect("insert rollback api key");
-
-        sqlx::query(
-            r#"
-            CREATE TABLE request_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                api_key TEXT NOT NULL,
-                method TEXT NOT NULL,
-                path TEXT NOT NULL,
-                query TEXT,
-                status_code INTEGER,
-                error_message TEXT,
-                request_body BLOB,
-                response_body BLOB,
-                created_at INTEGER NOT NULL
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create rollback request_logs");
-
-        let request_log_id: i64 = sqlx::query_scalar(
-            r#"
-            INSERT INTO request_logs (
-                api_key, method, path, query, status_code, error_message, request_body, response_body, created_at
-            ) VALUES (?, 'POST', '/search', NULL, 200, NULL, NULL, NULL, ?)
-            RETURNING id
-            "#,
-        )
-        .bind("tvly-rollback-ref")
-        .bind(220_i64)
-        .fetch_one(&pool)
-        .await
-        .expect("insert rollback request log");
-
-        create_request_log_reference_tables(&pool).await;
-
-        sqlx::query("PRAGMA foreign_keys = OFF")
-            .execute(&pool)
-            .await
-            .expect("disable foreign keys for corruption fixture");
-        sqlx::query(
-            r#"
-            INSERT INTO auth_token_logs (
-                token_id,
-                method,
-                path,
-                result_status,
-                request_log_id,
-                created_at
-            ) VALUES ('tok-ref', 'POST', '/mcp', 'error', ?, ?)
-            "#,
-        )
-        .bind(request_log_id + 999)
-        .bind(221_i64)
-        .execute(&pool)
-        .await
-        .expect("insert invalid auth_token_logs reference");
-        sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&pool)
-            .await
-            .expect("reenable foreign keys after corruption fixture");
-        drop(pool);
-
-        let err = TavilyProxy::with_endpoint(
-            vec!["tvly-rollback-ref-upgrade".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect_err("startup migration should fail on invalid preserved foreign keys");
-        assert!(
-            err.to_string()
-                .contains("request_logs schema migration produced invalid preserved references"),
-            "unexpected migration error: {err}"
-        );
-
-        let upgraded_pool = connect_sqlite_test_pool(&db_str).await;
-
-        let api_key_column_still_exists =
-            sqlite_column_exists(&upgraded_pool, "request_logs", "api_key").await;
-        assert!(
-            api_key_column_still_exists,
-            "failed migration should leave the legacy request_logs schema intact"
-        );
-
-        let rebuilt_table_exists = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'request_logs_new' LIMIT 1",
-        )
-        .fetch_optional(&upgraded_pool)
-        .await
-        .expect("probe request_logs_new after rollback")
-        .is_some();
-        assert!(
-            !rebuilt_table_exists,
-            "failed migration should not leave request_logs_new behind"
-        );
-
-        assert_eq!(
-            sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT request_log_id FROM auth_token_logs ORDER BY id DESC LIMIT 1",
-            )
-            .fetch_one(&upgraded_pool)
-            .await
-            .expect("read invalid preserved auth_token_logs reference"),
-            Some(request_log_id + 999)
-        );
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn request_logs_migration_ignores_unrelated_auth_token_log_orphans() {
-        let db_path = temp_db_path("request-logs-ignore-unrelated-auth-token-log-orphans");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("open unrelated orphan db pool");
-        create_legacy_meta_table(&pool).await;
-        create_legacy_adoption_source_tables(&pool).await;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE api_keys (
-                id TEXT PRIMARY KEY,
-                api_key TEXT NOT NULL UNIQUE,
-                status TEXT NOT NULL DEFAULT 'active',
-                status_changed_at INTEGER,
-                last_used_at INTEGER NOT NULL DEFAULT 0,
-                quota_limit INTEGER,
-                quota_remaining INTEGER,
-                quota_synced_at INTEGER,
-                deleted_at INTEGER
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create unrelated orphan api_keys");
-
-        sqlx::query(
-            r#"
-            INSERT INTO api_keys (
-                id, api_key, status, status_changed_at, last_used_at, quota_limit, quota_remaining, quota_synced_at, deleted_at
-            ) VALUES (?, ?, 'active', NULL, ?, NULL, NULL, NULL, NULL)
-            "#,
-        )
-        .bind("k-unrelated")
-        .bind("tvly-unrelated-ref")
-        .bind(640_i64)
-        .execute(&pool)
-        .await
-        .expect("insert unrelated orphan api key");
-
-        sqlx::query(
-            r#"
-            CREATE TABLE request_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                api_key TEXT NOT NULL,
-                method TEXT NOT NULL,
-                path TEXT NOT NULL,
-                query TEXT,
-                status_code INTEGER,
-                error_message TEXT,
-                request_body BLOB,
-                response_body BLOB,
-                created_at INTEGER NOT NULL
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create unrelated orphan request_logs");
-
-        let request_log_id: i64 = sqlx::query_scalar(
-            r#"
-            INSERT INTO request_logs (
-                api_key, method, path, query, status_code, error_message, request_body, response_body, created_at
-            ) VALUES (?, 'POST', '/search', NULL, 200, NULL, NULL, NULL, ?)
-            RETURNING id
-            "#,
-        )
-        .bind("tvly-unrelated-ref")
-        .bind(240_i64)
-        .fetch_one(&pool)
-        .await
-        .expect("insert unrelated orphan request log");
-
-        create_request_log_reference_tables(&pool).await;
-        insert_request_log_reference_rows(&pool, "k-unrelated", request_log_id).await;
-
-        sqlx::query("PRAGMA foreign_keys = OFF")
-            .execute(&pool)
-            .await
-            .expect("disable foreign keys for unrelated orphan fixture");
-        sqlx::query(
-            "UPDATE api_key_maintenance_records SET auth_token_log_id = ? WHERE id = 'maint-ref'",
-        )
-        .bind(999_999_i64)
-        .execute(&pool)
-        .await
-        .expect("corrupt unrelated auth_token_log_id reference");
-        sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&pool)
-            .await
-            .expect("reenable foreign keys after unrelated orphan fixture");
-        drop(pool);
-
-        let _proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-unrelated-ref-upgrade".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("request_logs migration should ignore unrelated auth_token_log orphans");
-
-        let upgraded_pool = connect_sqlite_test_pool(&db_str).await;
-        assert_eq!(
-            sqlx::query_scalar::<_, Option<String>>(
-                "SELECT api_key_id FROM request_logs WHERE id = ?",
-            )
-            .bind(request_log_id)
-            .fetch_one(&upgraded_pool)
-            .await
-            .expect("read migrated unrelated orphan request log"),
-            Some("k-unrelated".to_string())
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT request_log_id FROM api_key_maintenance_records WHERE id = 'maint-ref'",
-            )
-            .fetch_one(&upgraded_pool)
-            .await
-            .expect("read preserved maintenance request_log_id"),
-            Some(request_log_id)
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT auth_token_log_id FROM api_key_maintenance_records WHERE id = 'maint-ref'",
-            )
-            .fetch_one(&upgraded_pool)
-            .await
-            .expect("read preserved unrelated orphan auth_token_log_id"),
-            Some(999_999_i64)
-        );
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn request_logs_not_null_api_key_migration_preserves_references_and_accepts_null_keys() {
-        let db_path = temp_db_path("request-logs-nullable-fk-safe-migration");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("open not-null db pool");
-        create_legacy_meta_table(&pool).await;
-        create_legacy_adoption_source_tables(&pool).await;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE api_keys (
-                id TEXT PRIMARY KEY,
-                api_key TEXT NOT NULL UNIQUE,
-                status TEXT NOT NULL DEFAULT 'active',
-                status_changed_at INTEGER,
-                last_used_at INTEGER NOT NULL DEFAULT 0,
-                quota_limit INTEGER,
-                quota_remaining INTEGER,
-                quota_synced_at INTEGER,
-                deleted_at INTEGER
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create api_keys");
-
-        sqlx::query(
-            r#"
-            INSERT INTO api_keys (
-                id, api_key, status, status_changed_at, last_used_at, quota_limit, quota_remaining, quota_synced_at, deleted_at
-            ) VALUES (?, ?, 'active', NULL, ?, NULL, NULL, NULL, NULL)
-            "#,
-        )
-        .bind("k-modern")
-        .bind("tvly-modern-ref")
-        .bind(900_i64)
-        .execute(&pool)
-        .await
-        .expect("insert api key");
-
-        sqlx::query(
-            r#"
-            CREATE TABLE request_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                api_key_id TEXT NOT NULL,
-                auth_token_id TEXT,
-                method TEXT NOT NULL,
-                path TEXT NOT NULL,
-                query TEXT,
-                status_code INTEGER,
-                tavily_status_code INTEGER,
-                error_message TEXT,
-                result_status TEXT NOT NULL DEFAULT 'unknown',
-                request_kind_key TEXT,
-                request_kind_label TEXT,
-                request_kind_detail TEXT,
-                business_credits INTEGER,
-                failure_kind TEXT,
-                key_effect_code TEXT NOT NULL DEFAULT 'none',
-                key_effect_summary TEXT,
-                request_body BLOB,
-                response_body BLOB,
-                forwarded_headers TEXT,
-                dropped_headers TEXT,
-                visibility TEXT NOT NULL DEFAULT 'visible',
-                created_at INTEGER NOT NULL,
-                FOREIGN KEY (api_key_id) REFERENCES api_keys(id)
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create modern legacy request_logs");
-
-        let request_log_id: i64 = sqlx::query_scalar(
-            r#"
-            INSERT INTO request_logs (
-                api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
-                error_message, result_status, request_kind_key, request_kind_label, request_kind_detail,
-                business_credits, failure_kind, key_effect_code, key_effect_summary, request_body,
-                response_body, forwarded_headers, dropped_headers, visibility, created_at
-            ) VALUES (
-                ?, ?, 'POST', '/mcp', NULL, 404, 404,
-                'legacy error', 'error', 'mcp:raw:/mcp/search', 'MCP | /mcp/search', NULL,
-                NULL, 'mcp_path_404', 'none', NULL, X'7B7D', X'4E6F7420466F756E64', '[]', '[]', 'visible', ?
-            )
-            RETURNING id
-            "#,
-        )
-        .bind("k-modern")
-        .bind("tok-modern")
-        .bind(901_i64)
-        .fetch_one(&pool)
-        .await
-        .expect("insert request log");
-
-        create_request_log_reference_tables(&pool).await;
-        insert_request_log_reference_rows(&pool, "k-modern", request_log_id).await;
-        drop(pool);
-
-        let _proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-modern-ref-upgrade".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("upgrade proxy");
-
-        let upgraded_pool = connect_sqlite_test_pool(&db_str).await;
-
-        let api_key_not_null = sqlite_column_not_null(&upgraded_pool, "request_logs", "api_key_id")
-            .await
-            .expect("read api_key_id notnull");
-        assert_eq!(
-            api_key_not_null, 0,
-            "api_key_id should be nullable after migration"
-        );
-        assert!(
-            !sqlite_column_exists(&upgraded_pool, "request_logs", "legacy_request_kind_key").await,
-            "request_logs should not re-add legacy_request_kind_key after rebuild"
-        );
-        assert!(
-            !sqlite_column_exists(&upgraded_pool, "request_logs", "legacy_request_kind_label")
-                .await,
-            "request_logs should not re-add legacy_request_kind_label after rebuild"
-        );
-        assert!(
-            !sqlite_column_exists(&upgraded_pool, "request_logs", "legacy_request_kind_detail")
-                .await,
-            "request_logs should not re-add legacy_request_kind_detail after rebuild"
-        );
-
-        assert_eq!(
-            sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT request_log_id FROM auth_token_logs ORDER BY id DESC LIMIT 1",
-            )
-            .fetch_one(&upgraded_pool)
-            .await
-            .expect("read auth_token_logs reference"),
-            Some(request_log_id)
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT request_log_id FROM api_key_maintenance_records WHERE id = 'maint-ref'",
-            )
-            .fetch_one(&upgraded_pool)
-            .await
-            .expect("read maintenance reference"),
-            Some(request_log_id)
-        );
-
-        sqlx::query(
-            r#"
-            INSERT INTO request_logs (
-                api_key_id,
-                auth_token_id,
-                method,
-                path,
-                query,
-                status_code,
-                tavily_status_code,
-                error_message,
-                result_status,
-                request_kind_key,
-                request_kind_label,
-                request_kind_detail,
-                business_credits,
-                failure_kind,
-                key_effect_code,
-                key_effect_summary,
-                request_body,
-                response_body,
-                forwarded_headers,
-                dropped_headers,
-                visibility,
-                created_at
-            ) VALUES (
-                NULL,
-                'tok-null-key',
-                'POST',
-                '/mcp/search',
-                NULL,
-                404,
-                404,
-                'Not Found',
-                'error',
-                'mcp:raw:/mcp/search',
-                'MCP | /mcp/search',
-                NULL,
-                NULL,
-                'mcp_path_404',
-                'none',
-                NULL,
-                X'7B7D',
-                X'4E6F7420466F756E64',
-                '[]',
-                '[]',
-                'visible',
-                ?
-            )
-            "#,
-        )
-        .bind(902_i64)
-        .execute(&upgraded_pool)
-        .await
-        .expect("insert null-key request log after migration");
-
-        let fk_violations = sqlx::query("PRAGMA foreign_key_check")
-            .fetch_all(&upgraded_pool)
-            .await
-            .expect("run foreign_key_check");
-        assert!(
-            fk_violations.is_empty(),
-            "nullable migration should preserve request_log references"
-        );
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn api_keys_created_at_backfill_only_runs_once() {
-        let db_path = temp_db_path("api-keys-created-at-backfill-once");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("open db pool");
-        create_legacy_meta_table(&pool).await;
-        create_legacy_adoption_source_tables(&pool).await;
-        create_legacy_identity_source_tables(&pool).await;
-        create_legacy_request_logs_source(&pool).await;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE api_keys (
-                id TEXT PRIMARY KEY,
-                api_key TEXT NOT NULL UNIQUE,
-                status TEXT NOT NULL DEFAULT 'active',
-                status_changed_at INTEGER,
-                last_used_at INTEGER NOT NULL DEFAULT 0,
-                quota_limit INTEGER,
-                quota_remaining INTEGER,
-                quota_synced_at INTEGER,
-                deleted_at INTEGER
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create legacy api_keys");
-
-        sqlx::query(
-            r#"
-            INSERT INTO api_keys (
-                id, api_key, status, status_changed_at, last_used_at, quota_limit, quota_remaining, quota_synced_at, deleted_at
-            ) VALUES (?, ?, 'active', NULL, 0, NULL, NULL, NULL, NULL)
-            "#,
-        )
-        .bind("k-once")
-        .bind("tvly-created-at-once")
-        .execute(&pool)
-        .await
-        .expect("insert legacy api key");
-        drop(pool);
-
-        let _proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-created-at-once-upgrade".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("first upgrade");
-
-        let upgraded_pool = connect_sqlite_test_pool(&db_str).await;
-
-        sqlx::query(
-            r#"
-            INSERT INTO observability.request_logs (
-                api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
-                error_message, result_status, request_body, response_body, forwarded_headers,
-                dropped_headers, created_at
-            ) VALUES (?, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
-            "#,
-        )
-        .bind("k-once")
-        .bind(1_234_i64)
-        .execute(&upgraded_pool)
-        .await
-        .expect("insert late request log");
-        drop(upgraded_pool);
-
-        let _proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-created-at-once-second".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("second upgrade");
-
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let verify_pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("open verify db pool");
-
-        let created_at =
-            sqlx::query_scalar::<_, i64>("SELECT created_at FROM api_keys WHERE id = ? LIMIT 1")
-                .bind("k-once")
-                .fetch_one(&verify_pool)
-                .await
-                .expect("read created_at");
-
-        assert_eq!(
-            created_at, 0,
-            "keys without evidence during the one-time migration must not be retroactively reclassified on later restarts"
-        );
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn compute_signatures_tracks_quarantined_key_count() {
-        let db_path = temp_db_path("summary-signatures-quarantine");
-        let db_str = db_path.to_string_lossy().to_string();
-        let proxy = TavilyProxy::with_endpoint(
-            vec![
-                "tvly-signature-a".to_string(),
-                "tvly-signature-b".to_string(),
-            ],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("proxy created");
-
-        let key_id = proxy
-            .list_api_key_metrics()
-            .await
-            .expect("list api key metrics")
-            .into_iter()
-            .next()
-            .expect("seeded key exists")
-            .id;
-
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("open db pool");
-
-        sqlx::query(
-            r#"INSERT INTO api_key_quarantines
-               (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
-        )
-        .bind(&key_id)
-        .bind("/api/tavily/search")
-        .bind("account_deactivated")
-        .bind("Tavily account deactivated (HTTP 401)")
-        .bind("The account associated with this API key has been deactivated.")
-        .bind(Utc::now().timestamp())
-        .execute(&pool)
-        .await
-        .expect("quarantine key");
-
-        let state = Arc::new(AppState {
-            proxy,
-            static_dir: None,
-            forward_auth: ForwardAuthConfig::new(None, None, None, None),
-            forward_auth_enabled: false,
-            builtin_admin: BuiltinAdminAuth::new(false, None, None),
-            admin_passkey: AdminPasskeyOptions::disabled(),
-            linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
-        linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
-            dev_open_admin: false,
-            usage_base: "http://127.0.0.1:58088".to_string(),
-            api_key_ip_geo_origin: "https://api.country.is".to_string(),
-            dashboard_overview_cache: new_dashboard_overview_cache(),
-        remote_attempt_admission: new_remote_attempt_admission(),
-        });
-
-        let (sig, latest_id) = compute_signatures(&state)
-            .await
-            .expect("compute signatures");
-        let sig = sig.expect("summary signature");
-        assert_eq!(sig.freshness.summary[4], 1);
-        assert_eq!(sig.freshness.summary[5], 0);
-        assert_eq!(sig.freshness.summary[6], 1);
-        assert!(latest_id.is_none());
-
-        let _ = std::fs::remove_file(db_path);
-    }
+    
+    
+    
+    
+    
+    

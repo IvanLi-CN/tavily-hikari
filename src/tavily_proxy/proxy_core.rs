@@ -10,7 +10,10 @@ impl TavilyProxy {
     const OBSERVABILITY_WRITER_DEBOUNCE: Duration = Duration::from_secs(1);
 
     fn observability_defer_delay(_consecutive_defers: u8) -> Duration {
-        Duration::from_secs(5)
+        // The long backoff exists to let a contended SQLite writer drain. PostgreSQL has no
+        // such contention, so a failed flush there is retried promptly instead of parking the
+        // queue for five seconds.
+        Duration::from_millis(50)
     }
 
     #[cfg(test)]
@@ -424,36 +427,14 @@ impl TavilyProxy {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self::with_options_in_ha_mode(
-            keys,
-            upstream,
-            database_path,
-            options,
-            HaMode::Single,
-        )
-        .await
-    }
-
-    pub async fn with_options_in_ha_mode<I, S>(
-        keys: I,
-        upstream: &str,
-        database_path: &str,
-        options: TavilyProxyOptions,
-        ha_mode: HaMode,
-    ) -> Result<Self, ProxyError>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        Self::with_options_and_time_in_ha_mode(
+        Self::with_options_and_time(
             keys,
             upstream,
             database_path,
             options,
             BackendTime::system(),
-            ha_mode,
         )
-            .await
+        .await
     }
 
     #[allow(dead_code)]
@@ -468,29 +449,6 @@ impl TavilyProxy {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self::with_options_and_time_in_ha_mode(
-            keys,
-            upstream,
-            database_path,
-            options,
-            backend_time,
-            HaMode::Single,
-        )
-        .await
-    }
-
-    pub(crate) async fn with_options_and_time_in_ha_mode<I, S>(
-        keys: I,
-        upstream: &str,
-        database_path: &str,
-        options: TavilyProxyOptions,
-        backend_time: BackendTime,
-        ha_mode: HaMode,
-    ) -> Result<Self, ProxyError>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
         #[cfg(test)]
         let _startup_guard = Self::acquire_test_startup_guard().await;
         let startup_started = Instant::now();
@@ -500,14 +458,21 @@ impl TavilyProxy {
             .filter(|k| !k.is_empty())
             .collect();
 
+        // A configured `database_url` means the process is PostgreSQL-backed, so it
+        // must not open a SQLite file or run the SQLite schema bootstrap at all.
         let key_store_started = Instant::now();
-        let key_store = KeyStore::new_with_time(database_path, backend_time.clone()).await?;
-        key_store.configure_ha_event_writes(ha_mode).await?;
+        let key_store = match options.database_url.as_deref() {
+            Some(database_url) => {
+                KeyStore::new_postgres_with_time(database_url, backend_time.clone()).await?
+            }
+            None => KeyStore::new_with_time(database_path, backend_time.clone()).await?,
+        };
         tracing::debug!(
             component = "forward_proxy",
-            event = "startup_sqlite_initialized",
+            event = "startup_store_initialized",
             elapsed_ms = key_store_started.elapsed().as_millis() as u64,
-            "forward-proxy startup initialized sqlite"
+            postgres = options.database_url.is_some(),
+            "forward-proxy startup initialized the store"
         );
         if !sanitized.is_empty() {
             let sync_keys_started = Instant::now();
@@ -527,11 +492,11 @@ impl TavilyProxy {
         })?;
         let upstream_origin = origin_from_url(&upstream);
         let forward_proxy_settings_snapshot =
-            forward_proxy::load_forward_proxy_settings_snapshot(&key_store.pool).await?;
+            forward_proxy::load_forward_proxy_settings_snapshot(key_store.pg()?).await?;
         let forward_proxy_runtime =
-            forward_proxy::load_forward_proxy_runtime_states(&key_store.pool).await?;
+            forward_proxy::load_forward_proxy_runtime_states(key_store.pg()?).await?;
         let forward_proxy_disabled_keys =
-            forward_proxy::load_forward_proxy_disabled_node_keys(&key_store.pool).await?;
+            forward_proxy::load_forward_proxy_disabled_node_keys(key_store.pg()?).await?;
         let mut forward_proxy_manager =
             forward_proxy::ForwardProxyManager::new_with_settings_updated_at_and_time(
                 forward_proxy_settings_snapshot.settings,
@@ -561,13 +526,12 @@ impl TavilyProxy {
         let system_settings = key_store.get_system_settings().await?;
         token_request_limit.set_request_limit(system_settings.request_rate_limit);
         let forward_proxy_clients = forward_proxy::ForwardProxyClientPool::new()?;
-        let ha_state_coalescer = HaStateCoalescer::default();
         let maintenance_runtime = MaintenanceRuntime::new(
             Arc::downgrade(&key_store),
             key_store.reconciliation_maintenance_hint(),
             backend_time.clone(),
         );
-        let proxy = Self {
+        let mut proxy = Self {
             client: forward_proxy_clients.direct_client(),
             forward_proxy_clients,
             forward_proxy,
@@ -609,7 +573,6 @@ impl TavilyProxy {
             )),
             user_rankings_cache: Arc::new(Mutex::new(UserRankingsCacheState::default())),
             analysis_pressure_cache: Arc::new(Mutex::new(AnalysisPressureCacheState::default())),
-            ha_state_coalescer,
             maintenance_runtime,
             background_task_owner: Arc::new(()),
             token_billing_locks: shared_token_billing_locks(),
@@ -639,32 +602,21 @@ impl TavilyProxy {
             backend_time,
         };
         proxy.user_business_calls_1h_window.backfill_recent().await?;
-        proxy.spawn_ha_state_coalescer();
         proxy.spawn_request_stats_coalescer();
         info!(
             component = "forward_proxy",
-            event = "startup_runtime_graph_deferred",
-            total_elapsed_ms = startup_started.elapsed().as_millis() as u64,
-            "forward-proxy startup deferred runtime graph initialization until HA role allows business traffic"
+            event = "startup_runtime_graph_init",
+            "forward-proxy startup: initializing runtime graph"
         );
-        if ha_mode == HaMode::Single {
-            let mut proxy = proxy;
-            info!(
-                component = "forward_proxy",
-                event = "startup_runtime_graph_init",
-                "forward-proxy startup: initializing runtime graph"
-            );
-            let runtime_init_started = Instant::now();
-            proxy.initialize_forward_proxy_runtime().await?;
-            info!(
-                component = "forward_proxy",
-                event = "startup_runtime_graph_ready",
-                phase_elapsed_ms = runtime_init_started.elapsed().as_millis() as u64,
-                total_elapsed_ms = startup_started.elapsed().as_millis() as u64,
-                "forward-proxy startup: runtime graph ready"
-            );
-            return Ok(proxy);
-        }
+        let runtime_init_started = Instant::now();
+        proxy.initialize_forward_proxy_runtime().await?;
+        info!(
+            component = "forward_proxy",
+            event = "startup_runtime_graph_ready",
+            phase_elapsed_ms = runtime_init_started.elapsed().as_millis() as u64,
+            total_elapsed_ms = startup_started.elapsed().as_millis() as u64,
+            "forward-proxy startup: runtime graph ready"
+        );
         Ok(proxy)
     }
 
@@ -1170,7 +1122,7 @@ impl TavilyProxy {
             .key_store
             .upsert_server_pressure_bucket_deltas(&deltas)
             .await;
-        drop(permit);
+        let _ = &permit;
         drop(transition);
         match result {
             Ok(()) => {
@@ -1184,7 +1136,7 @@ impl TavilyProxy {
                 Ok(())
             }
             Err(error) => {
-                let transient = crate::store::is_transient_sqlite_write_error(&error);
+                let transient = crate::store::is_transient_write_error(&error);
                 let delay = self.requeue_server_pressure_deltas(batch, true).await;
                 if transient {
                     tracing::debug!(
@@ -1611,8 +1563,8 @@ impl TavilyProxy {
                     return;
                 }
                 let _admission = match proxy.admit_server_pressure_rebuild() {
-                    SqliteAdmissionOutcome::Admitted(admission) => admission,
-                    SqliteAdmissionOutcome::Deferred { reason } => {
+                    AdmissionOutcome::Admitted(admission) => admission,
+                    AdmissionOutcome::Deferred { reason } => {
                         let retry_delay = if reason == "recent_contention" {
                             Self::SERVER_PRESSURE_REBUILD_CONTENTION_DEFER_DELAY
                         } else {
@@ -1798,7 +1750,7 @@ impl TavilyProxy {
                         );
                         return;
                     }
-                    Err(err) if crate::store::is_transient_sqlite_write_error(&err) => {
+                    Err(err) if crate::store::is_transient_write_error(&err) => {
                         if !proxy.server_pressure_source_rebuild_is_active(generation) {
                             return;
                         }
@@ -1828,7 +1780,7 @@ impl TavilyProxy {
                             err = %err,
                             "server pressure buckets rebuild hit transient contention; retrying after admission cooldown"
                         );
-                        drop(_admission);
+                        let _ = &_admission;
                         proxy.backend_time.sleep(retry_delay).await;
                     }
                     Err(err) => {
@@ -1908,21 +1860,21 @@ impl TavilyProxy {
         &self,
     ) -> Result<ForwardProxySettingsResponse, ProxyError> {
         let manager = self.forward_proxy.lock().await;
-        forward_proxy::build_forward_proxy_settings_response(&self.key_store.pool, &manager).await
+        forward_proxy::build_forward_proxy_settings_response(self.key_store.pg()?, &manager).await
     }
 
     pub async fn get_forward_proxy_live_stats(
         &self,
     ) -> Result<ForwardProxyLiveStatsResponse, ProxyError> {
         let manager = self.forward_proxy.lock().await;
-        forward_proxy::build_forward_proxy_live_stats_response(&self.key_store.pool, &manager).await
+        forward_proxy::build_forward_proxy_live_stats_response(self.key_store.pg()?, &manager).await
     }
 
     pub async fn get_forward_proxy_error_stats(
         &self,
     ) -> Result<ForwardProxyErrorStatsResponse, ProxyError> {
         let manager = self.forward_proxy.lock().await;
-        forward_proxy::build_forward_proxy_error_stats_response(&self.key_store.pool, &manager)
+        forward_proxy::build_forward_proxy_error_stats_response(self.key_store.pg()?, &manager)
             .await
     }
 
@@ -1937,7 +1889,7 @@ impl TavilyProxy {
             .filter(|key| !key.is_empty())
             .collect::<Vec<_>>();
         let updated = forward_proxy::set_forward_proxy_nodes_disabled(
-            &self.key_store.pool,
+            self.key_store.pg()?,
             &self.backend_time,
             &normalized,
             disabled,
@@ -2123,7 +2075,7 @@ impl TavilyProxy {
                 FORWARD_PROXY_LABEL_SAVE_SETTINGS,
             ),
         );
-        forward_proxy::save_forward_proxy_settings(&self.key_store.pool, normalized.clone())
+        forward_proxy::save_forward_proxy_settings(self.key_store.pg()?, normalized.clone())
             .await?;
         emit_forward_proxy_progress(
             progress,

@@ -47,7 +47,7 @@ struct TriggerJobResponse {
 }
 
 fn manual_trigger_failure_status(err: &ProxyError) -> StatusCode {
-    if tavily_hikari::is_transient_sqlite_write_error(err) {
+    if tavily_hikari::is_transient_write_error(err) {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
@@ -64,14 +64,12 @@ fn manual_trigger_supported(job_type: &str) -> bool {
         "quota_sync"
             | "token_usage_rollup"
             | "auth_token_logs_gc"
-            | "ha_outbox_gc"
             | "request_logs_gc"
             | "mcp_sessions_gc"
             | "mcp_session_init_backoffs_gc"
             | "linuxdo_user_status_sync"
             | "linuxdo_user_tag_binding_refresh"
             | "forward_proxy_geo_refresh"
-            | "db_compaction"
     )
 }
 
@@ -216,9 +214,6 @@ async fn post_trigger_job(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
     }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
 
     let job_type = payload.job_type.trim().to_string();
     if !manual_trigger_supported(&job_type) {
@@ -263,7 +258,7 @@ async fn post_trigger_job(
         )
             .into_response()),
         Err(err) => {
-            if tavily_hikari::is_transient_sqlite_write_error(&err) {
+            if tavily_hikari::is_transient_write_error(&err) {
                 tracing::debug!(
                     component = "scheduler",
                     event = "manual_trigger_unavailable",
@@ -292,7 +287,7 @@ mod manual_trigger_tests {
     #[test]
     fn manual_global_jobs_reject_key_id() {
         let err =
-            manual_trigger_key_id_for_claim("db_compaction", Some("key-1".to_string())).unwrap_err();
+            manual_trigger_key_id_for_claim("request_logs_gc", Some("key-1".to_string())).unwrap_err();
         assert_eq!(err, ManualTriggerKeyIdError::NotSupported);
     }
 
@@ -1434,9 +1429,6 @@ async fn patch_admin_registration_settings(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
     }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
     let Json(payload) = payload.map_err(|err| {
         eprintln!("patch admin registration settings payload error: {err}");
         StatusCode::BAD_REQUEST
@@ -1620,10 +1612,8 @@ fn admin_passkey_scope(state: &AppState) -> Result<&tavily_hikari::AdminPasskeyS
     state.admin_passkey.scope.as_ref().ok_or_else(admin_passkey_unavailable)
 }
 
-async fn require_admin_credential_write(state: &AppState) -> Result<(), StatusCode> {
-    require_full_master_write(state)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+async fn require_admin_credential_write(_state: &AppState) -> Result<(), StatusCode> {
+    Ok(())
 }
 
 fn forward_auth_can_admin_login(state: &AppState) -> bool {
@@ -2453,7 +2443,7 @@ mod admin_auth_last_login_method_tests {
                 login_state_ttl_secs: 600,
             },
             linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+            node_id: "single".to_string(),
             dev_open_admin: false,
             usage_base: "http://127.0.0.1:58088".to_string(),
             api_key_ip_geo_origin: "https://api.country.is".to_string(),
