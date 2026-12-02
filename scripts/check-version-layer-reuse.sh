@@ -43,7 +43,6 @@ cleanup() {
       done < <(docker ps -aq --filter "label=codex.testbox.run=$INVOCATION_ID" 2>/dev/null || true)
     fi
     docker rm -f "${PG_CONTAINER:-}" >/dev/null 2>&1 || true
-    docker network rm "${PG_NETWORK:-}" >/dev/null 2>&1 || true
     for image_index in "${!IMAGE_TAGS[@]}"; do
       image_tag="${IMAGE_TAGS[$image_index]}"
       expected_image_id="${IMAGE_IDS[$image_index]}"
@@ -91,17 +90,23 @@ if [[ -n "$CODEX_THREAD_ID" ]]; then
   DOCKER_LABEL_ARGS+=(--label "codex.testbox.agent=$CODEX_THREAD_ID")
 fi
 
-# The service refuses to start without a PostgreSQL DSN, so the runtime
-# contract check runs against a disposable server on a private network.
+# The service refuses to start without a PostgreSQL DSN. The check publishes a
+# disposable server on loopback and reaches it through host-gateway, so the
+# container never depends on user-network DNS aliases.
 PG_CONTAINER="${IMAGE_TAG_PREFIX}-pg"
-PG_NETWORK="${IMAGE_TAG_PREFIX}-net"
 PG_DATABASE="hikari"
-PG_URL="postgres://postgres:ci@${PG_CONTAINER}:5432/${PG_DATABASE}?sslmode=disable"
+PG_PORT=""
+PG_URL=""
 start_postgres() {
-  docker network create "$PG_NETWORK" >/dev/null
-  docker run --detach --name "$PG_CONTAINER" --network "$PG_NETWORK"     --env POSTGRES_PASSWORD=ci --env POSTGRES_DB="$PG_DATABASE"     "${DOCKER_LABEL_ARGS[@]}" postgres:18 >/dev/null
+  docker run --detach --name "$PG_CONTAINER" \
+    --publish 127.0.0.1::5432 \
+    --env POSTGRES_PASSWORD=ci --env POSTGRES_DB="$PG_DATABASE" \
+    "${DOCKER_LABEL_ARGS[@]}" postgres:18 >/dev/null
   for _ in $(seq 1 90); do
-    if docker exec "$PG_CONTAINER" pg_isready -U postgres -d "$PG_DATABASE" >/dev/null 2>&1; then
+    if PG_PORT="$(docker port "$PG_CONTAINER" 5432/tcp 2>/dev/null | sed -n 's/.*://p' | head -n 1)" \
+      && [[ -n "$PG_PORT" ]] \
+      && docker exec "$PG_CONTAINER" pg_isready -U postgres -d "$PG_DATABASE" >/dev/null 2>&1; then
+      PG_URL="postgres://postgres:ci@host.docker.internal:${PG_PORT}/${PG_DATABASE}?sslmode=disable"
       return 0
     fi
     sleep 1
@@ -249,7 +254,7 @@ check_image_contract() {
 
   docker run --detach \
     --name "$container_name" \
-    --network "$PG_NETWORK" \
+    --add-host=host.docker.internal:host-gateway \
     "${DOCKER_LABEL_ARGS[@]}" \
     --publish 127.0.0.1::8787 \
     --env PROXY_DATABASE_URL="$PG_URL" \
