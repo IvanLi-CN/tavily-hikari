@@ -24,10 +24,7 @@ COPY crates ./crates
 
 FROM builder AS maintenance-builder
 RUN cargo build --release --locked \
-    --bin billing_ledger_audit \
     --bin monthly_quota_rebase \
-    --bin mcp_search_billing_repair \
-    --bin mcp_request_log_retry_repair \
     --bin request_logs_gc_once
 
 FROM maintenance-builder AS app-builder
@@ -76,7 +73,6 @@ RUN mkdir -p \
 COPY --from=xray-downloader /usr/local/bin/xray /payload/xray/bin/xray
 COPY --from=xray-downloader /usr/local/share/xray/ /payload/xray/share/
 
-COPY --from=maintenance-builder /app/target/release/billing_ledger_audit /payload/bin/billing_ledger_audit
 COPY --from=maintenance-builder /app/target/release/monthly_quota_rebase /payload/bin/monthly_quota_rebase
 COPY --from=maintenance-builder /app/target/release/request_logs_gc_once /payload/bin/request_logs_gc_once
 COPY --from=app-builder /app/target/release/tavily-hikari /payload/bin/tavily-hikari
@@ -97,7 +93,6 @@ RUN set -eux; \
     find /payload -type f -exec chmod 0644 {} +; \
     chmod 0755 \
       /payload/bin/tavily-hikari \
-      /payload/bin/billing_ledger_audit \
       /payload/bin/monthly_quota_rebase \
       /payload/bin/request_logs_gc_once \
       /payload/runtime-scripts/docker-entrypoint.sh \
@@ -144,9 +139,6 @@ RUN --mount=type=bind,from=payload-normalizer,source=/payload/xray/share,target=
 RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/tavily-hikari,target=/tmp/tavily-hikari,ro \
     install -m 0755 -o 0 -g 0 /tmp/tavily-hikari /usr/local/bin/tavily-hikari \
     && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/tavily-hikari /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/billing_ledger_audit,target=/tmp/billing_ledger_audit,ro \
-    install -m 0755 -o 0 -g 0 /tmp/billing_ledger_audit /usr/local/bin/billing_ledger_audit \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/billing_ledger_audit /usr/local/bin /etc /tmp
 RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/monthly_quota_rebase,target=/tmp/monthly_quota_rebase,ro \
     install -m 0755 -o 0 -g 0 /tmp/monthly_quota_rebase /usr/local/bin/monthly_quota_rebase \
     && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/monthly_quota_rebase /usr/local/bin /etc /tmp
