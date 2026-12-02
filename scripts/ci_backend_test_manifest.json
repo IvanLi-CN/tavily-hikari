@@ -16,8 +16,6 @@
         "--bin",
         "admin_password_hash",
         "--bin",
-        "billing_ledger_audit",
-        "--bin",
         "mock_mcp_client",
         "--bin",
         "mock_tavily",
@@ -26,13 +24,9 @@
         "--bin",
         "monthly_quota_rebase",
         "--bin",
-        "request_kind_canonical_backfill",
-        "--bin",
         "request_logs_gc_once",
         "--bin",
-        "request_statistics_recovery_once",
-        "--bin",
-        "request_user_id_backfill"
+        "request_statistics_recovery_once"
       ]
     },
     "bin-s2pg": {
@@ -51,12 +45,6 @@
       "list_args": [
         "--test",
         "mcp_session_affinity_e2e"
-      ]
-    },
-    "integration:request_kind_canonical_backfill": {
-      "list_args": [
-        "--test",
-        "request_kind_canonical_backfill"
       ]
     },
     "integration:request_statistics_recovery_cli": {
@@ -145,7 +133,9 @@
       "name": "Lib Request Rollup Storage",
       "estimated_seconds": 37,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_test_threads": 2,
       "serial_prefixes": [
         "tests::observability_and_lifecycle::request_",
@@ -174,7 +164,9 @@
       "name": "Lib Request Log Retention Maintenance",
       "estimated_seconds": 32,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_test_threads": 2,
       "include_prefixes": [
         "tests::jobs_and_request_log_retention::standalone_request_logs_gc_"
@@ -186,7 +178,9 @@
       "name": "Lib Request Log Retention Policy",
       "estimated_seconds": 62,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_test_threads": 2,
       "serial_prefixes": [
         "tests::jobs_and_request_log_retention::request_"
@@ -201,7 +195,9 @@
       "name": "Lib Scheduled Request Maintenance",
       "estimated_seconds": 13,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_test_threads": 2,
       "exclude_prefixes": [
         "tests::jobs_and_request_log_retention::scheduled_job_claim_serializes_concurrent_duplicate_triggers"
@@ -218,7 +214,9 @@
       "name": "Lib Scheduled Request Maintenance Claim",
       "estimated_seconds": 6,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_process_workers": 1,
       "filtered_test_threads": 1,
       "serial_prefixes": [
@@ -234,7 +232,9 @@
       "name": "Lib PostgreSQL Write Paths",
       "estimated_seconds": 15,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_test_threads": 1,
       "serial_prefixes": [
         "tests::pg_write_paths::"
@@ -249,11 +249,19 @@
       "name": "Lib Request Rollup Integrity",
       "estimated_seconds": 38,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_test_threads": 2,
-      "isolated_prefixes": ["tests::dashboard_rollup_integrity::"],
-      "serial_prefixes": ["tests::dashboard_rollup_integrity::"],
-      "include_prefixes": ["tests::dashboard_rollup_integrity::"]
+      "isolated_prefixes": [
+        "tests::dashboard_rollup_integrity::"
+      ],
+      "serial_prefixes": [
+        "tests::dashboard_rollup_integrity::"
+      ],
+      "include_prefixes": [
+        "tests::dashboard_rollup_integrity::"
+      ]
     },
     {
       "id": "lib-request-rollup-reporting",
@@ -261,7 +269,9 @@
       "name": "Lib Request Rollup Reporting",
       "estimated_seconds": 55,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_test_threads": 2,
       "isolated_prefixes": [
         "tests::request_rollup_public_metrics::admin_",
@@ -294,7 +304,9 @@
       "name": "Lib Request Rollup Reporting Slice",
       "estimated_seconds": 6,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_process_workers": 1,
       "filtered_test_threads": 1,
       "serial_prefixes": [
@@ -310,7 +322,9 @@
       "name": "Lib Request Rollup Reporting Admitted Flush",
       "estimated_seconds": 6,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_process_workers": 1,
       "filtered_test_threads": 1,
       "serial_prefixes": [
@@ -326,7 +340,9 @@
       "name": "Lib Request Rollup Lifecycle",
       "estimated_seconds": 80,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_test_threads": 2,
       "include_prefixes": [
         "tests::account_quota_and_billing::startup_",
@@ -391,7 +407,9 @@
       "name": "Lib Account LinuxDo Identity",
       "estimated_seconds": 70,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_test_threads": 2,
       "include_prefixes": [
         "tests::account_quota_and_billing::account_",
@@ -412,7 +430,9 @@
       "name": "Lib User Token Identity",
       "estimated_seconds": 17,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_test_threads": 2,
       "include_prefixes": [
         "tests::proxy_affinity_and_summary::token_",
@@ -432,9 +452,13 @@
       "name": "Lib User Business Calls",
       "estimated_seconds": 36,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_test_threads": 2,
-      "serial_prefixes": ["tests::user_business_calls_1h::user_"],
+      "serial_prefixes": [
+        "tests::user_business_calls_1h::user_"
+      ],
       "include_prefixes": [
         "tests::user_business_calls_1h::user_",
         "store::user_business_call_event_write_tests::",
@@ -447,7 +471,9 @@
       "name": "Lib Account Legacy Identity",
       "estimated_seconds": 56,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_test_threads": 2,
       "include_prefixes": [
         "tests::usage_series_and_backfills::admin_",
@@ -470,7 +496,9 @@
       "name": "Lib Account User Lifecycle",
       "estimated_seconds": 65,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_test_threads": 2,
       "include_prefixes": [
         "tests::request_rollup::hourly_",
@@ -508,7 +536,9 @@
       "name": "Lib Operational Maintenance",
       "estimated_seconds": 110,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_process_workers": 2,
       "include_prefixes": [
         "ha_perf_sampling_tests::",
@@ -540,7 +570,9 @@
       "name": "Lib Alert Projection",
       "estimated_seconds": 64,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "isolated_prefixes": [
         "store::alert_sql_tests::emits_placeholders_for_each_dialect",
         "tests::alert_projection::alert_projection_recent_summary_does_not_silently_truncate_events"
@@ -557,7 +589,9 @@
       "name": "Lib Reconciliation Maintenance",
       "estimated_seconds": 41,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "include_prefixes": [
         "tests::maintenance_queue_performance::",
         "tests::schema_migrations::",
@@ -571,7 +605,9 @@
       "name": "Lib Upstream Reconciliation",
       "estimated_seconds": 20,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "filtered_process_workers": 2,
       "filtered_test_threads": 1,
       "isolated_prefixes": [
@@ -615,7 +651,9 @@
       "name": "Lib Reconciliation Projection",
       "estimated_seconds": 74,
       "coverage_target": "lib",
-      "run_args": ["--lib"],
+      "run_args": [
+        "--lib"
+      ],
       "include_prefixes": [
         "remote_attempt_admission::tests::",
         "tests::upstream_reconciliation_continuation::",
@@ -647,8 +685,6 @@
         "--bin",
         "admin_password_hash",
         "--bin",
-        "billing_ledger_audit",
-        "--bin",
         "mock_mcp_client",
         "--bin",
         "mock_tavily",
@@ -657,13 +693,9 @@
         "--bin",
         "monthly_quota_rebase",
         "--bin",
-        "request_kind_canonical_backfill",
-        "--bin",
         "request_logs_gc_once",
         "--bin",
-        "request_statistics_recovery_once",
-        "--bin",
-        "request_user_id_backfill"
+        "request_statistics_recovery_once"
       ]
     },
     {
@@ -672,7 +704,10 @@
       "name": "Bin Admin API Identity",
       "estimated_seconds": 62,
       "coverage_target": "bin-main",
-      "run_args": ["--bin", "tavily-hikari"],
+      "run_args": [
+        "--bin",
+        "tavily-hikari"
+      ],
       "filtered_process_workers": 2,
       "exclude_prefixes": [
         "server::tests::admin_users_and_tokens::admin_dashboard_sse_snapshot_refreshes_when_recent_alerts_change"
@@ -695,7 +730,10 @@
       "name": "Bin Admin API SSE",
       "estimated_seconds": 14,
       "coverage_target": "bin-main",
-      "run_args": ["--bin", "tavily-hikari"],
+      "run_args": [
+        "--bin",
+        "tavily-hikari"
+      ],
       "filtered_process_workers": 1,
       "filtered_test_threads": 1,
       "include_prefixes": [
@@ -708,7 +746,10 @@
       "name": "Bin Admin API Observability",
       "estimated_seconds": 45,
       "coverage_target": "bin-main",
-      "run_args": ["--bin", "tavily-hikari"],
+      "run_args": [
+        "--bin",
+        "tavily-hikari"
+      ],
       "filtered_process_workers": 2,
       "filtered_test_threads": 2,
       "include_prefixes": [
@@ -731,10 +772,15 @@
       "name": "Bin Public Blog Runtime",
       "estimated_seconds": 25,
       "coverage_target": "bin-main",
-      "run_args": ["--bin", "tavily-hikari"],
+      "run_args": [
+        "--bin",
+        "tavily-hikari"
+      ],
       "filtered_process_workers": 1,
       "filtered_test_threads": 2,
-      "include_prefixes": ["server::tests::blog_runtime_public::"]
+      "include_prefixes": [
+        "server::tests::blog_runtime_public::"
+      ]
     },
     {
       "id": "bin-admin-api-settings",
@@ -742,7 +788,10 @@
       "name": "Bin Admin API Settings",
       "estimated_seconds": 55,
       "coverage_target": "bin-main",
-      "run_args": ["--bin", "tavily-hikari"],
+      "run_args": [
+        "--bin",
+        "tavily-hikari"
+      ],
       "filtered_process_workers": 2,
       "filtered_test_threads": 2,
       "include_prefixes": [
@@ -756,7 +805,10 @@
       "name": "Bin Admin API Lifecycle",
       "estimated_seconds": 34,
       "coverage_target": "bin-main",
-      "run_args": ["--bin", "tavily-hikari"],
+      "run_args": [
+        "--bin",
+        "tavily-hikari"
+      ],
       "filtered_process_workers": 2,
       "serial_prefixes": [
         "server::tests::token_log_details::token_",
@@ -969,7 +1021,10 @@
       "name": "Bin LinuxDo Dashboard Overview",
       "estimated_seconds": 51,
       "coverage_target": "bin-main",
-      "run_args": ["--bin", "tavily-hikari"],
+      "run_args": [
+        "--bin",
+        "tavily-hikari"
+      ],
       "filtered_test_threads": 2,
       "include_prefixes": [
         "server::tests::dashboard_overview_snapshot::dashboard_"
@@ -981,7 +1036,10 @@
       "name": "Bin HA Rest Lifecycle",
       "estimated_seconds": 80,
       "coverage_target": "bin-main",
-      "run_args": ["--bin", "tavily-hikari"],
+      "run_args": [
+        "--bin",
+        "tavily-hikari"
+      ],
       "include_prefixes": [
         "server::tests::linuxdo_oauth_and_admin_keys::manual_",
         "server::tests::admin_token_filters_and_maintenance::manual_",
@@ -1016,7 +1074,10 @@
       "name": "Bin HA Rest Lifecycle State Base",
       "estimated_seconds": 9,
       "coverage_target": "bin-main",
-      "run_args": ["--bin", "tavily-hikari"],
+      "run_args": [
+        "--bin",
+        "tavily-hikari"
+      ],
       "include_prefixes": [
         "server::tests::alerts_and_ha_startup_roles::startup_",
         "server::tests::alerts_and_ha_startup_roles::standby_",
@@ -1033,7 +1094,10 @@
       "name": "Bin HA Rest Lifecycle HA Events",
       "estimated_seconds": 14,
       "coverage_target": "bin-main",
-      "run_args": ["--bin", "tavily-hikari"],
+      "run_args": [
+        "--bin",
+        "tavily-hikari"
+      ],
       "include_prefixes": [
         "server::tests::alerts_and_ha::ha_apply_",
         "server::tests::alerts_and_ha::ha_baseline_",
@@ -1049,7 +1113,10 @@
       "name": "Bin HA Rest Lifecycle HA Recovery",
       "estimated_seconds": 20,
       "coverage_target": "bin-main",
-      "run_args": ["--bin", "tavily-hikari"],
+      "run_args": [
+        "--bin",
+        "tavily-hikari"
+      ],
       "include_prefixes": [
         "server::tests::alerts_and_ha::ha_finalize_",
         "server::tests::alerts_and_ha::ha_promote_",
@@ -1068,7 +1135,10 @@
       "name": "Bin HA Rest Serving",
       "estimated_seconds": 64,
       "coverage_target": "bin-main",
-      "run_args": ["--bin", "tavily-hikari"],
+      "run_args": [
+        "--bin",
+        "tavily-hikari"
+      ],
       "include_prefixes": [
         "server::channel_health_tests::",
         "server::upstream_reconciliation_does_not_wait_for_db_execution_gate",
@@ -1116,17 +1186,6 @@
       "run_args": [
         "--test",
         "mcp_session_affinity_e2e"
-      ]
-    },
-    {
-      "id": "integration-request-kind-backfill",
-      "kind": "integration",
-      "name": "Integration Request Kind Backfill",
-      "estimated_seconds": 8,
-      "coverage_target": "integration:request_kind_canonical_backfill",
-      "run_args": [
-        "--test",
-        "request_kind_canonical_backfill"
       ]
     },
     {
