@@ -37,7 +37,7 @@ RUN test -n "${APP_EFFECTIVE_VERSION}" \
 # stay independent of APP_EFFECTIVE_VERSION. It reuses the maintenance target
 # directory so only the migrator crate itself is compiled here.
 FROM maintenance-builder AS migrator-builder
-RUN cargo build --release --locked --bin s2pg
+RUN cargo build --release --locked -p s2pg --bin s2pg
 
 ########## Stage 1b: audit the allowlisted build context ##########
 FROM builder AS context-audit
