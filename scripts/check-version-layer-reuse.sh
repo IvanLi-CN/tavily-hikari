@@ -42,6 +42,8 @@ cleanup() {
         docker rm -f "$container_id" >/dev/null 2>&1 || true
       done < <(docker ps -aq --filter "label=codex.testbox.run=$INVOCATION_ID" 2>/dev/null || true)
     fi
+    docker rm -f "${PG_CONTAINER:-}" >/dev/null 2>&1 || true
+    docker network rm "${PG_NETWORK:-}" >/dev/null 2>&1 || true
     for image_index in "${!IMAGE_TAGS[@]}"; do
       image_tag="${IMAGE_TAGS[$image_index]}"
       expected_image_id="${IMAGE_IDS[$image_index]}"
@@ -88,6 +90,26 @@ DOCKER_LABEL_ARGS=(--label "codex.testbox.run=$INVOCATION_ID")
 if [[ -n "$CODEX_THREAD_ID" ]]; then
   DOCKER_LABEL_ARGS+=(--label "codex.testbox.agent=$CODEX_THREAD_ID")
 fi
+
+# The service refuses to start without a PostgreSQL DSN, so the runtime
+# contract check runs against a disposable server on a private network.
+PG_CONTAINER="${IMAGE_TAG_PREFIX}-pg"
+PG_NETWORK="${IMAGE_TAG_PREFIX}-net"
+PG_DATABASE="hikari"
+PG_URL="postgres://postgres:ci@${PG_CONTAINER}:5432/${PG_DATABASE}?sslmode=disable"
+start_postgres() {
+  docker network create "$PG_NETWORK" >/dev/null
+  docker run --detach --name "$PG_CONTAINER" --network "$PG_NETWORK"     --env POSTGRES_PASSWORD=ci --env POSTGRES_DB="$PG_DATABASE"     "${DOCKER_LABEL_ARGS[@]}" postgres:18 >/dev/null
+  for _ in $(seq 1 90); do
+    if docker exec "$PG_CONTAINER" pg_isready -U postgres -d "$PG_DATABASE" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  docker logs "$PG_CONTAINER" >&2 || true
+  echo "postgres did not become ready for the runtime contract check" >&2
+  exit 1
+}
 
 IFS=, read -r -a PLATFORM_LIST <<< "$PLATFORMS"
 if ((${#PLATFORM_LIST[@]} == 0)); then
@@ -227,8 +249,10 @@ check_image_contract() {
 
   docker run --detach \
     --name "$container_name" \
+    --network "$PG_NETWORK" \
     "${DOCKER_LABEL_ARGS[@]}" \
     --publish 127.0.0.1::8787 \
+    --env PROXY_DATABASE_URL="$PG_URL" \
     --env PROXY_BIND=0.0.0.0 \
     --env TAVILY_API_KEYS=tvly-ci-layer-check \
     --env TAVILY_UPSTREAM=http://127.0.0.1:9/mcp \
@@ -471,6 +495,8 @@ cat > "$REPORT_PATH" <<EOF
 | Platform | Filesystem layers | Same-version mtime comparison | SemVer layer changes |
 | --- | ---: | --- | --- |
 EOF
+
+start_postgres
 
 first_platform="${PLATFORM_LIST[0]}"
 audit_tag="${IMAGE_TAG_PREFIX}-context-audit"
