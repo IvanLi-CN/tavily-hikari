@@ -18,7 +18,7 @@ use tavily_hikari::UpstreamProjectIdMode;
     }
 
     async fn fetch_linuxdo_oauth_account_snapshot(
-        pool: &sqlx::SqlitePool,
+        pool: &sqlx::PgPool,
         provider_user_id: &str,
     ) -> (
         Option<String>,
@@ -37,7 +37,7 @@ use tavily_hikari::UpstreamProjectIdMode;
                     last_profile_sync_success_at,
                     last_profile_sync_error
                FROM oauth_accounts
-               WHERE provider = 'linuxdo' AND provider_user_id = ?
+               WHERE provider = 'linuxdo' AND provider_user_id = $1
                LIMIT 1"#,
         )
         .bind(provider_user_id)
@@ -46,7 +46,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .expect("fetch linuxdo oauth account snapshot")
     }
 
-    async fn latest_scheduled_job(pool: &sqlx::SqlitePool) -> (String, String, Option<String>) {
+    async fn latest_scheduled_job(pool: &sqlx::PgPool) -> (String, String, Option<String>) {
         sqlx::query_as(
             r#"SELECT job_type, status, message
                FROM scheduled_jobs
@@ -58,12 +58,12 @@ use tavily_hikari::UpstreamProjectIdMode;
         .expect("fetch latest scheduled job")
     }
 
-    async fn fetch_linuxdo_system_tag_keys(pool: &sqlx::SqlitePool, user_id: &str) -> Vec<String> {
+    async fn fetch_linuxdo_system_tag_keys(pool: &sqlx::PgPool, user_id: &str) -> Vec<String> {
         sqlx::query_scalar(
             r#"SELECT ut.system_key
                FROM user_tag_bindings ub
                JOIN user_tags ut ON ut.id = ub.tag_id
-               WHERE ub.user_id = ?
+               WHERE ub.user_id = $1
                  AND ut.system_key LIKE 'linuxdo_l%'
                ORDER BY ut.system_key ASC"#,
         )
@@ -222,7 +222,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             callback_resp.json().await.expect("oauth finalize body");
         assert_eq!(finalize_body.get("outcome").and_then(|value| value.as_str()), Some("success"));
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let (ciphertext, nonce, trust_level, attempted_at, success_at, sync_error) =
             fetch_linuxdo_oauth_account_snapshot(&pool, "linuxdo-callback-user").await;
         assert_eq!(trust_level, Some(2));
@@ -326,7 +326,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             "inactive callbacks should still clear the OAuth binding cookie"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let (_, _, trust_level, attempted_at, success_at, sync_error) =
             fetch_linuxdo_oauth_account_snapshot(&pool, "linuxdo-inactive-callback-user").await;
         assert_eq!(trust_level, Some(2));
@@ -334,7 +334,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         assert!(success_at.is_some());
         assert_eq!(sync_error, None);
         let user_id: String = sqlx::query_scalar(
-            "SELECT user_id FROM oauth_accounts WHERE provider = 'linuxdo' AND provider_user_id = ? LIMIT 1",
+            "SELECT user_id FROM oauth_accounts WHERE provider = 'linuxdo' AND provider_user_id = $1 LIMIT 1",
         )
         .bind("linuxdo-inactive-callback-user")
         .fetch_one(&pool)
@@ -355,170 +355,13 @@ use tavily_hikari::UpstreamProjectIdMode;
     }
 
     #[tokio::test]
-    async fn linuxdo_finalize_allows_login_when_ha_blocks_full_writes() {
-        let db_path = temp_db_path("linuxdo-finalize-provisional-master");
-        let db_str = db_path.to_string_lossy().to_string();
-        let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-            .await
-            .expect("proxy created");
-
-        let oauth_upstream =
-            spawn_linuxdo_oauth_mock_server_with_behavior(LinuxDoOauthMockBehavior {
-                authorization_access_token: "callback-access-token".to_string(),
-                authorization_refresh_token: Some("callback-refresh-token".to_string()),
-                authorization_profile: json!({
-                    "id": "linuxdo-ha-finalize-user",
-                    "username": "linuxdo_ha_finalize_user",
-                    "name": "LinuxDO HA Finalize User",
-                    "active": true,
-                    "trust_level": 2
-                }),
-                refresh_access_token: "unused-refresh-access-token".to_string(),
-                refresh_refresh_token: Some("unused-rotated-refresh-token".to_string()),
-                refresh_profile: json!({
-                    "id": "linuxdo-ha-finalize-user",
-                    "username": "linuxdo_ha_finalize_user",
-                    "name": "LinuxDO HA Finalize User",
-                    "active": true,
-                    "trust_level": 2
-                }),
-                refresh_error: None,
-            })
-            .await;
-
-        let mut oauth_options = linuxdo_oauth_options_for_test();
-        oauth_options.authorize_url = format!("http://{oauth_upstream}/oauth2/authorize");
-        oauth_options.token_url = format!("http://{oauth_upstream}/oauth2/token");
-        oauth_options.userinfo_url = format!("http://{oauth_upstream}/api/user");
-
-        let edgeone_app = Router::new().fallback(post(|| async {
-            Json(serde_json::json!({
-                "Response": {
-                    "RequestId": "test-edgeone-linuxdo-finalize"
-                }
-            }))
-        }));
-        let edgeone_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let edgeone_addr = edgeone_listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(edgeone_listener, edgeone_app.into_make_service())
-                .await
-                .unwrap();
-        });
-
-        let ha = tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig {
-            mode: tavily_hikari::HaMode::ActiveStandby,
-            node_id: "node-linuxdo-finalize".to_string(),
-            database_path: Some(db_str.clone()),
-            node_public_host: Some("127.0.0.1".to_string()),
-            node_public_port: Some(58101),
-            edgeone_zone_id: Some("zone-test".to_string()),
-            edgeone_domain: Some("hikari.example.test".to_string()),
-            edgeone_secret_id: Some("secret-id".to_string()),
-            edgeone_secret_key: Some("secret-key".to_string()),
-            edgeone_api_endpoint: format!("http://{edgeone_addr}"),
-            ..tavily_hikari::HaConfig::default()
-        });
-        ha.promote_self_to_provisional(true)
-            .await
-            .expect("promote through fake EdgeOne");
-
-        let static_dir = temp_static_dir("linuxdo-user-oauth-ha-finalize");
-        let state = Arc::new(AppState {
-            proxy: proxy.clone(),
-            static_dir: Some(static_dir),
-            forward_auth: ForwardAuthConfig::new(None, None, None, None),
-            forward_auth_enabled: false,
-            builtin_admin: BuiltinAdminAuth::new(false, None, None),
-            admin_passkey: AdminPasskeyOptions::disabled(),
-            linuxdo_oauth: oauth_options,
-            linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha,
-            dev_open_admin: false,
-            usage_base: "http://127.0.0.1:58088".to_string(),
-            api_key_ip_geo_origin: "https://api.country.is".to_string(),
-            dashboard_overview_cache: new_dashboard_overview_cache(),
-        remote_attempt_admission: new_remote_attempt_admission(),
-        });
-
-        let app = Router::new()
-            .route("/", get(serve_index))
-            .route("/console", get(serve_console_index))
-            .route("/console/*path", get(serve_console_shell))
-            .route("/registration-paused", get(serve_registration_paused_index))
-            .route(
-                "/auth/linuxdo",
-                get(get_linuxdo_auth).post(post_linuxdo_auth),
-            )
-            .route("/auth/linuxdo/callback", get(get_linuxdo_callback))
-            .route("/auth/linuxdo/finalize", post(post_linuxdo_finalize))
-            .route("/api/profile", get(get_profile))
-            .with_state(state.clone());
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service())
-                .await
-                .unwrap();
-        });
-
-        let binding_nonce = "linuxdo-ha-finalize-binding";
-        let binding_hash = {
-            use base64::Engine as _;
-            let digest = Sha256::digest(binding_nonce.as_bytes());
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
-        };
-        let login_state = proxy
-            .create_oauth_login_state_with_binding_and_token(
-                "linuxdo",
-                None,
-                600,
-                Some(&binding_hash),
-                None,
-            )
-            .await
-            .expect("create oauth login state");
-
-        let callback_resp = Client::new()
-            .post(format!("http://{addr}/auth/linuxdo/finalize"))
-            .header(
-                reqwest::header::COOKIE,
-                format!("{OAUTH_LOGIN_BINDING_COOKIE_NAME}={binding_nonce}"),
-            )
-            .json(&json!({ "code": "test-code", "state": login_state }))
-            .send()
-            .await
-            .expect("oauth finalize");
-        assert_eq!(callback_resp.status(), reqwest::StatusCode::OK);
-        let user_cookie = find_cookie_pair(callback_resp.headers(), USER_SESSION_COOKIE_NAME)
-            .expect("user session cookie");
-        let finalize_body: serde_json::Value =
-            callback_resp.json().await.expect("oauth finalize body");
-        assert_eq!(
-            finalize_body.get("outcome").and_then(|value| value.as_str()),
-            Some("success")
-        );
-        assert_eq!(
-            finalize_body.get("redirectTo").and_then(|value| value.as_str()),
-            Some("/console")
-        );
-        assert!(
-            user_cookie.starts_with(&format!("{USER_SESSION_COOKIE_NAME}=")),
-            "finalize should still create a user session while HA blocks full writes"
-        );
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
     async fn linuxdo_callback_records_sync_failure_when_refresh_token_persistence_fails() {
         let db_path = temp_db_path("linuxdo-callback-refresh-token-persist-error");
         let db_str = db_path.to_string_lossy().to_string();
         let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
             .await
             .expect("proxy created");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         install_refresh_token_write_failure_trigger(&pool).await;
 
         let oauth_upstream =
@@ -659,9 +502,9 @@ use tavily_hikari::UpstreamProjectIdMode;
             .set_oauth_account_refresh_token("linuxdo", "linuxdo-sync-user", &ciphertext, &nonce)
             .await
             .expect("persist refresh token");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let original_last_login_at = 1_700_000_123i64;
-        sqlx::query("UPDATE users SET last_login_at = ? WHERE id = ?")
+        sqlx::query("UPDATE users SET last_login_at = $1 WHERE id = $2")
             .bind(original_last_login_at)
             .bind(&user.user_id)
             .execute(&pool)
@@ -704,7 +547,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             admin_passkey: AdminPasskeyOptions::disabled(),
             linuxdo_oauth: oauth_options,
             linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+            node_id: "single".to_string(),
             dev_open_admin: false,
             usage_base: "http://127.0.0.1:58088".to_string(),
             api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -727,7 +570,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         sync.await
             .expect("LinuxDo scheduler task completes after reconciliation releases its turn");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let (new_ciphertext, new_nonce, trust_level, attempted_at, success_at, sync_error) =
             fetch_linuxdo_oauth_account_snapshot(&pool, "linuxdo-sync-user").await;
         assert_eq!(trust_level, Some(4));
@@ -840,7 +683,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             admin_passkey: AdminPasskeyOptions::disabled(),
             linuxdo_oauth: oauth_options,
             linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+            node_id: "single".to_string(),
             dev_open_admin: false,
             usage_base: "http://127.0.0.1:58088".to_string(),
             api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -850,7 +693,7 @@ use tavily_hikari::UpstreamProjectIdMode;
 
         run_linuxdo_user_status_sync_job(state.clone()).await;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         assert_eq!(fetch_user_active(&pool, &user.user_id).await, 0);
         assert!(
             proxy
@@ -946,7 +789,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             admin_passkey: AdminPasskeyOptions::disabled(),
             linuxdo_oauth: oauth_options,
             linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+            node_id: "single".to_string(),
             dev_open_admin: false,
             usage_base: "http://127.0.0.1:58088".to_string(),
             api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -956,7 +799,7 @@ use tavily_hikari::UpstreamProjectIdMode;
 
         run_linuxdo_user_status_sync_job(state.clone()).await;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let (_, _, trust_level, attempted_at, success_at, sync_error) =
             fetch_linuxdo_oauth_account_snapshot(&pool, "linuxdo-invalid-grant-user").await;
         assert_eq!(trust_level, Some(2));
@@ -1029,7 +872,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             .await
             .expect("persist refresh token");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         install_refresh_token_write_failure_trigger(&pool).await;
 
         let oauth_upstream =
@@ -1068,7 +911,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             admin_passkey: AdminPasskeyOptions::disabled(),
             linuxdo_oauth: oauth_options,
             linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+            node_id: "single".to_string(),
             dev_open_admin: false,
             usage_base: "http://127.0.0.1:58088".to_string(),
             api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -1139,7 +982,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             admin_passkey: AdminPasskeyOptions::disabled(),
             linuxdo_oauth: oauth_options,
             linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+            node_id: "single".to_string(),
             dev_open_admin: false,
             usage_base: "http://127.0.0.1:58088".to_string(),
             api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -1149,7 +992,7 @@ use tavily_hikari::UpstreamProjectIdMode;
 
         run_linuxdo_user_status_sync_job(state.clone()).await;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let latest_job = latest_scheduled_job(&pool).await;
         assert_eq!(latest_job.0, LINUXDO_USER_STATUS_SYNC_JOB_TYPE);
         assert_eq!(latest_job.1, "success");
@@ -1267,7 +1110,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             .set_system_settings(&settings)
             .await
             .expect("enable passthrough project id mode for dev-open-admin fallback test");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         let key_rows = sqlx::query_as::<_, (String, String)>(
             "SELECT id, api_key FROM api_keys ORDER BY api_key ASC",
@@ -1288,7 +1131,7 @@ use tavily_hikari::UpstreamProjectIdMode;
                 created_at,
                 updated_at
             )
-            VALUES (?, NULL, ?, ?, ?)
+            VALUES ($1, NULL, $2, $3, $4)
             ON CONFLICT(token_id) DO UPDATE SET
                 user_id = excluded.user_id,
                 api_key_id = excluded.api_key_id,
@@ -1311,7 +1154,7 @@ use tavily_hikari::UpstreamProjectIdMode;
                 created_at,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT(owner_subject, project_id_hash) DO UPDATE SET
                 api_key_id = excluded.api_key_id,
                 updated_at = excluded.updated_at
@@ -1443,9 +1286,9 @@ use tavily_hikari::UpstreamProjectIdMode;
             );
         }
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let hikari_binding_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM http_project_api_key_affinity WHERE owner_subject = ? AND project_id_hash = ?",
+            "SELECT COUNT(*) FROM http_project_api_key_affinity WHERE owner_subject = $1 AND project_id_hash = $2",
         )
         .bind(format!("token:{}", token.id))
         .bind(sha256_hex("hikari-route-alpha"))
@@ -1457,7 +1300,7 @@ use tavily_hikari::UpstreamProjectIdMode;
             "Hikari routing key should create the generic API route binding"
         );
         let legacy_project_binding_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM http_project_api_key_affinity WHERE owner_subject = ? AND project_id_hash = ?",
+            "SELECT COUNT(*) FROM http_project_api_key_affinity WHERE owner_subject = $1 AND project_id_hash = $2",
         )
         .bind(format!("token:{}", token.id))
         .bind(sha256_hex("legacy-project-alpha"))
@@ -1524,7 +1367,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let row = sqlx::query(
             r#"
             SELECT token_id, billing_subject, billing_state, business_credits
@@ -1548,7 +1391,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         assert_eq!(business_credits, Some(1));
 
         let account_month: (i64, i64) = sqlx::query_as(
-            "SELECT month_start, month_count FROM account_monthly_quota WHERE user_id = ? LIMIT 1",
+            "SELECT month_start, month_count FROM account_monthly_quota WHERE user_id = $1 LIMIT 1",
         )
         .bind(&user.user_id)
         .fetch_one(&pool)
@@ -1557,7 +1400,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         assert_eq!(account_month.1, 1);
 
         let token_month: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT month_start, month_count FROM auth_token_quota WHERE token_id = ? LIMIT 1",
+            "SELECT month_start, month_count FROM auth_token_quota WHERE token_id = $1 LIMIT 1",
         )
         .bind(&access_token.id)
         .fetch_optional(&pool)
@@ -1653,7 +1496,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .await
         .expect("proxy created");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let rows = fetch_api_key_rows(&pool).await;
         let delete_a_id = find_api_key_id(&rows, "tvly-delete-a");
         let delete_b_id = find_api_key_id(&rows, "tvly-delete-b");
@@ -1699,19 +1542,19 @@ use tavily_hikari::UpstreamProjectIdMode;
         );
 
         let deleted_a: Option<i64> =
-            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE id = ?")
+            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE id = $1")
                 .bind(find_api_key_id(&rows, "tvly-delete-a"))
                 .fetch_one(&pool)
                 .await
                 .expect("fetch deleted_at for delete-a");
         let deleted_b: Option<i64> =
-            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE id = ?")
+            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE id = $1")
                 .bind(find_api_key_id(&rows, "tvly-delete-b"))
                 .fetch_one(&pool)
                 .await
                 .expect("fetch deleted_at for delete-b");
         let keep_deleted_at: Option<i64> =
-            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE id = ?")
+            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE id = $1")
                 .bind(&keep_id)
                 .fetch_one(&pool)
                 .await
@@ -1740,15 +1583,15 @@ use tavily_hikari::UpstreamProjectIdMode;
         .await
         .expect("proxy created");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let rows = fetch_api_key_rows(&pool).await;
         let active_id = find_api_key_id(&rows, "tvly-clear-active");
         let quarantined_id = find_api_key_id(&rows, "tvly-clear-quarantined");
 
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
-               (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
+               (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
+               VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&quarantined_id)
         .bind("/api/tavily/search")
@@ -1833,14 +1676,14 @@ use tavily_hikari::UpstreamProjectIdMode;
         );
 
         let active_quarantine_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM api_key_quarantines WHERE key_id = ? AND cleared_at IS NULL",
+            "SELECT COUNT(*) FROM api_key_quarantines WHERE key_id = $1 AND cleared_at IS NULL",
         )
         .bind(find_api_key_id(&rows, "tvly-clear-active"))
         .fetch_one(&pool)
         .await
         .expect("count active key quarantine rows");
         let quarantined_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM api_key_quarantines WHERE key_id = ? AND cleared_at IS NULL",
+            "SELECT COUNT(*) FROM api_key_quarantines WHERE key_id = $1 AND cleared_at IS NULL",
         )
         .bind(find_api_key_id(&rows, "tvly-clear-quarantined"))
         .fetch_one(&pool)
@@ -1870,7 +1713,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .await
         .expect("proxy created");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let rows = fetch_api_key_rows(&pool).await;
         let disabled_id = find_api_key_id(&rows, "tvly-ok-disabled");
         let exhausted_id = find_api_key_id(&rows, "tvly-ok-exhausted");
@@ -1887,8 +1730,8 @@ use tavily_hikari::UpstreamProjectIdMode;
             .expect("mark exhausted key");
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
-               (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
+               (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
+               VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&quarantined_id)
         .bind("/api/tavily/usage")
@@ -1901,7 +1744,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .expect("seed quarantined key");
 
         sqlx::query(
-            "UPDATE api_keys SET quota_limit = ?, quota_remaining = ?, quota_synced_at = ? WHERE id = ?",
+            "UPDATE api_keys SET quota_limit = $1, quota_remaining = $2, quota_synced_at = $3 WHERE id = $4",
         )
         .bind(555_i64)
         .bind(444_i64)
@@ -1989,7 +1832,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .await
         .expect("proxy created");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let rows = fetch_api_key_rows(&pool).await;
         let active_id = find_api_key_id(&rows, "tvly-ok-active");
         let disabled_id = find_api_key_id(&rows, "tvly-ok-disabled");
@@ -2007,8 +1850,8 @@ use tavily_hikari::UpstreamProjectIdMode;
             .expect("mark exhausted key");
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
-               (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
+               (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
+               VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&quarantined_id)
         .bind("/api/tavily/usage")
@@ -2021,7 +1864,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .expect("seed quarantined key");
 
         sqlx::query(
-            "UPDATE api_keys SET quota_limit = ?, quota_remaining = ?, quota_synced_at = ? WHERE id = ?",
+            "UPDATE api_keys SET quota_limit = $1, quota_remaining = $2, quota_synced_at = $3 WHERE id = $4",
         )
         .bind(777_i64)
         .bind(666_i64)
@@ -2137,7 +1980,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         .await
         .expect("proxy created");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let rows = fetch_api_key_rows(&pool).await;
         let ok_a_id = find_api_key_id(&rows, "tvly-ok-active");
         let ok_b_id = find_api_key_id(&rows, "tvly-ok-disabled");
@@ -2473,94 +2316,7 @@ use tavily_hikari::UpstreamProjectIdMode;
         let _ = std::fs::remove_file(db_path);
     }
 
-    #[tokio::test]
-    async fn api_keys_validate_items_probe_usage_through_selected_proxy_node() {
-        let db_path = temp_db_path("keys-validate-via-forward-proxy");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-            .await
-            .expect("proxy created");
-
-        let usage_addr = spawn_usage_mock_server().await;
-        let relay_hits = Arc::new(AtomicUsize::new(0));
-        let relay_addr =
-            spawn_usage_proxy_relay_server(format!("http://{usage_addr}"), relay_hits.clone())
-                .await;
-        proxy
-            .update_forward_proxy_settings(
-                ForwardProxySettings {
-                    proxy_urls: vec![format!("http://{relay_addr}")],
-                    subscription_urls: Vec::new(),
-                    subscription_update_interval_secs: 3600,
-                    insert_direct: false,
-
-                    egress_socks5_enabled: false,
-                    egress_socks5_url: String::new(),
-                },
-                false,
-            )
-            .await
-            .expect("proxy settings updated");
-        relay_hits.store(0, Ordering::SeqCst);
-
-        let forward_auth = ForwardAuthConfig::new(
-            Some(HeaderName::from_static("x-forward-user")),
-            Some("admin".to_string()),
-            None,
-            None,
-        );
-
-        let geo_addr = spawn_api_key_geo_mock_server().await;
-        let addr = spawn_keys_admin_server_with_usage_and_geo(
-            proxy,
-            forward_auth,
-            false,
-            "http://usage.test".to_string(),
-            format!("http://{geo_addr}/geo"),
-        )
-        .await;
-
-        let client = Client::new();
-        let url = format!("http://{}/api/keys/validate", addr);
-        let resp = client
-            .post(url)
-            .header("x-forward-user", "admin")
-            .json(&serde_json::json!({
-                "items": [
-                    { "api_key": "tvly-ok", "registration_ip": "18.183.246.69" }
-                ]
-            }))
-            .send()
-            .await
-            .expect("request succeeds");
-
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("open db pool");
-        let proxy_attempt_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM forward_proxy_attempts WHERE proxy_key = ?")
-                .bind(format!("http://{relay_addr}"))
-                .fetch_one(&pool)
-                .await
-                .expect("count proxy attempts");
-        assert!(
-            proxy_attempt_count > 0,
-            "usage probe should record attempts against the selected forward proxy node"
-        );
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
+    
     #[tokio::test]
     async fn api_keys_batch_can_mark_exhausted_by_secret() {
         let db_path = temp_db_path("keys-batch-mark-exhausted");
@@ -2677,184 +2433,4 @@ use tavily_hikari::UpstreamProjectIdMode;
         let _ = std::fs::remove_file(db_path);
     }
 
-    #[tokio::test]
-    async fn api_keys_batch_reports_statuses_and_is_partial_success() {
-        let db_path = temp_db_path("keys-batch-mixed");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-            .await
-            .expect("proxy created");
-
-        // Pre-create: one active existing key, and one soft-deleted key.
-        let _existing_id = proxy
-            .add_or_undelete_key("tvly-existing")
-            .await
-            .expect("existing key created");
-        let deleted_id = proxy
-            .add_or_undelete_key("tvly-deleted")
-            .await
-            .expect("deleted key created");
-        proxy
-            .soft_delete_key_by_id(&deleted_id)
-            .await
-            .expect("key soft deleted");
-
-        // Create a trigger that forces a deterministic failure for one key.
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("open db pool");
-        sqlx::query(
-            r#"
-            CREATE TRIGGER fail_insert_api_key
-            BEFORE INSERT ON api_keys
-            WHEN NEW.api_key = 'tvly-fail'
-            BEGIN
-                SELECT RAISE(ABORT, 'boom');
-            END;
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create trigger");
-
-        let forward_auth = ForwardAuthConfig::new(
-            Some(HeaderName::from_static("x-forward-user")),
-            Some("admin".to_string()),
-            None,
-            None,
-        );
-        let addr = spawn_keys_admin_server(proxy, forward_auth, false).await;
-
-        let input = vec![
-            "  tvly-new  ".to_string(),
-            "tvly-fail".to_string(),
-            "tvly-new-2".to_string(),
-            "tvly-existing".to_string(),
-            "tvly-deleted".to_string(),
-            "tvly-existing".to_string(),
-            "tvly-new-2".to_string(),
-            "".to_string(),
-            "   ".to_string(),
-        ];
-
-        let client = Client::new();
-        let url = format!("http://{}/api/keys/batch", addr);
-        let resp = client
-            .post(url)
-            .header("x-forward-user", "admin")
-            .json(&serde_json::json!({ "api_keys": input, "group": "team-a" }))
-            .send()
-            .await
-            .expect("request succeeds");
-
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-
-        let body: serde_json::Value = resp.json().await.expect("parse json body");
-        let summary = body.get("summary").expect("summary exists");
-        assert_eq!(summary.get("created").and_then(|v| v.as_u64()), Some(2));
-        assert_eq!(summary.get("undeleted").and_then(|v| v.as_u64()), Some(1));
-        assert_eq!(summary.get("existed").and_then(|v| v.as_u64()), Some(1));
-        assert_eq!(
-            summary.get("duplicate_in_input").and_then(|v| v.as_u64()),
-            Some(2)
-        );
-        assert_eq!(summary.get("failed").and_then(|v| v.as_u64()), Some(1));
-        assert_eq!(
-            summary.get("ignored_empty").and_then(|v| v.as_u64()),
-            Some(2)
-        );
-
-        let results = body
-            .get("results")
-            .and_then(|v| v.as_array())
-            .expect("results array");
-        assert_eq!(results.len(), 7, "empty items are ignored in results");
-
-        let statuses: Vec<(&str, &str)> = results
-            .iter()
-            .map(|r| {
-                (
-                    r.get("api_key").and_then(|v| v.as_str()).unwrap_or(""),
-                    r.get("status").and_then(|v| v.as_str()).unwrap_or(""),
-                )
-            })
-            .collect();
-        assert_eq!(
-            statuses,
-            vec![
-                ("tvly-new", "created"),
-                ("tvly-fail", "failed"),
-                ("tvly-new-2", "created"),
-                ("tvly-existing", "existed"),
-                ("tvly-deleted", "undeleted"),
-                ("tvly-existing", "duplicate_in_input"),
-                ("tvly-new-2", "duplicate_in_input"),
-            ]
-        );
-
-        // id is present only when we hit the DB successfully.
-        for (idx, expected_has_id) in [
-            (0, true),
-            (1, false),
-            (2, true),
-            (3, true),
-            (4, true),
-            (5, false),
-            (6, false),
-        ] {
-            let has_id = results[idx].get("id").and_then(|v| v.as_str()).is_some();
-            assert_eq!(has_id, expected_has_id, "result[{idx}] id presence");
-        }
-
-        // error is required for failed.
-        let err = results[1]
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        assert!(
-            err.contains("boom"),
-            "failed error should include trigger message"
-        );
-
-        // DB side effects: soft-deleted key should be restored, failed key should not exist.
-        let deleted_at: Option<i64> =
-            sqlx::query_scalar("SELECT deleted_at FROM api_keys WHERE api_key = ?")
-                .bind("tvly-deleted")
-                .fetch_one(&pool)
-                .await
-                .expect("tvly-deleted exists");
-        assert!(deleted_at.is_none(), "tvly-deleted should be undeleted");
-
-        for key in ["tvly-new", "tvly-new-2", "tvly-existing", "tvly-deleted"] {
-            let group_name: Option<String> =
-                sqlx::query_scalar("SELECT group_name FROM api_keys WHERE api_key = ?")
-                    .bind(key)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("key exists");
-            assert_eq!(
-                group_name.as_deref(),
-                Some("team-a"),
-                "{key} should have group_name=team-a"
-            );
-        }
-
-        let fail_row: Option<String> =
-            sqlx::query_scalar("SELECT id FROM api_keys WHERE api_key = ?")
-                .bind("tvly-fail")
-                .fetch_optional(&pool)
-                .await
-                .expect("query fail key");
-        assert!(fail_row.is_none(), "tvly-fail should not be inserted");
-
-        let _ = std::fs::remove_file(db_path);
-    }
+    

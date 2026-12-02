@@ -67,10 +67,10 @@ async fn request_stats_coalescer_flushes_rate5m_series_after_background_persist(
     let now = Utc::now();
     let current_bucket_start = now.timestamp() - now.timestamp().rem_euclid(SECS_PER_FIVE_MINUTES);
     let chart_start = current_bucket_start - 287 * SECS_PER_FIVE_MINUTES;
-    sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET created_at = $1 WHERE id = $2")
         .bind(chart_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("backdate user creation");
     proxy
@@ -304,12 +304,12 @@ async fn request_stats_coalescer_flush_preserves_secondary_success_rate5m_rollup
         .await
         .expect("record linked primary batch token log");
 
-    sqlx::query("UPDATE auth_token_logs SET created_at = ?, request_user_id = ? WHERE request_log_id IN (?, ?)")
+    sqlx::query("UPDATE auth_token_logs SET created_at = $1, request_user_id = $2 WHERE request_log_id IN ($3, $4)")
         .bind(created_at)
         .bind(&user.user_id)
         .bind(secondary_request_log_id)
         .bind(primary_request_log_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("align batch token log ownership and time");
 
@@ -424,7 +424,7 @@ async fn account_usage_rollup_rebuild_backfills_full_month_chart_horizon() {
             billing_subject,
             billing_state,
             request_user_id
-        ) VALUES (?, 'POST', '/api/tavily/search', NULL, 200, 200, ?, NULL, ?, 1, ?, ?, ?, ?)
+        ) VALUES ($1, 'POST', '/api/tavily/search', NULL, 200, 200, $2, NULL, $3, 1, $4, $5, $6, $7)
         "#,
     )
     .bind(&token.id)
@@ -434,7 +434,7 @@ async fn account_usage_rollup_rebuild_backfills_full_month_chart_horizon() {
     .bind(format!("account:{}", user.user_id))
     .bind(BILLING_STATE_CHARGED)
     .bind(&user.user_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert old monthly account log");
 
@@ -600,10 +600,10 @@ async fn user_dashboard_overview_quota_progress_preserves_future_slots_and_utc_m
     let first_charge_at = current_hour_start;
     let latest_charge_at = current_five_minute_start.saturating_add(1).min(now_ts);
 
-    sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET created_at = $1 WHERE id = $2")
         .bind(current_hour_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("backdate user creation");
 
@@ -625,7 +625,7 @@ async fn user_dashboard_overview_quota_progress_preserves_future_slots_and_utc_m
                 billing_subject,
                 billing_state,
                 request_user_id
-            ) VALUES (?, 'POST', '/api/tavily/search', NULL, 200, 200, ?, NULL, ?, 1, ?, ?, ?, ?)
+            ) VALUES ($1, 'POST', '/api/tavily/search', NULL, 200, 200, $2, NULL, $3, 1, $4, $5, $6, $7)
             "#,
         )
         .bind(&token.id)
@@ -635,7 +635,7 @@ async fn user_dashboard_overview_quota_progress_preserves_future_slots_and_utc_m
         .bind(format!("account:{}", user.user_id))
         .bind(BILLING_STATE_CHARGED)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("insert charged quota log");
     }
@@ -787,17 +787,17 @@ async fn account_limit_snapshot_backfill_preserves_history_for_existing_custom_r
         .await
         .expect("set custom request rate");
     sqlx::query("DELETE FROM request_rate_limit_snapshots")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear request snapshots");
 
     let now = Utc::now().timestamp();
     let current_bucket_start = now - now.rem_euclid(SECS_PER_FIVE_MINUTES);
     let chart_start = current_bucket_start - 287 * SECS_PER_FIVE_MINUTES;
-    sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET created_at = $1 WHERE id = $2")
         .bind(chart_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("backdate user creation");
     proxy
@@ -808,9 +808,9 @@ async fn account_limit_snapshot_backfill_preserves_history_for_existing_custom_r
         )
         .await
         .expect("set rate5m coverage start");
-    sqlx::query("DELETE FROM meta WHERE key = ?")
+    sqlx::query("DELETE FROM meta WHERE key = $1")
         .bind(META_KEY_ACCOUNT_LIMIT_SNAPSHOT_BACKFILL_V1)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear snapshot backfill marker");
 
@@ -861,17 +861,17 @@ async fn account_limit_snapshot_backfill_treats_absent_request_limit_setting_as_
 
     let default_limit = request_rate_limit();
     sqlx::query("DELETE FROM request_rate_limit_snapshots")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear request snapshots");
 
     let now = Utc::now().timestamp();
     let current_bucket_start = now - now.rem_euclid(SECS_PER_FIVE_MINUTES);
     let chart_start = current_bucket_start - 287 * SECS_PER_FIVE_MINUTES;
-    sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET created_at = $1 WHERE id = $2")
         .bind(chart_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("backdate user creation");
     proxy
@@ -882,9 +882,9 @@ async fn account_limit_snapshot_backfill_treats_absent_request_limit_setting_as_
         )
         .await
         .expect("set rate5m coverage start");
-    sqlx::query("DELETE FROM meta WHERE key = ?")
+    sqlx::query("DELETE FROM meta WHERE key = $1")
         .bind(META_KEY_ACCOUNT_LIMIT_SNAPSHOT_BACKFILL_V1)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear snapshot backfill marker");
 
@@ -945,17 +945,17 @@ async fn account_limit_snapshot_backfill_treats_persisted_default_request_limit_
         .await
         .expect("persist default request rate");
     sqlx::query("DELETE FROM request_rate_limit_snapshots")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear request snapshots");
 
     let now = Utc::now().timestamp();
     let current_bucket_start = now - now.rem_euclid(SECS_PER_FIVE_MINUTES);
     let chart_start = current_bucket_start - 287 * SECS_PER_FIVE_MINUTES;
-    sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET created_at = $1 WHERE id = $2")
         .bind(chart_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("backdate user creation");
     proxy
@@ -966,9 +966,9 @@ async fn account_limit_snapshot_backfill_treats_persisted_default_request_limit_
         )
         .await
         .expect("set rate5m coverage start");
-    sqlx::query("DELETE FROM meta WHERE key = ?")
+    sqlx::query("DELETE FROM meta WHERE key = $1")
         .bind(META_KEY_ACCOUNT_LIMIT_SNAPSHOT_BACKFILL_V1)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear snapshot backfill marker");
 
@@ -1057,10 +1057,10 @@ async fn admin_user_usage_series_business_calls_1h_ignores_legacy_rollup_coverag
     let now = Utc::now().timestamp();
     let current_bucket_start = now - now.rem_euclid(SECS_PER_FIVE_MINUTES);
     let start = current_bucket_start - 287 * SECS_PER_FIVE_MINUTES;
-    sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET created_at = $1 WHERE id = $2")
         .bind(start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("backdate user creation");
 
@@ -1111,21 +1111,21 @@ async fn admin_user_usage_series_business_calls_1h_applies_snapshot_limit_per_fi
     let current_bucket_start = now - now.rem_euclid(SECS_PER_FIVE_MINUTES);
     let start = current_bucket_start - 287 * SECS_PER_FIVE_MINUTES;
     let signup_at = start + 30 * SECS_PER_MINUTE;
-    sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET created_at = $1 WHERE id = $2")
         .bind(signup_at)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("backdate user creation");
-    sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = ?")
+    sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = $1")
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear auto quota snapshots");
     sqlx::query(
         r#"INSERT INTO account_quota_limit_snapshots
            (user_id, changed_at, business_calls_1h_limit, daily_credits_limit, monthly_credits_limit)
-           VALUES (?, ?, ?, ?, ?)"#,
+           VALUES ($1, $2, $3, $4, $5)"#,
     )
     .bind(&user.user_id)
     .bind(signup_at)
@@ -1133,7 +1133,7 @@ async fn admin_user_usage_series_business_calls_1h_applies_snapshot_limit_per_fi
     .bind(120_i64)
     .bind(300_i64)
     .bind(2_000_i64)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed deterministic quota snapshot");
 
@@ -1256,21 +1256,21 @@ async fn account_limit_snapshot_backfill_treats_unchanged_default_quota_as_long_
     let now = Utc::now().timestamp();
     let current_bucket_start = now - now.rem_euclid(SECS_PER_HOUR);
     let chart_start = current_bucket_start - 71 * SECS_PER_HOUR;
-    sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET created_at = $1 WHERE id = $2")
         .bind(chart_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("backdate user creation");
 
-    sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = ?")
+    sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = $1")
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear quota snapshots");
-    sqlx::query("DELETE FROM account_quota_limits WHERE user_id = ?")
+    sqlx::query("DELETE FROM account_quota_limits WHERE user_id = $1")
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear quota row");
     proxy
@@ -1281,9 +1281,9 @@ async fn account_limit_snapshot_backfill_treats_unchanged_default_quota_as_long_
         )
         .await
         .expect("set quota1h coverage start");
-    sqlx::query("DELETE FROM meta WHERE key = ?")
+    sqlx::query("DELETE FROM meta WHERE key = $1")
         .bind(META_KEY_ACCOUNT_LIMIT_SNAPSHOT_BACKFILL_V1)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear snapshot backfill marker");
 
@@ -1335,10 +1335,10 @@ async fn account_limit_snapshot_backfill_preserves_gaps_for_existing_custom_quot
     let now = Utc::now().timestamp();
     let current_bucket_start = now - now.rem_euclid(SECS_PER_HOUR);
     let chart_start = current_bucket_start - 71 * SECS_PER_HOUR;
-    sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET created_at = $1 WHERE id = $2")
         .bind(chart_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("backdate user creation");
 
@@ -1346,9 +1346,9 @@ async fn account_limit_snapshot_backfill_preserves_gaps_for_existing_custom_quot
         .update_account_business_quota_limits(&user.user_id, 480, 4_800, 48_000)
         .await
         .expect("set custom quota");
-    sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = ?")
+    sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = $1")
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear quota snapshots");
     proxy
@@ -1359,9 +1359,9 @@ async fn account_limit_snapshot_backfill_preserves_gaps_for_existing_custom_quot
         )
         .await
         .expect("set quota1h coverage start");
-    sqlx::query("DELETE FROM meta WHERE key = ?")
+    sqlx::query("DELETE FROM meta WHERE key = $1")
         .bind(META_KEY_ACCOUNT_LIMIT_SNAPSHOT_BACKFILL_V1)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear snapshot backfill marker");
 
@@ -1501,18 +1501,18 @@ async fn monthly_blocked_key_count_excludes_quota_exhausted_and_counts_only_bloc
 
     let now = Utc::now().timestamp();
     let month_start = start_of_month(Utc::now()).timestamp();
-    sqlx::query("UPDATE api_keys SET status = ? WHERE id = ?")
+    sqlx::query("UPDATE api_keys SET status = $1 WHERE id = $2")
         .bind(STATUS_EXHAUSTED)
         .bind(&exhausted_key_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("mark key exhausted");
     sqlx::query(
         r#"INSERT INTO api_key_quarantines
            (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-           VALUES (?, ?, 'system', 'quota_exhausted', 'Upstream quota exhausted', 'not a blocked key', ?, NULL),
-                  (?, ?, 'system', 'account_deactivated', 'Upstream account deactivated', 'blocked key', ?, NULL),
-                  (?, ?, 'system', 'account_deactivated', 'Upstream account deactivated', 'blocked key after quota', ?, NULL)"#,
+           VALUES ($1, $2, 'system', 'quota_exhausted', 'Upstream quota exhausted', 'not a blocked key', $3, NULL),
+                  ($4, $5, 'system', 'account_deactivated', 'Upstream account deactivated', 'blocked key', $6, NULL),
+                  ($7, $8, 'system', 'account_deactivated', 'Upstream account deactivated', 'blocked key after quota', $9, NULL)"#,
     )
     .bind("blocked-count-quota-quarantine")
     .bind(&quota_quarantine_key_id)
@@ -1523,7 +1523,7 @@ async fn monthly_blocked_key_count_excludes_quota_exhausted_and_counts_only_bloc
     .bind("blocked-count-quota-then-blocked")
     .bind(&quota_then_blocked_key_id)
     .bind(now)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed quarantines");
 
@@ -1558,7 +1558,7 @@ async fn monthly_blocked_key_count_excludes_quota_exhausted_and_counts_only_bloc
                 subject_kind, subject_id, key_id, month_start, created_at, updated_at,
                 latest_break_at, key_status, reason_code, reason_summary, source,
                 breaker_token_id, breaker_user_id, breaker_user_display_name, manual_actor_display_name
-            ) VALUES ('user', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'auto', NULL, ?, NULL, NULL)"#,
+            ) VALUES ('user', $1, $2, $3, $4, $5, $6, $7, $8, $9, 'auto', NULL, $10, NULL, NULL)"#,
         )
         .bind(&user.user_id)
         .bind(key_id)
@@ -1570,7 +1570,7 @@ async fn monthly_blocked_key_count_excludes_quota_exhausted_and_counts_only_bloc
         .bind(reason_code)
         .bind(reason_summary)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("seed subject key breakage");
     }
@@ -1661,9 +1661,9 @@ async fn startup_does_not_backfill_request_log_user_snapshots() {
         )
         .await
         .expect("record linked token attempt");
-    sqlx::query("UPDATE request_logs SET request_user_id = NULL WHERE id = ?")
+    sqlx::query("UPDATE request_logs SET request_user_id = NULL WHERE id = $1")
         .bind(request_log_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear request user id");
     drop(proxy);
@@ -1672,142 +1672,12 @@ async fn startup_does_not_backfill_request_log_user_snapshots() {
         .await
         .expect("proxy reopened");
     let request_user_id: Option<String> =
-        sqlx::query_scalar("SELECT request_user_id FROM request_logs WHERE id = ?")
+        sqlx::query_scalar("SELECT request_user_id FROM request_logs WHERE id = $1")
             .bind(request_log_id)
-            .fetch_one(&reopened.key_store.pool)
+            .fetch_one(reopened.key_store.pg().expect("pg pool"))
             .await
             .expect("reload request user id after startup");
     assert_eq!(request_user_id, None);
-
-    let _ = std::fs::remove_file(db_path);
-}
-
-#[tokio::test]
-async fn request_user_id_backfill_runs_in_resumable_batches() {
-    let db_path = temp_db_path("request-user-id-backfill-resumable");
-    let db_str = db_path.to_string_lossy().to_string();
-
-    let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
-        .await
-        .expect("proxy created");
-    let user = proxy
-        .upsert_oauth_account(&OAuthAccountProfile {
-            provider: "github".to_string(),
-            provider_user_id: "request-user-backfill-resumable".to_string(),
-            username: Some("request_user_backfill_resumable".to_string()),
-            name: Some("Request User Backfill Resumable".to_string()),
-            avatar_template: None,
-            active: true,
-            trust_level: None,
-            raw_payload_json: None,
-        })
-        .await
-        .expect("upsert user");
-    let token = proxy
-        .ensure_user_token_binding(&user.user_id, Some("request-user-backfill-resumable"))
-        .await
-        .expect("bind token");
-
-    for index in 0..3 {
-        let request_log_id = proxy
-            .record_local_request_log_without_key(
-                Some(&token.id),
-                &Method::GET,
-                "/search",
-                Some(&format!("q=request-user-backfill-resumable-{index}")),
-                StatusCode::OK,
-                Some(200),
-                b"{}",
-                b"{}",
-                OUTCOME_SUCCESS,
-                None,
-                &[],
-                &[],
-                None,
-            )
-            .await
-            .expect("record token attempt");
-        proxy
-            .record_token_attempt_request_log_metadata(
-                &token.id,
-                &Method::GET,
-                "/search",
-                Some(&format!("q=request-user-backfill-resumable-{index}")),
-                Some(StatusCode::OK.as_u16() as i64),
-                Some(200),
-                true,
-                OUTCOME_SUCCESS,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(request_log_id),
-            )
-            .await
-            .expect("record linked token attempt");
-    }
-
-    sqlx::query("UPDATE request_logs SET created_at = ?")
-        .bind(Utc::now().timestamp() - 120)
-        .execute(&proxy.key_store.pool)
-        .await
-        .expect("age request logs past backfill stability grace");
-    sqlx::query("UPDATE request_logs SET request_user_id = NULL")
-        .execute(&proxy.key_store.pool)
-        .await
-        .expect("clear request user snapshots");
-
-    let first = crate::store::run_request_user_id_backfill_with_pool(
-        &proxy.key_store.pool,
-        2,
-        &proxy.key_store.backend_time,
-    )
-    .await
-    .expect("run first request user id backfill batch");
-    assert_eq!(first.rows_scanned, 2);
-    assert_eq!(first.rows_updated, 2);
-    assert_eq!(first.cursor_after, 2);
-
-    let filled_after_first: i64 = sqlx::query_scalar(
-        r#"
-        SELECT COUNT(*)
-        FROM request_logs
-        WHERE request_user_id = ?
-        "#,
-    )
-    .bind(&user.user_id)
-    .fetch_one(&proxy.key_store.pool)
-    .await
-    .expect("count filled request logs after first batch");
-    assert_eq!(filled_after_first, 2);
-
-    let second = crate::store::run_request_user_id_backfill_with_pool(
-        &proxy.key_store.pool,
-        2,
-        &proxy.key_store.backend_time,
-    )
-    .await
-    .expect("run second request user id backfill batch");
-    assert_eq!(second.cursor_before, 2);
-    assert_eq!(second.rows_scanned, 1);
-    assert_eq!(second.rows_updated, 1);
-
-    let filled_after_second: i64 = sqlx::query_scalar(
-        r#"
-        SELECT COUNT(*)
-        FROM request_logs
-        WHERE request_user_id = ?
-        "#,
-    )
-    .bind(&user.user_id)
-    .fetch_one(&proxy.key_store.pool)
-    .await
-    .expect("count filled request logs after second batch");
-    assert_eq!(filled_after_second, 3);
 
     let _ = std::fs::remove_file(db_path);
 }
@@ -1844,28 +1714,28 @@ async fn admin_user_usage_series_rate5m_uses_historical_request_limit_snapshots(
         .await
         .expect("set current request rate");
     sqlx::query("DELETE FROM request_rate_limit_snapshots")
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear auto request snapshots");
 
     let now = Utc::now();
     let current_bucket_start = now.timestamp() - now.timestamp().rem_euclid(SECS_PER_FIVE_MINUTES);
     let start = current_bucket_start - 287 * SECS_PER_FIVE_MINUTES;
-    sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET created_at = $1 WHERE id = $2")
         .bind(start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("backdate user creation");
     sqlx::query(
         r#"INSERT INTO request_rate_limit_snapshots (changed_at, limit_value)
-           VALUES (?, ?), (?, ?)"#,
+           VALUES ($1, $2), ($3, $4)"#,
     )
     .bind(start + 48 * SECS_PER_FIVE_MINUTES + 120)
     .bind(80)
     .bind(start + 200 * SECS_PER_FIVE_MINUTES + 120)
     .bind(120)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed deterministic request rate snapshots");
 
@@ -1916,25 +1786,25 @@ async fn admin_user_usage_series_business_calls_1h_uses_historical_limit_snapsho
         .update_account_business_quota_limits(&user.user_id, 600, 6_000, 60_000)
         .await
         .expect("update current business quota");
-    sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = ?")
+    sqlx::query("DELETE FROM account_quota_limit_snapshots WHERE user_id = $1")
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear auto snapshots");
 
     let now = Utc::now();
     let current_bucket_start = now.timestamp() - now.timestamp().rem_euclid(SECS_PER_FIVE_MINUTES);
     let start = current_bucket_start - 287 * SECS_PER_FIVE_MINUTES;
-    sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET created_at = $1 WHERE id = $2")
         .bind(start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("backdate user creation");
     sqlx::query(
         r#"INSERT INTO account_quota_limit_snapshots
            (user_id, changed_at, business_calls_1h_limit, daily_credits_limit, monthly_credits_limit)
-           VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)"#,
+           VALUES ($1, $2, $3, $4, $5), ($6, $7, $8, $9, $10), ($11, $12, $13, $14, $15)"#,
     )
     .bind(&user.user_id)
     .bind(start + 72 * SECS_PER_FIVE_MINUTES + 60)
@@ -1951,7 +1821,7 @@ async fn admin_user_usage_series_business_calls_1h_uses_historical_limit_snapsho
     .bind(600)
     .bind(6_000)
     .bind(60_000)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed deterministic business calls quota snapshots");
 
@@ -2030,13 +1900,13 @@ async fn account_usage_rollup_rebuild_preserves_request_time_user_binding() {
         r#"
         SELECT created_at, request_user_id
         FROM auth_token_logs
-        WHERE token_id = ?
+        WHERE token_id = $1
         ORDER BY id DESC
         LIMIT 1
         "#,
     )
     .bind(&token.id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read stored request owner snapshot");
     assert_eq!(
@@ -2047,14 +1917,14 @@ async fn account_usage_rollup_rebuild_preserves_request_time_user_binding() {
     sqlx::query(
         r#"
         UPDATE user_token_bindings
-        SET user_id = ?, updated_at = ?
-        WHERE token_id = ?
+        SET user_id = $1, updated_at = $2
+        WHERE token_id = $3
         "#,
     )
     .bind(&second_user.user_id)
     .bind(created_at + 1)
     .bind(&token.id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("rebind token to second user");
     proxy
@@ -2143,13 +2013,13 @@ async fn account_usage_rollup_rebuild_uses_current_binding_for_pre_migration_req
         r#"
         SELECT created_at
         FROM auth_token_logs
-        WHERE token_id = ?
+        WHERE token_id = $1
         ORDER BY id DESC
         LIMIT 1
         "#,
     )
     .bind(&token.id)
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("load pre-migration request log");
     sqlx::query(
@@ -2157,11 +2027,11 @@ async fn account_usage_rollup_rebuild_uses_current_binding_for_pre_migration_req
         UPDATE auth_token_logs
         SET request_user_id = NULL,
             billing_subject = NULL
-        WHERE token_id = ?
+        WHERE token_id = $1
         "#,
     )
     .bind(&token.id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("strip request-time ownership to simulate pre-migration rows");
 
@@ -2213,10 +2083,10 @@ async fn account_usage_rollup_rebuild_zero_fills_inactive_rate5m_window() {
     let now = Utc::now().timestamp();
     let current_bucket_start = now - now.rem_euclid(SECS_PER_FIVE_MINUTES);
     let window_start = current_bucket_start - 287 * SECS_PER_FIVE_MINUTES;
-    sqlx::query("UPDATE users SET created_at = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET created_at = $1 WHERE id = $2")
         .bind(window_start)
         .bind(&user.user_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("backdate user creation");
 
@@ -2273,7 +2143,7 @@ async fn account_usage_rollup_rebuild_clears_stale_rate5m_buckets_without_logs()
             bucket_start,
             value,
             updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, $6)
         "#,
     )
     .bind(&user.user_id)
@@ -2282,7 +2152,7 @@ async fn account_usage_rollup_rebuild_clears_stale_rate5m_buckets_without_logs()
     .bind(stale_bucket_start)
     .bind(9_i64)
     .bind(Utc::now().timestamp())
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("insert stale rate5m rollup");
 
@@ -2428,32 +2298,32 @@ async fn account_usage_rollup_rebuild_preserves_mcp_batch_successes_when_request
         .await
         .expect("record linked primary batch token log");
 
-    sqlx::query("UPDATE auth_token_logs SET created_at = ?, request_user_id = ? WHERE request_log_id IN (?, ?)")
+    sqlx::query("UPDATE auth_token_logs SET created_at = $1, request_user_id = $2 WHERE request_log_id IN ($3, $4)")
         .bind(created_at)
         .bind(&user.user_id)
         .bind(secondary_request_log_id)
         .bind(primary_request_log_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("align batch token log ownership and time");
-    sqlx::query("UPDATE request_logs SET request_body = NULL WHERE id IN (?, ?)")
+    sqlx::query("UPDATE request_logs SET request_body = NULL WHERE id IN ($1, $2)")
         .bind(secondary_request_log_id)
         .bind(primary_request_log_id)
-        .execute(&proxy.key_store.pool)
+        .execute(proxy.key_store.pg().expect("pg pool"))
         .await
         .expect("clear request bodies to force stored fallback");
     let secondary_request_log_row: (String, Option<Vec<u8>>) =
-        sqlx::query_as("SELECT request_kind_key, request_body FROM request_logs WHERE id = ?")
+        sqlx::query_as("SELECT request_kind_key, request_body FROM request_logs WHERE id = $1")
             .bind(secondary_request_log_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("load linked secondary request log row");
     assert_eq!(secondary_request_log_row.0, "mcp:batch");
     assert_eq!(secondary_request_log_row.1, None);
     let primary_request_log_row: (String, Option<Vec<u8>>) =
-        sqlx::query_as("SELECT request_kind_key, request_body FROM request_logs WHERE id = ?")
+        sqlx::query_as("SELECT request_kind_key, request_body FROM request_logs WHERE id = $1")
             .bind(primary_request_log_id)
-            .fetch_one(&proxy.key_store.pool)
+            .fetch_one(proxy.key_store.pg().expect("pg pool"))
             .await
             .expect("load linked primary request log row");
     assert_eq!(primary_request_log_row.0, "mcp:batch");
@@ -2601,12 +2471,12 @@ async fn account_usage_rollup_rebuild_uses_request_body_for_non_billable_mcp_bat
         .expect("record linked non-billable batch token log");
 
     sqlx::query(
-        "UPDATE auth_token_logs SET created_at = ?, request_user_id = ? WHERE request_log_id = ?",
+        "UPDATE auth_token_logs SET created_at = $1, request_user_id = $2 WHERE request_log_id = $3",
     )
     .bind(created_at)
     .bind(&user.user_id)
     .bind(request_log_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("align token log ownership and time");
 
@@ -2826,21 +2696,21 @@ async fn user_rankings_partial_range_counts_non_billable_mcp_batch_by_request_bo
         .expect("record other token log");
 
     sqlx::query(
-        "UPDATE auth_token_logs SET created_at = ?, request_user_id = ? WHERE request_log_id = ?",
+        "UPDATE auth_token_logs SET created_at = $1, request_user_id = $2 WHERE request_log_id = $3",
     )
     .bind(partial_created_at)
     .bind(&valuable_user.user_id)
     .bind(valuable_request_log_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("align valuable token log");
     sqlx::query(
-        "UPDATE auth_token_logs SET created_at = ?, request_user_id = ? WHERE request_log_id = ?",
+        "UPDATE auth_token_logs SET created_at = $1, request_user_id = $2 WHERE request_log_id = $3",
     )
     .bind(partial_created_at)
     .bind(&other_user.user_id)
     .bind(other_request_log_id)
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("align other token log");
 

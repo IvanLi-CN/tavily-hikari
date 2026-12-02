@@ -15,7 +15,7 @@ use chrono::Utc;
 use nanoid::nanoid;
 use reqwest::Client;
 use serde_json::Value;
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -153,13 +153,21 @@ async fn initialize_mcp_session(client: &Client, mcp_url: &str, token: &str) -> 
         .expect("initialize should return mcp-session-id")
 }
 
-fn spawn_backend_process_with_urls(
+fn test_database_url() -> String {
+    let base = std::env::var("TAVILY_TEST_PG_URL")
+        .expect("TAVILY_TEST_PG_URL must name the test database");
+    tavily_hikari::with_test_search_path(&tavily_hikari::test_database_url_with_isolation(&base))
+}
+
+async fn spawn_backend_process_with_urls(
     port: u16,
     upstream: &str,
     usage_base: &str,
     db_path: PathBuf,
     dev_open_admin: bool,
 ) -> BackendGuard {
+    let database_url = test_database_url();
+    tavily_hikari::ensure_test_database(&database_url).await;
     let binary = support_binaries::resolve_support_binary(
         "TAVILY_HIKARI_TEST_BIN",
         env!("CARGO_BIN_EXE_tavily-hikari"),
@@ -171,6 +179,9 @@ fn spawn_backend_process_with_urls(
         .arg(port.to_string())
         .arg("--db-path")
         .arg(&db_path)
+        .arg("--database-url")
+        .arg(&database_url)
+        .arg("--no-auto-migrate")
         .arg("--keys")
         .arg("tvly-test-key")
         .arg("--upstream")
@@ -218,7 +229,8 @@ async fn spawn_backend_ready_with_urls(
             usage_base,
             db_path.clone(),
             dev_open_admin,
-        );
+        )
+        .await;
         if wait_for_health_ready(port).await {
             return (backend, port);
         }
@@ -283,16 +295,20 @@ async fn assert_upstream_rewrite_contract_with_usage_base(
     assert_eq!(forwarded_api_key, "tvly-test-key");
 }
 
-async fn insert_auth_token(db_path: &Path, id: &str, secret: &str) {
-    let db_url = format!("sqlite://{}", db_path.display());
-    let pool = SqlitePool::connect(&db_url).await.expect("connect sqlite");
+async fn insert_auth_token(_db_path: &Path, id: &str, secret: &str) {
+    let db_url = test_database_url();
+    tavily_hikari::ensure_test_database(&db_url).await;
+    let pool = PgPool::connect(&db_url)
+        .await
+        .expect("connect the test database");
     let now = Utc::now().timestamp();
     sqlx::query(
         r#"
         INSERT INTO auth_tokens
             (id, secret, enabled, note, group_name, total_requests, created_at, last_used_at, deleted_at)
         VALUES
-            (?, ?, 1, '', NULL, 0, ?, NULL, NULL)
+            ($1, $2, 1, '', NULL, 0, $3, NULL, NULL)
+        ON CONFLICT (id) DO UPDATE SET secret = EXCLUDED.secret
         "#,
     )
     .bind(id)

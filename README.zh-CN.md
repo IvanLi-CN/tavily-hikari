@@ -8,7 +8,7 @@
 
 ![Tavily Hikari social preview](docs/assets/tavily-hikari-social-preview.png)
 
-Tavily Hikari 是一个面向 MCP (Model Context Protocol) 的 Tavily 代理层，基于 Rust + Axum 构建，具备多密钥轮询、匿名透传与细粒度审计能力。后端通过 SQLite 维护密钥状态与请求日志，前端使用 React + Vite 提供实时的可视化运维界面，可直接查看 Key 健康、告警与历史流量。
+Tavily Hikari 是一个面向 MCP (Model Context Protocol) 的 Tavily 代理层，基于 Rust + Axum 构建，具备多密钥轮询、匿名透传与细粒度审计能力。后端通过 PostgreSQL 维护密钥状态与请求日志，前端使用 React + Vite 提供实时的可视化运维界面，可直接查看 Key 健康、告警与历史流量。
 
 ## 文档站与 Storybook
 
@@ -27,7 +27,7 @@ Tavily Hikari 是一个面向 MCP (Model Context Protocol) 的 Tavily 代理层�
 
 ## 功能亮点
 
-- **多密钥轮询 + 亲和**：SQLite 记录每个 Key 的最近使用时间，并为访问令牌（access token）维护一个短期“亲和”关系——在一段时间窗口内，同一 token 会优先命中同一把 Tavily API key；亲和关系失效或 Key 状态变化（耗尽/禁用）时，再通过全局“最久未使用”策略在健康 Key 间重新分配，以尽量均衡磨损。
+- **多密钥轮询 + 亲和**：PostgreSQL 记录每个 Key 的最近使用时间，并为访问令牌（access token）维护一个短期“亲和”关系——在一段时间窗口内，同一 token 会优先命中同一把 Tavily API key；亲和关系失效或 Key 状态变化（耗尽/禁用）时，再通过全局“最久未使用”策略在健康 Key 间重新分配，以尽量均衡磨损。
 - **短 ID 与密钥密级隔离**：每个 Tavily Key 会生成 4 位 nanoid，对外只暴露短 ID；真实 Key 仅管理员 API/Web 控制台可读取。
 - **健康巡检**：一旦收到 Tavily 432（额度耗尽）会把 Key 标记为 `exhausted`，并在下一个 UTC 月初或管理员恢复后重新上阵。
 - **高匿透传**：仅透传 `/mcp` 与静态资源，自动清洗 `X-Forwarded-*` 等敏感头并重写 `Origin/Referer`，细节见 [`docs/high-anonymity-proxy.md`](docs/high-anonymity-proxy.md)。
@@ -41,12 +41,12 @@ Tavily Hikari 是一个面向 MCP (Model Context Protocol) 的 Tavily 代理层�
 
 ```
 Client → Tavily Hikari (Axum) ──┬─> Tavily upstream (/mcp)
-                                ├─> SQLite (api_keys, request_logs)
+                                ├─> PostgreSQL (core + observability)
                                 └─> Web SPA (React/Vite, served via /)
 ```
 
 - 后端：Rust 2024 edition、Axum、SQLx、Tokio；负责 CLI、Key 生命周期、请求透传/审计、静态资源托管。
-- 数据层：SQLite 单文件库，包含 `api_keys`（状态、短 ID、配额字段）与 `request_logs`（请求/响应/错误）。
+- 数据层：PostgreSQL 18，`core` 与 `observability` 两个 schema；不再保留 SQLite 路径。
 - 前端：React 18 + TanStack Router + Tailwind CSS + shadcn/ui（Radix）+ Vite 5；构建后输出 `web/dist`，由后端静态挂载或通过 Vite Dev Server 代理到 `http://127.0.0.1:58087`。
 
 ## 快速开始
@@ -79,7 +79,7 @@ docker run --rm \
   ghcr.io/ivanli-cn/tavily-hikari:latest
 ```
 
-镜像已包含 `web/dist`，默认监听 `0.0.0.0:8787` 并把 SQLite 数据写入 `/srv/app/data/tavily_proxy.db`（可通过挂载卷持久化）。容器启动后同样需通过管理员接口或前端控制台为代理注册 Tavily key。
+镜像已包含 `web/dist`，默认监听 `0.0.0.0:8787`；服务端只支持 PostgreSQL，必须通过 `PROXY_DATABASE_URL` 提供 `postgres://` 连接串，缺失即启动失败。容器启动后同样需通过管理员接口或前端控制台为代理注册 Tavily key。
 
 ### 二进制发布
 
@@ -114,7 +114,8 @@ curl -X POST http://127.0.0.1:8787/api/keys \
 | `--upstream` / `TAVILY_UPSTREAM`                                                    | Tavily MCP 上游端点，默认 `https://mcp.tavily.com/mcp`；支持带 path prefix 的反代 URL。                                      |
 | `--bind` / `PROXY_BIND`                                                             | 监听地址，默认 `127.0.0.1`。                                                                                                 |
 | `--port` / `PROXY_PORT`                                                             | 监听端口，默认 `8787`。建议开发期使用高位端口（如 `58087`）。                                                                |
-| `--db-path` / `PROXY_DB_PATH`                                                       | SQLite 文件路径，默认 `tavily_proxy.db`。                                                                                    |
+| `--database-url` / `PROXY_DATABASE_URL`                                             | 必填 PostgreSQL 连接串；非 `postgres://` 直接拒绝启动。                                                                      |
+| `--db-path` / `PROXY_DB_PATH`                                                       | 转发代理运行时目录锚点，默认 `tavily_proxy.db`；不再写入任何文件。                                                           |
 | `--log-format` / `RUNTIME_LOG_FORMAT`                                               | 运行期日志格式，默认 `json`；需要本地 `grep`/迁移期排障时可显式切到 `text`。                                                 |
 | `--static-dir` / `WEB_STATIC_DIR`                                                   | Web 静态目录，若缺省且存在 `web/dist` 会自动挂载。                                                                           |
 | `--forward-auth-header` / `FORWARD_AUTH_HEADER`                                     | 指定 ForwardAuth 注入的“用户标识”请求头（如 `Remote-Email`）。                                                               |
@@ -446,7 +447,7 @@ codex mcp list | grep tavily_hikari
 1. 仅开放 `/mcp`、`/api/*`、静态资源；其余路径默认 404，若前面挂有 Nginx/Cloudflare，确保不要把 `/mcp` 之外的入口暴露到上游。
 2. 结合 Passkey 或其他可信管理员边界限制管理接口；普通用户不应看见真实 Key。
 3. 若需更强匿名性，请按照 [`docs/high-anonymity-proxy.md`](docs/high-anonymity-proxy.md) 的头部清洗策略部署，并确认 `Origin/Referer` 已被改写。
-4. 建议把 SQLite 放在持久卷或外部存储中，并定期导出 `request_logs` 以满足审计合规。
+4. 建议对 PostgreSQL 做定期备份，并导出 `observability.request_logs` 以满足审计合规。
 
 ## 附加资料
 

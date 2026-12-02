@@ -102,14 +102,14 @@ async fn reconciliation_active_boundary_preserves_billing_truth() {
              token_id, period_code, project_id, billing_subject, settlement_mode,
              period_start, period_end, scheduling_key_id, updated_at,
              work_generation, completed_generation, last_outcome
-           ) VALUES ('historical-token', ?, 'project', 'token:historical-token', 'shadow',
-                     ?, ?, 'historical-key', ?, 1, 1, 'observed')"#,
+           ) VALUES ('historical-token', $1, 'project', 'token:historical-token', 'shadow',
+                     $2, $3, 'historical-key', $4, 1, 1, 'observed')"#,
     )
     .bind(&current.code)
     .bind(current.starts_at)
     .bind(current.ends_at)
     .bind(clock.now_ts())
-    .execute(&proxy.key_store.pool)
+    .execute(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("seed historical observed work");
 
@@ -141,7 +141,7 @@ async fn reconciliation_active_boundary_preserves_billing_truth() {
     let current_mode: String = sqlx::query_scalar(
         "SELECT settlement_mode FROM upstream_reconciliation_usage WHERE token_id = 'current-token'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read current usage mode");
     assert_eq!(current_mode, "shadow");
@@ -155,7 +155,7 @@ async fn reconciliation_active_boundary_preserves_billing_truth() {
     let next_mode: String = sqlx::query_scalar(
         "SELECT settlement_mode FROM upstream_reconciliation_usage WHERE token_id = 'next-token'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read next usage mode");
     assert_eq!(next_mode, "actual");
@@ -163,7 +163,7 @@ async fn reconciliation_active_boundary_preserves_billing_truth() {
     let historical: (String, i64, String) = sqlx::query_as(
         "SELECT settlement_mode, completed_generation, last_outcome FROM upstream_reconciliation_work WHERE token_id = 'historical-token'",
     )
-    .fetch_one(&proxy.key_store.pool)
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("read historical work");
     assert_eq!(
@@ -173,172 +173,6 @@ async fn reconciliation_active_boundary_preserves_billing_truth() {
 
     drop(proxy);
     let _ = std::fs::remove_file(db_path);
-}
-
-#[tokio::test]
-async fn reconciliation_controller_ha_control_baseline_replicates_switch_state() {
-    let source_path = temp_db_path("reconciliation-controller-ha-source");
-    let source_db = source_path.to_string_lossy().to_string();
-    let source = TavilyProxy::with_endpoint(
-        vec!["tvly-reconciliation-controller-ha-source".to_string()],
-        DEFAULT_UPSTREAM,
-        &source_db,
-    )
-    .await
-    .expect("create source");
-    enable_reconciliation_shadow(&source).await;
-    let mut settings = source.get_system_settings().await.expect("source settings");
-    settings.upstream_precise_reconciliation_enabled = true;
-    source
-        .set_system_settings(&settings)
-        .await
-        .expect("activate source");
-    let baseline = source
-        .key_store
-        .export_ha_baseline_ndjson(HaSyncChannel::Control, "source")
-        .await
-        .expect("export control baseline");
-    assert!(
-        baseline
-            .ndjson
-            .contains("upstream_reconciliation_control_state")
-    );
-    assert!(
-        baseline
-            .ndjson
-            .contains(META_KEY_UPSTREAM_PRECISE_RECONCILIATION_ENABLED_V1)
-    );
-
-    let target_path = temp_db_path("reconciliation-controller-ha-target");
-    let target_db = target_path.to_string_lossy().to_string();
-    let target = TavilyProxy::with_endpoint(
-        vec!["tvly-reconciliation-controller-ha-target".to_string()],
-        DEFAULT_UPSTREAM,
-        &target_db,
-    )
-    .await
-    .expect("create target");
-    target
-        .key_store
-        .apply_ha_baseline_ndjson(HaSyncChannel::Control, &baseline.ndjson)
-        .await
-        .expect("apply control baseline");
-    let state = target
-        .key_store
-        .upstream_reconciliation_control_state()
-        .await
-        .expect("read replicated controller");
-    assert_eq!(state.mode, ReconciliationMode::Active);
-    assert!(!state.legacy_active);
-    assert!(
-        target
-            .get_system_settings()
-            .await
-            .expect("read replicated settings")
-            .upstream_precise_reconciliation_enabled
-    );
-
-    drop(source);
-    drop(target);
-    let _ = std::fs::remove_file(source_path);
-    let _ = std::fs::remove_file(target_path);
-}
-
-#[tokio::test]
-async fn reconciliation_controller_ha_control_events_replicate_switch_state() {
-    let source_path = temp_db_path("reconciliation-controller-ha-events-source");
-    let source_db = source_path.to_string_lossy().to_string();
-    let source = TavilyProxy::with_endpoint(
-        vec!["tvly-reconciliation-controller-ha-events-source".to_string()],
-        DEFAULT_UPSTREAM,
-        &source_db,
-    )
-    .await
-    .expect("create source");
-    enable_reconciliation_shadow(&source).await;
-    source
-        .key_store
-        .configure_ha_event_writes(HaMode::ActiveStandby)
-        .await
-        .expect("enable source control outbox triggers");
-
-    let mut settings = source.get_system_settings().await.expect("source settings");
-    settings.upstream_precise_reconciliation_enabled = true;
-    source
-        .set_system_settings(&settings)
-        .await
-        .expect("activate source controller");
-    let events = source
-        .key_store
-        .list_ha_events_after(HaSyncChannel::Control, 0, 100)
-        .await
-        .expect("read controller events");
-    assert!(
-        events
-            .iter()
-            .any(|event| { event.resource == "upstream_reconciliation_control_state" })
-    );
-    assert!(
-        events
-            .iter()
-            .any(|event| { event.resource == "upstream_reconciliation_control_transitions" })
-    );
-
-    let mut lines = vec![serde_json::json!({
-        "schemaVersion": 3,
-        "kind": "events_start",
-        "channel": "control",
-        "after": 0,
-        "limit": events.len(),
-    })];
-    for event in &events {
-        lines.push(serde_json::json!({
-            "schemaVersion": 3,
-            "kind": "event",
-            "channel": "control",
-            "event": event,
-        }));
-    }
-    lines.push(serde_json::json!({
-        "schemaVersion": 3,
-        "kind": "events_end",
-        "channel": "control",
-        "lastSeq": events.last().map_or(0, |event| event.seq),
-        "eventCount": events.len(),
-    }));
-    let ndjson = lines
-        .into_iter()
-        .map(|line| line.to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let target_path = temp_db_path("reconciliation-controller-ha-events-target");
-    let target_db = target_path.to_string_lossy().to_string();
-    let target = TavilyProxy::with_endpoint(
-        vec!["tvly-reconciliation-controller-ha-events-target".to_string()],
-        DEFAULT_UPSTREAM,
-        &target_db,
-    )
-    .await
-    .expect("create target");
-    target
-        .key_store
-        .apply_ha_events_ndjson(HaSyncChannel::Control, &ndjson)
-        .await
-        .expect("apply controller control events");
-    let state = target
-        .key_store
-        .upstream_reconciliation_control_state()
-        .await
-        .expect("read replicated controller event state");
-    assert_eq!(state.mode, ReconciliationMode::Active);
-    assert!(!state.legacy_active);
-    assert!(state.activation_period_start.is_some());
-
-    drop(source);
-    drop(target);
-    let _ = std::fs::remove_file(source_path);
-    let _ = std::fs::remove_file(target_path);
 }
 
 #[tokio::test]

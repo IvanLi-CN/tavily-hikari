@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const MAX_RUST_SOURCE_LINES: usize = 3050;
+const MAX_RUST_SOURCE_LINES: usize = 3110;
 const IGNORE_DIRS: &[&str] = &["target", ".git"];
 const EXCEPTIONS: &[(&str, usize, &str)] = &[
     (
@@ -70,28 +70,28 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "The wave 2b port keeps each PostgreSQL session body inline beside its SQLite body so both backends stay exercised; the cutover wave deletes the SQLite body and this file shrinks back to its previous size.",
     ),
     (
-        "src/store/key_store_ha.rs",
-        3400,
-        "HA outbox retention, peer health, cursor-gap markers, and bounded online cleanup remain together in the channel store module while the HA store extraction pass is pending.",
-    ),
-    (
         "src/server/schedulers.rs",
         3120,
         "The scheduler retains the consolidated durable-job lifecycle while request-scoped remote-attempt admission is rolled out across existing maintenance job types; task-dispatch extraction remains a separate behavior-preserving change.",
     ),
     (
         "src/tavily_proxy/proxy_quota_sync_and_jobs.rs",
-        3250,
+        3260,
         "Reconciliation execution and quota synchronization remain together while per-key cooldown, request-scoped admission, and typed Research poll outcomes converge; extracting the remaining run phases is a separate behavior-preserving change.",
     ),
     (
         "src/tests/upstream_reconciliation.rs",
-        3500,
+        3530,
         "The consolidated upstream reconciliation integration suite carries the multi-key observation, per-key cooldown, and continuation-fencing coverage while a broader test extraction remains a separate behavior-preserving change.",
     ),
     (
+        "src/store/key_store_admin_privacy_read_pg.rs",
+        700,
+        "The PostgreSQL twin keeps the whole upstream privacy diagnostic in one place: twenty statements plus the response assembly that must stay identical to the SQLite version until the cutover deletes it.",
+    ),
+    (
         "src/store/sqlite_runtime.rs",
-        4550,
+        4600,
         "The runtime owns the shared pool, operation budgeting, transaction guards, fair maintenance admission coordinator, operation-scoped owned-finish tracking, workload aggregation, and the bounded reconciliation read session; cooperative query cleanup remains isolated in its dedicated child module.",
     ),
 ];

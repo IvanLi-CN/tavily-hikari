@@ -3,49 +3,33 @@ use crate::backend_time::BackendTime;
 use crate::models::*;
 use crate::*;
 use futures_util::TryStreamExt;
-use sqlx::ConnectOptions;
-use sqlx::Connection;
 use sqlx::Row;
-use sqlx::SqliteConnection;
+use sqlx::{PgConnection, PgPool, Postgres};
+use std::collections::HashSet;
 use std::collections::{HashMap as StdHashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::os::fd::AsRawFd;
 use std::sync::{Mutex as StdMutex, OnceLock as StdOnceLock};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tracing::log::LevelFilter;
+
 use tracing::{error, info, warn};
 
-mod immediate_transaction;
 mod key_store_alert_event_projection;
 pub mod pg;
-mod sqlite_runtime;
-pub(crate) use immediate_transaction::{
-    ImmediateSqliteTransaction, SavepointSqliteTransaction, SqliteTransaction,
+mod pg_read_session;
+use pg::errors::is_transient_pg_write_error;
+mod admission;
+pub(crate) use admission::{
+    AdminAlertsReadSession, AdmissionDeferReason, DbOperation, MaintenanceBulkPermit,
+    wait_for_owned_finishes,
 };
-pub(crate) use sqlite_runtime::{
-    AdminAlertsReadSession, SqliteAdmissionDeferReason, SqliteImmediateTransaction,
-    SqliteMaintenanceBulkPermit, SqliteMaintenancePreflightLease, SqliteOperation,
-    SqliteReadSnapshot, SqliteRuntime, wait_for_owned_finishes,
-};
-
-pub(crate) struct ObservabilityOfflineGuard {
-    _lock_file: File,
-}
+pub(crate) use pg_read_session::PgReadSession;
 
 pub(crate) const SQLITE_BUSY_TIMEOUT_DEFAULT: Duration = Duration::from_secs(5);
 pub(crate) const SQLITE_SLOW_STATEMENT_THRESHOLD: Duration = Duration::from_millis(250);
 pub(crate) const SQLITE_SLOW_OPERATION_THRESHOLD: Duration = Duration::from_secs(1);
 
 include!("upstream_usage_attempt_markers.rs");
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObservabilityOfflineProbe {
-    pub sibling_lock_path: String,
-    pub service_lock_held_exclusively: bool,
-    pub sqlite_write_probe_ok: bool,
-}
 
 pub(crate) fn sqlite_lock_sidecar_path(database_path: &str) -> String {
     sqlite_sidecar_path(database_path, "observability-migrate.lock")
@@ -107,6 +91,32 @@ pub(crate) fn acquire_observability_service_exclusive_lock(
     Ok(file)
 }
 
+/// Process-exclusive ownership for the one-shot statistics recovery.
+///
+/// PostgreSQL has no sidecar file to flock, so the contract is carried by a
+/// session advisory lock that lives as long as the connection is held.
+pub(crate) async fn acquire_request_statistics_recovery_ownership(
+    database_url: &str,
+) -> Result<sqlx::PgConnection, ProxyError> {
+    use sqlx::Connection;
+
+    let mut connection = sqlx::PgConnection::connect(database_url)
+        .await
+        .map_err(ProxyError::Database)?;
+    let acquired: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtext('tavily_hikari.request_statistics_recovery'))",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .map_err(ProxyError::Database)?;
+    if !acquired {
+        return Err(ProxyError::Other(
+            "request statistics recovery requires exclusive database ownership; another process holds the recovery lock".to_string(),
+        ));
+    }
+    Ok(connection)
+}
+
 pub(crate) fn acquire_schema_startup_lock(database_path: &str) -> Result<File, ProxyError> {
     let lock_path = schema_startup_lock_sidecar_path(database_path);
     let file = open_observability_lock_file(&lock_path, true).map_err(|err| {
@@ -122,27 +132,12 @@ pub(crate) fn acquire_schema_startup_lock(database_path: &str) -> Result<File, P
     Ok(file)
 }
 
-pub(crate) fn acquire_observability_offline_guard(
-    database_path: &str,
-) -> Result<ObservabilityOfflineGuard, ProxyError> {
-    let lock_path = sqlite_lock_sidecar_path(database_path);
-    let lock_file = open_observability_lock_file(&lock_path, true).map_err(|err| {
-        ProxyError::Other(format!(
-            "failed to open observability offline lock file {lock_path}: {err}"
-        ))
-    })?;
-    flock_nonblocking(&lock_file, libc::LOCK_EX).map_err(|err| {
-        ProxyError::Other(format!(
-            "offline migration requires the service to be stopped; could not acquire exclusive observability service lock {lock_path}: {err}"
-        ))
-    })?;
-    Ok(ObservabilityOfflineGuard {
-        _lock_file: lock_file,
-    })
-}
-
-pub fn is_transient_sqlite_write_error(err: &ProxyError) -> bool {
-    if matches!(err, ProxyError::Database(sqlx::Error::PoolTimedOut)) {
+/// Whether `err` is a contention failure that retrying the write can clear.
+///
+/// Backend-neutral: the SQLSTATE vocabulary comes from [`pg::errors`], the
+/// `SQLITE_BUSY` / "database is locked" vocabulary from the block below.
+pub fn is_transient_write_error(err: &ProxyError) -> bool {
+    if is_transient_pg_write_error(err) {
         return true;
     }
     let ProxyError::Database(db_err) = err else {
@@ -163,6 +158,7 @@ pub fn is_transient_sqlite_write_error(err: &ProxyError) -> bool {
     }
 
     let message = db_err.message().to_ascii_lowercase();
+    // SQLite reports lock contention as text rather than a code.
     message.contains("database is locked")
         || message.contains("database table is locked")
         || message.contains("database schema is locked")
@@ -626,7 +622,7 @@ async fn sleep_before_sqlite_transient_retry(
     event: &str,
     kind: &str,
 ) -> bool {
-    if !is_transient_sqlite_write_error(err) {
+    if !is_transient_write_error(err) {
         return false;
     }
 
@@ -801,425 +797,6 @@ impl DashboardRequestRollupCounts {
     }
 }
 
-pub(crate) async fn open_sqlite_pool(
-    database_path: &str,
-    create_if_missing: bool,
-    read_only: bool,
-) -> Result<SqlitePool, ProxyError> {
-    let layout = SqliteDatabaseLayout::from_database_path(database_path);
-    open_sqlite_pool_with_observability(
-        &layout.core_database_path,
-        layout.observability_database_path.as_deref(),
-        create_if_missing,
-        read_only,
-    )
-    .await
-}
-
-fn sqlite_connect_options(
-    database_path: &str,
-    create_if_missing: bool,
-    read_only: bool,
-    busy_timeout: Duration,
-) -> SqliteConnectOptions {
-    let mut options = SqliteConnectOptions::new()
-        .filename(database_path)
-        .create_if_missing(create_if_missing)
-        .read_only(read_only)
-        .busy_timeout(busy_timeout)
-        .log_slow_statements(LevelFilter::Debug, SQLITE_SLOW_STATEMENT_THRESHOLD);
-    if !read_only {
-        options = options.journal_mode(SqliteJournalMode::Wal);
-    }
-    options
-}
-
-pub(crate) async fn open_sqlite_pool_with_observability(
-    database_path: &str,
-    observability_database_path: Option<&str>,
-    create_if_missing: bool,
-    read_only: bool,
-) -> Result<SqlitePool, ProxyError> {
-    let options = sqlite_connect_options(
-        database_path,
-        create_if_missing,
-        read_only,
-        SQLITE_BUSY_TIMEOUT_DEFAULT,
-    );
-
-    let attach_context =
-        sqlite_runtime_log_context(database_path, "runtime", read_only, create_if_missing);
-    let attach_plan = instrument_db_operation(
-        "sqlite resolve observability attach plan",
-        Some(attach_context.as_str()),
-        resolve_observability_attach_plan(
-            database_path,
-            observability_database_path,
-            create_if_missing,
-            read_only,
-            SQLITE_POOL_MAX_CONNECTIONS_DEFAULT,
-        ),
-    )
-    .await?;
-    let mut pool_options = SqlitePoolOptions::new()
-        // Keep startup lazy so the fixed pool does not allocate three SQLite
-        // page caches before foreground traffic exists. Admission observes
-        // actual idle capacity once the pool has grown under load.
-        .min_connections(1)
-        .max_connections(attach_plan.max_connections);
-    if let Some(observability_database_path) = attach_plan.target_path {
-        pool_options = pool_options.after_connect(move |conn, _meta| {
-            let observability_database_path = observability_database_path.clone();
-            Box::pin(async move {
-                attach_observability_database(conn, &observability_database_path).await?;
-                Ok(())
-            })
-        });
-    }
-
-    let open_context =
-        sqlite_runtime_log_context(database_path, "runtime", read_only, create_if_missing);
-    instrument_db_operation(
-        "sqlite open pool",
-        Some(open_context.as_str()),
-        async move {
-            pool_options
-                .connect_with(options)
-                .await
-                .map_err(ProxyError::Database)
-        },
-    )
-    .await
-}
-
-pub(crate) const LEGACY_REQUEST_LOGS_INLINE_SIDECAR_MIGRATION_MAX_BYTES: u64 = 32 * 1024 * 1024;
-
-struct ObservabilityAttachPlan {
-    target_path: Option<String>,
-    max_connections: u32,
-}
-
-async fn resolve_observability_attach_plan(
-    core_database_path: &str,
-    observability_database_path: Option<&str>,
-    create_if_missing: bool,
-    read_only: bool,
-    default_max_connections: u32,
-) -> Result<ObservabilityAttachPlan, ProxyError> {
-    let Some(observability_database_path) = observability_database_path else {
-        return Ok(ObservabilityAttachPlan {
-            target_path: None,
-            max_connections: default_max_connections,
-        });
-    };
-
-    let options = sqlite_connect_options(
-        core_database_path,
-        create_if_missing,
-        read_only,
-        SQLITE_BUSY_TIMEOUT_DEFAULT,
-    );
-
-    let probe_context = sqlite_runtime_log_context(
-        core_database_path,
-        "observability-probe",
-        read_only,
-        create_if_missing,
-    );
-    let mut probe = instrument_db_operation(
-        "sqlite open observability attach probe",
-        Some(probe_context.as_str()),
-        async {
-            SqliteConnection::connect_with(&options)
-                .await
-                .map_err(ProxyError::Database)
-        },
-    )
-    .await?;
-    let select_context = sqlite_runtime_log_context(
-        core_database_path,
-        "observability-probe",
-        read_only,
-        create_if_missing,
-    );
-    let target_path = instrument_db_operation(
-        "sqlite select observability attach path",
-        Some(select_context.as_str()),
-        async {
-            select_observability_attach_path(
-                &mut probe,
-                core_database_path,
-                observability_database_path,
-                create_if_missing,
-                read_only,
-            )
-            .await
-            .map_err(ProxyError::Database)
-        },
-    )
-    .await?;
-    if let Some(target_path) = target_path.as_deref() {
-        configure_observability_journal_mode(
-            target_path,
-            core_database_path,
-            read_only,
-            SQLITE_BUSY_TIMEOUT_DEFAULT,
-        )
-        .await
-        .map_err(ProxyError::Database)?;
-    }
-    Ok(ObservabilityAttachPlan {
-        target_path,
-        max_connections: default_max_connections,
-    })
-}
-
-pub(crate) async fn open_sqlite_pool_forced_observability(
-    core_database_path: &str,
-    observability_database_path: Option<&str>,
-    create_if_missing: bool,
-    read_only: bool,
-    max_connections: u32,
-) -> Result<SqlitePool, ProxyError> {
-    open_sqlite_pool_forced_observability_with_busy_timeout(
-        core_database_path,
-        observability_database_path,
-        create_if_missing,
-        read_only,
-        max_connections,
-        SQLITE_BUSY_TIMEOUT_DEFAULT,
-    )
-    .await
-}
-
-pub(crate) async fn open_sqlite_pool_forced_observability_with_busy_timeout(
-    core_database_path: &str,
-    observability_database_path: Option<&str>,
-    create_if_missing: bool,
-    read_only: bool,
-    max_connections: u32,
-    busy_timeout: Duration,
-) -> Result<SqlitePool, ProxyError> {
-    let options = sqlite_connect_options(
-        core_database_path,
-        create_if_missing,
-        read_only,
-        busy_timeout,
-    );
-
-    let mut pool_options = SqlitePoolOptions::new()
-        .min_connections(1)
-        .max_connections(max_connections);
-    if let Some(observability_database_path) = observability_database_path {
-        let observability_database_path = observability_database_path.to_string();
-        pool_options = pool_options.after_connect(move |conn, _meta| {
-            let observability_database_path = observability_database_path.clone();
-            Box::pin(async move {
-                attach_observability_database(conn, &observability_database_path).await?;
-                Ok(())
-            })
-        });
-    }
-
-    if let Some(observability_database_path) = observability_database_path {
-        configure_observability_journal_mode(
-            observability_database_path,
-            core_database_path,
-            read_only,
-            busy_timeout,
-        )
-        .await
-        .map_err(ProxyError::Database)?;
-    }
-
-    let forced_context = sqlite_runtime_log_context(
-        core_database_path,
-        "forced-observability",
-        read_only,
-        create_if_missing,
-    );
-    instrument_db_operation(
-        "sqlite open forced observability pool",
-        Some(forced_context.as_str()),
-        async move {
-            pool_options
-                .connect_with(options)
-                .await
-                .map_err(ProxyError::Database)
-        },
-    )
-    .await
-}
-
-async fn select_observability_attach_path(
-    conn: &mut sqlx::SqliteConnection,
-    core_database_path: &str,
-    observability_database_path: &str,
-    create_if_missing: bool,
-    read_only: bool,
-) -> Result<Option<String>, sqlx::Error> {
-    let legacy_request_logs_exists = connection_main_table_exists(conn, "request_logs").await?;
-    Ok(planned_observability_attach_path(
-        core_database_path,
-        Some(observability_database_path),
-        legacy_request_logs_exists,
-        create_if_missing,
-        read_only,
-    ))
-}
-
-pub(crate) fn planned_observability_attach_path(
-    core_database_path: &str,
-    observability_database_path: Option<&str>,
-    legacy_request_logs_exists: bool,
-    create_if_missing: bool,
-    read_only: bool,
-) -> Option<String> {
-    let observability_database_path = observability_database_path?;
-    let sidecar_exists = std::path::Path::new(observability_database_path).exists();
-    if legacy_request_logs_exists
-        && (read_only || !legacy_request_logs_inline_sidecar_migration_allowed(core_database_path))
-    {
-        return Some(core_database_path.to_string());
-    }
-
-    if !read_only || create_if_missing || sidecar_exists {
-        return Some(observability_database_path.to_string());
-    }
-
-    None
-}
-
-async fn connection_main_table_exists(
-    conn: &mut sqlx::SqliteConnection,
-    table: &str,
-) -> Result<bool, sqlx::Error> {
-    let exists = sqlx::query_scalar::<_, i64>(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-    )
-    .bind(table)
-    .fetch_optional(&mut *conn)
-    .await?;
-    Ok(exists.is_some())
-}
-
-fn legacy_request_logs_inline_sidecar_migration_allowed(database_path: &str) -> bool {
-    match std::fs::metadata(database_path) {
-        Ok(metadata) => metadata.len() <= LEGACY_REQUEST_LOGS_INLINE_SIDECAR_MIGRATION_MAX_BYTES,
-        Err(err) => {
-            eprintln!(
-                "observability startup migration: failed to read core database size for {database_path}: {err}"
-            );
-            false
-        }
-    }
-}
-
-pub(crate) fn core_database_file_size(database_path: &str) -> Result<u64, ProxyError> {
-    std::fs::metadata(database_path)
-        .map(|metadata| metadata.len())
-        .map_err(|err| {
-            ProxyError::Other(format!(
-                "failed to stat core database {database_path}: {err}"
-            ))
-        })
-}
-
-pub(crate) fn available_disk_bytes_for_path(path: &str) -> Result<u64, ProxyError> {
-    let output = std::process::Command::new("df")
-        .arg("-k")
-        .arg(path)
-        .output()
-        .map_err(|err| ProxyError::Other(format!("failed to execute df for {path}: {err}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(ProxyError::Other(format!(
-            "df -k {path} failed with status {}: {}",
-            output.status,
-            stderr.trim()
-        )));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .ok_or_else(|| ProxyError::Other(format!("df output for {path} was empty")))?;
-    let available_kib = line
-        .split_whitespace()
-        .nth(3)
-        .ok_or_else(|| ProxyError::Other(format!("unable to parse df output for {path}: {line}")))?
-        .parse::<u64>()
-        .map_err(|err| {
-            ProxyError::Other(format!(
-                "unable to parse df available bytes for {path}: {err}"
-            ))
-        })?;
-    Ok(available_kib.saturating_mul(1024))
-}
-
-pub(crate) async fn probe_observability_offline_state(
-    database_path: &str,
-) -> Result<ObservabilityOfflineProbe, ProxyError> {
-    let sibling_lock_path = sqlite_lock_sidecar_path(database_path);
-    let service_lock_held_exclusively = match open_observability_lock_file(
-        &sibling_lock_path,
-        false,
-    ) {
-        Ok(lock_file) => match flock_nonblocking(&lock_file, libc::LOCK_EX) {
-            Ok(()) => true,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => false,
-            Err(err) => {
-                return Err(ProxyError::Other(format!(
-                    "failed to probe observability offline lock file {sibling_lock_path}: {err}"
-                )));
-            }
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-        Err(err) => {
-            return Err(ProxyError::Other(format!(
-                "failed to open observability offline probe lock file {sibling_lock_path}: {err}"
-            )));
-        }
-    };
-    let sqlite_write_probe_ok = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(database_path)
-        .is_ok();
-    Ok(ObservabilityOfflineProbe {
-        sibling_lock_path,
-        service_lock_held_exclusively,
-        sqlite_write_probe_ok,
-    })
-}
-
-async fn attach_observability_database(
-    conn: &mut sqlx::SqliteConnection,
-    database_path: &str,
-) -> Result<(), sqlx::Error> {
-    let attach_sql = format!(
-        "ATTACH DATABASE '{}' AS observability",
-        database_path.replace('\'', "''")
-    );
-    conn.execute(attach_sql.as_str()).await?;
-    Ok(())
-}
-
-pub(crate) async fn attached_database_path(
-    pool: &SqlitePool,
-    name: &str,
-) -> Result<Option<String>, ProxyError> {
-    let path = sqlx::query_scalar::<_, String>(
-        "SELECT file FROM pragma_database_list WHERE name = ? LIMIT 1",
-    )
-    .bind(name)
-    .fetch_optional(pool)
-    .await?;
-    Ok(path.filter(|value| !value.is_empty()))
-}
-
 pub(crate) fn sqlite_paths_match(lhs: &str, rhs: &str) -> bool {
     let lhs_path = std::path::Path::new(lhs);
     let rhs_path = std::path::Path::new(rhs);
@@ -1230,12 +807,12 @@ pub(crate) fn sqlite_paths_match(lhs: &str, rhs: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SqliteDatabaseLayout {
+pub(crate) struct DatabaseLayout {
     pub(crate) core_database_path: String,
     pub(crate) observability_database_path: Option<String>,
 }
 
-impl SqliteDatabaseLayout {
+impl DatabaseLayout {
     pub(crate) fn from_database_path(database_path: &str) -> Self {
         let database_path = database_path.trim();
         let path = std::path::Path::new(database_path);
@@ -1315,69 +892,23 @@ pub(crate) fn is_observability_table(table: &str) -> bool {
     )
 }
 
-pub(crate) fn sqlite_qualified_table_name(table: &str) -> String {
-    if is_observability_table(table) {
-        format!("observability.{}", quote_sqlite_identifier(table))
-    } else {
-        quote_sqlite_identifier(table)
+#[cfg(unix)]
+pub(crate) fn request_kind_canonical_migration_owner_pid_is_live(owner_pid: u32) -> bool {
+    let result = unsafe { libc::kill(owner_pid as i32, 0) };
+    if result == 0 {
+        return true;
     }
-}
 
-pub(crate) async fn begin_immediate_sqlite_connection(
-    pool: &SqlitePool,
-) -> Result<ImmediateSqliteTransaction, ProxyError> {
-    instrument_db_operation("sqlite begin immediate", None, async {
-        ImmediateSqliteTransaction::begin(pool.acquire().await?).await
-    })
-    .await
-}
-
-pub(crate) async fn begin_immediate_sqlite_connection_with_retry(
-    pool: &SqlitePool,
-    backend_time: &BackendTime,
-    operation: &str,
-    retry_window: Duration,
-) -> Result<ImmediateSqliteTransaction, ProxyError> {
-    let deadline = backend_time.instant_now() + retry_window;
-    let mut attempt = 0;
-    loop {
-        match begin_immediate_sqlite_connection(pool).await {
-            Ok(conn) => return Ok(conn),
-            Err(err)
-                if sleep_before_sqlite_transient_write_retry(
-                    backend_time,
-                    operation,
-                    attempt,
-                    deadline,
-                    &err,
-                )
-                .await =>
-            {
-                attempt += 1;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-pub(crate) async fn begin_immediate_sqlite_connection_for_monthly_quota_rebase(
-    pool: &SqlitePool,
-) -> Result<ImmediateSqliteTransaction, ProxyError> {
-    begin_immediate_sqlite_connection_with_retry(
-        pool,
-        &BackendTime::system(),
-        "rebase_current_month_business_quota_with_pool",
-        Duration::from_secs(5),
+    matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
     )
-    .await
 }
 
-pub(crate) async fn begin_read_snapshot_sqlite_connection(
-    pool: &SqlitePool,
-) -> Result<SqliteReadSnapshot, ProxyError> {
-    SqliteRuntime::new(pool.clone())
-        .begin_read_snapshot(SqliteOperation::BillingLedgerAuditRead)
-        .await
+#[cfg(not(unix))]
+pub(crate) fn request_kind_canonical_migration_owner_pid_is_live(owner_pid: u32) -> bool {
+    let _ = owner_pid;
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1675,940 +1206,6 @@ struct RequestKindBackfillTokenLogRow {
     request_kind_detail: Option<String>,
 }
 
-fn normalize_request_kind_backfill_field(value: Option<String>) -> Option<String> {
-    value.and_then(|value| {
-        let trimmed = value.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    })
-}
-
-async fn read_request_kind_backfill_meta_i64(
-    pool: &SqlitePool,
-    key: &str,
-) -> Result<i64, ProxyError> {
-    Ok(read_request_kind_backfill_meta_i64_optional(pool, key)
-        .await?
-        .unwrap_or(0))
-}
-
-async fn read_request_kind_backfill_meta_i64_optional(
-    pool: &SqlitePool,
-    key: &str,
-) -> Result<Option<i64>, ProxyError> {
-    Ok(
-        sqlx::query_scalar::<_, Option<String>>("SELECT value FROM meta WHERE key = ? LIMIT 1")
-            .bind(key)
-            .fetch_optional(pool)
-            .await?
-            .flatten()
-            .and_then(|value| value.parse::<i64>().ok()),
-    )
-}
-
-async fn write_request_kind_backfill_meta_i64(
-    tx: &mut Transaction<'_, Sqlite>,
-    key: &str,
-    value: i64,
-) -> Result<(), ProxyError> {
-    write_request_kind_backfill_meta_string(tx, key, &value.to_string()).await
-}
-
-async fn write_request_kind_backfill_meta_string(
-    tx: &mut Transaction<'_, Sqlite>,
-    key: &str,
-    value: &str,
-) -> Result<(), ProxyError> {
-    sqlx::query(
-        r#"
-        INSERT INTO meta (key, value)
-        VALUES (?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value
-        "#,
-    )
-    .bind(key)
-    .bind(value)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-fn parse_request_kind_canonical_migration_state(
-    value: Option<String>,
-) -> Option<RequestKindCanonicalMigrationState> {
-    let value = value?;
-    let mut parts = value.split(':');
-    let kind = parts.next()?;
-    let ts = parts.next()?.parse::<i64>().ok()?;
-    match kind {
-        "running" => {
-            let owner_pid = match parts.next() {
-                Some(pid) => Some(pid.parse::<u32>().ok()?),
-                None => None,
-            };
-            if parts.next().is_some() {
-                return None;
-            }
-            Some(RequestKindCanonicalMigrationState::Running {
-                heartbeat_at: ts,
-                owner_pid,
-            })
-        }
-        "failed" if parts.next().is_none() => Some(RequestKindCanonicalMigrationState::Failed(ts)),
-        "done" if parts.next().is_none() => Some(RequestKindCanonicalMigrationState::Done(ts)),
-        _ => None,
-    }
-}
-
-fn request_kind_canonical_migration_is_fresh(now_ts: i64, started_at: i64) -> bool {
-    now_ts.saturating_sub(started_at) < REQUEST_KIND_CANONICAL_MIGRATION_STALE_SECS
-}
-
-fn current_request_kind_canonical_migration_running_state(
-    now_ts: i64,
-) -> RequestKindCanonicalMigrationState {
-    RequestKindCanonicalMigrationState::Running {
-        heartbeat_at: now_ts,
-        owner_pid: Some(std::process::id()),
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn request_kind_canonical_migration_owner_pid_is_live(owner_pid: u32) -> bool {
-    let result = unsafe { libc::kill(owner_pid as i32, 0) };
-    if result == 0 {
-        return true;
-    }
-
-    matches!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::EPERM)
-    )
-}
-
-#[cfg(not(unix))]
-pub(crate) fn request_kind_canonical_migration_owner_pid_is_live(owner_pid: u32) -> bool {
-    let _ = owner_pid;
-    true
-}
-
-fn request_kind_canonical_migration_state_blocks_reentry(
-    now_ts: i64,
-    state: RequestKindCanonicalMigrationState,
-) -> Option<i64> {
-    match state {
-        RequestKindCanonicalMigrationState::Running {
-            heartbeat_at,
-            owner_pid: Some(owner_pid),
-        } if request_kind_canonical_migration_is_fresh(now_ts, heartbeat_at)
-            && request_kind_canonical_migration_owner_pid_is_live(owner_pid) =>
-        {
-            Some(heartbeat_at)
-        }
-        RequestKindCanonicalMigrationState::Running {
-            heartbeat_at,
-            owner_pid: None,
-        } if request_kind_canonical_migration_is_fresh(now_ts, heartbeat_at) => Some(heartbeat_at),
-        _ => None,
-    }
-}
-
-async fn read_meta_string_with_connection(
-    conn: &mut SqliteConnection,
-    key: &str,
-) -> Result<Option<String>, ProxyError> {
-    sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key = ? LIMIT 1")
-        .bind(key)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(ProxyError::Database)
-}
-
-async fn write_meta_string_with_connection(
-    conn: &mut SqliteConnection,
-    key: &str,
-    value: &str,
-) -> Result<(), ProxyError> {
-    sqlx::query(
-        r#"
-        INSERT INTO meta (key, value)
-        VALUES (?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value
-        "#,
-    )
-    .bind(key)
-    .bind(value)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
-}
-
-async fn read_meta_i64_with_connection(
-    conn: &mut SqliteConnection,
-    key: &str,
-) -> Result<Option<i64>, ProxyError> {
-    read_meta_string_with_connection(conn, key)
-        .await
-        .map(|value| value.and_then(|value| value.parse::<i64>().ok()))
-}
-
-async fn delete_meta_key_with_connection(
-    conn: &mut SqliteConnection,
-    key: &str,
-) -> Result<(), ProxyError> {
-    sqlx::query("DELETE FROM meta WHERE key = ?")
-        .bind(key)
-        .execute(&mut *conn)
-        .await?;
-    Ok(())
-}
-
-async fn read_request_kind_canonical_migration_status(
-    pool: &SqlitePool,
-) -> Result<Option<RequestKindCanonicalMigrationState>, ProxyError> {
-    if let Some(done_at) = read_request_kind_backfill_meta_i64_optional(
-        pool,
-        META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_DONE,
-    )
-    .await?
-    {
-        return Ok(Some(RequestKindCanonicalMigrationState::Done(done_at)));
-    }
-
-    Ok(parse_request_kind_canonical_migration_state(
-        sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key = ? LIMIT 1")
-            .bind(META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
-            .fetch_optional(pool)
-            .await
-            .map_err(ProxyError::Database)?,
-    ))
-}
-
-async fn read_request_kind_canonical_migration_status_with_connection(
-    conn: &mut SqliteConnection,
-) -> Result<Option<RequestKindCanonicalMigrationState>, ProxyError> {
-    if let Some(done_at) =
-        read_meta_i64_with_connection(conn, META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_DONE)
-            .await?
-    {
-        return Ok(Some(RequestKindCanonicalMigrationState::Done(done_at)));
-    }
-
-    Ok(parse_request_kind_canonical_migration_state(
-        read_meta_string_with_connection(conn, META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_STATE)
-            .await?,
-    ))
-}
-
-async fn read_request_kind_canonical_backfill_upper_bounds(
-    pool: &SqlitePool,
-) -> Result<Option<RequestKindCanonicalBackfillUpperBounds>, ProxyError> {
-    let request_logs = read_request_kind_backfill_meta_i64_optional(
-        pool,
-        META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_REQUEST_LOGS_UPPER_BOUND,
-    )
-    .await?;
-    let auth_token_logs = read_request_kind_backfill_meta_i64_optional(
-        pool,
-        META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_AUTH_TOKEN_LOGS_UPPER_BOUND,
-    )
-    .await?;
-    Ok(match (request_logs, auth_token_logs) {
-        (Some(request_logs), Some(auth_token_logs)) => {
-            Some(RequestKindCanonicalBackfillUpperBounds {
-                request_logs,
-                auth_token_logs,
-            })
-        }
-        _ => None,
-    })
-}
-
-async fn read_request_kind_canonical_backfill_upper_bounds_with_connection(
-    conn: &mut SqliteConnection,
-) -> Result<Option<RequestKindCanonicalBackfillUpperBounds>, ProxyError> {
-    let request_logs = read_meta_i64_with_connection(
-        conn,
-        META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_REQUEST_LOGS_UPPER_BOUND,
-    )
-    .await?;
-    let auth_token_logs = read_meta_i64_with_connection(
-        conn,
-        META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_AUTH_TOKEN_LOGS_UPPER_BOUND,
-    )
-    .await?;
-    Ok(match (request_logs, auth_token_logs) {
-        (Some(request_logs), Some(auth_token_logs)) => {
-            Some(RequestKindCanonicalBackfillUpperBounds {
-                request_logs,
-                auth_token_logs,
-            })
-        }
-        _ => None,
-    })
-}
-
-async fn fetch_table_max_id_with_connection(
-    conn: &mut SqliteConnection,
-    table: &str,
-) -> Result<i64, ProxyError> {
-    let sql = format!("SELECT COALESCE(MAX(id), 0) FROM {table}");
-    sqlx::query_scalar::<_, i64>(&sql)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(ProxyError::Database)
-}
-
-async fn capture_request_kind_canonical_backfill_upper_bounds_with_connection(
-    conn: &mut SqliteConnection,
-) -> Result<RequestKindCanonicalBackfillUpperBounds, ProxyError> {
-    Ok(RequestKindCanonicalBackfillUpperBounds {
-        request_logs: fetch_table_max_id_with_connection(conn, "request_logs").await?,
-        auth_token_logs: fetch_table_max_id_with_connection(conn, "auth_token_logs").await?,
-    })
-}
-
-async fn write_request_kind_canonical_backfill_upper_bounds_with_connection(
-    conn: &mut SqliteConnection,
-    upper_bounds: RequestKindCanonicalBackfillUpperBounds,
-) -> Result<(), ProxyError> {
-    write_meta_string_with_connection(
-        conn,
-        META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_REQUEST_LOGS_UPPER_BOUND,
-        &upper_bounds.request_logs.to_string(),
-    )
-    .await?;
-    write_meta_string_with_connection(
-        conn,
-        META_KEY_REQUEST_KIND_CANONICAL_MIGRATION_V1_AUTH_TOKEN_LOGS_UPPER_BOUND,
-        &upper_bounds.auth_token_logs.to_string(),
-    )
-    .await?;
-    Ok(())
-}
-
-fn build_request_kind_backfill_request_log_update(
-    row: RequestKindBackfillRequestLogRow,
-) -> Option<RequestKindCanonicalUpdate> {
-    let current_key = normalize_request_kind_backfill_field(row.request_kind_key);
-    let current_label = normalize_request_kind_backfill_field(row.request_kind_label);
-    let current_detail = normalize_request_kind_backfill_field(row.request_kind_detail);
-    let kind = canonicalize_request_log_request_kind(
-        row.path.as_str(),
-        row.request_body.as_deref(),
-        current_key.clone(),
-        current_label.clone(),
-        current_detail.clone(),
-    );
-    let desired_detail = normalize_request_kind_backfill_field(kind.detail);
-
-    if current_key.as_deref() == Some(kind.key.as_str())
-        && current_label.as_deref() == Some(kind.label.as_str())
-        && current_detail == desired_detail
-    {
-        return None;
-    }
-
-    Some(RequestKindCanonicalUpdate {
-        id: row.id,
-        request_kind_key: kind.key,
-        request_kind_label: kind.label,
-        request_kind_detail: desired_detail,
-    })
-}
-
-fn build_request_kind_backfill_token_log_update(
-    row: RequestKindBackfillTokenLogRow,
-) -> Option<RequestKindCanonicalUpdate> {
-    let current_key = normalize_request_kind_backfill_field(row.request_kind_key);
-    let current_label = normalize_request_kind_backfill_field(row.request_kind_label);
-    let current_detail = normalize_request_kind_backfill_field(row.request_kind_detail);
-    let kind = finalize_token_request_kind(
-        row.method.as_str(),
-        row.path.as_str(),
-        row.query.as_deref(),
-        current_key.clone(),
-        current_label.clone(),
-        current_detail.clone(),
-    );
-    let desired_detail = normalize_request_kind_backfill_field(kind.detail);
-
-    if current_key.as_deref() == Some(kind.key.as_str())
-        && current_label.as_deref() == Some(kind.label.as_str())
-        && current_detail == desired_detail
-    {
-        return None;
-    }
-
-    Some(RequestKindCanonicalUpdate {
-        id: row.id,
-        request_kind_key: kind.key,
-        request_kind_label: kind.label,
-        request_kind_detail: desired_detail,
-    })
-}
-
-async fn backfill_request_log_request_kinds_with_pool(
-    pool: &SqlitePool,
-    batch_size: i64,
-    dry_run: bool,
-    migration_state_key: Option<&str>,
-    upper_bound_id: Option<i64>,
-    backend_time: &BackendTime,
-) -> Result<RequestKindCanonicalBackfillTableReport, ProxyError> {
-    let cursor_before = read_request_kind_backfill_meta_i64(
-        pool,
-        META_KEY_REQUEST_KIND_CANONICAL_BACKFILL_REQUEST_LOGS_CURSOR_V1,
-    )
-    .await?;
-    let upper_bound_id = upper_bound_id.unwrap_or(i64::MAX);
-    let mut cursor_after = cursor_before;
-    let mut rows_scanned = 0_i64;
-    let mut rows_updated = 0_i64;
-
-    loop {
-        let rows = sqlx::query(
-            r#"
-            SELECT
-                id,
-                path,
-                request_body,
-                request_kind_key,
-                request_kind_label,
-                request_kind_detail
-            FROM request_logs
-            WHERE id > ?
-              AND id <= ?
-            ORDER BY id ASC
-            LIMIT ?
-            "#,
-        )
-        .bind(cursor_after)
-        .bind(upper_bound_id)
-        .bind(batch_size)
-        .fetch_all(pool)
-        .await?;
-        if rows.is_empty() {
-            break;
-        }
-
-        let parsed_rows = rows
-            .into_iter()
-            .map(|row| {
-                Ok(RequestKindBackfillRequestLogRow {
-                    id: row.try_get("id")?,
-                    path: row.try_get("path")?,
-                    request_body: row.try_get("request_body")?,
-                    request_kind_key: row.try_get("request_kind_key")?,
-                    request_kind_label: row.try_get("request_kind_label")?,
-                    request_kind_detail: row.try_get("request_kind_detail")?,
-                })
-            })
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
-        let batch_max_id = parsed_rows.last().map(|row| row.id).unwrap_or(cursor_after);
-        rows_scanned += parsed_rows.len() as i64;
-
-        let updates = parsed_rows
-            .into_iter()
-            .filter_map(build_request_kind_backfill_request_log_update)
-            .collect::<Vec<_>>();
-        rows_updated += updates.len() as i64;
-
-        if !dry_run {
-            loop {
-                let mut tx = match pool.begin().await {
-                    Ok(tx) => tx,
-                    Err(err) => {
-                        let err = ProxyError::Database(err);
-                        if is_transient_sqlite_write_error(&err) {
-                            backend_time
-                                .sleep(Duration::from_millis(
-                                    REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
-                                ))
-                                .await;
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                };
-
-                let batch_result: Result<(), ProxyError> = async {
-                    for update in &updates {
-                        sqlx::query(
-                            r#"
-                            UPDATE request_logs
-                            SET
-                                request_kind_key = ?,
-                                request_kind_label = ?,
-                                request_kind_detail = ?
-                            WHERE id = ?
-                            "#,
-                        )
-                        .bind(&update.request_kind_key)
-                        .bind(&update.request_kind_label)
-                        .bind(&update.request_kind_detail)
-                        .bind(update.id)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    write_request_kind_backfill_meta_i64(
-                        &mut tx,
-                        META_KEY_REQUEST_KIND_CANONICAL_BACKFILL_REQUEST_LOGS_CURSOR_V1,
-                        batch_max_id,
-                    )
-                    .await?;
-                    if let Some(migration_state_key) = migration_state_key {
-                        write_request_kind_backfill_meta_string(
-                            &mut tx,
-                            migration_state_key,
-                            &current_request_kind_canonical_migration_running_state(
-                                backend_time.now_ts(),
-                            )
-                            .as_meta_value(),
-                        )
-                        .await?;
-                    }
-                    Ok(())
-                }
-                .await;
-
-                match batch_result {
-                    Ok(()) => match tx.commit().await {
-                        Ok(()) => break,
-                        Err(err) => {
-                            let err = ProxyError::Database(err);
-                            if is_transient_sqlite_write_error(&err) {
-                                backend_time
-                                    .sleep(Duration::from_millis(
-                                        REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
-                                    ))
-                                    .await;
-                                continue;
-                            }
-                            return Err(err);
-                        }
-                    },
-                    Err(err) => {
-                        let retry = is_transient_sqlite_write_error(&err);
-                        let _ = tx.rollback().await;
-                        if retry {
-                            backend_time
-                                .sleep(Duration::from_millis(
-                                    REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
-                                ))
-                                .await;
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-        }
-
-        cursor_after = if dry_run { cursor_before } else { batch_max_id };
-        if dry_run && batch_max_id > cursor_before {
-            cursor_after = batch_max_id;
-        }
-    }
-
-    Ok(RequestKindCanonicalBackfillTableReport {
-        table: "request_logs",
-        meta_key: META_KEY_REQUEST_KIND_CANONICAL_BACKFILL_REQUEST_LOGS_CURSOR_V1,
-        dry_run,
-        batch_size,
-        cursor_before,
-        cursor_after: if dry_run { cursor_before } else { cursor_after },
-        rows_scanned,
-        rows_updated,
-    })
-}
-
-async fn backfill_auth_token_log_request_kinds_with_pool(
-    pool: &SqlitePool,
-    batch_size: i64,
-    dry_run: bool,
-    migration_state_key: Option<&str>,
-    upper_bound_id: Option<i64>,
-    backend_time: &BackendTime,
-) -> Result<RequestKindCanonicalBackfillTableReport, ProxyError> {
-    let cursor_before = read_request_kind_backfill_meta_i64(
-        pool,
-        META_KEY_REQUEST_KIND_CANONICAL_BACKFILL_AUTH_TOKEN_LOGS_CURSOR_V1,
-    )
-    .await?;
-    let upper_bound_id = upper_bound_id.unwrap_or(i64::MAX);
-    let mut cursor_after = cursor_before;
-    let mut rows_scanned = 0_i64;
-    let mut rows_updated = 0_i64;
-
-    loop {
-        let rows = sqlx::query(
-            r#"
-            SELECT
-                id,
-                method,
-                path,
-                query,
-                request_kind_key,
-                request_kind_label,
-                request_kind_detail
-            FROM auth_token_logs
-            WHERE id > ?
-              AND id <= ?
-            ORDER BY id ASC
-            LIMIT ?
-            "#,
-        )
-        .bind(cursor_after)
-        .bind(upper_bound_id)
-        .bind(batch_size)
-        .fetch_all(pool)
-        .await?;
-        if rows.is_empty() {
-            break;
-        }
-
-        let parsed_rows = rows
-            .into_iter()
-            .map(|row| {
-                Ok(RequestKindBackfillTokenLogRow {
-                    id: row.try_get("id")?,
-                    method: row.try_get("method")?,
-                    path: row.try_get("path")?,
-                    query: row.try_get("query")?,
-                    request_kind_key: row.try_get("request_kind_key")?,
-                    request_kind_label: row.try_get("request_kind_label")?,
-                    request_kind_detail: row.try_get("request_kind_detail")?,
-                })
-            })
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
-        let batch_max_id = parsed_rows.last().map(|row| row.id).unwrap_or(cursor_after);
-        rows_scanned += parsed_rows.len() as i64;
-
-        let updates = parsed_rows
-            .into_iter()
-            .filter_map(build_request_kind_backfill_token_log_update)
-            .collect::<Vec<_>>();
-        rows_updated += updates.len() as i64;
-
-        if !dry_run {
-            loop {
-                let mut tx = match pool.begin().await {
-                    Ok(tx) => tx,
-                    Err(err) => {
-                        let err = ProxyError::Database(err);
-                        if is_transient_sqlite_write_error(&err) {
-                            backend_time
-                                .sleep(Duration::from_millis(
-                                    REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
-                                ))
-                                .await;
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                };
-
-                let batch_result: Result<(), ProxyError> = async {
-                    for update in &updates {
-                        sqlx::query(
-                            r#"
-                            UPDATE auth_token_logs
-                            SET
-                                request_kind_key = ?,
-                                request_kind_label = ?,
-                                request_kind_detail = ?
-                            WHERE id = ?
-                            "#,
-                        )
-                        .bind(&update.request_kind_key)
-                        .bind(&update.request_kind_label)
-                        .bind(&update.request_kind_detail)
-                        .bind(update.id)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    write_request_kind_backfill_meta_i64(
-                        &mut tx,
-                        META_KEY_REQUEST_KIND_CANONICAL_BACKFILL_AUTH_TOKEN_LOGS_CURSOR_V1,
-                        batch_max_id,
-                    )
-                    .await?;
-                    if let Some(migration_state_key) = migration_state_key {
-                        write_request_kind_backfill_meta_string(
-                            &mut tx,
-                            migration_state_key,
-                            &current_request_kind_canonical_migration_running_state(
-                                backend_time.now_ts(),
-                            )
-                            .as_meta_value(),
-                        )
-                        .await?;
-                    }
-                    Ok(())
-                }
-                .await;
-
-                match batch_result {
-                    Ok(()) => match tx.commit().await {
-                        Ok(()) => break,
-                        Err(err) => {
-                            let err = ProxyError::Database(err);
-                            if is_transient_sqlite_write_error(&err) {
-                                backend_time
-                                    .sleep(Duration::from_millis(
-                                        REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
-                                    ))
-                                    .await;
-                                continue;
-                            }
-                            return Err(err);
-                        }
-                    },
-                    Err(err) => {
-                        let retry = is_transient_sqlite_write_error(&err);
-                        let _ = tx.rollback().await;
-                        if retry {
-                            backend_time
-                                .sleep(Duration::from_millis(
-                                    REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
-                                ))
-                                .await;
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-        }
-
-        cursor_after = if dry_run { cursor_before } else { batch_max_id };
-        if dry_run && batch_max_id > cursor_before {
-            cursor_after = batch_max_id;
-        }
-    }
-
-    Ok(RequestKindCanonicalBackfillTableReport {
-        table: "auth_token_logs",
-        meta_key: META_KEY_REQUEST_KIND_CANONICAL_BACKFILL_AUTH_TOKEN_LOGS_CURSOR_V1,
-        dry_run,
-        batch_size,
-        cursor_before,
-        cursor_after: if dry_run { cursor_before } else { cursor_after },
-        rows_scanned,
-        rows_updated,
-    })
-}
-
-pub(crate) async fn run_request_kind_canonical_backfill_with_pool(
-    pool: &SqlitePool,
-    batch_size: i64,
-    dry_run: bool,
-    migration_state_key: Option<&str>,
-    upper_bounds: Option<RequestKindCanonicalBackfillUpperBounds>,
-    backend_time: &BackendTime,
-) -> Result<RequestKindCanonicalBackfillReport, ProxyError> {
-    let batch_size = batch_size.max(1);
-    let request_logs = backfill_request_log_request_kinds_with_pool(
-        pool,
-        batch_size,
-        dry_run,
-        migration_state_key,
-        upper_bounds.map(|upper_bounds| upper_bounds.request_logs),
-        backend_time,
-    )
-    .await?;
-    let auth_token_logs = backfill_auth_token_log_request_kinds_with_pool(
-        pool,
-        batch_size,
-        dry_run,
-        migration_state_key,
-        upper_bounds.map(|upper_bounds| upper_bounds.auth_token_logs),
-        backend_time,
-    )
-    .await?;
-
-    Ok(RequestKindCanonicalBackfillReport {
-        dry_run,
-        batch_size,
-        request_logs,
-        auth_token_logs,
-    })
-}
-
-pub(crate) async fn run_request_user_id_backfill_with_pool(
-    pool: &SqlitePool,
-    batch_size: i64,
-    backend_time: &BackendTime,
-) -> Result<RequestUserIdBackfillReport, ProxyError> {
-    let batch_size = batch_size.max(1);
-    let cursor_before =
-        read_request_kind_backfill_meta_i64(pool, META_KEY_REQUEST_USER_ID_BACKFILL_CURSOR_V1)
-            .await?;
-    let upper_bound = sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(id), 0) FROM request_logs")
-        .fetch_one(pool)
-        .await?;
-    let stable_before = backend_time
-        .now_utc()
-        .timestamp()
-        .saturating_sub(REQUEST_USER_ID_BACKFILL_STABILITY_GRACE_SECS);
-
-    sqlx::query(
-        r#"
-        CREATE INDEX IF NOT EXISTS idx_auth_token_logs_request_log_user_id
-        ON auth_token_logs(request_log_id, request_user_id, id)
-        "#,
-    )
-    .execute(pool)
-    .await?;
-
-    let rows = sqlx::query(
-        r#"
-        SELECT
-            request_logs.id AS id,
-            (
-                SELECT atl.request_user_id
-                FROM auth_token_logs atl
-                WHERE atl.request_log_id = request_logs.id
-                  AND atl.request_user_id IS NOT NULL
-                ORDER BY atl.id DESC
-                LIMIT 1
-            ) AS request_user_id
-        FROM request_logs
-        WHERE request_logs.id > ?
-          AND request_logs.id <= ?
-          AND request_logs.created_at <= ?
-          AND request_logs.request_user_id IS NULL
-        ORDER BY id ASC
-        LIMIT ?
-        "#,
-    )
-    .bind(cursor_before)
-    .bind(upper_bound)
-    .bind(stable_before)
-    .bind(batch_size)
-    .fetch_all(pool)
-    .await?;
-    if rows.is_empty() {
-        return Ok(RequestUserIdBackfillReport {
-            batch_size,
-            cursor_before,
-            cursor_after: cursor_before,
-            upper_bound,
-            rows_scanned: 0,
-            rows_updated: 0,
-        });
-    }
-
-    let updates = rows
-        .into_iter()
-        .map(|row| {
-            Ok((
-                row.try_get::<i64, _>("id")?,
-                row.try_get::<Option<String>, _>("request_user_id")?,
-            ))
-        })
-        .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    let batch_max_id = updates
-        .last()
-        .map(|(id, _)| *id)
-        .unwrap_or(cursor_before)
-        .max(cursor_before);
-    let rows_scanned = updates.len() as i64;
-    let rows_updated: i64;
-
-    loop {
-        let mut tx = match pool.begin().await {
-            Ok(tx) => tx,
-            Err(err) => {
-                let err = ProxyError::Database(err);
-                if is_transient_sqlite_write_error(&err) {
-                    backend_time
-                        .sleep(Duration::from_millis(
-                            REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
-                        ))
-                        .await;
-                    continue;
-                }
-                return Err(err);
-            }
-        };
-
-        let batch_result: Result<u64, ProxyError> = async {
-            let mut updated = 0_u64;
-            for (id, request_user_id) in &updates {
-                let Some(request_user_id) = request_user_id else {
-                    continue;
-                };
-                let result = sqlx::query(
-                    r#"
-                    UPDATE request_logs
-                    SET request_user_id = ?
-                    WHERE id = ?
-                      AND request_user_id IS NULL
-                    "#,
-                )
-                .bind(request_user_id)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-                updated += result.rows_affected();
-            }
-
-            write_request_kind_backfill_meta_i64(
-                &mut tx,
-                META_KEY_REQUEST_USER_ID_BACKFILL_CURSOR_V1,
-                batch_max_id,
-            )
-            .await?;
-            Ok(updated)
-        }
-        .await;
-
-        match batch_result {
-            Ok(updated) => match tx.commit().await {
-                Ok(()) => {
-                    rows_updated = updated as i64;
-                    break;
-                }
-                Err(err) => {
-                    let err = ProxyError::Database(err);
-                    if is_transient_sqlite_write_error(&err) {
-                        backend_time
-                            .sleep(Duration::from_millis(
-                                REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
-                            ))
-                            .await;
-                        continue;
-                    }
-                    return Err(err);
-                }
-            },
-            Err(err) => {
-                let retry = is_transient_sqlite_write_error(&err);
-                let _ = tx.rollback().await;
-                if retry {
-                    backend_time
-                        .sleep(Duration::from_millis(
-                            REQUEST_KIND_CANONICAL_MIGRATION_WAIT_POLL_MS,
-                        ))
-                        .await;
-                    continue;
-                }
-                return Err(err);
-            }
-        }
-    }
-
-    Ok(RequestUserIdBackfillReport {
-        batch_size,
-        cursor_before,
-        cursor_after: batch_max_id,
-        upper_bound,
-        rows_scanned,
-        rows_updated,
-    })
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct RequestLogsCatalogCacheEntry {
     value: RequestLogsCatalog,
@@ -2733,11 +1330,9 @@ pub(crate) struct KeyStore {
     pub(crate) database_path: String,
     pub(crate) observability_database_path: Option<String>,
     pub(crate) _observability_lock: Option<File>,
-    pub(crate) pool: SqlitePool,
     /// PostgreSQL pool used by the storage modules that have already been ported. The
     /// SQLite pool keeps serving until the cutover wave; see the migration spec.
     pub(crate) pg_pool: Option<sqlx::PgPool>,
-    pub(crate) sqlite_runtime: SqliteRuntime,
     pub(crate) backend_time: BackendTime,
     pub(crate) token_binding_cache: RwLock<HashMap<String, TokenBindingCacheEntry>>,
     pub(crate) account_quota_resolution_cache:
@@ -2771,38 +1366,71 @@ impl KeyStore {
     ) -> Arc<UpstreamReconciliationMaintenanceHint> {
         self.reconciliation_maintenance_hint.clone()
     }
+
+    /// Whether `table` exists in the main SQLite database, or in the
+    /// observability sidecar for tables that live there.
+    pub(crate) async fn table_exists(&self, table: &str) -> Result<bool, ProxyError> {
+        // PostgreSQL keeps its catalog in `information_schema`; `sqlite_master` does not exist
+        // there, so the probe has to be dialect-specific.
+        if let Some(pool) = self.pg_pool.as_ref() {
+            let exists = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.tables \
+                  WHERE table_schema = $1 AND table_name = $2)",
+            )
+            .bind(if is_observability_table(table) {
+                "observability"
+            } else {
+                "core"
+            })
+            .bind(table)
+            .fetch_one(pool)
+            .await?;
+            return Ok(exists);
+        }
+        Ok(false)
+    }
+}
+
+pub(crate) fn sha256_hex_bytes(value: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(value);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 include!("key_store_bootstrap.rs");
 include!("key_store_pg_plumbing.rs");
 include!("key_store_request_pause_failpoints.rs");
-include!("key_store_schema_migrations.rs");
-include!("key_store_schema_migrations_convergence.rs");
-include!("key_store_bootstrap_legacy.rs");
-include!("key_store_ha_schema.rs");
-include!("key_store_quota_schema_semantic_migration.rs");
-include!("key_store_observability_sidecar.rs");
+include!("key_store_alert_canonical_schema.rs");
 include!("key_store_public_metrics_freshness.rs");
 include!("key_store_blog_runtime.rs");
 include!("key_store_request_logs_gc.rs");
 include!("key_store_request_logs_gc_pg.rs");
 include!("key_store_migrations_a.rs");
-include!("key_store_migrations_b.rs");
+include!("key_store_quota_accounting.rs");
 include!("key_store_admin_user_listing.rs");
 include!("key_store_admin_tokens.rs");
 include!("key_store_keys.rs");
 include!("key_store_keys_pg.rs");
 include!("key_store_account_base_entitlement_backfill.rs");
-include!("key_store_admin_passkey_schema.rs");
 include!("key_store_admin_passkeys.rs");
 include!("key_store_sessions.rs");
+include!("key_store_session_accounting.rs");
 include!("key_store_api_key_transient_backoff_read.rs");
 include!("key_store_mcp_session_bindings.rs");
 include!("key_store_system_settings.rs");
 include!("key_store_upstream_reconciliation.rs");
+include!("key_store_upstream_reconciliation_state.rs");
 include!("key_store_reconciliation_key_observations.rs");
 include!("key_store_upstream_reconciliation_research.rs");
+include!("key_store_upstream_reconciliation_research_pg.rs");
 include!("key_store_admin_privacy_read.rs");
+include!("key_store_admin_privacy_read_pg.rs");
 include!("key_store_reconciliation_controller.rs");
 include!("reconciliation_projection_controller.rs");
 include!("key_store_reconciliation_progress.rs");
@@ -2817,18 +1445,24 @@ include!("key_store_token_logs.rs");
 include!("key_store_token_logs_pg.rs");
 include!("key_store_alert_models.rs");
 include!("key_store_alerts.rs");
+include!("key_store_alerts_pg.rs");
 include!("key_store_alert_canonical_catalog.rs");
+include!("key_store_alert_canonical_catalog_pg.rs");
 include!("key_store_alert_canonical_groups.rs");
+include!("key_store_alert_canonical_groups_pg.rs");
 include!("key_store_alert_canonical_semantic_reduction.rs");
+include!("key_store_alert_canonical_semantic_reduction_pg.rs");
 include!("key_store_alert_group_records.rs");
 include!("key_store_alert_events_cte.rs");
 include!("key_store_alert_projection.rs");
+include!("key_store_alert_projection_pg.rs");
 include!("key_store_announcements.rs");
 include!("key_store_dashboard_window_metrics.rs");
 include!("key_store_dashboard_window_metrics_pg.rs");
 include!("key_store_dashboard_month_series.rs");
 include!("key_store_dashboard_month_series_pg.rs");
 include!("key_store_dashboard_rollup_integrity.rs");
+include!("key_store_dashboard_rollup_integrity_pg.rs");
 include!("key_store_dashboard_and_job_read_models.rs");
 include!("key_store_dashboard_and_job_read_models_pg.rs");
 include!("key_store_request_stats_flush_and_public_metrics.rs");
@@ -2846,9 +1480,6 @@ include!("key_store_token_success_metrics.rs");
 include!("key_store_jobs.rs");
 include!("key_store_account_limit_snapshots.rs");
 include!("key_store_account_usage_rollups.rs");
-include!("key_store_ha_defs.rs");
-include!("key_store_ha_watermarks.rs");
-include!("key_store_ha.rs");
 #[cfg(test)]
 include!("key_store_request_logs_and_dashboard_test_support.rs");
 

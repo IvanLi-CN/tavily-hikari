@@ -210,7 +210,7 @@ async fn get_alert_events(
             .await;
             Ok(Json(PaginatedAlertEventsView::from(events)).into_response())
         }
-        Err(error) if tavily_hikari::is_transient_sqlite_write_error(&error) || error.is_deferred() => {
+        Err(error) if tavily_hikari::is_transient_write_error(&error) || error.is_deferred() => {
             match admin_alerts_last_good(state.as_ref(), &cache_key).await {
                 Some((AdminAlertsReadCacheValue::Events(events), observed_at)) => {
                     Ok(Json(PaginatedAlertEventsView::from(events).stale(observed_at)).into_response())
@@ -315,7 +315,7 @@ async fn get_alert_groups(
             .await;
             Ok(Json(PaginatedAlertGroupsView::from(groups)).into_response())
         }
-        Err(error) if tavily_hikari::is_transient_sqlite_write_error(&error) || error.is_deferred() => {
+        Err(error) if tavily_hikari::is_transient_write_error(&error) || error.is_deferred() => {
             match admin_alerts_last_good(state.as_ref(), &cache_key).await {
                 Some((AdminAlertsReadCacheValue::Groups(groups), observed_at)) => {
                     Ok(Json(PaginatedAlertGroupsView::from(groups).stale(observed_at)).into_response())

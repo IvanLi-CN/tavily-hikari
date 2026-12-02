@@ -3,6 +3,44 @@
 /// The pool lives on [`KeyStore`] itself; keeping the accessors here holds the module hub
 /// within its line budget while the port is in progress.
 impl KeyStore {
+    /// Admission for a maintenance slice on the active backend.
+    ///
+    /// The SQLite runtime implements the fairness the single-file writer needs. A
+    /// PostgreSQL-only process has that runtime absent, and its concurrent writers do not
+    /// contend for one `BEGIN IMMEDIATE` lock, so the slice is admitted without a permit
+    /// hold. Deferring here would disable the maintenance path outright.
+    pub(crate) fn admit_maintenance_bulk_for_backend(
+        &self,
+        operation: DbOperation,
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        let _ = operation;
+        Ok(MaintenanceBulkPermit::postgres_unrestricted())
+    }
+
+    /// Bounded recovery admission for a maintenance slice.
+    ///
+    /// Same rationale as [`Self::admit_maintenance_bulk_for_backend`]: without the SQLite
+    /// runtime there is no recovery reserve to probe, so recovery proceeds.
+    pub(crate) fn admit_bounded_recovery_bulk_for_backend(
+        &self,
+        operation: DbOperation,
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        let _ = operation;
+        Ok(MaintenanceBulkPermit::postgres_unrestricted())
+    }
+
+    /// Exclusive recovery admission for a maintenance slice.
+    ///
+    /// The exclusive recovery lock is a SQLite writer concern. A PostgreSQL-only process
+    /// holds no such lock, so the slice is admitted.
+    pub(crate) fn admit_exclusive_recovery_bulk_for_backend(
+        &self,
+        operation: DbOperation,
+    ) -> Result<MaintenanceBulkPermit, AdmissionDeferReason> {
+        let _ = operation;
+        Ok(MaintenanceBulkPermit::postgres_unrestricted())
+    }
+
     /// PostgreSQL pool for the storage modules that have already been ported from the
     /// SQLite dialect. Absent when the process runs without a PostgreSQL target.
     #[allow(dead_code)] // consumed by the modules converted in this wave
@@ -19,6 +57,23 @@ impl KeyStore {
             .await
             .map_err(|err| ProxyError::Other(format!("failed to connect to postgresql: {err}")))?;
         self.pg_pool = Some(pg_store.pool().clone());
+        // The singleton every forward-proxy reader expects, seeded here because the store's
+        // schema bootstrap runs before a PostgreSQL pool exists.
+        crate::forward_proxy::ensure_forward_proxy_schema(self.pg()?).await?;
         Ok(())
+    }
+
+    /// Opens the repeatable-read snapshot used by converted readers that must build one response
+    /// from several statements.
+    pub(crate) async fn begin_pg_read_session(&self) -> Result<PgReadSession, ProxyError> {
+        PgReadSession::begin(self.pg()?).await
+    }
+
+    /// Opens a read-write transaction for converted writers. Row locks replace the SQLite
+    /// immediate-transaction write lock where the caller needs claim fencing.
+    pub(crate) async fn begin_pg_write(
+        &self,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, ProxyError> {
+        self.pg()?.begin().await.map_err(ProxyError::Database)
     }
 }

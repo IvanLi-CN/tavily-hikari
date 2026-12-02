@@ -64,13 +64,13 @@ async fn tavily_http_search_returns_429_when_quota_exhausted_and_logs_token_atte
     );
 
     // Verify token logs contain a quota_exhausted entry with HTTP 429.
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
 
     let row = sqlx::query(
         r#"
         SELECT http_status, mcp_status, result_status
         FROM auth_token_logs
-        WHERE token_id = ?
+        WHERE token_id = $1
         ORDER BY id DESC
         LIMIT 1
         "#,
@@ -180,14 +180,14 @@ async fn tavily_http_search_serializes_bound_tokens_but_not_distinct_accounts() 
         .await
         .expect("bind account B token");
 
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     for (token_id, expected_user_id) in [
         (&first_a.id, &user_a.user_id),
         (&second_a.id, &user_a.user_id),
         (&token_b.id, &user_b.user_id),
     ] {
         let owner = sqlx::query_scalar::<_, String>(
-            "SELECT user_id FROM user_token_bindings WHERE token_id = ? LIMIT 1",
+            "SELECT user_id FROM user_token_bindings WHERE token_id = $1 LIMIT 1",
         )
         .bind(token_id)
         .fetch_one(&pool)

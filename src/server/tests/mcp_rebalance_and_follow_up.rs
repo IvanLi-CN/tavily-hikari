@@ -123,11 +123,11 @@ use super::upstream_support_and_manual_jobs::*;
             .expect("second proxy session id")
             .to_string();
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let first_key_id: String = sqlx::query_scalar(
             r#"SELECT upstream_key_id
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&first_proxy_session_id)
@@ -137,7 +137,7 @@ use super::upstream_support_and_manual_jobs::*;
         let second_key_id: String = sqlx::query_scalar(
             r#"SELECT upstream_key_id
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&second_proxy_session_id)
@@ -200,7 +200,7 @@ use super::upstream_support_and_manual_jobs::*;
         let first_revoke_reason: Option<String> = sqlx::query_scalar(
             r#"SELECT revoke_reason
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&first_proxy_session_id)
@@ -210,7 +210,7 @@ use super::upstream_support_and_manual_jobs::*;
         let second_revoke_reason: Option<String> = sqlx::query_scalar(
             r#"SELECT revoke_reason
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&second_proxy_session_id)
@@ -313,7 +313,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("bind third token");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let mut ranked_keys = fetch_api_key_rows(&pool).await;
         let subject = format!("user:{}", user.user_id);
         ranked_keys.sort_by(|(left_id, _), (right_id, _)| {
@@ -477,7 +477,7 @@ use super::upstream_support_and_manual_jobs::*;
         let stored_upstream_key: String = sqlx::query_scalar(
             r#"SELECT upstream_key_id
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&second_proxy_session_id)
@@ -530,7 +530,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("create access token");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let mut ranked_keys = fetch_api_key_rows(&pool).await;
         let subject = format!("token:{}", access_token.id);
         ranked_keys.sort_by(|(left_id, _), (right_id, _)| {
@@ -660,11 +660,11 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("create access token");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let key_id: String = sqlx::query_scalar(
             r#"SELECT id
                FROM api_keys
-               WHERE api_key = ?
+               WHERE api_key = $1
                LIMIT 1"#,
         )
         .bind("tvly-mcp-session-gc")
@@ -700,7 +700,7 @@ use super::upstream_support_and_manual_jobs::*;
                        expires_at,
                        revoked_at,
                        revoke_reason
-                   ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?)"#,
+                   ) VALUES ($1, $2, $3, $4, NULL, $5, NULL, $6, $7, $8, $9, $10)"#,
             )
             .bind(proxy_session_id)
             .bind(format!("upstream-{proxy_session_id}"))
@@ -841,7 +841,7 @@ use super::upstream_support_and_manual_jobs::*;
             "retry should stay on the same pinned upstream session and key",
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let (rate_limited_until, last_rate_limited_at, last_rate_limit_reason): (
             Option<i64>,
             Option<i64>,
@@ -850,7 +850,7 @@ use super::upstream_support_and_manual_jobs::*;
             r#"
             SELECT rate_limited_until, last_rate_limited_at, last_rate_limit_reason
             FROM mcp_sessions
-            WHERE proxy_session_id = ?
+            WHERE proxy_session_id = $1
             LIMIT 1
             "#,
         )
@@ -1460,12 +1460,12 @@ use super::upstream_support_and_manual_jobs::*;
             "initialize + tools/list should stay local under rebalance mode"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let row = sqlx::query(
             r#"
             SELECT gateway_mode, experiment_variant, upstream_session_id, upstream_key_id
             FROM mcp_sessions
-            WHERE proxy_session_id = ?
+            WHERE proxy_session_id = $1
             LIMIT 1
             "#,
         )
@@ -1772,7 +1772,7 @@ use super::upstream_support_and_manual_jobs::*;
         );
 
         proxy.wait_for_rebalance_audits_idle_for_test().await;
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let rows = sqlx::query(
             r#"
             SELECT proxy_session_id
@@ -1809,7 +1809,7 @@ use super::upstream_support_and_manual_jobs::*;
         )
         .await
         .expect("proxy created");
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         sqlx::query(
             r#"
@@ -1831,7 +1831,7 @@ use super::upstream_support_and_manual_jobs::*;
             ) VALUES
                 (
                     'POST', '/mcp', 200, 200, 'success', 'mcp:tools/list',
-                    ?, 'mcp', NULL, NULL, NULL, 0, NULL, 30
+                    $1, 'mcp', NULL, NULL, NULL, 0, NULL, 30
                 ),
                 (
                     'POST', '/api/tavily/search', 200, 200, 'success', 'api:search',
@@ -1845,7 +1845,7 @@ use super::upstream_support_and_manual_jobs::*;
                 ),
                 (
                     'POST', '/mcp', 200, 200, 'success', 'mcp:search',
-                    ?, 'http_search', '172.24.0.176:51001', '172.24.0.176',
+                    $2, 'http_search', '172.24.0.176:51001', '172.24.0.176',
                     'remote_addr', 0, '[]', 10
                 )
             "#,
@@ -2062,13 +2062,13 @@ use super::upstream_support_and_manual_jobs::*;
             "rebalance HTTP call should forward the Tavily tool payload as JSON"
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let request_row = sqlx::query(
             r#"
             SELECT gateway_mode, experiment_variant, proxy_session_id, upstream_operation
             FROM observability.request_logs
             WHERE path = '/mcp'
-              AND proxy_session_id = ?
+              AND proxy_session_id = $1
               AND upstream_operation = 'http_search'
             ORDER BY id DESC
             LIMIT 1
@@ -2105,7 +2105,7 @@ use super::upstream_support_and_manual_jobs::*;
             r#"
             SELECT gateway_mode, experiment_variant, proxy_session_id, upstream_operation
             FROM auth_token_logs
-            WHERE proxy_session_id = ?
+            WHERE proxy_session_id = $1
               AND upstream_operation = 'http_search'
             ORDER BY id DESC
             LIMIT 1

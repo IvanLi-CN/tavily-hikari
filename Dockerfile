@@ -11,11 +11,16 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock build.rs ./
 # Prepare a temporary stub target so `cargo fetch` doesn't fail on CI builders
 # that require at least one target in the manifest resolution phase.
+# The workspace member manifest must exist too, or fetch cannot resolve it.
+COPY crates/s2pg/Cargo.toml ./crates/s2pg/Cargo.toml
 RUN mkdir -p src \
     && printf 'fn main() {}\n' > src/main.rs \
+    && mkdir -p crates/s2pg/src \
+    && printf 'fn main() {}\n' > crates/s2pg/src/main.rs \
     && cargo fetch
 
 COPY src ./src
+COPY crates ./crates
 
 FROM builder AS maintenance-builder
 RUN cargo build --release --locked \
@@ -23,12 +28,7 @@ RUN cargo build --release --locked \
     --bin monthly_quota_rebase \
     --bin mcp_search_billing_repair \
     --bin mcp_request_log_retry_repair \
-    --bin observability_sidecar_migrate \
-    --bin observability_lock_holder \
-    --bin db_compaction_once \
-    --bin request_logs_gc_once \
-    --bin ha_outbox_cleanup_once \
-    --bin ha_trigger_repair_once
+    --bin request_logs_gc_once
 
 FROM maintenance-builder AS app-builder
 ARG APP_EFFECTIVE_VERSION
@@ -78,14 +78,7 @@ COPY --from=xray-downloader /usr/local/share/xray/ /payload/xray/share/
 
 COPY --from=maintenance-builder /app/target/release/billing_ledger_audit /payload/bin/billing_ledger_audit
 COPY --from=maintenance-builder /app/target/release/monthly_quota_rebase /payload/bin/monthly_quota_rebase
-COPY --from=maintenance-builder /app/target/release/mcp_search_billing_repair /payload/bin/mcp_search_billing_repair
-COPY --from=maintenance-builder /app/target/release/mcp_request_log_retry_repair /payload/bin/mcp_request_log_retry_repair
-COPY --from=maintenance-builder /app/target/release/observability_sidecar_migrate /payload/bin/observability_sidecar_migrate
-COPY --from=maintenance-builder /app/target/release/observability_lock_holder /payload/bin/observability_lock_holder
-COPY --from=maintenance-builder /app/target/release/db_compaction_once /payload/bin/db_compaction_once
 COPY --from=maintenance-builder /app/target/release/request_logs_gc_once /payload/bin/request_logs_gc_once
-COPY --from=maintenance-builder /app/target/release/ha_outbox_cleanup_once /payload/bin/ha_outbox_cleanup_once
-COPY --from=maintenance-builder /app/target/release/ha_trigger_repair_once /payload/bin/ha_trigger_repair_once
 COPY --from=app-builder /app/target/release/tavily-hikari /payload/bin/tavily-hikari
 
 COPY scripts/docker-entrypoint.sh /payload/runtime-scripts/docker-entrypoint.sh
@@ -106,14 +99,7 @@ RUN set -eux; \
       /payload/bin/tavily-hikari \
       /payload/bin/billing_ledger_audit \
       /payload/bin/monthly_quota_rebase \
-      /payload/bin/mcp_search_billing_repair \
-      /payload/bin/mcp_request_log_retry_repair \
-      /payload/bin/observability_sidecar_migrate \
-      /payload/bin/observability_lock_holder \
-      /payload/bin/db_compaction_once \
       /payload/bin/request_logs_gc_once \
-      /payload/bin/ha_outbox_cleanup_once \
-      /payload/bin/ha_trigger_repair_once \
       /payload/runtime-scripts/docker-entrypoint.sh \
       /payload/runtime-scripts/docker-healthcheck.sh \
       /payload/xray/bin/xray; \
@@ -140,7 +126,7 @@ FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639
 ARG SOURCE_DATE_EPOCH=0
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl libsqlite3-0 \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /srv/app
@@ -164,30 +150,9 @@ RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/billing_ledger
 RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/monthly_quota_rebase,target=/tmp/monthly_quota_rebase,ro \
     install -m 0755 -o 0 -g 0 /tmp/monthly_quota_rebase /usr/local/bin/monthly_quota_rebase \
     && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/monthly_quota_rebase /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/mcp_search_billing_repair,target=/tmp/mcp_search_billing_repair,ro \
-    install -m 0755 -o 0 -g 0 /tmp/mcp_search_billing_repair /usr/local/bin/mcp_search_billing_repair \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/mcp_search_billing_repair /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/mcp_request_log_retry_repair,target=/tmp/mcp_request_log_retry_repair,ro \
-    install -m 0755 -o 0 -g 0 /tmp/mcp_request_log_retry_repair /usr/local/bin/mcp_request_log_retry_repair \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/mcp_request_log_retry_repair /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/observability_sidecar_migrate,target=/tmp/observability_sidecar_migrate,ro \
-    install -m 0755 -o 0 -g 0 /tmp/observability_sidecar_migrate /usr/local/bin/observability_sidecar_migrate \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/observability_sidecar_migrate /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/observability_lock_holder,target=/tmp/observability_lock_holder,ro \
-    install -m 0755 -o 0 -g 0 /tmp/observability_lock_holder /usr/local/bin/observability_lock_holder \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/observability_lock_holder /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/db_compaction_once,target=/tmp/db_compaction_once,ro \
-    install -m 0755 -o 0 -g 0 /tmp/db_compaction_once /usr/local/bin/db_compaction_once \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/db_compaction_once /usr/local/bin /etc /tmp
 RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/request_logs_gc_once,target=/tmp/request_logs_gc_once,ro \
     install -m 0755 -o 0 -g 0 /tmp/request_logs_gc_once /usr/local/bin/request_logs_gc_once \
     && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/request_logs_gc_once /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/ha_outbox_cleanup_once,target=/tmp/ha_outbox_cleanup_once,ro \
-    install -m 0755 -o 0 -g 0 /tmp/ha_outbox_cleanup_once /usr/local/bin/ha_outbox_cleanup_once \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/ha_outbox_cleanup_once /usr/local/bin /etc /tmp
-RUN --mount=type=bind,from=payload-normalizer,source=/payload/bin/ha_trigger_repair_once,target=/tmp/ha_trigger_repair_once,ro \
-    install -m 0755 -o 0 -g 0 /tmp/ha_trigger_repair_once /usr/local/bin/ha_trigger_repair_once \
-    && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/ha_trigger_repair_once /usr/local/bin /etc /tmp
 RUN --mount=type=bind,from=payload-normalizer,source=/payload/runtime-scripts/docker-entrypoint.sh,target=/tmp/docker-entrypoint.sh,ro \
     install -m 0755 -o 0 -g 0 /tmp/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh \
     && touch -d "@${SOURCE_DATE_EPOCH}" /usr/local/bin/docker-entrypoint.sh /usr/local/bin /etc /tmp

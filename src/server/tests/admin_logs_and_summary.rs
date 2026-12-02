@@ -182,114 +182,7 @@ use super::upstream_support_and_manual_jobs::*;
         );
     }
 
-    #[tokio::test]
-    async fn api_key_detail_requires_admin_auth() {
-        let db_path = temp_db_path("api-key-detail-auth");
-        let db_str = db_path.to_string_lossy().to_string();
-        let proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-detail-auth".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("proxy created");
-        let key_id = proxy
-            .list_api_key_metrics()
-            .await
-            .expect("list api key metrics")
-            .into_iter()
-            .next()
-            .expect("seeded key")
-            .id;
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(&db_path)
-                    .create_if_missing(true)
-                    .journal_mode(SqliteJournalMode::Wal),
-            )
-            .await
-            .expect("open db pool");
-        sqlx::query(
-            r#"INSERT INTO api_key_quarantines
-               (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
-        )
-        .bind(&key_id)
-        .bind("/api/tavily/search")
-        .bind("account_deactivated")
-        .bind("Tavily account deactivated (HTTP 401)")
-        .bind("The account associated with this API key has been deactivated.")
-        .bind(Utc::now().timestamp())
-        .execute(&pool)
-        .await
-        .expect("insert quarantine");
-        let admin_password = "detail-auth-password";
-        let admin_addr = spawn_builtin_keys_admin_server(proxy, admin_password).await;
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("build client");
-
-        let unauth_resp = client
-            .get(format!("http://{}/api/keys/{}", admin_addr, key_id))
-            .send()
-            .await
-            .expect("unauth key detail request");
-        assert_eq!(unauth_resp.status(), reqwest::StatusCode::FORBIDDEN);
-
-        let login_resp = client
-            .post(format!("http://{}/api/admin/login", admin_addr))
-            .json(&serde_json::json!({ "password": admin_password }))
-            .send()
-            .await
-            .expect("admin login");
-        assert_eq!(login_resp.status(), reqwest::StatusCode::OK);
-        let admin_cookie = find_cookie_pair(login_resp.headers(), BUILTIN_ADMIN_COOKIE_NAME)
-            .expect("admin session cookie");
-
-        let auth_resp = client
-            .get(format!("http://{}/api/keys/{}", admin_addr, key_id))
-            .header(reqwest::header::COOKIE, admin_cookie.clone())
-            .send()
-            .await
-            .expect("authed key detail request");
-        assert_eq!(auth_resp.status(), reqwest::StatusCode::OK);
-        let detail_body: serde_json::Value = auth_resp.json().await.expect("detail json");
-        assert_eq!(
-            detail_body
-                .get("quarantine")
-                .and_then(|value| value.get("reasonDetail"))
-                .and_then(|value| value.as_str()),
-            Some("The account associated with this API key has been deactivated.")
-        );
-
-        let list_resp = client
-            .get(format!("http://{}/api/keys", admin_addr))
-            .header(reqwest::header::COOKIE, admin_cookie)
-            .send()
-            .await
-            .expect("authed key list request");
-        assert_eq!(list_resp.status(), reqwest::StatusCode::OK);
-        let list_body: serde_json::Value = list_resp.json().await.expect("list json");
-        let listed = list_body
-            .get("items")
-            .and_then(|value| value.as_array())
-            .expect("key list items array")
-            .iter()
-            .find(|value| value.get("id").and_then(|v| v.as_str()) == Some(key_id.as_str()))
-            .expect("key in list");
-        assert_eq!(
-            listed
-                .get("quarantine")
-                .and_then(|value| value.get("reasonDetail")),
-            None
-        );
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
+    
     #[tokio::test]
     async fn admin_key_list_supports_pagination_filters_and_facets() {
         let db_path = temp_db_path("admin-key-list-pagination");
@@ -354,7 +247,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("mark gamma exhausted");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         for (key_id, last_used_at) in [
             (&alpha_active_id, 500_i64),
@@ -365,8 +258,8 @@ use super::upstream_support_and_manual_jobs::*;
         ] {
             sqlx::query(
                 r#"UPDATE api_keys
-                   SET last_used_at = ?, status_changed_at = ?
-                   WHERE id = ?"#,
+                   SET last_used_at = $1, status_changed_at = $2
+                   WHERE id = $3"#,
             )
             .bind(last_used_at)
             .bind(last_used_at)
@@ -389,8 +282,8 @@ use super::upstream_support_and_manual_jobs::*;
         ] {
             sqlx::query(
                 r#"UPDATE api_keys
-                   SET registration_ip = ?, registration_region = ?
-                   WHERE id = ?"#,
+                   SET registration_ip = $1, registration_region = $2
+                   WHERE id = $3"#,
             )
             .bind(registration_ip)
             .bind(registration_region)
@@ -402,8 +295,8 @@ use super::upstream_support_and_manual_jobs::*;
 
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
-               (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
+               (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
+               VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&alpha_quarantined_id)
         .bind("/api/tavily/search")
@@ -756,11 +649,11 @@ use super::upstream_support_and_manual_jobs::*;
         let quarantined_key_id = rows[0].id.clone();
         let temporary_isolated_key_id = rows[1].id.clone();
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"INSERT INTO api_key_quarantines
-               (key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
-               VALUES (?, ?, ?, ?, ?, ?, NULL)"#,
+               (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at)
+               VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, NULL)"#,
         )
         .bind(&quarantined_key_id)
         .bind("/api/tavily/search")
@@ -775,7 +668,7 @@ use super::upstream_support_and_manual_jobs::*;
         sqlx::query(
             r#"INSERT INTO api_key_transient_backoffs
                (key_id, scope, cooldown_until, retry_after_secs, reason_code, source_request_log_id, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, NULL, ?, ?)"#,
+               VALUES ($1, $2, $3, $4, $5, NULL, $6, $7)"#,
         )
         .bind(&temporary_isolated_key_id)
         .bind("http_global")
@@ -954,7 +847,7 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("finish job");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         sqlx::query(
             r#"
             INSERT INTO dashboard_request_rollup_buckets (
@@ -976,7 +869,7 @@ use super::upstream_support_and_manual_jobs::*;
                 api_billable,
                 local_estimated_credits,
                 updated_at
-            ) VALUES (?, 86400, ?, ?, ?, 0, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, 0, ?)
+            ) VALUES ($1, 86400, $2, $3, $4, 0, $5, $6, 0, 0, 0, 0, 0, 0, 0, $7, 0, $8)
             "#,
         )
         .bind(summary_windows.previous_month_start)
@@ -991,7 +884,7 @@ use super::upstream_support_and_manual_jobs::*;
         .await
         .expect("insert previous month dashboard rollup");
 
-        sqlx::query("UPDATE api_keys SET status = 'exhausted', status_changed_at = ? WHERE id = ?")
+        sqlx::query("UPDATE api_keys SET status = 'exhausted', status_changed_at = $1 WHERE id = $2")
             .bind(Utc::now().timestamp())
             .bind(&key_id)
             .execute(&pool)
@@ -1028,7 +921,7 @@ use super::upstream_support_and_manual_jobs::*;
                     forwarded_headers,
                     dropped_headers,
                     created_at
-                ) VALUES (?, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, ?, NULL, NULL, '[]', '[]', ?)
+                ) VALUES ($1, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, $2, NULL, NULL, '[]', '[]', $3)
                 "#,
             )
             .bind(&key_id)
@@ -1190,13 +1083,13 @@ use super::upstream_support_and_manual_jobs::*;
             .await
             .expect("create access token");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         sqlx::query("DROP TABLE scheduled_jobs")
             .execute(&pool)
             .await
             .expect("drop scheduled_jobs");
-        sqlx::query("DROP TABLE auth_tokens")
+        sqlx::query("DROP TABLE auth_tokens CASCADE")
             .execute(&pool)
             .await
             .expect("drop auth_tokens");
@@ -1324,7 +1217,7 @@ use super::upstream_support_and_manual_jobs::*;
         let yesterday_window_anchor = yesterday_start + (today_window_anchor - today_start);
         let yesterday_log_start = (yesterday_window_anchor - 3).max(yesterday_start);
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
 
         sqlx::query(
             r#"
@@ -1335,7 +1228,7 @@ use super::upstream_support_and_manual_jobs::*;
                 created_at,
                 status_changed_at,
                 deleted_at
-            ) VALUES (?, ?, 'disabled', ?, ?, ?)
+            ) VALUES ($1, $2, 'disabled', $3, $4, $5)
             "#,
         )
         .bind("summary-window-deleted")
@@ -1354,7 +1247,7 @@ use super::upstream_support_and_manual_jobs::*;
                 api_key,
                 status,
                 created_at
-            ) VALUES (?, ?, 'active', ?)
+            ) VALUES ($1, $2, 'active', $3)
             "#,
         )
         .bind("summary-window-extra")
@@ -1376,8 +1269,8 @@ use super::upstream_support_and_manual_jobs::*;
                 quota_exhausted_count,
                 updated_at
             ) VALUES
-                (?, ?, 86400, 10, 8, 1, 1, ?),
-                (?, ?, 86400, 4, 3, 1, 0, ?)
+                ($1, $2, 86400, 10, 8, 1, 1, $3),
+                ($4, $5, 86400, 4, 3, 1, 0, $6)
             "#,
         )
         .bind(&key_id)
@@ -1408,7 +1301,7 @@ use super::upstream_support_and_manual_jobs::*;
                     forwarded_headers,
                     dropped_headers,
                     created_at
-                ) VALUES (?, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', ?)
+                ) VALUES ($1, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', $2)
                 "#,
             )
             .bind(&key_id)
@@ -1435,12 +1328,12 @@ use super::upstream_support_and_manual_jobs::*;
                 dropped_headers,
                 created_at
             ) VALUES
-                (?, NULL, 'GET', '/api/tavily/search', NULL, 500, 500, 'boom', 'error', NULL, NULL, '[]', '[]', ?),
-                (?, NULL, 'GET', '/api/tavily/search', NULL, 429, 429, 'quota', 'quota_exhausted', NULL, NULL, '[]', '[]', ?),
-                (?, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', ?),
-                (?, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', ?),
-                (?, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', ?),
-                (?, NULL, 'GET', '/api/tavily/search', NULL, 500, 500, 'boom', 'error', NULL, NULL, '[]', '[]', ?)
+                ($1, NULL, 'GET', '/api/tavily/search', NULL, 500, 500, 'boom', 'error', NULL, NULL, '[]', '[]', $2),
+                ($3, NULL, 'GET', '/api/tavily/search', NULL, 429, 429, 'quota', 'quota_exhausted', NULL, NULL, '[]', '[]', $4),
+                ($5, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', $6),
+                ($7, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', $8),
+                ($9, NULL, 'GET', '/api/tavily/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '[]', '[]', $10),
+                ($11, NULL, 'GET', '/api/tavily/search', NULL, 500, 500, 'boom', 'error', NULL, NULL, '[]', '[]', $12)
             "#,
         )
         .bind(&key_id)
@@ -1483,9 +1376,9 @@ use super::upstream_support_and_manual_jobs::*;
                 local_estimated_credits,
                 updated_at
             ) VALUES
-                (?, 60, 10, 8, 1, 1, 8, 2, 0, 0, 0, 0, 0, 0, 0, 10, 0, ?),
-                (?, 60, 4, 3, 1, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, ?),
-                (?, 86400, 4, 3, 1, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, ?)
+                ($1, 60, 10, 8, 1, 1, 8, 2, 0, 0, 0, 0, 0, 0, 0, 10, 0, $2),
+                ($3, 60, 4, 3, 1, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, $4),
+                ($5, 86400, 4, 3, 1, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, $6)
             "#,
         )
         .bind(today_minute_bucket)
@@ -1502,7 +1395,7 @@ use super::upstream_support_and_manual_jobs::*;
             r#"
             INSERT INTO api_key_quarantines (
                 id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at
-            ) VALUES (?, ?, 'usage', 'quota_exhausted', 'quota exhausted', 'month quarantine', ?, NULL)
+            ) VALUES ($1, $2, 'usage', 'quota_exhausted', 'quota exhausted', 'month quarantine', $3, NULL)
             "#,
         )
         .bind("summary-window-quarantine")
@@ -1540,11 +1433,11 @@ use super::upstream_support_and_manual_jobs::*;
                 quarantine_after,
                 created_at
             ) VALUES
-                (?, ?, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?),
-                (?, ?, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?),
-                (?, ?, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?),
-                (?, ?, 'admin', 'manual_mark_exhausted', '管理员手动标记 exhausted', 'manual_mark_exhausted', '确认该 Key 额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?),
-                (?, ?, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, ?)
+                ($1, $2, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $3),
+                ($4, $5, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $6),
+                ($7, $8, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $9),
+                ($10, $11, 'admin', 'manual_mark_exhausted', '管理员手动标记 exhausted', 'manual_mark_exhausted', '确认该 Key 额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $12),
+                ($13, $14, 'system', 'auto_mark_exhausted', '自动标记为 exhausted', 'quota_exhausted', '上游额度耗尽', NULL, NULL, NULL, NULL, NULL, NULL, 'active', 'exhausted', 0, 0, $15)
             "#,
         )
         .bind("summary-window-maint-today-a")
@@ -1713,7 +1606,7 @@ use super::upstream_support_and_manual_jobs::*;
             .expect("seeded key exists")
             .id;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let now = chrono::Utc::now().timestamp();
         sqlx::query(
             r#"
@@ -1736,10 +1629,10 @@ use super::upstream_support_and_manual_jobs::*;
                 dropped_headers,
                 created_at
             ) VALUES
-                (?, 'token-success', 'POST', '/search', 'q=koha', 200, 200, NULL, 'success', NULL, 'none', NULL, X'7B7D', X'5B5D', '[]', '[]', ?),
-                (?, 'token-error', 'POST', '/search', 'q=bug', 401, 401, 'account deactivated', 'error', 'upstream_account_deactivated_401', 'quarantined', 'The system automatically quarantined this key', X'7B7D', X'5B5D', '[\"x-forwarded-for\"]', '[\"authorization\"]', ?),
-                (?, 'token-search-initialize', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, ?, X'5B5D', '[]', '[]', ?),
-                (?, 'token-batch-mixed', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, ?, X'5B5D', '[]', '[]', ?)
+                ($1, 'token-success', 'POST', '/search', 'q=koha', 200, 200, NULL, 'success', NULL, 'none', NULL, decode('7B7D', 'hex'), decode('5B5D', 'hex'), '[]', '[]', $2),
+                ($3, 'token-error', 'POST', '/search', 'q=bug', 401, 401, 'account deactivated', 'error', 'upstream_account_deactivated_401', 'quarantined', 'The system automatically quarantined this key', decode('7B7D', 'hex'), decode('5B5D', 'hex'), '[\"x-forwarded-for\"]', '[\"authorization\"]', $4),
+                ($5, 'token-search-initialize', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, $6, decode('5B5D', 'hex'), '[]', '[]', $7),
+                ($8, 'token-batch-mixed', 'POST', '/mcp', NULL, 200, 200, NULL, 'success', NULL, 'none', NULL, $9, decode('5B5D', 'hex'), '[]', '[]', $10)
             "#,
         )
         .bind(&key_id)
@@ -1775,7 +1668,7 @@ use super::upstream_support_and_manual_jobs::*;
                 forwarded_headers,
                 dropped_headers,
                 created_at
-            ) VALUES (?, 'token-neutral', 'POST', '/mcp', NULL, 202, NULL, NULL, 'unknown', NULL, 'none', NULL, ?, X'5B5D', '[]', '[]', ?)
+            ) VALUES ($1, 'token-neutral', 'POST', '/mcp', NULL, 202, NULL, NULL, 'unknown', NULL, 'none', NULL, $2, decode('5B5D', 'hex'), '[]', '[]', $3)
             "#,
         )
         .bind(&key_id)
@@ -1808,7 +1701,7 @@ use super::upstream_support_and_manual_jobs::*;
                 forwarded_headers,
                 dropped_headers,
                 created_at
-            ) VALUES (?, 'token-session-delete', 'DELETE', '/mcp', NULL, 405, 405, 'Method Not Allowed: Session termination not supported', 'error', 'mcp:session-delete-unsupported', 'MCP | session delete unsupported', NULL, NULL, 'mcp_method_405', 'none', NULL, X'7B7D', ?, '[]', '[]', ?)
+            ) VALUES ($1, 'token-session-delete', 'DELETE', '/mcp', NULL, 405, 405, 'Method Not Allowed: Session termination not supported', 'error', 'mcp:session-delete-unsupported', 'MCP | session delete unsupported', NULL, NULL, 'mcp_method_405', 'none', NULL, decode('7B7D', 'hex'), $2, '[]', '[]', $3)
             "#,
         )
         .bind(&key_id)
@@ -2189,7 +2082,7 @@ use super::upstream_support_and_manual_jobs::*;
             .expect("seeded key exists")
             .id;
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let now = chrono::Utc::now().timestamp();
         sqlx::query(
             r#"
@@ -2217,9 +2110,9 @@ use super::upstream_support_and_manual_jobs::*;
                 visibility,
                 created_at
             ) VALUES
-                (?, 'token-a', 'POST', '/api/tavily/search', 'q=a', 200, 200, NULL, 'success', 'api:search', 'API | search', NULL, 2, NULL, 'none', NULL, X'7B7D', X'5B5D', '[]', '[]', 'visible', ?),
-                (?, 'token-b', 'POST', '/api/tavily/search', 'q=b', 500, 500, 'boom', 'error', 'api:search', 'API | search', NULL, NULL, 'upstream_500', 'quarantined', 'The system automatically quarantined this key', X'7B7D', X'5B5D', '[]', '[]', 'visible', ?),
-                (?, 'token-c', 'POST', '/api/tavily/extract', 'q=c', 200, 200, NULL, 'success', 'api:extract', 'API | extract', NULL, 3, NULL, 'none', NULL, X'7B7D', X'5B5D', '[]', '[]', 'visible', ?)
+                ($1, 'token-a', 'POST', '/api/tavily/search', 'q=a', 200, 200, NULL, 'success', 'api:search', 'API | search', NULL, 2, NULL, 'none', NULL, decode('7B7D', 'hex'), decode('5B5D', 'hex'), '[]', '[]', 'visible', $2),
+                ($3, 'token-b', 'POST', '/api/tavily/search', 'q=b', 500, 500, 'boom', 'error', 'api:search', 'API | search', NULL, NULL, 'upstream_500', 'quarantined', 'The system automatically quarantined this key', decode('7B7D', 'hex'), decode('5B5D', 'hex'), '[]', '[]', 'visible', $4),
+                ($5, 'token-c', 'POST', '/api/tavily/extract', 'q=c', 200, 200, NULL, 'success', 'api:extract', 'API | extract', NULL, 3, NULL, 'none', NULL, decode('7B7D', 'hex'), decode('5B5D', 'hex'), '[]', '[]', 'visible', $6)
             "#,
         )
         .bind(&key_id)

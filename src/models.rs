@@ -1,9 +1,9 @@
-use crate::store::*;
 use crate::*;
 use axum::http::{HeaderMap, HeaderName};
 use chrono::Timelike;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use sqlx::Postgres;
 use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},
@@ -1383,14 +1383,6 @@ pub struct DashboardQuotaChargeSnapshot {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HaOutboxStats {
-    pub sequence_span_estimate: i64,
-    pub high_watermark: i64,
-    pub oldest_age_secs: i64,
-    pub ack_lag: Option<i64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SummaryWindowMetrics {
     pub total_requests: i64,
     pub success_count: i64,
@@ -1595,7 +1587,7 @@ pub struct JobGroupCounts {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct SqliteDbStats {
+pub struct DbStats {
     pub database_bytes: u64,
     pub wal_bytes: u64,
     pub observability_database_bytes: u64,
@@ -1605,13 +1597,6 @@ pub struct SqliteDbStats {
     pub freelist_count: i64,
     pub reclaimable_bytes: u64,
     pub reclaimable_ratio: f64,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct SqliteWalCheckpointStats {
-    pub busy: bool,
-    pub log_frames: i64,
-    pub checkpointed_frames: i64,
 }
 
 pub(crate) fn random_string(alphabet: &[u8], len: usize) -> String {
@@ -2220,21 +2205,15 @@ impl ProxyError {
     }
 }
 
-pub async fn audit_business_quota_ledger(
-    database_path: &str,
-    now: chrono::DateTime<Utc>,
-) -> Result<BillingLedgerAuditReport, ProxyError> {
-    let pool = open_sqlite_pool(database_path, false, true).await?;
-    audit_business_quota_ledger_with_pool(&pool, now).await
-}
-
 pub async fn rebase_current_month_business_quota(
-    database_path: &str,
+    database_url: &str,
     now: chrono::DateTime<Utc>,
 ) -> Result<MonthlyQuotaRebaseReport, ProxyError> {
-    let pool = open_sqlite_pool(database_path, false, false).await?;
+    let store = crate::store::pg::PgStore::connect(database_url)
+        .await
+        .map_err(|err| ProxyError::Other(format!("failed to connect to postgresql: {err}")))?;
     rebase_current_month_business_quota_with_pool(
-        &pool,
+        store.pool(),
         move || now,
         META_KEY_BUSINESS_QUOTA_MONTHLY_REBASE_V1,
         true,
@@ -2438,7 +2417,7 @@ pub(crate) async fn get_meta_i64_executor<'e, E>(
     key: &str,
 ) -> Result<Option<i64>, ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     let value = sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key = ? LIMIT 1")
         .bind(key)
@@ -2453,7 +2432,7 @@ pub(crate) async fn set_meta_i64_executor<'e, E>(
     value: i64,
 ) -> Result<(), ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     sqlx::query(
         r#"
@@ -2475,7 +2454,7 @@ pub(crate) async fn ensure_charged_subjects_are_valid<'e, E>(
     generated_at: i64,
 ) -> Result<(), ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     let invalid_count: i64 = sqlx::query_scalar(
         r#"
@@ -2517,13 +2496,13 @@ pub(crate) async fn fetch_current_month_charged_totals<'e, E>(
     generated_at: i64,
 ) -> Result<(i64, i64), ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     let row = sqlx::query_as::<_, (i64, i64)>(
         r#"
         SELECT
             COUNT(*) AS charged_rows,
-            COALESCE(SUM(business_credits), 0) AS charged_credits
+            COALESCE(SUM(business_credits), 0)::BIGINT AS charged_credits
         FROM billing_ledger
         WHERE billing_state = ?
           AND COALESCE(business_credits, 0) > 0
@@ -2545,13 +2524,13 @@ pub(crate) async fn fetch_charged_ledger_window<'e, E>(
     generated_at: i64,
 ) -> Result<Vec<(String, i64, i64)>, ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     sqlx::query_as::<_, (String, i64, i64)>(
         r#"
         SELECT
             billing_subject,
-            COALESCE(SUM(business_credits), 0) AS total_credits,
+            COALESCE(SUM(business_credits), 0)::BIGINT AS total_credits,
             COUNT(*) AS charged_rows
         FROM billing_ledger
         WHERE billing_state = ?
@@ -2577,13 +2556,13 @@ pub(crate) async fn fetch_token_quota_window<'e, E>(
     window_end: i64,
 ) -> Result<Vec<(String, i64)>, ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     sqlx::query_as::<_, (String, i64)>(
         r#"
         SELECT
             token_id,
-            COALESCE(SUM(count), 0) AS total_credits
+            COALESCE(SUM(count), 0)::BIGINT AS total_credits
         FROM token_usage_buckets
         WHERE granularity = ?
           AND bucket_start >= ?
@@ -2607,13 +2586,13 @@ pub(crate) async fn fetch_account_quota_window<'e, E>(
     window_end: i64,
 ) -> Result<Vec<(String, i64)>, ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     sqlx::query_as::<_, (String, i64)>(
         r#"
         SELECT
             user_id,
-            COALESCE(SUM(count), 0) AS total_credits
+            COALESCE(SUM(count), 0)::BIGINT AS total_credits
         FROM account_usage_buckets
         WHERE granularity = ?
           AND bucket_start >= ?
@@ -2634,7 +2613,7 @@ pub(crate) async fn fetch_token_monthly_quota_rows<'e, E>(
     executor: E,
 ) -> Result<Vec<(String, i64, i64)>, ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     sqlx::query_as::<_, (String, i64, i64)>(
         r#"
@@ -2652,7 +2631,7 @@ pub(crate) async fn fetch_account_monthly_quota_rows<'e, E>(
     executor: E,
 ) -> Result<Vec<(String, i64, i64)>, ProxyError>
 where
-    E: Executor<'e, Database = Sqlite>,
+    E: Executor<'e, Database = Postgres>,
 {
     sqlx::query_as::<_, (String, i64, i64)>(
         r#"
@@ -2664,235 +2643,6 @@ where
     .fetch_all(executor)
     .await
     .map_err(ProxyError::Database)
-}
-
-pub(crate) async fn audit_business_quota_ledger_with_pool(
-    pool: &SqlitePool,
-    now: chrono::DateTime<Utc>,
-) -> Result<BillingLedgerAuditReport, ProxyError> {
-    let mut conn = begin_read_snapshot_sqlite_connection(pool).await?;
-    let windows = BillingLedgerWindows::from_now(now);
-    let result = async {
-        ensure_charged_subjects_are_valid(
-            &mut *conn,
-            std::cmp::min(windows.day_window_start, windows.month_window_start),
-            windows.generated_at,
-        )
-        .await?;
-
-        let mut subjects: BTreeMap<String, BillingLedgerAccumulator> = BTreeMap::new();
-        let (current_month_charged_rows, current_month_charged_credits) =
-            fetch_current_month_charged_totals(
-                &mut *conn,
-                windows.month_window_start,
-                windows.generated_at,
-            )
-            .await?;
-
-        for (subject, total_credits, _row_count) in
-            fetch_charged_ledger_window(&mut *conn, windows.hour_window_start, windows.generated_at)
-                .await?
-        {
-            subjects.entry(subject).or_default().hour_ledger = total_credits;
-        }
-        for (subject, total_credits, _row_count) in
-            fetch_charged_ledger_window(&mut *conn, windows.day_window_start, windows.generated_at)
-                .await?
-        {
-            subjects.entry(subject).or_default().day_ledger = total_credits;
-        }
-        for (subject, total_credits, _row_count) in fetch_charged_ledger_window(
-            &mut *conn,
-            windows.month_window_start,
-            windows.generated_at,
-        )
-        .await?
-        {
-            subjects.entry(subject).or_default().month_ledger = total_credits;
-        }
-
-        for (token_id, total_credits) in fetch_token_quota_window(
-            &mut *conn,
-            GRANULARITY_MINUTE,
-            windows.hour_window_start,
-            windows.minute_bucket_start,
-        )
-        .await?
-        {
-            subjects
-                .entry(format!("token:{token_id}"))
-                .or_default()
-                .hour_quota = total_credits;
-        }
-        for (user_id, total_credits) in fetch_account_quota_window(
-            &mut *conn,
-            GRANULARITY_MINUTE,
-            windows.hour_window_start,
-            windows.minute_bucket_start,
-        )
-        .await?
-        {
-            subjects
-                .entry(format!("account:{user_id}"))
-                .or_default()
-                .hour_quota = total_credits;
-        }
-
-        for (token_id, total_credits) in fetch_token_quota_window(
-            &mut *conn,
-            GRANULARITY_DAY,
-            windows.day_window_start,
-            windows.day_window_start,
-        )
-        .await?
-        {
-            subjects
-                .entry(format!("token:{token_id}"))
-                .or_default()
-                .day_quota = total_credits;
-        }
-        for (token_id, total_credits) in fetch_token_quota_window(
-            &mut *conn,
-            GRANULARITY_HOUR,
-            windows.day_window_start,
-            windows.day_window_end.saturating_sub(1),
-        )
-        .await?
-        {
-            subjects
-                .entry(format!("token:{token_id}"))
-                .or_default()
-                .day_quota += total_credits;
-        }
-        for (user_id, total_credits) in fetch_account_quota_window(
-            &mut *conn,
-            GRANULARITY_DAY,
-            windows.day_window_start,
-            windows.day_window_start,
-        )
-        .await?
-        {
-            subjects
-                .entry(format!("account:{user_id}"))
-                .or_default()
-                .day_quota = total_credits;
-        }
-        for (user_id, total_credits) in fetch_account_quota_window(
-            &mut *conn,
-            GRANULARITY_HOUR,
-            windows.day_window_start,
-            windows.day_window_end.saturating_sub(1),
-        )
-        .await?
-        {
-            subjects
-                .entry(format!("account:{user_id}"))
-                .or_default()
-                .day_quota += total_credits;
-        }
-
-        for (token_id, stored_month_start, month_count) in
-            fetch_token_monthly_quota_rows(&mut *conn).await?
-        {
-            let effective_count = if stored_month_start >= windows.month_window_start {
-                month_count
-            } else {
-                0
-            };
-            if effective_count != 0 {
-                subjects
-                    .entry(format!("token:{token_id}"))
-                    .or_default()
-                    .month_quota = effective_count;
-            }
-        }
-        for (user_id, stored_month_start, month_count) in
-            fetch_account_monthly_quota_rows(&mut *conn).await?
-        {
-            let effective_count = if stored_month_start >= windows.month_window_start {
-                month_count
-            } else {
-                0
-            };
-            if effective_count != 0 {
-                subjects
-                    .entry(format!("account:{user_id}"))
-                    .or_default()
-                    .month_quota = effective_count;
-            }
-        }
-
-        let mut entries = Vec::new();
-        let mut mismatched_subjects = 0_usize;
-        let mut hour_only_mismatches = 0_usize;
-        let mut day_only_mismatches = 0_usize;
-        let mut month_only_mismatches = 0_usize;
-        let mut mixed_mismatches = 0_usize;
-
-        for (billing_subject, totals) in subjects {
-            if !totals.has_any_value() {
-                continue;
-            }
-
-            let (subject_kind, subject_id) = billing_subject_parts(&billing_subject)?;
-            let subject_kind = subject_kind.to_string();
-            let subject_id = subject_id.to_string();
-            let entry = BillingLedgerAuditEntry {
-                billing_subject,
-                subject_kind,
-                subject_id,
-                hour: BillingLedgerWindowSnapshot::new(totals.hour_ledger, totals.hour_quota),
-                day: BillingLedgerWindowSnapshot::new(totals.day_ledger, totals.day_quota),
-                month: BillingLedgerWindowSnapshot::new(totals.month_ledger, totals.month_quota),
-            };
-
-            let hour_mismatch = !entry.hour.is_match();
-            let day_mismatch = !entry.day.is_match();
-            let month_mismatch = !entry.month.is_match();
-            if entry.has_mismatch() {
-                mismatched_subjects += 1;
-                match (hour_mismatch, day_mismatch, month_mismatch) {
-                    (true, false, false) => hour_only_mismatches += 1,
-                    (false, true, false) => day_only_mismatches += 1,
-                    (false, false, true) => month_only_mismatches += 1,
-                    _ => mixed_mismatches += 1,
-                }
-            }
-            entries.push(entry);
-        }
-
-        let subject_count = entries.len();
-
-        Ok(BillingLedgerAuditReport {
-            summary: BillingLedgerAuditSummary {
-                generated_at: windows.generated_at,
-                minute_bucket_start: windows.minute_bucket_start,
-                hour_bucket_start: windows.hour_bucket_start,
-                hour_window_start: windows.hour_window_start,
-                day_window_start: windows.day_window_start,
-                month_window_start: windows.month_window_start,
-                current_month_charged_rows,
-                current_month_charged_credits,
-                subject_count,
-                mismatched_subjects,
-                hour_only_mismatches,
-                day_only_mismatches,
-                month_only_mismatches,
-                mixed_mismatches,
-            },
-            entries,
-        })
-    }
-    .await;
-
-    let close_result = conn.close().await;
-    match result {
-        Err(err) => Err(err),
-        Ok(report) => {
-            close_result?;
-            Ok(report)
-        }
-    }
 }
 
 pub(crate) fn local_date_start_utc_ts(

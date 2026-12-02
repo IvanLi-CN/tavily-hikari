@@ -205,151 +205,18 @@ impl KeyStore {
         job_id: i64,
         claim_generation: i64,
     ) -> Result<Option<i64>, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
-            .await?;
-        let attempt = sqlx::query_scalar(
+        sqlx::query_scalar(
             r#"
             SELECT attempt
-            FROM scheduled_jobs
-            WHERE id = ? AND status = 'running' AND claim_generation = ?
+            FROM core.scheduled_jobs
+            WHERE id = $1 AND status = 'running' AND claim_generation = $2
             "#,
         )
         .bind(job_id)
         .bind(claim_generation)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(self.pg()?)
         .await
-        .map_err(ProxyError::from);
-        let close = conn.close().await;
-        match (attempt, close) {
-            (Ok(attempt), Ok(())) => Ok(attempt),
-            (Err(err), _) | (_, Err(err)) => Err(err),
-        }
-    }
-
-    pub(crate) fn try_admit_upstream_reconciliation_projection(
-        &self,
-    ) -> Result<SqliteMaintenanceBulkPermit, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
-            .try_admit_maintenance_bulk(SqliteOperation::ReconciliationProjection)
-    }
-
-    pub(crate) fn preflight_upstream_reconciliation_projection(
-        &self,
-    ) -> Result<SqliteMaintenancePreflightLease, SqliteAdmissionDeferReason> {
-        self.sqlite_runtime
-            .preflight_reconciliation_projection_admission()
-    }
-
-    pub(crate) async fn prewarm_upstream_reconciliation_projection_capacity(
-        &self,
-    ) -> Result<(), ProxyError> {
-        self.sqlite_runtime
-            .prewarm_reconciliation_projection_capacity()
-            .await
-    }
-
-    pub(crate) async fn upstream_reconciliation_run_admission_state(
-        &self,
-        claimed_job: Option<(i64, i64)>,
-    ) -> Result<UpstreamReconciliationRunAdmissionState, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
-            .await?;
-        #[allow(clippy::type_complexity)]
-        let read_result: Result<(bool, Vec<(String, String)>, String), sqlx::Error> = async {
-            let claim_current = if let Some((job_id, claim_generation)) = claimed_job {
-                sqlx::query_scalar::<_, i64>(
-                "SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE id = ? AND status = 'running' AND claim_generation = ?)",
-            )
-            .bind(job_id)
-            .bind(claim_generation)
-            .fetch_one(&mut *conn)
-                .await?
-                    != 0
-            } else {
-                true
-            };
-            let rows: Vec<(String, String)> = sqlx::query_as(
-                r#"
-            SELECT key, value
-            FROM meta
-            WHERE key IN (?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(META_KEY_UPSTREAM_PROJECT_ID_MODE_V1)
-        .bind(META_KEY_API_REBALANCE_ENABLED_V1)
-        .bind(META_KEY_REBALANCE_MCP_ENABLED_V1)
-        .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_LEVEL_V1)
-        .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_UNTIL_V1)
-            .fetch_all(&mut *conn)
-            .await?;
-            let mode: String = sqlx::query_scalar(
-                "SELECT mode FROM upstream_reconciliation_control_state WHERE id = 'local'",
-            )
-            .fetch_one(&mut *conn)
-            .await?;
-            Ok((claim_current, rows, mode))
-        }
-        .await;
-        let (claim_current, rows, mode) = conn.complete_query(read_result).await?;
-        let values = rows
-            .into_iter()
-            .collect::<std::collections::HashMap<_, _>>();
-        let value_i64 = |key: &str| {
-            values
-                .get(key)
-                .and_then(|value| value.parse::<i64>().ok())
-                .unwrap_or(0)
-        };
-        let shadow_ready = values
-            .get(META_KEY_UPSTREAM_PROJECT_ID_MODE_V1)
-            .and_then(|value| UpstreamProjectIdMode::from_meta_value(value))
-            .unwrap_or_default()
-            == UpstreamProjectIdMode::AccessToken
-            && value_i64(META_KEY_API_REBALANCE_ENABLED_V1) != 0
-            && value_i64(META_KEY_REBALANCE_MCP_ENABLED_V1) != 0;
-        Ok(UpstreamReconciliationRunAdmissionState {
-            claim_current,
-            shadow_ready,
-            mode: ReconciliationMode::parse(&mode).ok_or_else(|| {
-                ProxyError::Other("invalid persisted upstream reconciliation mode".to_string())
-            })?,
-            local_backoff_level: value_i64(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_LEVEL_V1),
-            local_backoff_until: value_i64(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_UNTIL_V1),
-        })
-    }
-
-    pub(crate) async fn api_key_transient_backoff_state(
-        &self,
-        key_id: &str,
-        scope: &str,
-    ) -> Result<Option<ApiKeyTransientBackoffState>, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
-            .await?;
-        let state = sqlx::query_as::<_, (i64, i64)>(
-            r#"
-            SELECT cooldown_until, retry_after_secs
-            FROM api_key_transient_backoffs
-            WHERE key_id = ? AND scope = ?
-            LIMIT 1
-            "#,
-        )
-        .bind(key_id)
-        .bind(scope)
-        .fetch_optional(&mut *conn)
-        .await?;
-        conn.close().await?;
-        Ok(state.map(
-            |(cooldown_until, retry_after_secs)| ApiKeyTransientBackoffState {
-                cooldown_until,
-                retry_after_secs,
-            },
-        ))
+        .map_err(ProxyError::from)
     }
 
     pub(crate) async fn arm_api_key_transient_backoff_claimed(
@@ -359,7 +226,7 @@ impl KeyStore {
         claim_generation: i64,
     ) -> Result<Option<ApiKeyTransientBackoffState>, ProxyError> {
         let mut transaction = self.begin_reconciliation_control().await?;
-        if !Self::reconciliation_claim_is_current_locked(
+        if !Self::reconciliation_claim_is_current_locked_pg(
             &mut transaction,
             Some((job_id, claim_generation)),
         )
@@ -374,8 +241,8 @@ impl KeyStore {
         let previous_cooldown = sqlx::query_scalar::<_, i64>(
             r#"
             SELECT cooldown_until
-            FROM api_key_transient_backoffs
-            WHERE key_id = ? AND scope = ?
+            FROM core.api_key_transient_backoffs
+            WHERE key_id = $1 AND scope = $2
             LIMIT 1
             "#,
         )
@@ -385,30 +252,30 @@ impl KeyStore {
         .await?;
         sqlx::query(
             r#"
-            INSERT INTO api_key_transient_backoffs (
+            INSERT INTO core.api_key_transient_backoffs (
                 key_id, scope, cooldown_until, retry_after_secs, reason_code,
                 source_request_log_id, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             ON CONFLICT(key_id, scope) DO UPDATE SET
-                cooldown_until = MAX(api_key_transient_backoffs.cooldown_until, excluded.cooldown_until),
+                cooldown_until = GREATEST(core.api_key_transient_backoffs.cooldown_until, excluded.cooldown_until),
                 retry_after_secs = CASE
-                    WHEN excluded.cooldown_until >= api_key_transient_backoffs.cooldown_until
+                    WHEN excluded.cooldown_until >= core.api_key_transient_backoffs.cooldown_until
                         THEN excluded.retry_after_secs
-                    ELSE api_key_transient_backoffs.retry_after_secs
+                    ELSE core.api_key_transient_backoffs.retry_after_secs
                 END,
                 reason_code = CASE
-                    WHEN excluded.cooldown_until >= api_key_transient_backoffs.cooldown_until
-                        THEN COALESCE(excluded.reason_code, api_key_transient_backoffs.reason_code)
-                    ELSE api_key_transient_backoffs.reason_code
+                    WHEN excluded.cooldown_until >= core.api_key_transient_backoffs.cooldown_until
+                        THEN COALESCE(excluded.reason_code, core.api_key_transient_backoffs.reason_code)
+                    ELSE core.api_key_transient_backoffs.reason_code
                 END,
                 source_request_log_id = COALESCE(
                     excluded.source_request_log_id,
-                    api_key_transient_backoffs.source_request_log_id
+                    core.api_key_transient_backoffs.source_request_log_id
                 ),
                 updated_at = CASE
-                    WHEN excluded.cooldown_until >= api_key_transient_backoffs.cooldown_until
+                    WHEN excluded.cooldown_until >= core.api_key_transient_backoffs.cooldown_until
                         THEN excluded.updated_at
-                    ELSE api_key_transient_backoffs.updated_at
+                    ELSE core.api_key_transient_backoffs.updated_at
                 END
             "#,
         )
@@ -425,8 +292,8 @@ impl KeyStore {
         let current = sqlx::query_as::<_, (i64, i64)>(
             r#"
             SELECT cooldown_until, retry_after_secs
-            FROM api_key_transient_backoffs
-            WHERE key_id = ? AND scope = ?
+            FROM core.api_key_transient_backoffs
+            WHERE key_id = $1 AND scope = $2
             LIMIT 1
             "#,
         )
@@ -440,7 +307,7 @@ impl KeyStore {
                 cooldown_until: current.0,
                 retry_after_secs: current.1,
             });
-        transaction.finish(Ok(())).await?;
+        transaction.commit().await?;
         Ok(state)
     }
 
@@ -448,38 +315,18 @@ impl KeyStore {
         &self,
         now: i64,
     ) -> Result<i64, ProxyError> {
-        if self.pg_pool.is_some() {
-            let pool = self.pg()?;
-            return async {
-                sqlx::query_scalar(
-                    r#"
-                SELECT COUNT(*)
-                FROM core.mcp_sessions
-                WHERE gateway_mode = $1
-                  AND revoked_at IS NULL
-                  AND expires_at > $2
-                "#,
-                )
-                .bind(MCP_GATEWAY_MODE_UPSTREAM)
-                .bind(now)
-                .fetch_one(pool)
-                .await
-                .map_err(ProxyError::Database)
-            }
-            .await;
-        }
         sqlx::query_scalar(
             r#"
             SELECT COUNT(*)
-            FROM mcp_sessions
-            WHERE gateway_mode = ?
+            FROM core.mcp_sessions
+            WHERE gateway_mode = $1
               AND revoked_at IS NULL
-              AND expires_at > ?
+              AND expires_at > $2
             "#,
         )
         .bind(MCP_GATEWAY_MODE_UPSTREAM)
         .bind(now)
-        .fetch_one(&self.pool)
+        .fetch_one(self.pg()?)
         .await
         .map_err(ProxyError::Database)
     }
@@ -572,75 +419,19 @@ impl KeyStore {
         ))
     }
 
-    pub(crate) async fn mark_upstream_reconciliation_run_completed_at(
-        &self,
-        timestamp: i64,
-    ) -> Result<(), ProxyError> {
-        let mut transaction = self.sqlite_runtime.begin_scheduled_job_control().await?;
-        let result = sqlx::query(
-            r#"
-            INSERT INTO meta (key, value)
-            VALUES (?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-            "#,
-        )
-        .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_RUN_AT_V1)
-        .bind(timestamp.to_string())
-        .execute(&mut *transaction)
-        .await;
-        match result {
-            Ok(_) => transaction.finish(Ok(())).await,
-            Err(err) => transaction.finish(Err(ProxyError::Database(err))).await,
-        }
-    }
-
     #[allow(dead_code)]
     pub(crate) async fn upstream_reconciliation_observation(
         &self,
     ) -> Result<ReconciliationObservation, ProxyError> {
-        if self.pg_pool.is_some() {
-            let pool = self.pg()?;
-            return async {
-                let now = self.backend_time.now_ts();
-                let observed_at = self
-                    .get_meta_i64(META_KEY_UPSTREAM_RECONCILIATION_LAST_RUN_AT_V1)
-                    .await?;
-                let has_eligible: bool = sqlx::query_scalar(
-                    r#"
-                SELECT EXISTS(
-                    SELECT 1
-                    FROM core.upstream_reconciliation_work w
-                    LEFT JOIN core.upstream_reconciliation_settlements s
-                      ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code
-                    WHERE w.period_end + 600 <= $1
-                      AND w.work_generation > w.completed_generation
-                      AND GREATEST(
-                          w.next_attempt_at,
-                          CASE WHEN s.status IN ('pending', 'waiting', 'rate_limited')
-                               THEN COALESCE(s.next_attempt_at, 0) ELSE 0 END
-                      ) <= $2
-                      AND (
-                          w.period_end + 86400 <= $3
-                          OR NOT EXISTS (
-                              SELECT 1
-                              FROM core.upstream_reconciliation_research r
-                              WHERE r.token_id = w.token_id
-                                AND r.period_code = w.period_code
-                                AND r.terminal_at IS NULL
-                          )
-                      )
-                    LIMIT 1
-                )::int::bigint
-                "#,
-                )
-                .bind(now)
-                .bind(now)
-                .bind(now)
-                .fetch_one(pool)
-                .await?;
-                let oldest_period_end: Option<i64> = sqlx::query_scalar(
-                    r#"
-                SELECT w.period_end
+        let now = self.backend_time.now_ts();
+        let observed_at = self
+            .get_meta_i64(META_KEY_UPSTREAM_RECONCILIATION_LAST_RUN_AT_V1)
+            .await?;
+        let pool = self.pg()?;
+        let has_eligible: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
                 FROM core.upstream_reconciliation_work w
                 LEFT JOIN core.upstream_reconciliation_settlements s
                   ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code
@@ -661,99 +452,6 @@ impl KeyStore {
                             AND r.terminal_at IS NULL
                       )
                   )
-                ORDER BY w.period_end ASC
-                LIMIT 1
-                "#,
-                )
-                .bind(now)
-                .bind(now)
-                .bind(now)
-                .fetch_optional(pool)
-                .await?;
-                let queue_estimate = if observed_at.is_some() {
-                    Some(
-                        sqlx::query_scalar::<_, i64>(&format!(
-                            r#"
-                        SELECT COUNT(*)
-                        FROM (
-                            SELECT 1
-                            FROM core.upstream_reconciliation_work w
-                            LEFT JOIN core.upstream_reconciliation_settlements s
-                              ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code
-                            WHERE w.period_end + 600 <= $1
-                              AND w.work_generation > w.completed_generation
-                              AND GREATEST(
-                                  w.next_attempt_at,
-                                  CASE WHEN s.status IN ('pending', 'waiting', 'rate_limited')
-                                       THEN COALESCE(s.next_attempt_at, 0) ELSE 0 END
-                              ) <= $2
-                              AND (
-                                  w.period_end + 86400 <= $3
-                                  OR NOT EXISTS (
-                                      SELECT 1
-                                      FROM core.upstream_reconciliation_research r
-                                      WHERE r.token_id = w.token_id
-                                        AND r.period_code = w.period_code
-                                        AND r.terminal_at IS NULL
-                                  )
-                              )
-                            LIMIT {}
-                        )
-                        "#,
-                            RECONCILIATION_QUEUE_ESTIMATE_LIMIT
-                        ))
-                        .bind(now)
-                        .bind(now)
-                        .bind(now)
-                        .fetch_one(pool)
-                        .await?,
-                    )
-                } else {
-                    None
-                };
-                Ok(ReconciliationObservation {
-                    observed_at,
-                    coverage: if observed_at.is_some() {
-                        "bounded".to_string()
-                    } else {
-                        "unknown".to_string()
-                    },
-                    queue_estimate,
-                    has_eligible,
-                    oldest_candidate_age_secs: oldest_period_end
-                        .map(|period_end| now.saturating_sub(period_end).max(0)),
-                })
-            }
-            .await;
-        }
-        let now = self.backend_time.now_ts();
-        let observed_at = self
-            .get_meta_i64(META_KEY_UPSTREAM_RECONCILIATION_LAST_RUN_AT_V1)
-            .await?;
-        let has_eligible: bool = sqlx::query_scalar(
-            r#"
-            SELECT EXISTS(
-                SELECT 1
-                FROM upstream_reconciliation_work w
-                LEFT JOIN upstream_reconciliation_settlements s
-                  ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code
-                WHERE w.period_end + 600 <= ?
-                  AND w.work_generation > w.completed_generation
-                  AND MAX(
-                      w.next_attempt_at,
-                      CASE WHEN s.status IN ('pending', 'waiting', 'rate_limited')
-                           THEN COALESCE(s.next_attempt_at, 0) ELSE 0 END
-                  ) <= ?
-                  AND (
-                      w.period_end + 86400 <= ?
-                      OR NOT EXISTS (
-                          SELECT 1
-                          FROM upstream_reconciliation_research r
-                          WHERE r.token_id = w.token_id
-                            AND r.period_code = w.period_code
-                            AND r.terminal_at IS NULL
-                      )
-                  )
                 LIMIT 1
             )
             "#,
@@ -761,26 +459,26 @@ impl KeyStore {
         .bind(now)
         .bind(now)
         .bind(now)
-        .fetch_one(&self.pool)
+        .fetch_one(pool)
         .await?;
         let oldest_period_end: Option<i64> = sqlx::query_scalar(
             r#"
             SELECT w.period_end
-            FROM upstream_reconciliation_work w
-            LEFT JOIN upstream_reconciliation_settlements s
+            FROM core.upstream_reconciliation_work w
+            LEFT JOIN core.upstream_reconciliation_settlements s
               ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code
-            WHERE w.period_end + 600 <= ?
+            WHERE w.period_end + 600 <= $1
               AND w.work_generation > w.completed_generation
-              AND MAX(
+              AND GREATEST(
                   w.next_attempt_at,
                   CASE WHEN s.status IN ('pending', 'waiting', 'rate_limited')
                        THEN COALESCE(s.next_attempt_at, 0) ELSE 0 END
-              ) <= ?
+              ) <= $2
               AND (
-                  w.period_end + 86400 <= ?
+                  w.period_end + 86400 <= $3
                   OR NOT EXISTS (
                       SELECT 1
-                      FROM upstream_reconciliation_research r
+                      FROM core.upstream_reconciliation_research r
                       WHERE r.token_id = w.token_id
                         AND r.period_code = w.period_code
                         AND r.terminal_at IS NULL
@@ -793,7 +491,7 @@ impl KeyStore {
         .bind(now)
         .bind(now)
         .bind(now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(pool)
         .await?;
         let queue_estimate = if observed_at.is_some() {
             Some(
@@ -802,21 +500,21 @@ impl KeyStore {
                     SELECT COUNT(*)
                     FROM (
                         SELECT 1
-                        FROM upstream_reconciliation_work w
-                        LEFT JOIN upstream_reconciliation_settlements s
+                        FROM core.upstream_reconciliation_work w
+                        LEFT JOIN core.upstream_reconciliation_settlements s
                           ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code
-                        WHERE w.period_end + 600 <= ?
+                        WHERE w.period_end + 600 <= $1
                           AND w.work_generation > w.completed_generation
-                          AND MAX(
+                          AND GREATEST(
                               w.next_attempt_at,
                               CASE WHEN s.status IN ('pending', 'waiting', 'rate_limited')
                                    THEN COALESCE(s.next_attempt_at, 0) ELSE 0 END
-                          ) <= ?
+                          ) <= $2
                           AND (
-                              w.period_end + 86400 <= ?
+                              w.period_end + 86400 <= $3
                               OR NOT EXISTS (
                                   SELECT 1
-                                  FROM upstream_reconciliation_research r
+                                  FROM core.upstream_reconciliation_research r
                                   WHERE r.token_id = w.token_id
                                     AND r.period_code = w.period_code
                                     AND r.terminal_at IS NULL
@@ -830,7 +528,7 @@ impl KeyStore {
                 .bind(now)
                 .bind(now)
                 .bind(now)
-                .fetch_one(&self.pool)
+                .fetch_one(pool)
                 .await?,
             )
         } else {
@@ -854,36 +552,15 @@ impl KeyStore {
     pub(crate) async fn upstream_reconciliation_degraded_estimate(
         &self,
     ) -> Result<(i64, bool), ProxyError> {
-        if self.pg_pool.is_some() {
-            let pool = self.pg()?;
-            return async {
-                let limit = RECONCILIATION_QUEUE_ESTIMATE_LIMIT.saturating_add(1);
-                let observed: i64 = sqlx::query_scalar(&format!(
-                    "SELECT COUNT(*) FROM (\
-                 SELECT 1 FROM core.upstream_reconciliation_settlements \
-                 WHERE status IN ('degraded', 'shadow_degraded') \
-                 LIMIT {limit}\
-                 )"
-                ))
-                .fetch_one(pool)
-                .await
-                .map_err(ProxyError::Database)?;
-                Ok((
-                    observed.min(RECONCILIATION_QUEUE_ESTIMATE_LIMIT),
-                    observed > RECONCILIATION_QUEUE_ESTIMATE_LIMIT,
-                ))
-            }
-            .await;
-        }
         let limit = RECONCILIATION_QUEUE_ESTIMATE_LIMIT.saturating_add(1);
         let observed: i64 = sqlx::query_scalar(&format!(
             "SELECT COUNT(*) FROM (\
-             SELECT 1 FROM upstream_reconciliation_settlements \
+             SELECT 1 FROM core.upstream_reconciliation_settlements \
              WHERE status IN ('degraded', 'shadow_degraded') \
              LIMIT {limit}\
              )"
         ))
-        .fetch_one(&self.pool)
+        .fetch_one(self.pg()?)
         .await
         .map_err(ProxyError::Database)?;
         Ok((
@@ -915,40 +592,37 @@ impl KeyStore {
         &self,
     ) -> Result<Option<i64>, ProxyError> {
         let now = self.backend_time.now_ts();
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(ReconciliationReadKind::HistoricalProjection)
-            .await?;
-        let work_result = sqlx::query_scalar(
+        let mut session = self.begin_pg_read_session().await?;
+        let work_at: Option<i64> = sqlx::query_scalar(
             r#"
-            SELECT MIN(MAX(
+            SELECT MIN(GREATEST(
                 w.next_attempt_at,
                 w.period_end + 600,
                 CASE WHEN s.status IN ('pending', 'waiting', 'rate_limited')
                      THEN COALESCE(s.next_attempt_at, 0) ELSE 0 END,
                 COALESCE((
                     SELECT MIN(b.cooldown_until)
-                    FROM api_key_transient_backoffs b
+                    FROM core.api_key_transient_backoffs b
                     WHERE b.scope = 'period_reconciliation'
-                      AND b.cooldown_until > ?
+                      AND b.cooldown_until > $1
                       AND EXISTS (
                           SELECT 1
-                          FROM upstream_reconciliation_usage u
+                          FROM core.upstream_reconciliation_usage u
                           WHERE u.token_id = w.token_id
                             AND u.period_code = w.period_code
                             AND u.key_id = b.key_id
                       )
                 ), 0)
-            ))
-            FROM upstream_reconciliation_work w
-            LEFT JOIN upstream_reconciliation_settlements s
+            ))::bigint
+            FROM core.upstream_reconciliation_work w
+            LEFT JOIN core.upstream_reconciliation_settlements s
               ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code
             WHERE w.work_generation > w.completed_generation
               AND (
-                  w.period_end + 86400 <= ?
+                  w.period_end + 86400 <= $2
                   OR NOT EXISTS (
                       SELECT 1
-                      FROM upstream_reconciliation_research r
+                      FROM core.upstream_reconciliation_research r
                       WHERE r.token_id = w.token_id
                         AND r.period_code = w.period_code
                         AND r.terminal_at IS NULL
@@ -958,18 +632,16 @@ impl KeyStore {
         )
         .bind(now)
         .bind(now)
-        .fetch_one(&mut *session)
-        .await;
-        let work_at: Option<i64> = session.query(work_result).await?;
+        .fetch_one(&mut *session.connection())
+        .await?;
         // A one-time versioned lifecycle flag keeps historical source projection off the hot
         // continuation read path. New usage is maintained by triggers and therefore never
         // reopens a completed period merely because the legacy cursor is absent.
-        let projection_result = sqlx::query_as(
-            "SELECT completed, next_retry_at FROM upstream_reconciliation_projection_state WHERE id = 'local'",
+        let projection_state: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT completed, next_retry_at FROM core.upstream_reconciliation_projection_state WHERE id = 'local'",
         )
-        .fetch_optional(&mut *session)
-        .await;
-        let projection_state: Option<(i64, i64)> = session.query(projection_result).await?;
+        .fetch_optional(&mut *session.connection())
+        .await?;
         // Historical projection is local maintenance, not a main-settlement retry. Keep the
         // representative delayed while no durable candidate exists so a disabled or not-yet
         // ready reconciliation configuration cannot spin an immediate worker loop.
@@ -982,18 +654,17 @@ impl KeyStore {
             (None, Some(projection_at)) => Some(projection_at),
             (None, None) => None,
         }) else {
-            session
-                .complete_query_or_defer(Ok::<_, sqlx::Error>(()))
-                .await?;
+            session.finish().await?;
             return Ok(None);
         };
-        let backoff_result = sqlx::query_as("SELECT key, value FROM meta WHERE key IN (?, ?, ?)")
-            .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_PRESSURE_STREAK_V1)
-            .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_LEVEL_V1)
-            .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_UNTIL_V1)
-            .fetch_all(&mut *session)
-            .await;
-        let backoff_rows: Vec<(String, String)> = session.query(backoff_result).await?;
+        let backoff_rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM core.meta WHERE key IN ($1, $2, $3)")
+                .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_PRESSURE_STREAK_V1)
+                .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_LEVEL_V1)
+                .bind(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_UNTIL_V1)
+                .fetch_all(&mut *session.connection())
+                .await?;
+        session.finish().await?;
         let backoff_values = backoff_rows
             .into_iter()
             .collect::<std::collections::HashMap<_, _>>();
@@ -1001,11 +672,7 @@ impl KeyStore {
             .get(META_KEY_UPSTREAM_RECONCILIATION_LOCAL_BACKOFF_UNTIL_V1)
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0);
-        let continuation_at = Some(pending_at.max(local_until).max(now));
-        session
-            .complete_query_or_defer(Ok::<_, sqlx::Error>(()))
-            .await?;
-        Ok(continuation_at)
+        Ok(Some(pending_at.max(local_until).max(now)))
     }
 
     /// Returns a runnable representative wake. Durable reconciliation state remains intact while
@@ -1052,28 +719,25 @@ impl KeyStore {
             return Ok(None);
         }
         let now = self.backend_time.now_ts();
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(ReconciliationReadKind::ResearchCandidates)
-            .await?;
-        let available_result = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT MIN(MAX(CASE WHEN r.next_poll_at > 0 THEN r.next_poll_at ELSE ? END, \
-             COALESCE((SELECT MAX(b.cooldown_until) FROM api_key_transient_backoffs b \
+        let mut session = self.begin_pg_read_session().await?;
+        let available_at: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(GREATEST(CASE WHEN r.next_poll_at > 0 THEN r.next_poll_at ELSE $1 END, \
+             COALESCE((SELECT MAX(b.cooldown_until) FROM core.api_key_transient_backoffs b \
              WHERE b.key_id = r.key_id \
              AND b.scope IN ('period_reconciliation', 'reconciliation_research_credentials') \
-             AND b.cooldown_until > ?), 0))) \
-             FROM upstream_reconciliation_research r WHERE r.terminal_at IS NULL \
+             AND b.cooldown_until > $2), 0)))::bigint \
+             FROM core.upstream_reconciliation_research r WHERE r.terminal_at IS NULL \
              AND r.poll_resolution = 'pollable' \
-             AND EXISTS (SELECT 1 FROM upstream_reconciliation_usage u \
+             AND EXISTS (SELECT 1 FROM core.upstream_reconciliation_usage u \
              WHERE u.token_id = r.token_id AND u.period_code = r.period_code \
-             AND u.period_end <= ?)",
+             AND u.period_end <= $3)",
         )
         .bind(now)
         .bind(now)
         .bind(now)
-        .fetch_one(&mut *session)
-        .await;
-        let available_at = session.complete_query_or_defer(available_result).await?;
+        .fetch_one(&mut *session.connection())
+        .await?;
+        session.finish().await?;
         Ok(available_at.map(|value| value.max(now)))
     }
 
@@ -1099,68 +763,16 @@ impl KeyStore {
 
     /// Rebuild both durable representatives after a committed request-side hint.
     ///
-    /// The source eligibility reads share the bounded reconciliation read budget and the
-    /// coordinator's bulk admission. Durable enqueue remains separate so the worker is only
-    /// notified after both control writes have completed.
+    /// Durable enqueue stays separate so the worker is only notified after both control writes
+    /// have completed.
     pub(crate) async fn ensure_upstream_reconciliation_maintenance_jobs(
         &self,
     ) -> Result<(), ProxyError> {
-        let _run_lease = self
-            .sqlite_runtime
-            .try_start_maintenance_run()
-            .ok_or_else(|| ProxyError::Deferred {
-                operation: "reconciliation_projection",
-                reason: "maintenance_run_busy".to_string(),
-            })?;
-        let _bulk_permit = self
-            .try_admit_upstream_reconciliation_projection()
-            .map_err(|reason| ProxyError::Deferred {
-                operation: "reconciliation_projection",
-                reason: reason.as_str().to_string(),
-            })?;
         self.ensure_upstream_reconciliation_representative_job()
             .await?;
         self.ensure_upstream_reconciliation_research_drain_job()
             .await?;
         Ok(())
-    }
-
-    async fn upstream_reconciliation_shadow_ready_for_control(&self) -> Result<bool, ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
-            .await?;
-        let result: Result<_, ProxyError> = async {
-            let rows: Vec<(String, String)> =
-                sqlx::query_as("SELECT key, value FROM meta WHERE key IN (?, ?, ?)")
-                    .bind(META_KEY_UPSTREAM_PROJECT_ID_MODE_V1)
-                    .bind(META_KEY_API_REBALANCE_ENABLED_V1)
-                    .bind(META_KEY_REBALANCE_MCP_ENABLED_V1)
-                    .fetch_all(&mut *conn)
-                    .await?;
-            let values = rows
-                .into_iter()
-                .collect::<std::collections::HashMap<_, _>>();
-            let value_i64 = |key: &str| {
-                values
-                    .get(key)
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .unwrap_or(0)
-            };
-            Ok(values
-                .get(META_KEY_UPSTREAM_PROJECT_ID_MODE_V1)
-                .and_then(|value| UpstreamProjectIdMode::from_meta_value(value))
-                .unwrap_or_default()
-                == UpstreamProjectIdMode::AccessToken
-                && value_i64(META_KEY_API_REBALANCE_ENABLED_V1) != 0
-                && value_i64(META_KEY_REBALANCE_MCP_ENABLED_V1) != 0)
-        }
-        .await;
-        let close = conn.close().await;
-        match (result, close) {
-            (Ok(shadow_ready), Ok(())) => Ok(shadow_ready),
-            (Err(err), _) | (_, Err(err)) => Err(err),
-        }
     }
 
     async fn read_reconciliation_backoff_state(
@@ -1169,76 +781,10 @@ impl KeyStore {
         level_key: &str,
         until_key: &str,
     ) -> Result<(i64, i64, i64), ProxyError> {
-        let mut conn = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ScheduledJobControl)
-            .await?;
-        let result =
-            Self::reconciliation_backoff_state_locked(&mut conn, streak_key, level_key, until_key)
-                .await;
-        let close = conn.close().await;
-        match (result, close) {
-            (Ok(state), Ok(())) => Ok(state),
-            (Err(err), _) | (_, Err(err)) => Err(err),
-        }
-    }
-
-    async fn reconciliation_backoff_state_locked<T>(
-        connection: &mut T,
-        streak_key: &str,
-        level_key: &str,
-        until_key: &str,
-    ) -> Result<(i64, i64, i64), ProxyError>
-    where
-        T: std::ops::DerefMut<Target = sqlx::SqliteConnection>,
-    {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT key, value FROM meta WHERE key IN (?, ?, ?)")
-                .bind(streak_key)
-                .bind(level_key)
-                .bind(until_key)
-                .fetch_all(&mut **connection)
-                .await?;
-        let values = rows
-            .into_iter()
-            .collect::<std::collections::HashMap<_, _>>();
-        let value_i64 = |key: &str| {
-            values
-                .get(key)
-                .and_then(|value| value.parse::<i64>().ok())
-                .unwrap_or(0)
-        };
-        Ok((
-            value_i64(streak_key),
-            value_i64(level_key),
-            value_i64(until_key),
-        ))
-    }
-
-    async fn reconciliation_claim_is_current_locked<T>(
-        transaction: &mut T,
-        claimed_job: Option<(i64, i64)>,
-    ) -> Result<bool, ProxyError>
-    where
-        T: std::ops::DerefMut<Target = sqlx::SqliteConnection>,
-    {
-        let Some((job_id, claim_generation)) = claimed_job else {
-            return Ok(true);
-        };
-        let current: i64 = sqlx::query_scalar(
-            r#"
-            SELECT EXISTS(
-                SELECT 1
-                FROM scheduled_jobs
-                WHERE id = ? AND status = 'running' AND claim_generation = ?
-            )
-            "#,
-        )
-        .bind(job_id)
-        .bind(claim_generation)
-        .fetch_one(&mut **transaction)
-        .await?;
-        Ok(current != 0)
+        let pool = self.pg()?;
+        let mut conn = pool.acquire().await?;
+        Self::reconciliation_backoff_state_locked_pg(&mut conn, streak_key, level_key, until_key)
+            .await
     }
 
     async fn update_upstream_reconciliation_local_backoff_inner(
@@ -1247,8 +793,8 @@ impl KeyStore {
         now: i64,
         claimed_job: Option<(i64, i64)>,
     ) -> Result<(i64, i64, i64), ProxyError> {
-        let mut transaction = self.begin_reconciliation_control().await?;
-        let result = Self::apply_upstream_reconciliation_local_backoff_locked(
+        let mut transaction = self.begin_pg_write().await?;
+        let result = Self::apply_upstream_reconciliation_local_backoff_locked_pg(
             &mut transaction,
             pressure,
             now,
@@ -1258,8 +804,8 @@ impl KeyStore {
         let (streak, level, until) = match result {
             Ok(state) => state,
             Err(error) => {
-                transaction.finish(Err(error)).await?;
-                unreachable!("failed reconciliation local backoff transaction committed")
+                transaction.rollback().await?;
+                return Err(error);
             }
         };
         Self::sync_upstream_reconciliation_representative_locked(
@@ -1268,7 +814,7 @@ impl KeyStore {
             claimed_job,
         )
         .await?;
-        transaction.finish(Ok(())).await?;
+        transaction.commit().await?;
         Ok((streak, level, until))
     }
 
@@ -1296,41 +842,6 @@ impl KeyStore {
         .await
     }
 
-    pub(crate) async fn record_upstream_reconciliation_run_stats(
-        &self,
-        duration_ms: i64,
-        attempted: i64,
-        settled: i64,
-        no_adjustment: i64,
-        upstream_429: i64,
-        budget_exhausted: bool,
-    ) -> Result<(), ProxyError> {
-        let mut transaction = self.begin_reconciliation_control().await?;
-        let result = sqlx::query(
-            r#"INSERT INTO meta (key, value) VALUES
-                   (?, ?), (?, ?), (?, ?), (?, ?), (?, ?), (?, ?)
-               ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
-        )
-        .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_DURATION_MS_V1)
-        .bind(duration_ms.to_string())
-        .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_ATTEMPTED_V1)
-        .bind(attempted.to_string())
-        .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_SETTLED_V1)
-        .bind(settled.to_string())
-        .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_NO_ADJUSTMENT_V1)
-        .bind(no_adjustment.to_string())
-        .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_429_V1)
-        .bind(upstream_429.to_string())
-        .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_BUDGET_EXHAUSTED_V1)
-        .bind(if budget_exhausted { "1" } else { "0" })
-        .execute(&mut *transaction)
-        .await;
-        match result {
-            Ok(_) => transaction.finish(Ok(())).await,
-            Err(err) => transaction.finish(Err(ProxyError::Database(err))).await,
-        }
-    }
-
     #[cfg(test)]
     async fn update_upstream_reconciliation_global_backoff_inner(
         &self,
@@ -1339,8 +850,8 @@ impl KeyStore {
         retry_after_until: Option<i64>,
         claimed_job: Option<(i64, i64)>,
     ) -> Result<(i64, i64, i64), ProxyError> {
-        let mut transaction = self.begin_reconciliation_control().await?;
-        let (previous_streak, previous_level, _) = Self::reconciliation_backoff_state_locked(
+        let mut transaction = self.begin_pg_write().await?;
+        let (previous_streak, previous_level, _) = Self::reconciliation_backoff_state_locked_pg(
             &mut transaction,
             META_KEY_UPSTREAM_RECONCILIATION_PRESSURE_STREAK_V1,
             META_KEY_UPSTREAM_RECONCILIATION_BACKOFF_LEVEL_V1,
@@ -1370,7 +881,7 @@ impl KeyStore {
         } else {
             (0, 0, 0)
         };
-        if !Self::reconciliation_claim_is_current_locked(&mut transaction, claimed_job).await? {
+        if !Self::reconciliation_claim_is_current_locked_pg(&mut transaction, claimed_job).await? {
             let (job_id, claim_generation) = claimed_job.expect("claimed job was checked");
             transaction.rollback().await?;
             return Err(ProxyError::StaleClaim {
@@ -1379,8 +890,8 @@ impl KeyStore {
             });
         }
         sqlx::query(
-            r#"INSERT INTO meta (key, value) VALUES (?, ?), (?, ?), (?, ?)
-               ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+            r#"INSERT INTO core.meta (key, value) VALUES ($1, $2), ($3, $4), ($5, $6)
+               ON CONFLICT (key) DO UPDATE SET value = excluded.value"#,
         )
         .bind(META_KEY_UPSTREAM_RECONCILIATION_PRESSURE_STREAK_V1)
         .bind(streak.to_string())
@@ -1391,7 +902,7 @@ impl KeyStore {
         .execute(&mut *transaction)
         .await?;
         if !pressure && previous_level > 0 {
-            sqlx::query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+            sqlx::query("INSERT INTO core.meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
                 .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_RECOVERED_AT_V1)
                 .bind(now.to_string())
                 .execute(&mut *transaction)
@@ -1403,7 +914,7 @@ impl KeyStore {
             claimed_job,
         )
         .await?;
-        transaction.finish(Ok(())).await?;
+        transaction.commit().await?;
         Ok((streak, level, until))
     }
 
@@ -1448,29 +959,6 @@ impl KeyStore {
         .await
     }
 
-    #[cfg(test)]
-    async fn mark_upstream_reconciliation_research_sweep_at_inner(
-        &self,
-        timestamp: i64,
-        claimed_job: Option<(i64, i64)>,
-    ) -> Result<(), ProxyError> {
-        let mut transaction = self.begin_reconciliation_control().await?;
-        if !Self::reconciliation_claim_is_current_locked(&mut transaction, claimed_job).await? {
-            let (job_id, claim_generation) = claimed_job.expect("claimed job was checked");
-            transaction.rollback().await?;
-            return Err(ProxyError::StaleClaim {
-                job_id,
-                claim_generation,
-            });
-        }
-        sqlx::query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-            .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_RESEARCH_SWEEP_AT_V1)
-            .bind(timestamp.to_string())
-            .execute(&mut *transaction)
-            .await?;
-        transaction.finish(Ok(())).await
-    }
-
     pub(crate) async fn record_upstream_reconciliation_usage(
         &self,
         token_id: &str,
@@ -1478,75 +966,6 @@ impl KeyStore {
         billing_subject: &str,
         research_request_id: Option<&str>,
     ) -> Result<Option<BusinessPeriod>, ProxyError> {
-        if self.pg_pool.is_some() {
-            let pool = self.pg()?;
-            return async {
-
-            let settings = self.get_system_settings().await?;
-            if !upstream_reconciliation_shadow_ready(&settings) {
-                return Ok(None);
-            }
-            let now = self.backend_time.now_ts();
-            let period = business_period_for_timestamp(now);
-            let Some(settlement_mode) = self
-                .reconciliation_settlement_mode_for_period(&settings, &period)
-                .await?
-            else {
-                return Ok(None);
-            };
-            let project_id = self
-                .derive_upstream_project_id(token_id, &period.code)
-                .await?;
-            let mut tx = pool.begin().await?;
-            sqlx::query(
-                r#"
-                INSERT INTO core.upstream_reconciliation_usage (
-                    token_id, key_id, period_code, project_id, billing_subject,
-                    settlement_mode, period_start, period_end, request_count,
-                    first_used_at, last_used_at, updated_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11)
-                ON CONFLICT (token_id, key_id, period_code) DO UPDATE SET
-                    request_count = core.upstream_reconciliation_usage.request_count + 1,
-                    last_used_at = excluded.last_used_at,
-                    updated_at = excluded.updated_at
-                "#,
-            )
-            .bind(token_id)
-            .bind(key_id)
-            .bind(&period.code)
-            .bind(project_id)
-            .bind(billing_subject)
-            .bind(settlement_mode)
-            .bind(period.starts_at)
-            .bind(period.ends_at)
-            .bind(now)
-            .bind(now)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-            if let Some(request_id) = research_request_id {
-                sqlx::query(
-                    r#"
-                    INSERT INTO core.upstream_reconciliation_research (
-                        request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-                    ) VALUES ($1, $2, $3, $4, $5, NULL, $6)
-                    ON CONFLICT (request_id) DO UPDATE SET updated_at = excluded.updated_at
-                    "#,
-                )
-                .bind(request_id)
-                .bind(token_id)
-                .bind(key_id)
-                .bind(&period.code)
-                .bind(now)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            }
-            tx.commit().await?;
-            Ok(Some(period))
-            }
-            .await;
-        }
         let settings = self.get_system_settings().await?;
         if !upstream_reconciliation_shadow_ready(&settings) {
             return Ok(None);
@@ -1562,16 +981,16 @@ impl KeyStore {
         let project_id = self
             .derive_upstream_project_id(token_id, &period.code)
             .await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_pg_write().await?;
         sqlx::query(
             r#"
-            INSERT INTO upstream_reconciliation_usage (
+            INSERT INTO core.upstream_reconciliation_usage (
                 token_id, key_id, period_code, project_id, billing_subject,
                 settlement_mode, period_start, period_end, request_count,
                 first_used_at, last_used_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-            ON CONFLICT(token_id, key_id, period_code) DO UPDATE SET
-                request_count = upstream_reconciliation_usage.request_count + 1,
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11)
+            ON CONFLICT (token_id, key_id, period_code) DO UPDATE SET
+                request_count = core.upstream_reconciliation_usage.request_count + 1,
                 last_used_at = excluded.last_used_at,
                 updated_at = excluded.updated_at
             "#,
@@ -1592,10 +1011,10 @@ impl KeyStore {
         if let Some(request_id) = research_request_id {
             sqlx::query(
                 r#"
-                INSERT INTO upstream_reconciliation_research (
+                INSERT INTO core.upstream_reconciliation_research (
                     request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, NULL, ?)
-                ON CONFLICT(request_id) DO UPDATE SET updated_at = excluded.updated_at
+                ) VALUES ($1, $2, $3, $4, $5, NULL, $6)
+                ON CONFLICT (request_id) DO UPDATE SET updated_at = excluded.updated_at
                 "#,
             )
             .bind(request_id)
@@ -1649,52 +1068,6 @@ impl KeyStore {
         .await
     }
 
-    async fn mark_upstream_reconciliation_research_terminal_inner(
-        &self,
-        request_id: &str,
-        claimed_job: Option<(i64, i64)>,
-    ) -> Result<bool, ProxyError> {
-        let now = self.backend_time.now_ts();
-        let mut transaction = self.begin_reconciliation_control().await?;
-        if !Self::reconciliation_claim_is_current_locked(&mut transaction, claimed_job).await? {
-            let (job_id, claim_generation) = claimed_job.expect("claimed job was checked");
-            transaction.rollback().await?;
-            return Err(ProxyError::StaleClaim {
-                job_id,
-                claim_generation,
-            });
-        }
-        let changed = sqlx::query(
-            r#"
-            UPDATE upstream_reconciliation_research
-            SET terminal_at = ?,
-                last_polled_at = ?,
-                next_poll_at = 0,
-                poll_attempt_count = poll_attempt_count + 1,
-                last_poll_outcome = 'terminal',
-                last_poll_error_kind = NULL,
-                updated_at = ?
-            WHERE request_id = ? AND terminal_at IS NULL
-            "#,
-        )
-        .bind(now)
-        .bind(now)
-        .bind(now)
-        .bind(request_id)
-        .execute(&mut *transaction)
-        .await?
-        .rows_affected();
-        if changed > 0 {
-            sqlx::query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-                .bind(META_KEY_UPSTREAM_RECONCILIATION_LAST_RESEARCH_TERMINAL_AT_V1)
-                .bind(now.to_string())
-                .execute(&mut *transaction)
-                .await?;
-        }
-        transaction.finish(Ok(())).await?;
-        Ok(changed > 0)
-    }
-
     pub(crate) async fn record_upstream_reconciliation_research_poll(
         &self,
         request_id: &str,
@@ -1729,43 +1102,6 @@ impl KeyStore {
             Some((job_id, claim_generation)),
         )
         .await
-    }
-
-    async fn record_upstream_reconciliation_research_poll_inner(
-        &self,
-        request_id: &str,
-        next_poll_at: i64,
-        outcome: &str,
-        error_kind: Option<&str>,
-        claimed_job: Option<(i64, i64)>,
-    ) -> Result<(), ProxyError> {
-        let now = self.backend_time.now_ts();
-        let mut transaction = self.begin_reconciliation_control().await?;
-        if !Self::reconciliation_claim_is_current_locked(&mut transaction, claimed_job).await? {
-            let (job_id, claim_generation) = claimed_job.expect("claimed job was checked");
-            transaction.rollback().await?;
-            return Err(ProxyError::StaleClaim {
-                job_id,
-                claim_generation,
-            });
-        }
-        sqlx::query(
-            r#"
-            UPDATE upstream_reconciliation_research
-            SET last_polled_at = ?, next_poll_at = ?, poll_attempt_count = poll_attempt_count + 1,
-                last_poll_outcome = ?, last_poll_error_kind = ?, updated_at = ?
-            WHERE request_id = ? AND terminal_at IS NULL
-            "#,
-        )
-        .bind(now)
-        .bind(next_poll_at)
-        .bind(outcome)
-        .bind(error_kind)
-        .bind(now)
-        .bind(request_id)
-        .execute(&mut *transaction)
-        .await?;
-        transaction.finish(Ok(())).await
     }
 
     fn build_upstream_reconciliation_candidates(
@@ -1838,13 +1174,7 @@ impl KeyStore {
         newest_first: bool,
         scope: ReconciliationCandidateScope,
     ) -> Result<Vec<UpstreamReconciliationCandidateWork>, ProxyError> {
-        let read_kind = match &scope {
-            ReconciliationCandidateScope::Recent { .. } => ReconciliationReadKind::CandidateRecent,
-            ReconciliationCandidateScope::Backlog { .. } => {
-                ReconciliationReadKind::CandidateBacklog
-            }
-        };
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
             r#"
             WITH eligible AS (
             SELECT
@@ -1859,20 +1189,20 @@ impl KeyStore {
                 w.work_generation,
                 CASE WHEN EXISTS (
                     SELECT 1
-                    FROM upstream_reconciliation_research r
+                    FROM core.upstream_reconciliation_research r
                     WHERE r.token_id = w.token_id
                       AND r.period_code = w.period_code
                       AND r.terminal_at IS NULL
-                ) THEN 1 ELSE 0 END AS pending_research,
+                ) THEN 1 ELSE 0 END::BIGINT AS pending_research,
                 COALESCE((
                     SELECT COUNT(*)
-                    FROM upstream_reconciliation_key_observations o
+                    FROM core.upstream_reconciliation_key_observations o
                     WHERE o.token_id = w.token_id
                       AND o.period_code = w.period_code
                       AND o.work_generation = w.work_generation
                 ), 0) AS observed_key_count
-            FROM upstream_reconciliation_work w
-            LEFT JOIN upstream_reconciliation_settlements s
+            FROM core.upstream_reconciliation_work w
+            LEFT JOIN core.upstream_reconciliation_settlements s
               ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code
             WHERE w.period_end + 600 <= "#,
         );
@@ -1882,7 +1212,7 @@ impl KeyStore {
                 r#"
               AND w.work_generation > w.completed_generation
               AND (
-                  MAX(
+                  GREATEST(
                       w.next_attempt_at,
                       CASE WHEN s.status IN ('pending', 'waiting', 'rate_limited')
                            THEN COALESCE(s.next_attempt_at, 0) ELSE 0 END
@@ -1896,12 +1226,12 @@ impl KeyStore {
                       AND s.degraded_reason = 'upstream429'
                       AND EXISTS (
                           SELECT 1
-                          FROM upstream_reconciliation_usage healthy_usage
+                          FROM core.upstream_reconciliation_usage healthy_usage
                           WHERE healthy_usage.token_id = w.token_id
                             AND healthy_usage.period_code = w.period_code
                             AND NOT EXISTS (
                                 SELECT 1
-                                FROM api_key_transient_backoffs cooling_backoff
+                                FROM core.api_key_transient_backoffs cooling_backoff
                                 WHERE cooling_backoff.key_id = healthy_usage.key_id
                                   AND cooling_backoff.scope = 'period_reconciliation'
                                   AND cooling_backoff.cooldown_until > "#,
@@ -1932,7 +1262,7 @@ impl KeyStore {
             .push(
                 r#" OR NOT EXISTS (
                     SELECT 1
-                    FROM upstream_reconciliation_research r
+                    FROM core.upstream_reconciliation_research r
                     WHERE r.token_id = w.token_id
                       AND r.period_code = w.period_code
                       AND r.terminal_at IS NULL
@@ -1975,15 +1305,12 @@ impl KeyStore {
             LIMIT "#,
             )
             .push_bind(limit.max(1));
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(read_kind)
-            .await?;
-        let rows_result = query
+        let mut session = self.begin_pg_read_session().await?;
+        let rows = query
             .build_query_as::<UpstreamReconciliationCandidateRow>()
-            .fetch_all(&mut *session)
-            .await;
-        let rows = session.complete_query_or_defer(rows_result).await?;
+            .fetch_all(&mut *session.connection())
+            .await?;
+        session.finish().await?;
         Ok(self.build_upstream_reconciliation_candidates(rows, now))
     }
 
@@ -2085,50 +1412,11 @@ impl KeyStore {
         &self,
         candidates: &[(String, String)],
     ) -> Result<std::collections::HashMap<(String, String), Vec<String>>, ProxyError> {
-        if self.pg_pool.is_some() {
-            let pool = self.pg()?;
-            return async {
-
-            if candidates.is_empty() {
-                return Ok(std::collections::HashMap::new());
-            }
-            let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-                "SELECT token_id, period_code, key_id FROM core.upstream_reconciliation_usage WHERE ",
-            );
-            for (index, (token_id, period_code)) in candidates.iter().enumerate() {
-                if index > 0 {
-                    query.push(" OR ");
-                }
-                query
-                    .push("(token_id = ")
-                    .push_bind(token_id)
-                    .push(" AND period_code = ")
-                    .push_bind(period_code)
-                    .push(")");
-            }
-            query.push(" ORDER BY token_id ASC, period_code ASC, key_id ASC");
-            let mut session = pool.acquire().await?;
-            let rows_result = query
-                .build_query_as::<(String, String, String)>()
-                .fetch_all(&mut *session)
-                .await;
-            let rows = rows_result?;
-            let mut grouped = std::collections::HashMap::new();
-            for (token_id, period_code, key_id) in rows {
-                grouped
-                    .entry((token_id, period_code))
-                    .or_insert_with(Vec::new)
-                    .push(key_id);
-            }
-            Ok(grouped)
-            }
-            .await;
-        }
         if candidates.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "SELECT token_id, period_code, key_id FROM upstream_reconciliation_usage WHERE ",
+        let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "SELECT token_id, period_code, key_id FROM core.upstream_reconciliation_usage WHERE ",
         );
         for (index, (token_id, period_code)) in candidates.iter().enumerate() {
             if index > 0 {
@@ -2141,16 +1429,15 @@ impl KeyStore {
                 .push_bind(period_code)
                 .push(")");
         }
-        query.push(" ORDER BY token_id ASC, period_code ASC, key_id ASC");
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(ReconciliationReadKind::CandidateHydrate)
-            .await?;
-        let rows_result = query
+        query.push(
+            " ORDER BY token_id COLLATE \"C\" ASC, period_code COLLATE \"C\" ASC, key_id COLLATE \"C\" ASC",
+        );
+        let mut session = self.begin_pg_read_session().await?;
+        let rows = query
             .build_query_as::<(String, String, String)>()
-            .fetch_all(&mut *session)
-            .await;
-        let rows = session.complete_query_or_defer(rows_result).await?;
+            .fetch_all(&mut *session.connection())
+            .await?;
+        session.finish().await?;
         let mut grouped = std::collections::HashMap::new();
         for (token_id, period_code, key_id) in rows {
             grouped
@@ -2165,61 +1452,10 @@ impl KeyStore {
         &self,
         candidates: &[UpstreamReconciliationCandidate],
     ) -> Result<std::collections::HashMap<(String, String), i64>, ProxyError> {
-        if self.pg_pool.is_some() {
-            let pool = self.pg()?;
-            return async {
-                if candidates.is_empty() {
-                    return Ok(std::collections::HashMap::new());
-                }
-                let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-                    "WITH requested(token_id, period_code, period_start, period_end) AS (VALUES ",
-                );
-                for (index, candidate) in candidates.iter().enumerate() {
-                    if index > 0 {
-                        query.push(", ");
-                    }
-                    query
-                        .push("(")
-                        .push_bind(&candidate.token_id)
-                        .push(", ")
-                        .push_bind(&candidate.period_code)
-                        .push(", ")
-                        .push_bind(candidate.period_start)
-                        .push(", ")
-                        .push_bind(candidate.period_end)
-                        .push(")");
-                }
-                query.push(
-                    r#")
-                SELECT requested.token_id, requested.period_code,
-                       COALESCE(SUM(business_credits)::bigint, 0)
-                FROM requested
-                LEFT JOIN core.billing_ledger
-                  ON core.billing_ledger.token_id = requested.token_id
-                 AND core.billing_ledger.billing_state = 'charged'
-                 AND core.billing_ledger.created_at >= requested.period_start
-                 AND core.billing_ledger.created_at < requested.period_end
-                 AND COALESCE(core.billing_ledger.business_credits, 0) > 0
-                GROUP BY requested.token_id, requested.period_code
-                "#,
-                );
-                let mut session = pool.acquire().await?;
-                let rows_result = query
-                    .build_query_as::<(String, String, i64)>()
-                    .fetch_all(&mut *session)
-                    .await;
-                let rows = rows_result?;
-                Ok(rows
-                    .into_iter()
-                    .map(|(token_id, period_code, credits)| ((token_id, period_code), credits))
-                    .collect())
-            }
-            .await;
-        }
         if candidates.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
             "WITH requested(token_id, period_code, period_start, period_end) AS (VALUES ",
         );
         for (index, candidate) in candidates.iter().enumerate() {
@@ -2240,26 +1476,23 @@ impl KeyStore {
         query.push(
             r#")
             SELECT requested.token_id, requested.period_code,
-                   COALESCE(SUM(business_credits), 0)
+                   COALESCE(SUM(business_credits)::bigint, 0)
             FROM requested
-            LEFT JOIN billing_ledger
-              ON billing_ledger.token_id = requested.token_id
-             AND billing_ledger.billing_state = 'charged'
-             AND billing_ledger.created_at >= requested.period_start
-             AND billing_ledger.created_at < requested.period_end
-             AND COALESCE(billing_ledger.business_credits, 0) > 0
+            LEFT JOIN core.billing_ledger
+              ON core.billing_ledger.token_id = requested.token_id
+             AND core.billing_ledger.billing_state = 'charged'
+             AND core.billing_ledger.created_at >= requested.period_start
+             AND core.billing_ledger.created_at < requested.period_end
+             AND COALESCE(core.billing_ledger.business_credits, 0) > 0
             GROUP BY requested.token_id, requested.period_code
             "#,
         );
-        let mut session = self
-            .sqlite_runtime
-            .begin_reconciliation_read(ReconciliationReadKind::BillingHydrate)
-            .await?;
-        let rows_result = query
+        let mut session = self.begin_pg_read_session().await?;
+        let rows = query
             .build_query_as::<(String, String, i64)>()
-            .fetch_all(&mut *session)
-            .await;
-        let rows = session.complete_query_or_defer(rows_result).await?;
+            .fetch_all(&mut *session.connection())
+            .await?;
+        session.finish().await?;
         Ok(rows
             .into_iter()
             .map(|(token_id, period_code, credits)| ((token_id, period_code), credits))
@@ -2270,118 +1503,49 @@ impl KeyStore {
         &self,
         candidate: &UpstreamReconciliationCandidate,
     ) -> Result<i64, ProxyError> {
-        let mut connection = self
-            .sqlite_runtime
-            .acquire_operation_connection(SqliteOperation::ReconciliationProjection)
-            .await?;
-        let query_result = sqlx::query_scalar::<_, i64>(
+        sqlx::query_scalar::<_, i64>(
             r#"
-            SELECT COALESCE(SUM(business_credits), 0)
-            FROM billing_ledger
-            WHERE token_id = ?
+            SELECT COALESCE(SUM(business_credits)::bigint, 0)
+            FROM core.billing_ledger
+            WHERE token_id = $1
               AND billing_state = 'charged'
-              AND created_at >= ?
-              AND created_at < ?
+              AND created_at >= $2
+              AND created_at < $3
               AND COALESCE(business_credits, 0) > 0
             "#,
         )
         .bind(&candidate.token_id)
         .bind(candidate.period_start)
         .bind(candidate.period_end)
-        .fetch_one(&mut *connection)
-        .await;
-        connection.complete_query(query_result).await
+        .fetch_one(self.pg()?)
+        .await
+        .map_err(ProxyError::from)
     }
 
     pub(crate) async fn reserve_upstream_usage_attempt(
         &self,
         key_id: &str,
     ) -> Result<Result<String, i64>, ProxyError> {
-        if self.pg_pool.is_some() {
-            let pool = self.pg()?;
-            return async {
-
-            let now = self.backend_time.now_ts();
-            let threshold = now - 600;
-            let mut tx = pool.begin().await?;
-            let abandoned_reservation_ids =
-                crate::store::peek_abandoned_upstream_usage_attempts(&self.database_path);
-            for reservation_id in &abandoned_reservation_ids {
-                // A cancelled owner may have lost its cleanup runtime after the
-                // bounded retry ladder. Keep the marker until the transaction
-                // commits so a rollback can retry it on the next reservation.
-                sqlx::query("DELETE FROM core.upstream_usage_rate_attempts WHERE id = $1")
-                    .bind(reservation_id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            sqlx::query("DELETE FROM core.upstream_usage_rate_attempts WHERE attempted_at <= $1")
-                .bind(threshold)
-                .execute(&mut *tx)
-                .await?;
-            let attempts: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM core.upstream_usage_rate_attempts WHERE key_id = $1 AND attempted_at > $2",
-            )
-            .bind(key_id)
-            .bind(threshold)
-            .fetch_one(&mut *tx)
-            .await?;
-            if attempts >= 10 {
-                let oldest: i64 = sqlx::query_scalar(
-                    "SELECT MIN(attempted_at) FROM core.upstream_usage_rate_attempts WHERE key_id = $1 AND attempted_at > $2",
-                )
-                .bind(key_id)
-                .bind(threshold)
-                .fetch_one(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                crate::store::forget_abandoned_upstream_usage_attempts(
-                    &self.database_path,
-                    &abandoned_reservation_ids,
-                );
-                return Ok(Err(oldest.saturating_add(600)));
-            }
-            let reservation_id = nanoid!(18);
-            sqlx::query(
-                "INSERT INTO core.upstream_usage_rate_attempts (id, key_id, attempted_at) VALUES ($1, $2, $3)",
-            )
-            .bind(&reservation_id)
-            .bind(key_id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            crate::store::forget_abandoned_upstream_usage_attempts(
-                &self.database_path,
-                &abandoned_reservation_ids,
-            );
-            Ok(Ok(reservation_id))
-            }
-            .await;
-        }
         let now = self.backend_time.now_ts();
         let threshold = now - 600;
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ReconciliationProjection)
-            .await?;
+        let mut tx = self.begin_pg_write().await?;
         let abandoned_reservation_ids =
             crate::store::peek_abandoned_upstream_usage_attempts(&self.database_path);
         for reservation_id in &abandoned_reservation_ids {
             // A cancelled owner may have lost its cleanup runtime after the
             // bounded retry ladder. Keep the marker until the transaction
             // commits so a rollback can retry it on the next reservation.
-            sqlx::query("DELETE FROM upstream_usage_rate_attempts WHERE id = ?")
+            sqlx::query("DELETE FROM core.upstream_usage_rate_attempts WHERE id = $1")
                 .bind(reservation_id)
                 .execute(&mut *tx)
                 .await?;
         }
-        sqlx::query("DELETE FROM upstream_usage_rate_attempts WHERE attempted_at <= ?")
+        sqlx::query("DELETE FROM core.upstream_usage_rate_attempts WHERE attempted_at <= $1")
             .bind(threshold)
             .execute(&mut *tx)
             .await?;
         let attempts: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM upstream_usage_rate_attempts WHERE key_id = ? AND attempted_at > ?",
+            "SELECT COUNT(*) FROM core.upstream_usage_rate_attempts WHERE key_id = $1 AND attempted_at > $2",
         )
         .bind(key_id)
         .bind(threshold)
@@ -2389,13 +1553,13 @@ impl KeyStore {
         .await?;
         if attempts >= 10 {
             let oldest: i64 = sqlx::query_scalar(
-                "SELECT MIN(attempted_at) FROM upstream_usage_rate_attempts WHERE key_id = ? AND attempted_at > ?",
+                "SELECT MIN(attempted_at) FROM core.upstream_usage_rate_attempts WHERE key_id = $1 AND attempted_at > $2",
             )
             .bind(key_id)
             .bind(threshold)
             .fetch_one(&mut *tx)
             .await?;
-            tx.finish(Ok(())).await?;
+            tx.commit().await?;
             crate::store::forget_abandoned_upstream_usage_attempts(
                 &self.database_path,
                 &abandoned_reservation_ids,
@@ -2404,14 +1568,14 @@ impl KeyStore {
         }
         let reservation_id = nanoid!(18);
         sqlx::query(
-            "INSERT INTO upstream_usage_rate_attempts (id, key_id, attempted_at) VALUES (?, ?, ?)",
+            "INSERT INTO core.upstream_usage_rate_attempts (id, key_id, attempted_at) VALUES ($1, $2, $3)",
         )
         .bind(&reservation_id)
         .bind(key_id)
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        tx.finish(Ok(())).await?;
+        tx.commit().await?;
         crate::store::forget_abandoned_upstream_usage_attempts(
             &self.database_path,
             &abandoned_reservation_ids,
@@ -2423,37 +1587,24 @@ impl KeyStore {
         &self,
         reservation_id: &str,
     ) -> Result<(), ProxyError> {
-        if self.pg_pool.is_some() {
-            let pool = self.pg()?;
-            return async {
-                let mut tx = pool.begin().await?;
-                sqlx::query("DELETE FROM core.upstream_usage_rate_attempts WHERE id = $1")
-                    .bind(reservation_id)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                Ok(())
-            }
-            .await;
-        }
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ReconciliationProjection)
-            .await?;
-        sqlx::query("DELETE FROM upstream_usage_rate_attempts WHERE id = ?")
+        let mut tx = self.begin_pg_write().await?;
+        sqlx::query("DELETE FROM core.upstream_usage_rate_attempts WHERE id = $1")
             .bind(reservation_id)
             .execute(&mut *tx)
             .await?;
-        tx.finish(Ok(())).await?;
+        tx.commit().await?;
         Ok(())
     }
 
-    async fn lock_reconciliation_work_generation(
+    async fn lock_reconciliation_work_generation<T>(
         &self,
-        tx: &mut SqliteImmediateTransaction,
+        tx: &mut T,
         candidate: &UpstreamReconciliationCandidate,
         fence: Option<ReconciliationWorkFence>,
-    ) -> Result<bool, ProxyError> {
+    ) -> Result<bool, ProxyError>
+    where
+        T: std::ops::DerefMut<Target = sqlx::PgConnection>,
+    {
         let Some(fence) = fence else {
             return Ok(true);
         };
@@ -2464,16 +1615,16 @@ impl KeyStore {
             .unwrap_or((None, None));
         let locked = sqlx::query(
             r#"
-            UPDATE upstream_reconciliation_work
+            UPDATE core.upstream_reconciliation_work
             SET updated_at = updated_at
-            WHERE token_id = ? AND period_code = ?
-              AND work_generation = ?
+            WHERE token_id = $1 AND period_code = $2
+              AND work_generation = $3
               AND completed_generation < work_generation
               AND (
-                  ? IS NULL
+                  $4::bigint IS NULL
                   OR EXISTS (
-                      SELECT 1 FROM scheduled_jobs
-                      WHERE id = ? AND status = 'running' AND claim_generation = ?
+                      SELECT 1 FROM core.scheduled_jobs
+                      WHERE id = $4 AND status = 'running' AND claim_generation = $5
                   )
               )
             "#,
@@ -2482,7 +1633,6 @@ impl KeyStore {
         .bind(&candidate.period_code)
         .bind(expected_generation)
         .bind(claim_job_id)
-        .bind(claim_job_id)
         .bind(claim_generation)
         .execute(&mut **tx)
         .await?
@@ -2490,14 +1640,17 @@ impl KeyStore {
         Ok(locked > 0)
     }
 
-    async fn claim_reconciliation_work_completion(
+    async fn claim_reconciliation_work_completion<T>(
         &self,
-        tx: &mut SqliteImmediateTransaction,
+        tx: &mut T,
         candidate: &UpstreamReconciliationCandidate,
         fence: Option<ReconciliationWorkFence>,
         outcome: &str,
         now: i64,
-    ) -> Result<bool, ProxyError> {
+    ) -> Result<bool, ProxyError>
+    where
+        T: std::ops::DerefMut<Target = sqlx::PgConnection>,
+    {
         let Some(fence) = fence else {
             return Ok(true);
         };
@@ -2508,23 +1661,23 @@ impl KeyStore {
             .unwrap_or((None, None));
         let claimed = sqlx::query(
             r#"
-            UPDATE upstream_reconciliation_work
-            SET completed_generation = ?,
+            UPDATE core.upstream_reconciliation_work
+            SET completed_generation = $1,
                 next_attempt_at = 0,
-                last_outcome = ?,
+                last_outcome = $2,
                 transport_failure_streak = 0,
                 transport_retry_at = 0,
                 semantic_failure_streak = 0,
                 semantic_retry_at = 0,
-                updated_at = ?
-            WHERE token_id = ? AND period_code = ?
-              AND work_generation = ?
+                updated_at = $3
+            WHERE token_id = $4 AND period_code = $5
+              AND work_generation = $6
               AND completed_generation < work_generation
               AND (
-                  ? IS NULL
+                  $7::bigint IS NULL
                   OR EXISTS (
-                      SELECT 1 FROM scheduled_jobs
-                      WHERE id = ? AND status = 'running' AND claim_generation = ?
+                      SELECT 1 FROM core.scheduled_jobs
+                      WHERE id = $7 AND status = 'running' AND claim_generation = $8
                   )
               )
             "#,
@@ -2536,7 +1689,6 @@ impl KeyStore {
         .bind(&candidate.period_code)
         .bind(expected_generation)
         .bind(claim_job_id)
-        .bind(claim_job_id)
         .bind(claim_generation)
         .execute(&mut **tx)
         .await?
@@ -2544,28 +1696,31 @@ impl KeyStore {
         Ok(claimed > 0)
     }
 
-    async fn mark_reconciliation_work_completed(
+    async fn mark_reconciliation_work_completed<T>(
         &self,
-        tx: &mut SqliteImmediateTransaction,
+        tx: &mut T,
         candidate: &UpstreamReconciliationCandidate,
         expected_generation: Option<i64>,
         outcome: &str,
         now: i64,
-    ) -> Result<(), ProxyError> {
+    ) -> Result<(), ProxyError>
+    where
+        T: std::ops::DerefMut<Target = sqlx::PgConnection>,
+    {
         sqlx::query(
             r#"
-            UPDATE upstream_reconciliation_work
-            SET completed_generation = COALESCE(?, work_generation),
+            UPDATE core.upstream_reconciliation_work
+            SET completed_generation = COALESCE($1::bigint, work_generation),
                 next_attempt_at = 0,
-                last_outcome = ?,
+                last_outcome = $2,
                 transport_failure_streak = 0,
                 transport_retry_at = 0,
                 semantic_failure_streak = 0,
                 semantic_retry_at = 0,
-                updated_at = ?
-            WHERE token_id = ? AND period_code = ?
+                updated_at = $3
+            WHERE token_id = $4 AND period_code = $5
               AND completed_generation < work_generation
-              AND (? IS NULL OR work_generation = ?)
+              AND ($1::bigint IS NULL OR work_generation = $1)
             "#,
         )
         .bind(expected_generation)
@@ -2573,8 +1728,6 @@ impl KeyStore {
         .bind(now)
         .bind(&candidate.token_id)
         .bind(&candidate.period_code)
-        .bind(expected_generation)
-        .bind(expected_generation)
         .execute(&mut **tx)
         .await?;
         Ok(())
@@ -2593,10 +1746,7 @@ impl KeyStore {
         let settlement_key = format!("v1:{}:{}", candidate.token_id, candidate.period_code);
         let normalized_reason =
             reason.map(|value| classify_reconciliation_retry_reason(Some(value)));
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ReconciliationProjection)
-            .await?;
+        let mut tx = self.begin_pg_write().await?;
         if !self
             .lock_reconciliation_work_generation(&mut tx, candidate, fence)
             .await?
@@ -2613,8 +1763,8 @@ impl KeyStore {
         ): (i64, i64, i64, i64) = sqlx::query_as(
             r#"SELECT transport_failure_streak, transport_retry_at,
                           semantic_failure_streak, semantic_retry_at
-                   FROM upstream_reconciliation_work
-                   WHERE token_id = ? AND period_code = ?"#,
+                   FROM core.upstream_reconciliation_work
+                   WHERE token_id = $1 AND period_code = $2"#,
         )
         .bind(&candidate.token_id)
         .bind(&candidate.period_code)
@@ -2637,16 +1787,16 @@ impl KeyStore {
             .max(semantic_retry_at.unwrap_or(persisted_semantic_retry_at));
         sqlx::query(
             r#"
-            INSERT INTO upstream_reconciliation_settlements (
+            INSERT INTO core.upstream_reconciliation_settlements (
                 settlement_key, token_id, period_code, project_id, billing_subject,
                 period_start, period_end, status, degraded_reason, next_attempt_at,
                 attempt_count, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-            ON CONFLICT(settlement_key) DO UPDATE SET
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, $11, $12)
+            ON CONFLICT (settlement_key) DO UPDATE SET
                 status = excluded.status,
                 degraded_reason = excluded.degraded_reason,
                 next_attempt_at = excluded.next_attempt_at,
-                attempt_count = upstream_reconciliation_settlements.attempt_count + 1,
+                attempt_count = core.upstream_reconciliation_settlements.attempt_count + 1,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -2666,16 +1816,16 @@ impl KeyStore {
         .await?;
         sqlx::query(
             r#"
-            UPDATE upstream_reconciliation_work
-            SET next_attempt_at = ?, last_outcome = ?,
-                transport_failure_streak = transport_failure_streak + CASE WHEN ? = 'transport_failure' THEN 1 ELSE 0 END,
-                transport_retry_at = CASE WHEN ? = 'transport_failure' THEN ? ELSE transport_retry_at END,
-                semantic_failure_streak = semantic_failure_streak + CASE WHEN ? = 'semantic_failure' THEN 1 ELSE 0 END,
-                semantic_retry_at = CASE WHEN ? = 'semantic_failure' THEN ? ELSE semantic_retry_at END,
-                updated_at = ?
-            WHERE token_id = ? AND period_code = ?
+            UPDATE core.upstream_reconciliation_work
+            SET next_attempt_at = $1, last_outcome = $2,
+                transport_failure_streak = transport_failure_streak + CASE WHEN $3 = 'transport_failure' THEN 1 ELSE 0 END,
+                transport_retry_at = CASE WHEN $4 = 'transport_failure' THEN $5 ELSE transport_retry_at END,
+                semantic_failure_streak = semantic_failure_streak + CASE WHEN $6 = 'semantic_failure' THEN 1 ELSE 0 END,
+                semantic_retry_at = CASE WHEN $7 = 'semantic_failure' THEN $8 ELSE semantic_retry_at END,
+                updated_at = $9
+            WHERE token_id = $10 AND period_code = $11
               AND completed_generation < work_generation
-              AND (? IS NULL OR work_generation = ?)
+              AND ($12::bigint IS NULL OR work_generation = $12)
             "#,
         )
         .bind(effective_next_attempt_at)
@@ -2690,10 +1840,9 @@ impl KeyStore {
         .bind(&candidate.token_id)
         .bind(&candidate.period_code)
         .bind(expected_generation)
-        .bind(expected_generation)
         .execute(&mut *tx)
         .await?;
-        tx.finish(Ok(())).await?;
+        tx.commit().await?;
         self.ensure_upstream_reconciliation_representative_job()
             .await?;
         Ok(())
@@ -2719,10 +1868,7 @@ impl KeyStore {
             .unwrap_or_else(|| self.backend_time.now_utc());
         let day_bucket = start_of_local_day_utc_ts(attributed_utc.with_timezone(&Local));
         let month_start = start_of_month(attributed_utc).timestamp();
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ReconciliationProjection)
-            .await?;
+        let mut tx = self.begin_pg_write().await?;
         let completion_outcome = if delta == 0 {
             RECONCILIATION_OUTCOME_NO_ADJUSTMENT
         } else {
@@ -2745,20 +1891,20 @@ impl KeyStore {
         if delta == 0 {
             sqlx::query(
                 r#"
-                INSERT INTO upstream_reconciliation_settlements (
+                INSERT INTO core.upstream_reconciliation_settlements (
                     settlement_key, token_id, period_code, project_id, billing_subject,
                     period_start, period_end, status, upstream_usage, local_billed_credits,
                     delta_credits, degraded_reason, next_attempt_at, attempt_count,
                     created_at, updated_at, settled_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, 1, ?, ?, ?)
-                ON CONFLICT(settlement_key) DO UPDATE SET
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11, NULL, 1, $12, $13, $14)
+                ON CONFLICT (settlement_key) DO UPDATE SET
                     status = excluded.status,
                     upstream_usage = excluded.upstream_usage,
                     local_billed_credits = excluded.local_billed_credits,
                     delta_credits = excluded.delta_credits,
                     degraded_reason = excluded.degraded_reason,
                     next_attempt_at = NULL,
-                    attempt_count = upstream_reconciliation_settlements.attempt_count + 1,
+                    attempt_count = core.upstream_reconciliation_settlements.attempt_count + 1,
                     updated_at = excluded.updated_at,
                     settled_at = excluded.settled_at
                 "#,
@@ -2793,15 +1939,16 @@ impl KeyStore {
             .await?;
             self.clear_reconciliation_key_observations(&mut tx, candidate)
                 .await?;
-            tx.finish(Ok(())).await?;
+            tx.commit().await?;
             return Ok(true);
         }
         let inserted = sqlx::query(
             r#"
-            INSERT OR IGNORE INTO billing_reconciliation_adjustments (
+            INSERT INTO core.billing_reconciliation_adjustments (
                 settlement_key, token_id, billing_subject, period_code, delta_credits,
                 attributed_at, degraded_reason, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (settlement_key) DO NOTHING
             "#,
         )
         .bind(&settlement_key)
@@ -2827,7 +1974,7 @@ impl KeyStore {
             .await?;
             self.clear_reconciliation_key_observations(&mut tx, candidate)
                 .await?;
-            tx.finish(Ok(())).await?;
+            tx.commit().await?;
             return Ok(false);
         }
         let (subject_kind, subject_id) =
@@ -2835,8 +1982,16 @@ impl KeyStore {
                 ProxyError::Other("invalid reconciliation billing subject".to_string())
             })?;
         let (usage_table, id_column, monthly_table) = match subject_kind {
-            "account" => ("account_usage_buckets", "user_id", "account_monthly_quota"),
-            "token" => ("token_usage_buckets", "token_id", "auth_token_quota"),
+            "account" => (
+                "core.account_usage_buckets",
+                "user_id",
+                "core.account_monthly_quota",
+            ),
+            "token" => (
+                "core.token_usage_buckets",
+                "token_id",
+                "core.auth_token_quota",
+            ),
             _ => {
                 return Err(ProxyError::Other(
                     "unsupported reconciliation billing subject".to_string(),
@@ -2850,7 +2005,7 @@ impl KeyStore {
         quota_buckets.push((day_bucket, GRANULARITY_DAY));
         for (bucket_start, granularity) in quota_buckets {
             let insert_sql = format!(
-                "INSERT OR IGNORE INTO {usage_table} ({id_column}, bucket_start, granularity, count) VALUES (?, ?, ?, 0)"
+                "INSERT INTO {usage_table} ({id_column}, bucket_start, granularity, count) VALUES ($1, $2, $3, 0) ON CONFLICT DO NOTHING"
             );
             sqlx::query(&insert_sql)
                 .bind(subject_id)
@@ -2859,7 +2014,7 @@ impl KeyStore {
                 .execute(&mut *tx)
                 .await?;
             let update_sql = format!(
-                "UPDATE {usage_table} SET count = MAX(0, count + ?) WHERE {id_column} = ? AND bucket_start = ? AND granularity = ?"
+                "UPDATE {usage_table} SET count = GREATEST(0, count + $1) WHERE {id_column} = $2 AND bucket_start = $3 AND granularity = $4"
             );
             sqlx::query(&update_sql)
                 .bind(delta)
@@ -2875,7 +2030,7 @@ impl KeyStore {
             "token_id"
         };
         let monthly_insert = format!(
-            "INSERT OR IGNORE INTO {monthly_table} ({monthly_id}, month_start, month_count) VALUES (?, ?, 0)"
+            "INSERT INTO {monthly_table} ({monthly_id}, month_start, month_count) VALUES ($1, $2, 0) ON CONFLICT DO NOTHING"
         );
         sqlx::query(&monthly_insert)
             .bind(subject_id)
@@ -2883,7 +2038,7 @@ impl KeyStore {
             .execute(&mut *tx)
             .await?;
         let monthly_update = format!(
-            "UPDATE {monthly_table} SET month_count = CASE WHEN month_start = ? THEN MAX(0, month_count + ?) ELSE month_count END WHERE {monthly_id} = ?"
+            "UPDATE {monthly_table} SET month_count = CASE WHEN month_start = $1 THEN GREATEST(0, month_count + $2) ELSE month_count END WHERE {monthly_id} = $3"
         );
         sqlx::query(&monthly_update)
             .bind(month_start)
@@ -2893,20 +2048,20 @@ impl KeyStore {
             .await?;
         sqlx::query(
             r#"
-            INSERT INTO upstream_reconciliation_settlements (
+            INSERT INTO core.upstream_reconciliation_settlements (
                 settlement_key, token_id, period_code, project_id, billing_subject,
                 period_start, period_end, status, upstream_usage, local_billed_credits,
                 delta_credits, degraded_reason, next_attempt_at, attempt_count,
                 created_at, updated_at, settled_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?)
-            ON CONFLICT(settlement_key) DO UPDATE SET
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULL, 1, $13, $14, $15)
+            ON CONFLICT (settlement_key) DO UPDATE SET
                 status = excluded.status,
                 upstream_usage = excluded.upstream_usage,
                 local_billed_credits = excluded.local_billed_credits,
                 delta_credits = excluded.delta_credits,
                 degraded_reason = excluded.degraded_reason,
                 next_attempt_at = NULL,
-                attempt_count = upstream_reconciliation_settlements.attempt_count + 1,
+                attempt_count = core.upstream_reconciliation_settlements.attempt_count + 1,
                 updated_at = excluded.updated_at,
                 settled_at = excluded.settled_at
             "#,
@@ -2942,7 +2097,7 @@ impl KeyStore {
         .await?;
         self.clear_reconciliation_key_observations(&mut tx, candidate)
             .await?;
-        tx.finish(Ok(())).await?;
+        tx.commit().await?;
         Ok(true)
     }
 
@@ -2958,10 +2113,7 @@ impl KeyStore {
         let settlement_key = format!("v1:{}:{}", candidate.token_id, candidate.period_code);
         let delta = upstream_usage.saturating_sub(local_billed_credits);
         let attributed_at = candidate.period_end.saturating_sub(60);
-        let mut tx = self
-            .sqlite_runtime
-            .begin_immediate(SqliteOperation::ReconciliationProjection)
-            .await?;
+        let mut tx = self.begin_pg_write().await?;
         let completion_outcome = if delta == 0 {
             RECONCILIATION_OUTCOME_NO_ADJUSTMENT
         } else {
@@ -2984,20 +2136,20 @@ impl KeyStore {
         if delta == 0 {
             sqlx::query(
                 r#"
-                INSERT INTO upstream_reconciliation_settlements (
+                INSERT INTO core.upstream_reconciliation_settlements (
                     settlement_key, token_id, period_code, project_id, billing_subject,
                     period_start, period_end, status, upstream_usage, local_billed_credits,
                     delta_credits, degraded_reason, next_attempt_at, attempt_count,
                     created_at, updated_at, settled_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, 1, ?, ?, ?)
-                ON CONFLICT(settlement_key) DO UPDATE SET
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11, NULL, 1, $12, $13, $14)
+                ON CONFLICT (settlement_key) DO UPDATE SET
                     status = excluded.status,
                     upstream_usage = excluded.upstream_usage,
                     local_billed_credits = excluded.local_billed_credits,
                     delta_credits = excluded.delta_credits,
                     degraded_reason = excluded.degraded_reason,
                     next_attempt_at = NULL,
-                    attempt_count = upstream_reconciliation_settlements.attempt_count + 1,
+                    attempt_count = core.upstream_reconciliation_settlements.attempt_count + 1,
                     updated_at = excluded.updated_at,
                     settled_at = excluded.settled_at
                 "#,
@@ -3024,10 +2176,11 @@ impl KeyStore {
             .await?;
             sqlx::query(
                 r#"
-                INSERT OR IGNORE INTO billing_reconciliation_shadow_adjustments (
+                INSERT INTO core.billing_reconciliation_shadow_adjustments (
                     settlement_key, token_id, billing_subject, period_code, delta_credits,
                     attributed_at, degraded_reason, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
+                ) VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8)
+                ON CONFLICT (settlement_key) DO NOTHING
                 "#,
             )
             .bind(&settlement_key)
@@ -3040,7 +2193,7 @@ impl KeyStore {
             .bind(now)
             .execute(&mut *tx)
             .await?;
-            set_meta_i64_executor(
+            set_meta_i64_executor_pg(
                 &mut *tx,
                 META_KEY_UPSTREAM_RECONCILIATION_LAST_SHADOW_ADJUSTMENT_AT_V1,
                 now,
@@ -3056,15 +2209,16 @@ impl KeyStore {
             .await?;
             self.clear_reconciliation_key_observations(&mut tx, candidate)
                 .await?;
-            tx.finish(Ok(())).await?;
+            tx.commit().await?;
             return Ok(true);
         }
         let inserted = sqlx::query(
             r#"
-            INSERT OR IGNORE INTO billing_reconciliation_shadow_adjustments (
+            INSERT INTO core.billing_reconciliation_shadow_adjustments (
                 settlement_key, token_id, billing_subject, period_code, delta_credits,
                 attributed_at, degraded_reason, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (settlement_key) DO NOTHING
             "#,
         )
         .bind(&settlement_key)
@@ -3090,25 +2244,25 @@ impl KeyStore {
             .await?;
             self.clear_reconciliation_key_observations(&mut tx, candidate)
                 .await?;
-            tx.finish(Ok(())).await?;
+            tx.commit().await?;
             return Ok(false);
         }
         sqlx::query(
             r#"
-            INSERT INTO upstream_reconciliation_settlements (
+            INSERT INTO core.upstream_reconciliation_settlements (
                 settlement_key, token_id, period_code, project_id, billing_subject,
                 period_start, period_end, status, upstream_usage, local_billed_credits,
                 delta_credits, degraded_reason, next_attempt_at, attempt_count,
                 created_at, updated_at, settled_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?)
-            ON CONFLICT(settlement_key) DO UPDATE SET
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULL, 1, $13, $14, $15)
+            ON CONFLICT (settlement_key) DO UPDATE SET
                 status = excluded.status,
                 upstream_usage = excluded.upstream_usage,
                 local_billed_credits = excluded.local_billed_credits,
                 delta_credits = excluded.delta_credits,
                 degraded_reason = excluded.degraded_reason,
                 next_attempt_at = NULL,
-                attempt_count = upstream_reconciliation_settlements.attempt_count + 1,
+                attempt_count = core.upstream_reconciliation_settlements.attempt_count + 1,
                 updated_at = excluded.updated_at,
                 settled_at = excluded.settled_at
             "#,
@@ -3134,7 +2288,7 @@ impl KeyStore {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        set_meta_i64_executor(
+        set_meta_i64_executor_pg(
             &mut *tx,
             META_KEY_UPSTREAM_RECONCILIATION_LAST_SHADOW_ADJUSTMENT_AT_V1,
             now,
@@ -3150,7 +2304,7 @@ impl KeyStore {
         .await?;
         self.clear_reconciliation_key_observations(&mut tx, candidate)
             .await?;
-        tx.finish(Ok(())).await?;
+        tx.commit().await?;
         Self::emit_shadow_adjustment_written_log(
             started_at.elapsed().as_millis() as u64,
             &settlement_key,
@@ -3189,13 +2343,13 @@ impl KeyStore {
             r#"
             SELECT settlement_key, token_id, billing_subject, period_code, delta_credits,
                    degraded_reason, created_at
-            FROM billing_reconciliation_adjustments
+            FROM core.billing_reconciliation_adjustments
             ORDER BY created_at DESC
-            LIMIT ?
+            LIMIT $1
             "#,
         )
         .bind(limit.max(1))
-        .fetch_all(&self.pool)
+        .fetch_all(self.pg()?)
         .await?;
         Ok(rows
             .into_iter()
@@ -3232,13 +2386,13 @@ impl KeyStore {
         let rows = sqlx::query_as::<_, (Option<String>, i64)>(
             r#"
             SELECT degraded_reason, COUNT(*)
-            FROM upstream_reconciliation_settlements
-            WHERE status = ?
+            FROM core.upstream_reconciliation_settlements
+            WHERE status = $1
             GROUP BY degraded_reason
             "#,
         )
         .bind(RECONCILIATION_STATUS_RATE_LIMITED)
-        .fetch_all(&self.pool)
+        .fetch_all(self.pg()?)
         .await?;
         let mut buckets = UpstreamReconciliationRetryBuckets {
             upstream_429: 0,
@@ -3263,11 +2417,11 @@ impl KeyStore {
             }
         }
         buckets.missing_eligible_upstream_key = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM upstream_reconciliation_work \
-             WHERE work_generation > completed_generation AND last_outcome = ?",
+            "SELECT COUNT(*) FROM core.upstream_reconciliation_work \
+             WHERE work_generation > completed_generation AND last_outcome = $1",
         )
         .bind(RECONCILIATION_OUTCOME_MISSING_ELIGIBLE_UPSTREAM_KEY)
-        .fetch_one(&self.pool)
+        .fetch_one(self.pg()?)
         .await?;
         Ok(buckets)
     }
@@ -3282,35 +2436,37 @@ impl KeyStore {
             SELECT
                 u.key_id,
                 COUNT(DISTINCT CASE
-                    WHEN u.billing_subject LIKE 'account:%' THEN SUBSTR(u.billing_subject, 9)
+                    WHEN u.billing_subject LIKE 'account:%' THEN SUBSTRING(u.billing_subject FROM 9)
                 END) AS bound_users
-            FROM upstream_reconciliation_usage u
-            WHERE u.period_code = ?
+            FROM core.upstream_reconciliation_usage u
+            WHERE u.period_code = $1
             GROUP BY u.key_id
-            HAVING bound_users > 0
+            HAVING COUNT(DISTINCT CASE
+                    WHEN u.billing_subject LIKE 'account:%' THEN SUBSTRING(u.billing_subject FROM 9)
+                END) > 0
             ORDER BY bound_users DESC, u.key_id ASC
             "#,
         )
         .bind(current_period_code)
-        .fetch_all(&self.pool)
+        .fetch_all(self.pg()?)
         .await?;
         let pending_project_rows = sqlx::query_as::<_, (String, i64)>(
             r#"
             SELECT
                 u.key_id,
                 COUNT(DISTINCT u.project_id) AS pending_project_ids
-            FROM upstream_reconciliation_usage u
-            LEFT JOIN upstream_reconciliation_settlements s
+            FROM core.upstream_reconciliation_usage u
+            LEFT JOIN core.upstream_reconciliation_settlements s
               ON s.settlement_key = 'v1:' || u.token_id || ':' || u.period_code
-            WHERE u.period_code = ?
+            WHERE u.period_code = $1
               AND (s.settlement_key IS NULL OR s.status IN ('pending', 'waiting', 'rate_limited'))
             GROUP BY u.key_id
-            HAVING pending_project_ids > 0
+            HAVING COUNT(DISTINCT u.project_id) > 0
             ORDER BY pending_project_ids DESC, u.key_id ASC
             "#,
         )
         .bind(current_period_code)
-        .fetch_all(&self.pool)
+        .fetch_all(self.pg()?)
         .await?;
         Ok((
             bound_rows
@@ -3340,9 +2496,10 @@ impl KeyStore {
             return Ok(HashMap::new());
         }
         let mut projections = HashMap::<String, AccountShadowDailyProjection>::new();
-        let mut delta_query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "SELECT SUBSTR(billing_subject, 9) AS user_id, COALESCE(SUM(delta_credits), 0) \
-             FROM billing_reconciliation_shadow_adjustments \
+        let mut delta_query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "SELECT SUBSTRING(billing_subject FROM 9) AS user_id, \
+             CAST(COALESCE(SUM(delta_credits), 0)::BIGINT AS BIGINT) \
+             FROM core.billing_reconciliation_shadow_adjustments \
              WHERE billing_subject IN (",
         );
         {
@@ -3359,7 +2516,7 @@ impl KeyStore {
             .push(" GROUP BY billing_subject");
         let delta_rows = delta_query
             .build_query_as::<(String, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.pg()?)
             .await?;
         for (user_id, confirmed_delta_credits) in delta_rows {
             projections.insert(
@@ -3377,10 +2534,10 @@ impl KeyStore {
             );
         }
 
-        let mut shadow_window_query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        let mut shadow_window_query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
             "WITH relevant_windows AS (\
              SELECT u.token_id, u.period_code, u.billing_subject \
-             FROM upstream_reconciliation_usage u \
+             FROM core.upstream_reconciliation_usage u \
              WHERE u.settlement_mode = ",
         );
         shadow_window_query
@@ -3399,31 +2556,31 @@ impl KeyStore {
             .push_bind(day_end)
             .push(
                     " GROUP BY u.token_id, u.period_code, u.billing_subject) \
-                     SELECT SUBSTR(w.billing_subject, 9) AS user_id, COUNT(*) AS total_windows, \
-                     COALESCE(SUM(CASE WHEN s.status IN (",
+                     SELECT SUBSTRING(w.billing_subject FROM 9) AS user_id, COUNT(*) AS total_windows, \
+                     CAST(COALESCE(SUM(CASE WHEN s.status IN (",
             )
             .push_bind(RECONCILIATION_STATUS_SHADOW_SETTLED)
             .push(", ")
             .push_bind(RECONCILIATION_STATUS_SHADOW_DEGRADED)
             .push(
-                ") THEN 1 ELSE 0 END), 0) AS terminal_windows, \
-                 COALESCE(SUM(CASE WHEN s.status IN (",
+                ") THEN 1 ELSE 0 END), 0)::BIGINT AS BIGINT) AS terminal_windows, \
+                 CAST(COALESCE(SUM(CASE WHEN s.status IN (",
             )
             .push_bind(RECONCILIATION_STATUS_SHADOW_SETTLED)
             .push(", ")
             .push_bind(RECONCILIATION_STATUS_SHADOW_DEGRADED)
             .push(
-                ") THEN COALESCE(s.upstream_usage, 0) ELSE 0 END), 0) AS settled_shadow_usage, \
-                 COALESCE(SUM(CASE WHEN s.status = 'shadow_settled' THEN 1 ELSE 0 END), 0) AS settled_windows, \
-                 COALESCE(SUM(CASE WHEN s.status = 'shadow_degraded' THEN 1 ELSE 0 END), 0) AS degraded_windows \
+                ") THEN COALESCE(s.upstream_usage, 0) ELSE 0 END), 0)::BIGINT AS BIGINT) AS settled_shadow_usage, \
+                 CAST(COALESCE(SUM(CASE WHEN s.status = 'shadow_settled' THEN 1 ELSE 0 END), 0)::BIGINT AS BIGINT) AS settled_windows, \
+                 CAST(COALESCE(SUM(CASE WHEN s.status = 'shadow_degraded' THEN 1 ELSE 0 END), 0)::BIGINT AS BIGINT) AS degraded_windows \
                  FROM relevant_windows w \
-                 LEFT JOIN upstream_reconciliation_settlements s \
+                 LEFT JOIN core.upstream_reconciliation_settlements s \
                    ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code \
                  GROUP BY w.billing_subject",
             );
         let shadow_window_rows = shadow_window_query
             .build_query_as::<(String, i64, i64, i64, i64, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.pg()?)
             .await?;
         for (
             user_id,
@@ -3455,10 +2612,10 @@ impl KeyStore {
             entry.shadow_degraded_window_count += degraded_windows;
         }
 
-        let mut actual_window_query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        let mut actual_window_query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
             "WITH actual_only_windows AS (\
              SELECT u.token_id, u.period_code, u.billing_subject \
-             FROM upstream_reconciliation_usage u \
+             FROM core.upstream_reconciliation_usage u \
              WHERE u.settlement_mode = ",
         );
         actual_window_query
@@ -3478,7 +2635,7 @@ impl KeyStore {
             .push(
                 " AND NOT EXISTS (\
                 SELECT 1 \
-                FROM upstream_reconciliation_usage shadow \
+                FROM core.upstream_reconciliation_usage shadow \
                 WHERE shadow.token_id = u.token_id \
                   AND shadow.period_code = u.period_code \
                   AND shadow.billing_subject = u.billing_subject \
@@ -3487,23 +2644,23 @@ impl KeyStore {
             .push_bind(RECONCILIATION_SETTLEMENT_MODE_SHADOW)
             .push(
                 ") GROUP BY u.token_id, u.period_code, u.billing_subject) \
-                 SELECT SUBSTR(w.billing_subject, 9) AS user_id, COUNT(*) AS total_windows, \
-                 COALESCE(SUM(CASE WHEN s.status IN (",
+                 SELECT SUBSTRING(w.billing_subject FROM 9) AS user_id, COUNT(*) AS total_windows, \
+                 CAST(COALESCE(SUM(CASE WHEN s.status IN (",
             );
         actual_window_query
             .push_bind(RECONCILIATION_STATUS_SETTLED)
             .push(", ")
             .push_bind(RECONCILIATION_STATUS_DEGRADED)
             .push(
-                ") THEN 1 ELSE 0 END), 0) AS terminal_windows \
+                ") THEN 1 ELSE 0 END), 0)::BIGINT AS BIGINT) AS terminal_windows \
                  FROM actual_only_windows w \
-                 LEFT JOIN upstream_reconciliation_settlements s \
+                 LEFT JOIN core.upstream_reconciliation_settlements s \
                    ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code \
                  GROUP BY w.billing_subject",
             );
         let actual_window_rows = actual_window_query
             .build_query_as::<(String, i64, i64)>()
-            .fetch_all(&self.pool)
+            .fetch_all(self.pg()?)
             .await?;
         for (user_id, total_windows, terminal_windows) in actual_window_rows {
             let entry = projections

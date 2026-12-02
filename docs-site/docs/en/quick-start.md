@@ -10,7 +10,7 @@
 
 - Rust `1.91+`
 - Bun `1.3.10` or newer matching the repo pin
-- SQLite runtime dependencies for local Rust builds
+- PostgreSQL 18 (the server stores everything there)
 
 ## Local development
 
@@ -121,12 +121,13 @@ docker run --rm \
   -p 8787:8787 \
   -e PROXY_BIND=0.0.0.0 \
   -e DEV_OPEN_ADMIN=true \
-  -v "$(pwd)/data:/srv/app/data" \
+  -e PROXY_DATABASE_URL='postgres://user:pass@host:5432/tavily_hikari?sslmode=disable' \
   ghcr.io/ivanli-cn/tavily-hikari:latest
 ```
 
-The image serves the bundled `web/dist` assets and writes SQLite data to
-`/srv/app/data/tavily_proxy.db`.
+The image serves the bundled `web/dist` assets and keeps all state in the
+PostgreSQL database named by `PROXY_DATABASE_URL`. The process refuses to start
+without it, and any non-`postgres://` scheme is rejected.
 
 Validate it the same way as local dev, just against `http://127.0.0.1:8787`:
 
@@ -148,9 +149,9 @@ docker compose up -d
 The stock `docker-compose.yml`:
 
 - exposes `8787`
-- uses the `tavily-hikari-data` volume
+- uses the `tavily-hikari-data` volume for the forwarded-proxy runtime directory
 - runs `ghcr.io/ivanli-cn/tavily-hikari:latest`
-- persists SQLite at `/srv/app/data/tavily_proxy.db`
+- requires `PROXY_DATABASE_URL` and stores every record in PostgreSQL
 
 It only starts Hikari itself, so you still need one admin strategy before real admin work:
 

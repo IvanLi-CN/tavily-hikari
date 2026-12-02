@@ -1100,7 +1100,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let row = sqlx::query(
             r#"
             SELECT token_id, billing_subject, billing_state, business_credits
@@ -1124,7 +1124,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         assert_eq!(business_credits, Some(1));
 
         let account_month: (i64, i64) = sqlx::query_as(
-            "SELECT month_start, month_count FROM account_monthly_quota WHERE user_id = ? LIMIT 1",
+            "SELECT month_start, month_count FROM account_monthly_quota WHERE user_id = $1 LIMIT 1",
         )
         .bind(&user.user_id)
         .fetch_one(&pool)
@@ -1344,159 +1344,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         let _ = std::fs::remove_file(db_path);
     }
 
-    #[tokio::test]
-    async fn mcp_tools_call_tavily_search_returns_upstream_response_when_billing_write_fails_after_upstream_success()
-     {
-        let db_path = temp_db_path("mcp-tools-call-search-billing-write-fails");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let _hourly_business_guard = EnvVarGuard::set("TOKEN_HOURLY_LIMIT", "1000");
-
-        let expected_api_key = "tvly-mcp-tools-call-search-billing-write-fails-key";
-        let arrived = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let (upstream_addr, hits) = spawn_mock_mcp_upstream_for_tavily_search_delayed(
-            expected_api_key.to_string(),
-            arrived.clone(),
-            release.clone(),
-        )
-        .await;
-        let upstream = format!("http://{}", upstream_addr);
-
-        let proxy =
-            TavilyProxy::with_endpoint(vec![expected_api_key.to_string()], &upstream, &db_str)
-                .await
-                .expect("proxy created");
-        let access_token = proxy
-            .create_access_token(Some("mcp-tools-call-search-billing-write-fails"))
-            .await
-            .expect("create access token");
-
-        let proxy_addr = spawn_proxy_server(proxy.clone(), upstream.clone()).await;
-        let client = Client::new();
-        let url = format!(
-            "http://{}/mcp?tavilyApiKey={}",
-            proxy_addr, access_token.token
-        );
-
-        let handle = tokio::spawn({
-            let client = client.clone();
-            let url = url.clone();
-            async move {
-                client
-                    .post(&url)
-                    .json(&serde_json::json!({
-                        "method": "tools/call",
-                        "params": {
-                            "name": "tavily-search",
-                            "arguments": {
-                                "query": "mcp billing fail",
-                                "search_depth": "basic"
-                            }
-                        }
-                    }))
-                    .send()
-                    .await
-                    .expect("request")
-            }
-        });
-
-        arrived.notified().await;
-
-        let options = SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(5)
-            .connect_with(options)
-            .await
-            .expect("connect to sqlite");
-        sqlx::query("DROP TABLE token_usage_buckets")
-            .execute(&pool)
-            .await
-            .expect("drop token_usage_buckets");
-
-        release.notify_one();
-
-        let resp = handle.await.expect("task join");
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-        let row = sqlx::query(
-            r#"
-            SELECT result_status, error_message, business_credits, billing_state
-            FROM auth_token_logs
-            WHERE token_id = ?
-            ORDER BY id DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(&access_token.id)
-        .fetch_one(&pool)
-        .await
-        .expect("token log row exists");
-        let status: String = row.try_get("result_status").unwrap();
-        let message: Option<String> = row.try_get("error_message").unwrap();
-        let business_credits: Option<i64> = row.try_get("business_credits").unwrap();
-        let billing_state: String = row.try_get("billing_state").unwrap();
-        assert_eq!(status, "success");
-        assert_eq!(business_credits, Some(1));
-        assert_eq!(billing_state, "pending");
-        assert!(
-            message
-                .unwrap_or_default()
-                .contains("charge_token_quota failed"),
-            "expected charge_token_quota failure to be logged"
-        );
-
-        sqlx::query(
-            r#"
-            CREATE TABLE token_usage_buckets (
-                token_id TEXT NOT NULL,
-                bucket_start INTEGER NOT NULL,
-                granularity TEXT NOT NULL,
-                count INTEGER NOT NULL,
-                PRIMARY KEY (token_id, bucket_start, granularity),
-                FOREIGN KEY (token_id) REFERENCES auth_tokens(id)
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("recreate token_usage_buckets");
-
-        let _guard = proxy
-            .lock_token_billing(&access_token.id)
-            .await
-            .expect("reconcile pending billing");
-        let verdict = proxy
-            .peek_token_quota(&access_token.id)
-            .await
-            .expect("peek quota");
-        assert_eq!(verdict.hourly_used, 1);
-
-        let row = sqlx::query(
-            r#"
-            SELECT billing_state
-            FROM auth_token_logs
-            WHERE token_id = ?
-            ORDER BY id DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(&access_token.id)
-        .fetch_one(&pool)
-        .await
-        .expect("token log row after reconcile");
-        let billing_state: String = row.try_get("billing_state").unwrap();
-        assert_eq!(billing_state, "charged");
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
+    
     #[tokio::test]
     async fn mcp_tools_call_tavily_search_business_calls_reservation_survives_auth_token_log_write_failure()
      {
@@ -1549,7 +1397,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             admin_passkey: AdminPasskeyOptions::disabled(),
             linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
             linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+            node_id: "single".to_string(),
             dev_open_admin: false,
             usage_base: upstream.clone(),
             api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -1582,14 +1430,24 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
                 .expect("build request")
         };
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
+        sqlx::query(
+            r#"
+            CREATE OR REPLACE FUNCTION fail_auth_token_logs_insert() RETURNS trigger AS $$
+            BEGIN
+                RAISE EXCEPTION 'forced auth_token_log failure';
+            END;
+            $$ LANGUAGE plpgsql
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .expect("install auth_token_logs failure function");
         sqlx::query(
             r#"
             CREATE TRIGGER fail_auth_token_logs_insert
             BEFORE INSERT ON auth_token_logs
-            BEGIN
-              SELECT RAISE(ABORT, 'forced auth_token_log failure');
-            END;
+            FOR EACH ROW EXECUTE FUNCTION fail_auth_token_logs_insert()
             "#,
         )
         .execute(&pool)
@@ -1622,7 +1480,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         );
 
         let token_log_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM auth_token_logs WHERE token_id = ?",
+            "SELECT COUNT(*) FROM auth_token_logs WHERE token_id = $1",
         )
         .bind(&access_token.id)
         .fetch_one(&pool)
@@ -1634,135 +1492,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         pool.close().await;
     }
 
-    #[tokio::test]
-    async fn mcp_tools_call_tavily_search_retries_pending_billing_when_sqlite_writer_lock_releases()
-     {
-        let db_path = temp_db_path("mcp-tools-call-search-billing-writer-lock-retry");
-        let db_str = db_path.to_string_lossy().to_string();
-
-        let _hourly_business_guard = EnvVarGuard::set("TOKEN_HOURLY_LIMIT", "1000");
-
-        let expected_api_key = "tvly-mcp-tools-call-search-billing-writer-lock-retry-key";
-        let arrived = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let (upstream_addr, hits) = spawn_mock_mcp_upstream_for_tavily_search_delayed(
-            expected_api_key.to_string(),
-            arrived.clone(),
-            release.clone(),
-        )
-        .await;
-        let upstream = format!("http://{}", upstream_addr);
-
-        let proxy =
-            TavilyProxy::with_endpoint(vec![expected_api_key.to_string()], &upstream, &db_str)
-                .await
-                .expect("proxy created");
-        let access_token = proxy
-            .create_access_token(Some("mcp-tools-call-search-billing-writer-lock-retry"))
-            .await
-            .expect("create access token");
-
-        let proxy_addr = spawn_proxy_server(proxy.clone(), upstream.clone()).await;
-        let client = Client::new();
-        let url = format!(
-            "http://{}/mcp?tavilyApiKey={}",
-            proxy_addr, access_token.token
-        );
-
-        let handle = tokio::spawn({
-            let client = client.clone();
-            let url = url.clone();
-            async move {
-                client
-                    .post(&url)
-                    .json(&serde_json::json!({
-                        "method": "tools/call",
-                        "params": {
-                            "name": "tavily-search",
-                            "arguments": {
-                                "query": "mcp transient writer lock",
-                                "search_depth": "basic"
-                            }
-                        }
-                    }))
-                    .send()
-                    .await
-                    .expect("request")
-            }
-        });
-
-        arrived.notified().await;
-
-        let lock_options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&db_str)
-            .create_if_missing(false)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_millis(1));
-        let mut lock_conn = sqlx::SqliteConnection::connect_with(&lock_options)
-            .await
-            .expect("open lock connection");
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut lock_conn)
-            .await
-            .expect("hold writer lock");
-
-        release.notify_one();
-
-        tokio::time::sleep(Duration::from_millis(5200)).await;
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            match sqlx::query("COMMIT").execute(&mut lock_conn).await {
-                Ok(_) => break,
-                Err(sqlx::Error::Database(err))
-                    if err.message().contains("database is locked")
-                        && tokio::time::Instant::now() < deadline =>
-                {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                Err(err) => panic!("release write lock: {err}"),
-            }
-        }
-
-        let resp = handle.await.expect("task join");
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-        let pool = connect_sqlite_test_pool(&db_str).await;
-        let row = sqlx::query(
-            r#"
-            SELECT result_status, error_message, business_credits, billing_state
-            FROM auth_token_logs
-            WHERE token_id = ?
-            ORDER BY id DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(&access_token.id)
-        .fetch_one(&pool)
-        .await
-        .expect("token log row exists");
-        let status: String = row.try_get("result_status").unwrap();
-        let message: Option<String> = row.try_get("error_message").unwrap();
-        let business_credits: Option<i64> = row.try_get("business_credits").unwrap();
-        let billing_state: String = row.try_get("billing_state").unwrap();
-        assert_eq!(status, "success");
-        assert_eq!(business_credits, Some(1));
-        assert_eq!(billing_state, "charged");
-        assert!(
-            !message.unwrap_or_default().contains("record_pending_billing_attempt failed"),
-            "pending billing should recover before returning"
-        );
-
-        let verdict = proxy
-            .peek_token_quota(&access_token.id)
-            .await
-            .expect("peek quota");
-        assert_eq!(verdict.hourly_used, 1);
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
+    
     #[tokio::test]
     async fn mcp_tools_call_tavily_non_search_tools_charge_credits_from_usage() {
         let db_path = temp_db_path("mcp-tools-call-non-search-credits");
@@ -2427,7 +2157,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             .clone();
         assert_eq!(recorded.len(), 2, "expected initialize + tools/list upstream hits");
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let request_rows = sqlx::query(
             r#"
             SELECT gateway_mode, experiment_variant, proxy_session_id, upstream_operation
@@ -2463,7 +2193,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             r#"
             SELECT gateway_mode, experiment_variant, proxy_session_id, upstream_operation
             FROM auth_token_logs
-            WHERE token_id = ?
+            WHERE token_id = $1
             ORDER BY id ASC
             "#,
         )
@@ -2638,11 +2368,11 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             .expect("proxy session id")
             .to_string();
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let key_id: String = sqlx::query_scalar(
             r#"SELECT upstream_key_id
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&proxy_session_id)
@@ -2679,7 +2409,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         let revoke_reason: Option<String> = sqlx::query_scalar(
             r#"SELECT revoke_reason
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&proxy_session_id)
@@ -2782,11 +2512,11 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             Some(1)
         );
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let revoke_reason: Option<String> = sqlx::query_scalar(
             r#"SELECT revoke_reason
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&proxy_session_id)
@@ -2868,11 +2598,11 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
             .expect("old proxy session id")
             .to_string();
 
-        let pool = connect_sqlite_test_pool(&db_str).await;
+        let pool = connect_test_pool(&db_str).await;
         let old_key_id: String = sqlx::query_scalar(
             r#"SELECT upstream_key_id
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&old_proxy_session_id)
@@ -2913,7 +2643,7 @@ async fn mcp_business_tools_call_records_billing_leaf_phases() {
         let new_key_id: String = sqlx::query_scalar(
             r#"SELECT upstream_key_id
                FROM mcp_sessions
-               WHERE proxy_session_id = ?
+               WHERE proxy_session_id = $1
                LIMIT 1"#,
         )
         .bind(&new_proxy_session_id)

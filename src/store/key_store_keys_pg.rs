@@ -1099,7 +1099,7 @@ impl KeyStore {
         // and once when we actually record the attempt). Only return whether the
         // token exists and is enabled.
         let row = sqlx::query_as::<_, (i64, i64)>(
-            r#"SELECT t.enabled, COALESCE(u.active, 1) AS user_active
+            r#"SELECT t.enabled, COALESCE(u.active, 1)::bigint AS user_active
                FROM core.auth_tokens t
                LEFT JOIN core.user_token_bindings b ON b.token_id = t.id
                LEFT JOIN core.users u ON u.id = b.user_id
@@ -1152,7 +1152,7 @@ impl KeyStore {
                 Ok(_) => {
                     match tx.commit().await.map_err(ProxyError::Database) {
                         Ok(()) => {}
-                        Err(err) if is_transient_sqlite_write_error(&err) => {
+                        Err(err) if is_transient_write_error(&err) => {
                             if sleep_before_sqlite_transient_write_retry(
                                 &self.backend_time,
                                 "create access token",
@@ -1185,7 +1185,7 @@ impl KeyStore {
                         Ok(()) => ProxyError::Database(e),
                         Err(rollback_error) => ProxyError::Database(rollback_error),
                     };
-                    if is_transient_sqlite_write_error(&err) {
+                    if is_transient_write_error(&err) {
                         if sleep_before_sqlite_transient_write_retry(
                             &self.backend_time,
                             "create access token",
@@ -1424,7 +1424,7 @@ impl KeyStore {
     ) -> Result<AuthTokenSecret, ProxyError> {
         // Ensure token exists first to provide a clearer error on missing id
         let exists = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT 1 FROM core.auth_tokens WHERE id = $1 AND deleted_at IS NULL LIMIT 1",
+            "SELECT 1::bigint FROM core.auth_tokens WHERE id = $1 AND deleted_at IS NULL LIMIT 1",
         )
         .bind(id)
         .fetch_optional(self.pg()?)
@@ -1500,7 +1500,7 @@ impl KeyStore {
         token_id: &str,
     ) -> Result<bool, ProxyError> {
         let exists = sqlx::query_scalar::<_, Option<i64>>(
-            r#"SELECT 1
+            r#"SELECT 1::bigint
                FROM core.user_token_bindings
                WHERE user_id = $1 AND token_id = $2
                LIMIT 1"#,
@@ -2524,5 +2524,22 @@ impl KeyStore {
             r#" GROUP BY u.id, u.display_name, u.username, u.active, u.last_login_at
                 ORDER BY (u.last_login_at IS NULL) ASC, u.last_login_at DESC, u.id ASC"#,
         );
+    }
+    /// PostgreSQL twin of [`Self::generate_unique_key_id`].
+    pub(crate) async fn generate_unique_key_id_pg(
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<String, ProxyError> {
+        loop {
+            let candidate = nanoid!(4);
+            let exists = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT id FROM core.api_keys WHERE id = $1 LIMIT 1",
+            )
+            .bind(&candidate)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if exists.is_none() {
+                return Ok(candidate);
+            }
+        }
     }
 }

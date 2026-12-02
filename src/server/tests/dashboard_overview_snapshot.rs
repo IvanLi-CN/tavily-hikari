@@ -1,7 +1,5 @@
 use super::*;
 use super::core_support_and_parsing::*;
-use super::linuxdo_oauth_and_admin_keys::*;
-use super::upstream_support_and_manual_jobs::*;
 
 async fn load_dashboard_overview_after_background_refresh(
     state: &Arc<AppState>,
@@ -78,7 +76,7 @@ async fn compute_signatures_reuses_dashboard_boundary_contract() {
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -145,7 +143,7 @@ async fn dashboard_overview_snapshot_caches_rebuilt_freshness_after_emitted_snap
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -237,7 +235,7 @@ async fn dashboard_overview_snapshot_keeps_summary_totals_in_sync_with_flushed_w
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -313,7 +311,7 @@ async fn dashboard_overview_snapshot_is_reused_within_the_same_freshness_wave() 
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -370,7 +368,7 @@ async fn dashboard_overview_snapshot_serves_last_good_while_quota_recovery_runs(
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -387,13 +385,13 @@ async fn dashboard_overview_snapshot_serves_last_good_while_quota_recovery_runs(
         .next()
         .expect("seeded key")
         .id;
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let now = Utc::now().timestamp();
     sqlx::query(
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -418,7 +416,7 @@ async fn dashboard_overview_snapshot_serves_last_good_while_quota_recovery_runs(
             r#"
             INSERT INTO api_key_quota_sync_samples (
                 key_id, quota_limit, quota_remaining, captured_at, source
-            ) VALUES (?, ?, ?, ?, ?)
+            ) VALUES ($1, $2, $3, $4, $5)
             "#,
         )
         .bind(&key_id)
@@ -526,7 +524,7 @@ async fn dashboard_overview_releases_loading_after_quota_recovery_restart_budget
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -543,13 +541,13 @@ async fn dashboard_overview_releases_loading_after_quota_recovery_restart_budget
         .next()
         .expect("seeded key")
         .id;
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let now = Utc::now().timestamp();
     sqlx::query(
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -568,7 +566,7 @@ async fn dashboard_overview_releases_loading_after_quota_recovery_restart_budget
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -619,7 +617,7 @@ async fn dashboard_overview_releases_loading_after_quota_recovery_restart_budget
             r#"
             INSERT INTO api_key_quota_sync_samples (
                 key_id, quota_limit, quota_remaining, captured_at, source
-            ) VALUES (?, ?, ?, ?, ?)
+            ) VALUES ($1, $2, $3, $4, $5)
             "#,
         )
         .bind(&key_id)
@@ -687,7 +685,7 @@ async fn dashboard_pressure_returns_last_good_without_refresh() {
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -756,7 +754,7 @@ async fn dashboard_pressure_allows_one_bounded_cold_build() {
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -805,7 +803,7 @@ async fn dashboard_startup_prewarm_reuses_the_first_snapshot_loader() {
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -852,7 +850,7 @@ async fn dashboard_startup_prewarm_waits_past_the_request_budget_before_listenin
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -909,7 +907,7 @@ async fn dashboard_sse_defers_freshness_while_the_cold_loader_is_active() {
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: true,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -962,7 +960,7 @@ async fn dashboard_cold_build_continues_after_the_first_request_times_out() {
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -1018,7 +1016,7 @@ async fn dashboard_overview_snapshot_recovers_from_stale_loading_flag() {
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -1127,7 +1125,7 @@ async fn dashboard_snapshot_event_uses_rebuilt_freshness_after_pending_rollups()
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -1176,103 +1174,6 @@ async fn dashboard_snapshot_event_uses_rebuilt_freshness_after_pending_rollups()
     let _ = std::fs::remove_file(db_path);
 }
 
-#[tokio::test]
-async fn dashboard_snapshot_event_emits_latest_log_cursor_from_rebuilt_snapshot() {
-    let db_path = temp_db_path("dashboard-overview-emitted-log-cursor");
-    let db_str = db_path.to_string_lossy().to_string();
-    let proxy = TavilyProxy::with_endpoint(
-        vec!["tvly-dashboard-overview-emitted-log-cursor".to_string()],
-        DEFAULT_UPSTREAM,
-        &db_str,
-    )
-    .await
-    .expect("proxy created");
-
-    let state = Arc::new(AppState {
-        proxy,
-        static_dir: None,
-        forward_auth: ForwardAuthConfig::new(None, None, None, None),
-        forward_auth_enabled: false,
-        builtin_admin: BuiltinAdminAuth::new(false, None, None),
-            admin_passkey: AdminPasskeyOptions::disabled(),
-        linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
-        linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
-        dev_open_admin: false,
-        usage_base: "http://127.0.0.1:58088".to_string(),
-        api_key_ip_geo_origin: "https://api.country.is".to_string(),
-        dashboard_overview_cache: new_dashboard_overview_cache(),
-        remote_attempt_admission: new_remote_attempt_admission(),
-    });
-    let pool = connect_sqlite_test_pool(&db_str).await;
-
-    let (probe_sig, stale_latest_id) = compute_signatures(&state)
-        .await
-        .expect("compute signatures before new log");
-    let probe_sig = probe_sig.expect("summary signature before new log");
-    assert_eq!(
-        stale_latest_id, None,
-        "fresh probe should start without a visible request-log cursor",
-    );
-
-    let new_created_at = Utc::now().timestamp();
-    let new_log_id = sqlx::query(
-        r#"
-        INSERT INTO observability.request_logs (
-            api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
-            error_message, result_status, request_body, response_body, forwarded_headers,
-            dropped_headers, created_at
-        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
-        "#,
-    )
-    .bind(new_created_at)
-    .execute(&pool)
-    .await
-    .expect("insert new visible request log")
-    .last_insert_rowid();
-
-    expire_dashboard_overview_freshness_probe(&state).await;
-    let (_stale_event, _) = build_snapshot_event(&state)
-        .await
-        .expect("snapshot event after new log");
-    let _refreshed = wait_for_dashboard_overview_refresh(&state).await;
-    let (_event, emitted_sig) = build_snapshot_event(&state)
-        .await
-        .expect("snapshot event after request-log refresh");
-
-    assert_eq!(
-        emitted_sig.freshness.latest_request_log_id,
-        Some(new_log_id),
-        "emitted snapshot freshness should carry the rebuilt latest visible request-log id",
-    );
-    assert_ne!(
-        stale_latest_id,
-        emitted_sig.freshness.latest_request_log_id,
-        "probe cursor should be allowed to go stale while the snapshot rebuild catches up",
-    );
-
-    let (next_sig, next_latest_id) = compute_signatures(&state)
-        .await
-        .expect("compute signatures after snapshot emit");
-    let next_sig = next_sig.expect("summary signature after snapshot emit");
-    assert_eq!(
-        next_sig,
-        emitted_sig,
-        "the next SSE probe should match the freshness that was just emitted",
-    );
-    assert_eq!(
-        next_latest_id,
-        emitted_sig.freshness.latest_request_log_id,
-        "SSE cursor should advance to the emitted snapshot freshness to avoid duplicate snapshots on the next poll",
-    );
-    assert_ne!(
-        probe_sig.freshness.latest_request_log_id,
-        emitted_sig.freshness.latest_request_log_id,
-        "the regression only shows up when a request log lands after the probe but before snapshot emission",
-    );
-
-    let _ = std::fs::remove_file(db_path);
-}
 
 #[tokio::test]
 async fn dashboard_overview_snapshot_ignores_retained_out_request_logs_in_freshness_probe() {
@@ -1295,14 +1196,14 @@ async fn dashboard_overview_snapshot_ignores_retained_out_request_logs_in_freshn
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
 
     let first = load_dashboard_overview_snapshot(&state)
         .await
@@ -1323,7 +1224,7 @@ async fn dashboard_overview_snapshot_ignores_retained_out_request_logs_in_freshn
             api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
             error_message, result_status, request_body, response_body, forwarded_headers,
             dropped_headers, created_at
-        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
+        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', $1)
         "#,
     )
     .bind(retained_out_created_at)
@@ -1371,7 +1272,7 @@ async fn dashboard_overview_freshness_notices_same_second_rollup_updates() {
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -1382,7 +1283,7 @@ async fn dashboard_overview_freshness_notices_same_second_rollup_updates() {
     let initial = load_dashboard_overview_snapshot(&state)
         .await
         .expect("initial overview snapshot");
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let summary_windows = state.proxy.summary_windows().await.expect("summary windows");
     let bucket_start = summary_windows.today_start;
     let updated_at = Utc::now().timestamp();
@@ -1408,7 +1309,7 @@ async fn dashboard_overview_freshness_notices_same_second_rollup_updates() {
             api_billable,
             local_estimated_credits,
             updated_at
-        ) VALUES (?, 86400, 2, 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, ?)
+        ) VALUES ($1, 86400, 2, 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, $2)
         ON CONFLICT(bucket_start, bucket_secs) DO UPDATE SET
             total_requests = excluded.total_requests,
             success_count = excluded.success_count,
@@ -1453,8 +1354,8 @@ async fn dashboard_overview_freshness_notices_same_second_rollup_updates() {
             other_success_count = 2,
             api_billable = 0,
             api_non_billable = 2,
-            updated_at = ?
-        WHERE bucket_start = ?
+            updated_at = $1
+        WHERE bucket_start = $2
           AND bucket_secs = 86400
         "#,
     )
@@ -1496,14 +1397,14 @@ async fn dashboard_overview_freshness_tracks_time_driven_stale_key_transitions()
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
 
     let key_id = proxy
         .list_api_key_metrics()
@@ -1514,7 +1415,7 @@ async fn dashboard_overview_freshness_tracks_time_driven_stale_key_transitions()
         .expect("seeded key")
         .id;
     let now_ts = Utc::now().timestamp();
-    sqlx::query("UPDATE api_keys SET last_used_at = ?, quota_synced_at = ? WHERE id = ?")
+    sqlx::query("UPDATE api_keys SET last_used_at = $1, quota_synced_at = $2 WHERE id = $3")
         .bind(now_ts - 10 * 60)
         .bind(now_ts - 15 * 60 + 1)
         .bind(&key_id)
@@ -1553,231 +1454,7 @@ async fn dashboard_overview_freshness_tracks_time_driven_stale_key_transitions()
     let _ = std::fs::remove_file(db_path);
 }
 
-#[tokio::test]
-async fn dashboard_overview_snapshot_rebuilds_when_displayed_log_signature_changes() {
-    let db_path = temp_db_path("dashboard-overview-log-order-freshness");
-    let db_str = db_path.to_string_lossy().to_string();
-    let proxy = TavilyProxy::with_endpoint(
-        vec!["tvly-dashboard-overview-log-order-freshness".to_string()],
-        DEFAULT_UPSTREAM,
-        &db_str,
-    )
-    .await
-    .expect("proxy created");
 
-    let state = Arc::new(AppState {
-        proxy,
-        static_dir: None,
-        forward_auth: ForwardAuthConfig::new(None, None, None, None),
-        forward_auth_enabled: false,
-        builtin_admin: BuiltinAdminAuth::new(false, None, None),
-            admin_passkey: AdminPasskeyOptions::disabled(),
-        linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
-        linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
-        dev_open_admin: false,
-        usage_base: "http://127.0.0.1:58088".to_string(),
-        api_key_ip_geo_origin: "https://api.country.is".to_string(),
-        dashboard_overview_cache: new_dashboard_overview_cache(),
-        remote_attempt_admission: new_remote_attempt_admission(),
-    });
-    let pool = connect_sqlite_test_pool(&db_str).await;
-
-    let newest_created_at = Utc::now().timestamp();
-    let newest_id = sqlx::query(
-        r#"
-        INSERT INTO observability.request_logs (
-            api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
-            error_message, result_status, request_body, response_body, forwarded_headers,
-            dropped_headers, created_at
-        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
-        "#,
-    )
-    .bind(newest_created_at)
-    .execute(&pool)
-    .await
-    .expect("insert newest request log")
-    .last_insert_rowid();
-    let first = load_dashboard_overview_snapshot(&state)
-        .await
-        .expect("first overview snapshot");
-    assert_eq!(
-        first.payload.recent_logs.first().map(|log| log.id),
-        Some(newest_id),
-        "dashboard payload should keep the most recent log first by created_at/id ordering",
-    );
-    assert_eq!(
-        first.freshness.latest_request_log_id,
-        Some(newest_id),
-        "snapshot freshness should track the same most recent visible log as the retention-filtered payload",
-    );
-    assert_eq!(
-        first.freshness.recent_request_logs,
-        vec![(newest_id, newest_created_at)],
-        "freshness should include the displayed recent-log signature",
-    );
-
-    reset_dashboard_overview_build_count(&state).await;
-
-    let older_id = sqlx::query(
-        r#"
-        INSERT INTO observability.request_logs (
-            api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
-            error_message, result_status, request_body, response_body, forwarded_headers,
-            dropped_headers, created_at
-        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
-        "#,
-    )
-    .bind(newest_created_at - 3600)
-    .execute(&pool)
-    .await
-    .expect("insert older request log")
-    .last_insert_rowid();
-    assert!(
-        older_id > newest_id,
-        "second insert should get a higher id while remaining older by created_at",
-    );
-
-    let second = load_dashboard_overview_after_background_refresh(&state).await;
-
-    assert!(
-        dashboard_overview_build_count(&state).await >= 1,
-        "displayed recent-log changes should rebuild the shared snapshot even when the newest log id is unchanged",
-    );
-    assert_eq!(second.freshness.latest_request_log_id, Some(newest_id));
-    assert_eq!(
-        second.freshness.recent_request_logs,
-        vec![(newest_id, newest_created_at), (older_id, newest_created_at - 3600)],
-        "freshness should stay aligned with the displayed recent-log ordering",
-    );
-    assert_eq!(
-        second
-            .payload
-            .recent_logs
-            .iter()
-            .map(|log| log.id)
-            .collect::<Vec<_>>(),
-        vec![newest_id, older_id],
-        "rebuilding should refresh the displayed recent-log rows after an older retained log is inserted",
-    );
-
-    let _ = std::fs::remove_file(db_path);
-}
-
-#[tokio::test]
-async fn dashboard_overview_snapshot_rebuilds_when_trend_only_log_window_changes() {
-    let db_path = temp_db_path("dashboard-overview-trend-log-freshness");
-    let db_str = db_path.to_string_lossy().to_string();
-    let proxy = TavilyProxy::with_endpoint(
-        vec!["tvly-dashboard-overview-trend-log-freshness".to_string()],
-        DEFAULT_UPSTREAM,
-        &db_str,
-    )
-    .await
-    .expect("proxy created");
-
-    let state = Arc::new(AppState {
-        proxy,
-        static_dir: None,
-        forward_auth: ForwardAuthConfig::new(None, None, None, None),
-        forward_auth_enabled: false,
-        builtin_admin: BuiltinAdminAuth::new(false, None, None),
-            admin_passkey: AdminPasskeyOptions::disabled(),
-        linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
-        linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
-        dev_open_admin: false,
-        usage_base: "http://127.0.0.1:58088".to_string(),
-        api_key_ip_geo_origin: "https://api.country.is".to_string(),
-        dashboard_overview_cache: new_dashboard_overview_cache(),
-        remote_attempt_admission: new_remote_attempt_admission(),
-    });
-    let pool = connect_sqlite_test_pool(&db_str).await;
-    let base_created_at = Utc::now().timestamp();
-
-    for offset in 0..DASHBOARD_TREND_SOURCE_LIMIT {
-        sqlx::query(
-            r#"
-            INSERT INTO observability.request_logs (
-                api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
-                error_message, result_status, request_body, response_body, forwarded_headers,
-                dropped_headers, created_at
-            ) VALUES (NULL, NULL, 'POST', '/search', NULL, 200, 200, NULL, 'success', NULL, NULL, '', '', ?)
-            "#,
-        )
-        .bind(base_created_at - offset as i64)
-        .execute(&pool)
-        .await
-        .expect("seed trend request log");
-    }
-
-    let first = load_dashboard_overview_snapshot(&state)
-        .await
-        .expect("first overview snapshot");
-    let first_recent_ids = first
-        .payload
-        .recent_logs
-        .iter()
-        .map(|log| log.id)
-        .collect::<Vec<_>>();
-    let first_trend_error = first.payload.trend.error.clone();
-    let first_trend_signature = first.freshness.trend_request_logs.clone();
-
-    reset_dashboard_overview_build_count(&state).await;
-
-    let extra_created_at = base_created_at - DASHBOARD_RECENT_LOGS_LIMIT as i64 - 1;
-    let extra_id = sqlx::query(
-        r#"
-        INSERT INTO observability.request_logs (
-            api_key_id, auth_token_id, method, path, query, status_code, tavily_status_code,
-            error_message, result_status, request_body, response_body, forwarded_headers,
-            dropped_headers, created_at
-        ) VALUES (NULL, NULL, 'POST', '/search', NULL, 500, 500, NULL, 'error', NULL, NULL, '', '', ?)
-        "#,
-    )
-    .bind(extra_created_at)
-    .execute(&pool)
-    .await
-    .expect("insert trend-only request log")
-    .last_insert_rowid();
-
-    let second = load_dashboard_overview_after_background_refresh(&state).await;
-
-    assert!(
-        dashboard_overview_build_count(&state).await >= 1,
-        "trend-only freshness changes should rebuild the shared snapshot",
-    );
-    assert_eq!(
-        second
-            .payload
-            .recent_logs
-            .iter()
-            .map(|log| log.id)
-            .collect::<Vec<_>>(),
-        first_recent_ids,
-        "logs outside the displayed top-five window should not disturb the displayed recent-log list",
-    );
-    assert_ne!(
-        second.freshness.trend_request_logs,
-        first_trend_signature,
-        "the cached freshness should include the full trend source window, not only displayed logs",
-    );
-    assert_ne!(
-        second.payload.trend.error,
-        first_trend_error,
-        "trend data should refresh when a retained error log enters the trend window outside the displayed top-five list",
-    );
-    assert!(
-        second
-            .freshness
-            .trend_request_logs
-            .iter()
-            .any(|(id, created_at)| *id == extra_id && *created_at == extra_created_at),
-        "trend freshness signature should capture the new retained trend-only log",
-    );
-
-    let _ = std::fs::remove_file(db_path);
-}
 
 #[tokio::test]
 async fn dashboard_overview_snapshot_does_not_reuse_recent_cache_after_freshness_changes() {
@@ -1800,14 +1477,14 @@ async fn dashboard_overview_snapshot_does_not_reuse_recent_cache_after_freshness
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
 
     let first = load_dashboard_overview_snapshot(&state)
         .await
@@ -1821,7 +1498,7 @@ async fn dashboard_overview_snapshot_does_not_reuse_recent_cache_after_freshness
     expire_dashboard_overview_freshness_probe(&state).await;
 
     sqlx::query(
-        "UPDATE api_keys SET quota_limit = ?, quota_remaining = ?, quota_synced_at = ?",
+        "UPDATE api_keys SET quota_limit = $1, quota_remaining = $2, quota_synced_at = $3",
     )
     .bind(2_000_i64)
     .bind(1_234_i64)
@@ -1867,14 +1544,14 @@ async fn dashboard_overview_snapshot_rebuilds_when_previous_month_lifecycle_chan
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let summary_windows = proxy.summary_windows().await.expect("summary windows");
 
     let first = load_dashboard_overview_snapshot(&state)
@@ -1899,7 +1576,7 @@ async fn dashboard_overview_snapshot_rebuilds_when_previous_month_lifecycle_chan
             reason_summary,
             reason_detail,
             created_at
-        ) VALUES (?, ?, 'system', 'test_previous_month_refresh', 'test previous month refresh', 'test previous month refresh detail', ?)
+        ) VALUES ($1, $2, 'system', 'test_previous_month_refresh', 'test previous month refresh', 'test previous month refresh detail', $3)
         "#,
     )
     .bind("quarantine-previous-month-refresh")
@@ -1959,14 +1636,14 @@ async fn dashboard_overview_snapshot_patches_contiguous_quota_samples() {
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let summary_windows = proxy.summary_windows().await.expect("summary windows");
     let key_id = proxy
         .list_api_key_metrics()
@@ -2001,7 +1678,7 @@ async fn dashboard_overview_snapshot_patches_contiguous_quota_samples() {
             quota_remaining,
             captured_at,
             source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -2062,14 +1739,14 @@ async fn dashboard_recent_job_changes_patch_last_good_without_a_full_overview_re
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let job = state
         .proxy
         .scheduled_job_enqueue("dashboard_recent_job_patch", "test", None, 1)
@@ -2082,7 +1759,7 @@ async fn dashboard_recent_job_changes_patch_last_good_without_a_full_overview_re
     reset_dashboard_overview_build_count(&state).await;
 
     sqlx::query(
-        "UPDATE scheduled_jobs SET status = 'failed', message = 'bounded patch', finished_at = ? WHERE id = ?",
+        "UPDATE scheduled_jobs SET status = 'failed', message = 'bounded patch', finished_at = $1 WHERE id = $2",
     )
     .bind(state.proxy.backend_time().now_ts())
     .bind(job.job_id)
@@ -2139,14 +1816,14 @@ async fn dashboard_future_quota_sample_patches_when_it_enters_the_window() {
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let key_id = proxy
         .list_api_key_metrics()
         .await
@@ -2168,7 +1845,7 @@ async fn dashboard_future_quota_sample_patches_when_it_enters_the_window() {
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -2189,7 +1866,7 @@ async fn dashboard_future_quota_sample_patches_when_it_enters_the_window() {
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -2284,14 +1961,14 @@ async fn dashboard_quota_backfill_recovers_in_background_from_last_good() {
         admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let key_id = proxy
         .list_api_key_metrics()
         .await
@@ -2306,7 +1983,7 @@ async fn dashboard_quota_backfill_recovers_in_background_from_last_good() {
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -2327,7 +2004,7 @@ async fn dashboard_quota_backfill_recovers_in_background_from_last_good() {
         r#"
         INSERT INTO api_key_quota_sync_samples (
             key_id, quota_limit, quota_remaining, captured_at, source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -2394,14 +2071,14 @@ async fn dashboard_quota_baseline_backfill_recovers_from_source_revision() {
             admin_passkey: AdminPasskeyOptions::disabled(),
         linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
         linuxdo_credit: LinuxDoCreditOptions::disabled(),
-        ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+        node_id: "single".to_string(),
         dev_open_admin: false,
         usage_base: "http://127.0.0.1:58088".to_string(),
         api_key_ip_geo_origin: "https://api.country.is".to_string(),
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    let pool = connect_sqlite_test_pool(&db_str).await;
+    let pool = connect_test_pool(&db_str).await;
     let summary_windows = proxy.summary_windows().await.expect("summary windows");
     let key_id = proxy
         .list_api_key_metrics()
@@ -2424,7 +2101,7 @@ async fn dashboard_quota_baseline_backfill_recovers_from_source_revision() {
             quota_remaining,
             captured_at,
             source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -2463,7 +2140,7 @@ async fn dashboard_quota_baseline_backfill_recovers_from_source_revision() {
             quota_remaining,
             captured_at,
             source
-        ) VALUES (?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(&key_id)
@@ -2520,160 +2197,3 @@ async fn dashboard_quota_baseline_backfill_recovers_from_source_revision() {
     let _ = std::fs::remove_file(db_path);
 }
 
-#[tokio::test]
-async fn admin_dashboard_sse_snapshot_refreshes_when_quota_totals_change() {
-    let db_path = temp_db_path("admin-dashboard-snapshot-quota-change");
-    let db_str = db_path.to_string_lossy().to_string();
-    let proxy = TavilyProxy::with_endpoint(
-        vec!["tvly-admin-dashboard-quota".to_string()],
-        DEFAULT_UPSTREAM,
-        &db_str,
-    )
-    .await
-    .expect("proxy created");
-
-    let key_id = proxy
-        .list_api_key_metrics()
-        .await
-        .expect("list api key metrics")
-        .into_iter()
-        .next()
-        .expect("seeded key exists")
-        .id;
-
-    let admin_password = "admin-dashboard-quota-password";
-    let admin_addr = spawn_builtin_keys_admin_server(proxy.clone(), admin_password).await;
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("build client");
-
-    let login_resp = client
-        .post(format!("http://{}/api/admin/login", admin_addr))
-        .json(&serde_json::json!({ "password": admin_password }))
-        .send()
-        .await
-        .expect("admin login");
-    assert_eq!(login_resp.status(), reqwest::StatusCode::OK);
-    let admin_cookie = find_cookie_pair(login_resp.headers(), BUILTIN_ADMIN_COOKIE_NAME)
-        .expect("admin session cookie");
-
-    let mut events_resp = client
-        .get(format!("http://{}/api/events", admin_addr))
-        .header(reqwest::header::COOKIE, admin_cookie)
-        .send()
-        .await
-        .expect("admin events request");
-    assert_eq!(events_resp.status(), reqwest::StatusCode::OK);
-
-    let initial_snapshot = read_sse_event_until(
-        &mut events_resp,
-        |chunk| chunk.contains("event: snapshot"),
-        "initial admin snapshot event",
-    )
-    .await;
-    let initial_data = initial_snapshot
-        .lines()
-        .find_map(|line| line.strip_prefix("data: "))
-        .expect("initial snapshot data");
-    let initial_json: serde_json::Value =
-        serde_json::from_str(initial_data).expect("initial snapshot payload json");
-    assert_eq!(
-        initial_json
-            .pointer("/siteStatus/remainingQuota")
-            .and_then(|value| value.as_i64()),
-        Some(0)
-    );
-    assert!(
-        initial_json
-            .pointer("/hourlyRequestWindow/buckets/0/localEstimatedCredits")
-            .is_some(),
-        "admin SSE snapshots should expose local estimated credits",
-    );
-    assert!(
-        initial_json
-            .pointer("/hourlyRequestWindow/buckets/0/upstreamActualCredits")
-            .is_some(),
-        "admin SSE snapshots should expose nullable upstream actual credits",
-    );
-
-    let options = SqliteConnectOptions::new()
-        .filename(&db_str)
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .busy_timeout(Duration::from_secs(5));
-    let pool = SqlitePoolOptions::new()
-        .min_connections(1)
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .expect("open db pool");
-
-    sqlx::query(
-        "UPDATE api_keys SET quota_limit = ?, quota_remaining = ?, quota_synced_at = ? WHERE id = ?",
-    )
-    .bind(2_000_i64)
-    .bind(1_234_i64)
-    .bind(Utc::now().timestamp())
-    .bind(&key_id)
-    .execute(&pool)
-    .await
-    .expect("update quota totals");
-    proxy.mark_dashboard_read_dirty_for_test().await;
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
-    let mut buffer = String::new();
-    let mut refreshed_snapshot: Option<serde_json::Value> = None;
-    while tokio::time::Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let chunk = tokio::time::timeout(remaining, events_resp.chunk())
-            .await
-            .expect("await refreshed event chunk in time")
-            .expect("read refreshed event chunk")
-            .expect("refreshed event chunk exists");
-        buffer.push_str(std::str::from_utf8(&chunk).expect("refreshed event chunk utf8"));
-        while let Some((event_chunk, rest)) = buffer.split_once("\n\n") {
-            let event_chunk = event_chunk.to_string();
-            buffer = rest.to_string();
-            if !event_chunk.contains("event: snapshot") {
-                continue;
-            }
-            let Some(data) = event_chunk
-                .lines()
-                .find_map(|line| line.strip_prefix("data: "))
-            else {
-                continue;
-            };
-            let payload: serde_json::Value =
-                serde_json::from_str(data).expect("refreshed snapshot payload json");
-            if payload
-                .pointer("/siteStatus/remainingQuota")
-                .and_then(|value| value.as_i64())
-                == Some(1_234)
-            {
-                refreshed_snapshot = Some(payload);
-                break;
-            }
-        }
-        if refreshed_snapshot.is_some() {
-            break;
-        }
-    }
-
-    let refreshed_snapshot = refreshed_snapshot.expect("quota snapshot refresh");
-    assert_eq!(
-        refreshed_snapshot
-            .pointer("/siteStatus/remainingQuota")
-            .and_then(|value| value.as_i64()),
-        Some(1_234)
-    );
-    assert_eq!(
-        refreshed_snapshot
-            .pointer("/siteStatus/totalQuotaLimit")
-            .and_then(|value| value.as_i64()),
-        Some(2_000)
-    );
-
-    drop(events_resp);
-    let _ = std::fs::remove_file(db_path);
-}

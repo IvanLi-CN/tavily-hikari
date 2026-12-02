@@ -238,255 +238,7 @@ impl KeyStore {
     }
 
     pub(crate) async fn log_attempt(&self, entry: AttemptLog<'_>) -> Result<i64, ProxyError> {
-        if self.pg_pool.is_some() {
-            return self.log_attempt_pg(entry).await;
-        }
-        let created_at = self.backend_time.now_ts();
-        let status_code = entry.status.map(|code| code.as_u16() as i64);
-        let failure_kind = entry.failure_kind.map(str::to_string).or_else(|| {
-            if entry.outcome == OUTCOME_ERROR {
-                classify_failure_kind(
-                    entry.path,
-                    status_code,
-                    entry.tavily_status_code,
-                    entry.error,
-                    entry.response_body,
-                )
-            } else {
-                None
-            }
-        });
-        let key_effect_summary = entry.key_effect_summary.map(str::to_string);
-        let binding_effect_summary = entry.binding_effect_summary.map(str::to_string);
-        let selection_effect_summary = entry.selection_effect_summary.map(str::to_string);
-        let request_kind = normalize_request_kind_for_response_context(
-            classify_token_request_kind(entry.path, Some(entry.request_body)),
-            ResponseRequestKindContext {
-                method: entry.method.as_str(),
-                path: entry.path,
-                http_status: status_code,
-                tavily_status: entry.tavily_status_code,
-                failure_kind: failure_kind.as_deref(),
-                error_message: entry.error,
-                response_body: entry.response_body,
-            },
-        );
-
-        let forwarded_json =
-            serde_json::to_string(entry.forwarded_headers).unwrap_or_else(|_| "[]".to_string());
-        let dropped_json =
-            serde_json::to_string(entry.dropped_headers).unwrap_or_else(|_| "[]".to_string());
-        let request_user_id = if let Some(token_id) = entry.auth_token_id {
-            self.resolve_request_rollup_user_id(token_id, None).await?
-        } else {
-            None
-        };
-        let remote_addr = entry.client_ip.and_then(|info| info.remote_addr.as_deref());
-        let client_ip = entry.client_ip.and_then(|info| info.client_ip.as_deref());
-        let client_ip_source = entry
-            .client_ip
-            .and_then(|info| info.client_ip_source.as_deref());
-        let client_ip_trusted = entry
-            .client_ip
-            .map(|info| i64::from(info.client_ip_trusted))
-            .unwrap_or(0);
-        let ip_headers_json = entry
-            .client_ip
-            .map(|info| serde_json::to_string(&info.ip_headers))
-            .transpose()
-            .unwrap_or_else(|_| Some("[]".to_string()));
-
-        let request_value_bucket =
-            request_value_bucket_for_request_log(&request_kind.key, Some(entry.request_body));
-        let counts_business_quota =
-            request_log_counts_business_quota(&request_kind.key, Some(entry.request_body));
-        let retention_usage_delta =
-            i64::from(counts_business_quota && entry.outcome == OUTCOME_SUCCESS);
-        let request_log_retention = self.get_request_log_retention_settings_cached().await?;
-        let retention_decision = self
-            .request_log_body_retention_decision(
-                &request_log_retention,
-                request_user_id.as_deref(),
-                entry.outcome,
-                request_value_bucket,
-                retention_usage_delta,
-                RequestLogBodyRetentionDecisionMode {
-                    include_debug_shared: true,
-                    include_heavy_usage: false,
-                },
-            )
-            .await?;
-        let body_storage = Self::request_log_body_storage_decision(
-            retention_decision.days,
-            retention_decision.profile,
-            RequestLogBodyStorageInput {
-                request_body: entry.request_body,
-                response_body: entry.response_body,
-                created_at,
-            },
-        );
-        let dashboard_rollup_counts = Self::dashboard_rollup_counts_for_request(
-            &request_kind.key,
-            Some(entry.request_body),
-            entry.outcome,
-            failure_kind.as_deref(),
-            0,
-            counts_business_quota,
-        );
-        let request_log_catalog_key = (entry.outcome != OUTCOME_UNKNOWN
-            && request_kind.key.trim() != "api:unknown-path")
-            .then(|| {
-                Self::request_log_catalog_rollup_key_for_request(
-                    created_at,
-                    &request_kind.key,
-                    &request_kind.label,
-                    counts_business_quota,
-                    entry.outcome,
-                    failure_kind.as_deref(),
-                    entry.key_effect_code,
-                    entry.binding_effect_code,
-                    entry.selection_effect_code,
-                    entry.auth_token_id,
-                    entry.key_id,
-                )
-            });
-        let source_mutation = self
-            .request_stats_coalescer
-            .begin_dashboard_rollup_source_mutation(created_at);
-        // Finalize the write before the pooled connection is reused; an
-        // INSERT ... RETURNING statement can retain a stale sidecar snapshot.
-        let insert = sqlx::query(
-            r#"
-            INSERT INTO observability.request_logs (
-                api_key_id,
-                auth_token_id,
-                request_user_id,
-                method,
-                path,
-                query,
-                status_code,
-                tavily_status_code,
-                error_message,
-                result_status,
-                request_kind_key,
-                request_kind_label,
-                request_kind_detail,
-                counts_business_quota,
-                business_credits,
-                failure_kind,
-                key_effect_code,
-                key_effect_summary,
-                binding_effect_code,
-                binding_effect_summary,
-                selection_effect_code,
-                selection_effect_summary,
-                gateway_mode,
-                experiment_variant,
-                proxy_session_id,
-                routing_subject_hash,
-                upstream_operation,
-                fallback_reason,
-                request_body,
-                response_body,
-                request_body_bytes,
-                response_body_bytes,
-                request_body_sha256,
-                response_body_sha256,
-                body_retention_days,
-                body_retention_profile,
-                body_cleaned_reason,
-                body_cleaned_at,
-                forwarded_headers,
-                dropped_headers,
-                remote_addr,
-                client_ip,
-                client_ip_source,
-                client_ip_trusted,
-                ip_headers,
-                created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(entry.key_id)
-        .bind(entry.auth_token_id)
-        .bind(request_user_id.as_deref())
-        .bind(entry.method.as_str())
-        .bind(entry.path)
-        .bind(entry.query)
-        .bind(status_code)
-        .bind(entry.tavily_status_code)
-        .bind(entry.error)
-        .bind(entry.outcome)
-        .bind(&request_kind.key)
-        .bind(&request_kind.label)
-        .bind(request_kind.detail.as_deref())
-        .bind(i64::from(counts_business_quota))
-        .bind(None::<i64>)
-        .bind(failure_kind)
-        .bind(entry.key_effect_code)
-        .bind(key_effect_summary)
-        .bind(entry.binding_effect_code)
-        .bind(binding_effect_summary)
-        .bind(entry.selection_effect_code)
-        .bind(selection_effect_summary)
-        .bind(entry.gateway_mode)
-        .bind(entry.experiment_variant)
-        .bind(entry.proxy_session_id)
-        .bind(entry.routing_subject_hash)
-        .bind(entry.upstream_operation)
-        .bind(entry.fallback_reason)
-        .bind(body_storage.request_body)
-        .bind(body_storage.response_body)
-        .bind(body_storage.request_body_bytes)
-        .bind(body_storage.response_body_bytes)
-        .bind(body_storage.request_body_sha256)
-        .bind(body_storage.response_body_sha256)
-        .bind(body_storage.body_retention_days)
-        .bind(body_storage.body_retention_profile)
-        .bind(body_storage.body_cleaned_reason)
-        .bind(body_storage.body_cleaned_at)
-        .bind(forwarded_json)
-        .bind(dropped_json)
-        .bind(remote_addr)
-        .bind(client_ip)
-        .bind(client_ip_source)
-        .bind(client_ip_trusted)
-        .bind(ip_headers_json)
-        .bind(created_at)
-        .execute(&self.pool)
-        .await?;
-        let request_log_id = insert.last_insert_rowid();
-        if entry.auth_token_id.is_some() {
-            self.request_log_diagnostic_handoff.lock().await.insert(
-                request_log_id,
-                RequestLogDiagnosticMetadata {
-                    created_at: Some(created_at),
-                    request_user_id: request_user_id.clone(),
-                    gateway_mode: entry.gateway_mode.map(str::to_string),
-                    experiment_variant: entry.experiment_variant.map(str::to_string),
-                    proxy_session_id: entry.proxy_session_id.map(str::to_string),
-                    routing_subject_hash: entry.routing_subject_hash.map(str::to_string),
-                    upstream_operation: entry.upstream_operation.map(str::to_string),
-                    fallback_reason: entry.fallback_reason.map(str::to_string),
-                },
-            );
-        }
-        self.request_stats_coalescer
-            .enqueue_request_log_rollups(RequestLogRollupInput {
-                api_key_id: entry.key_id,
-                auth_token_id: entry.auth_token_id.unwrap_or_default(),
-                request_user_id: request_user_id.as_deref(),
-                request_log_id: Some(request_log_id),
-                created_at,
-                dashboard_counts: dashboard_rollup_counts,
-                request_log_catalog_key,
-            })
-            .await;
-        // Keep the source mutation live until the corresponding incremental
-        // rollup is visible. An integrity slice must never replace from the
-        // new source row and then receive this original delta afterward.
-        source_mutation.commit().await;
-        Ok(request_log_id)
+        self.log_attempt_pg(entry).await
     }
 
     pub(crate) async fn log_attempt_pg(&self, entry: AttemptLog<'_>) -> Result<i64, ProxyError> {
@@ -815,73 +567,67 @@ impl KeyStore {
             })
             .collect::<Vec<_>>();
         let prepared_for_write = prepared.clone();
-        let receipts = self
-            .sqlite_runtime
-            .run_owned_immediate(SqliteOperation::ObservabilityDeferredWrite, move |tx| {
-                Box::pin(async move {
-                    let mut receipts = Vec::with_capacity(prepared_for_write.len());
-                    for (
-                        entry,
-                        created_at,
-                        status_code,
-                        request_user_id,
-                        request_kind,
-                        counts_business_quota,
-                        _,
-                        _,
-                    ) in prepared_for_write
-                    {
-                        // Finalize the write before the receipt is handed to the
-                        // coalescer so another pooled connection sees the row.
-                        let insert = sqlx::query(
-                            r#"
-                            INSERT INTO observability.request_logs (
-                                auth_token_id, request_user_id, method, path, status_code, tavily_status_code,
-                                result_status, request_kind_key, request_kind_label, request_kind_detail,
-                                counts_business_quota, business_credits, failure_kind,
-                                key_effect_code, binding_effect_code, selection_effect_code,
-                                gateway_mode, experiment_variant,
-                                proxy_session_id, routing_subject_hash, upstream_operation,
-                                fallback_reason, request_body, response_body, request_body_bytes,
-                                response_body_bytes, forwarded_headers, dropped_headers, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mcp', ?, ?, ?, ?, ?, '[]', '[]', ?)
-                            "#,
-                        )
-                        .bind(entry.auth_token_id.as_deref())
-                        .bind(request_user_id.as_deref())
-                        .bind(entry.method.as_str())
-                        .bind(&entry.path)
-                        .bind(status_code)
-                        .bind(entry.tavily_status_code)
-                        .bind(&entry.result_status)
-                        .bind(&request_kind.key)
-                        .bind(&request_kind.label)
-                        .bind(request_kind.detail.as_deref())
-                        .bind(i64::from(counts_business_quota))
-                        .bind(None::<i64>)
-                        .bind(entry.failure_kind.as_deref())
-                        .bind(KEY_EFFECT_NONE)
-                        .bind(KEY_EFFECT_NONE)
-                        .bind(KEY_EFFECT_NONE)
-                        .bind(MCP_GATEWAY_MODE_REBALANCE)
-                        .bind(MCP_EXPERIMENT_VARIANT_REBALANCE)
-                        .bind(entry.proxy_session_id.as_deref())
-                        .bind(entry.routing_subject_hash.as_deref())
-                        .bind(entry.fallback_reason.as_deref())
-                        .bind(&entry.request_body)
-                        .bind(&entry.response_body)
-                        .bind(entry.request_body.len() as i64)
-                        .bind(entry.response_body.len() as i64)
-                        .bind(created_at)
-                        .execute(&mut **tx)
-                        .await?;
-                        let request_log_id = insert.last_insert_rowid();
-                        receipts.push((request_log_id, created_at));
-                    }
-                    Ok(receipts)
-                })
-            })
+        let mut tx = self.pg()?.begin().await.map_err(ProxyError::Database)?;
+        let mut receipts = Vec::with_capacity(prepared_for_write.len());
+        for (
+            entry,
+            created_at,
+            status_code,
+            request_user_id,
+            request_kind,
+            counts_business_quota,
+            _,
+            _,
+        ) in prepared_for_write
+        {
+            // Finalize the write before the receipt is handed to the
+            // coalescer so another pooled connection sees the row.
+            let request_log_id: i64 = sqlx::query_scalar(
+                r#"
+                INSERT INTO observability.request_logs (
+                    auth_token_id, request_user_id, method, path, status_code, tavily_status_code,
+                    result_status, request_kind_key, request_kind_label, request_kind_detail,
+                    counts_business_quota, business_credits, failure_kind,
+                    key_effect_code, binding_effect_code, selection_effect_code,
+                    gateway_mode, experiment_variant,
+                    proxy_session_id, routing_subject_hash, upstream_operation,
+                    fallback_reason, request_body, response_body, request_body_bytes,
+                    response_body_bytes, forwarded_headers, dropped_headers, created_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, 'mcp', $21, $22, $23, $24, $25, '[]', '[]', $26)
+                        RETURNING id
+                "#,
+            )
+            .bind(entry.auth_token_id.as_deref())
+            .bind(request_user_id.as_deref())
+            .bind(entry.method.as_str())
+            .bind(&entry.path)
+            .bind(status_code)
+            .bind(entry.tavily_status_code)
+            .bind(&entry.result_status)
+            .bind(&request_kind.key)
+            .bind(&request_kind.label)
+            .bind(request_kind.detail.as_deref())
+            .bind(i64::from(counts_business_quota))
+            .bind(None::<i64>)
+            .bind(entry.failure_kind.as_deref())
+            .bind(KEY_EFFECT_NONE)
+            .bind(KEY_EFFECT_NONE)
+            .bind(KEY_EFFECT_NONE)
+            .bind(MCP_GATEWAY_MODE_REBALANCE)
+            .bind(MCP_EXPERIMENT_VARIANT_REBALANCE)
+            .bind(entry.proxy_session_id.as_deref())
+            .bind(entry.routing_subject_hash.as_deref())
+            .bind(entry.fallback_reason.as_deref())
+            .bind(&entry.request_body)
+            .bind(&entry.response_body)
+            .bind(entry.request_body.len() as i64)
+            .bind(entry.response_body.len() as i64)
+            .bind(created_at)
+            .fetch_one(&mut *tx)
             .await?;
+            receipts.push((request_log_id, created_at));
+        }
+        tx.commit().await.map_err(ProxyError::Database)?;
 
         for ((entry, created_at, _, request_user_id, _, _, dashboard_rollup_counts, request_log_catalog_key), (request_log_id, _)) in
             prepared.into_iter().zip(receipts.iter().copied())
@@ -910,10 +656,10 @@ impl KeyStore {
             LEFT JOIN (
                 SELECT
                     api_key_id,
-                    COALESCE(SUM(total_requests), 0) AS total_requests,
-                    COALESCE(SUM(success_count), 0) AS success_count,
-                    COALESCE(SUM(error_count), 0) AS error_count,
-                    COALESCE(SUM(quota_exhausted_count), 0) AS quota_exhausted_count
+                    COALESCE(SUM(total_requests), 0)::BIGINT AS total_requests,
+                    COALESCE(SUM(success_count), 0)::BIGINT AS success_count,
+                    COALESCE(SUM(error_count), 0)::BIGINT AS error_count,
+                    COALESCE(SUM(quota_exhausted_count), 0)::BIGINT AS quota_exhausted_count
                 FROM api_key_usage_buckets
                 WHERE bucket_secs = 86400
                 GROUP BY api_key_id
@@ -976,7 +722,7 @@ impl KeyStore {
     }
 
     pub(crate) fn map_api_key_metrics_row(
-        row: sqlx::sqlite::SqliteRow,
+        row: sqlx::postgres::PgRow,
     ) -> Result<ApiKeyMetrics, sqlx::Error> {
         let id: String = row.try_get("id")?;
         let status: String = row.try_get("status")?;
@@ -1085,7 +831,7 @@ impl KeyStore {
     }
 
     pub(crate) fn push_api_key_group_filters<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         groups: &'a [String],
     ) {
         if groups.is_empty() {
@@ -1110,7 +856,7 @@ impl KeyStore {
     }
 
     pub(crate) fn push_api_key_status_filters<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         statuses: &'a [String],
     ) {
         if statuses.is_empty() {
@@ -1144,7 +890,7 @@ impl KeyStore {
     }
 
     pub(crate) fn push_api_key_registration_ip_filter<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         registration_ip: Option<&'a str>,
     ) {
         let Some(registration_ip) = registration_ip
@@ -1160,7 +906,7 @@ impl KeyStore {
     }
 
     pub(crate) fn push_api_key_region_filters<'a>(
-        builder: &mut QueryBuilder<'a, Sqlite>,
+        builder: &mut QueryBuilder<'a, Postgres>,
         regions: &'a [String],
     ) {
         if regions.is_empty() {

@@ -4,12 +4,11 @@
 /// and keep serving the request path until the cutover wave; these variants are reachable
 /// only through the attached PostgreSQL pool.
 impl KeyStore {
-#[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn flush_request_stats_writes_drained_batch_pg(
         request_stats_coalescer: RequestStatsCoalescer,
         backend_time: BackendTime,
         pool: sqlx::PgPool,
-        _sqlite_runtime: SqliteRuntime,
         retry_budget: Duration,
         drained: DrainedRequestStatsFlushBatch,
         log_transient_exhaustion: bool,
@@ -34,7 +33,6 @@ impl KeyStore {
             let chunk_started = Instant::now();
             match Self::flush_request_stats_chunk_with_retry_pg(
                 &pool,
-                &_sqlite_runtime,
                 &backend_time,
                 retry_deadline,
                 operation_started,
@@ -101,7 +99,6 @@ impl KeyStore {
 
     async fn flush_request_stats_chunk_with_retry_pg(
         pool: &sqlx::PgPool,
-        sqlite_runtime: &SqliteRuntime,
         backend_time: &BackendTime,
         retry_deadline: Instant,
         operation_started: Instant,
@@ -116,7 +113,7 @@ impl KeyStore {
             chunk.pending_account_request_rollups.len(),
             chunk.pending_request_log_catalog.len(),
         );
-        let log_fields = SqliteContentionLogFields {
+        let log_fields = ContentionLogFields {
             operation: "flush_request_stats_writes",
             request_path: "/internal/request-stats-flush",
             request_kind: "internal:request-stats-flush",
@@ -132,7 +129,6 @@ impl KeyStore {
         loop {
             match Self::flush_request_stats_writes_once_pg(
                 pool,
-                sqlite_runtime,
                 backend_time,
                 retry_deadline,
                 chunk,
@@ -140,7 +136,7 @@ impl KeyStore {
             .await
             {
                 Ok(()) => return Ok(()),
-                Err(err) if is_transient_sqlite_write_error(&err) => {
+                Err(err) if is_transient_write_error(&err) => {
                     let now = backend_time.instant_now();
                     if now >= retry_deadline {
                         if log_transient_exhaustion {
@@ -155,7 +151,6 @@ impl KeyStore {
                     }
                     let backoff = sqlite_transient_write_retry_delay(retry_attempt)
                         .min(retry_deadline.saturating_duration_since(now));
-                    sqlite_runtime.record_retry(SqliteOperation::RequestStatsFlush);
                     if log_transient_exhaustion {
                         log_sqlite_transient_write_retry_with_fields(
                             log_fields,
@@ -175,17 +170,12 @@ impl KeyStore {
 
     async fn flush_request_stats_writes_once_pg(
         pool: &sqlx::PgPool,
-        sqlite_runtime: &SqliteRuntime,
         backend_time: &BackendTime,
         retry_deadline: Instant,
         chunk: &DrainedRequestStatsFlushBatch,
     ) -> Result<(), ProxyError> {
         let remaining = retry_deadline.saturating_duration_since(backend_time.instant_now());
         if remaining.is_zero() {
-            sqlite_runtime.record_deferred(
-                SqliteOperation::RequestStatsFlush,
-                SqliteAdmissionDeferReason::RecentContention,
-            );
             return Err(ProxyError::Database(sqlx::Error::PoolTimedOut));
         }
         // The remaining retry budget bounds both the transaction's lock wait and the
@@ -193,7 +183,6 @@ impl KeyStore {
         // wait can never leave a half-applied delta for the coalescer to requeue.
         Self::flush_request_stats_writes_once_within_deadline_pg(
             pool,
-            sqlite_runtime,
             backend_time,
             retry_deadline,
             chunk,
@@ -203,7 +192,6 @@ impl KeyStore {
 
     async fn flush_request_stats_writes_once_within_deadline_pg(
         pool: &sqlx::PgPool,
-        _sqlite_runtime: &SqliteRuntime,
         backend_time: &BackendTime,
         retry_deadline: Instant,
         chunk: &DrainedRequestStatsFlushBatch,
@@ -223,182 +211,182 @@ impl KeyStore {
             .execute(&mut *tx)
             .await?;
         let write_result = async {
-        let mut dashboard_entries = chunk
-            .pending_dashboard_rollups
-            .iter()
-            .map(|(key, counts)| (*key, *counts))
-            .collect::<Vec<_>>();
-        dashboard_entries.sort_by(|left, right| left.0.cmp(&right.0));
-        for ((bucket_start, bucket_secs), counts) in dashboard_entries {
-            Self::upsert_dashboard_request_rollup_bucket_pg(
-                &mut tx,
-                bucket_start,
-                bucket_secs,
-                counts,
-                updated_at,
-            )
-            .await?;
-        }
-
-        let mut api_key_usage_entries = chunk
-            .pending_api_key_usage
-            .iter()
-            .map(|(key, delta)| (key.clone(), *delta))
-            .collect::<Vec<_>>();
-        api_key_usage_entries.sort_by(|left, right| left.0.cmp(&right.0));
-        for ((key_id, bucket_start), delta) in api_key_usage_entries {
-            Self::upsert_api_key_usage_bucket_delta_pg(
-                &mut tx,
-                &key_id,
-                bucket_start,
-                delta,
-                updated_at,
-            )
-            .await?;
-        }
-
-        let mut auth_token_activity_entries = chunk
-            .pending_auth_token_activity
-            .iter()
-            .map(|(token_id, delta)| (token_id.clone(), delta.clone()))
-            .collect::<Vec<_>>();
-        auth_token_activity_entries.sort_by(|left, right| left.0.cmp(&right.0));
-        for (token_id, delta) in auth_token_activity_entries {
-            Self::upsert_auth_token_activity_delta_pg(&mut tx, &token_id, delta).await?;
-        }
-
-        let mut account_request_rollup_entries = chunk
-            .pending_account_request_rollups
-            .iter()
-            .map(|(key, delta)| (key.clone(), *delta))
-            .collect::<Vec<_>>();
-        account_request_rollup_entries.sort_by(|left, right| left.0.cmp(&right.0));
-        for (key, delta) in account_request_rollup_entries {
-            let user_id = key.user_id;
-            let bucket_start = key.five_minute_bucket_start;
-            let day_bucket_start = key.day_bucket_start;
-            if delta.request_count > 0 {
-                for (bucket_kind, rollup_bucket_start) in [
-                    (AccountUsageRollupBucketKind::FiveMinute, bucket_start),
-                    (AccountUsageRollupBucketKind::Day, day_bucket_start),
-                ] {
-                    sqlx::query(
-                        r#"
-                        INSERT INTO core.account_usage_rollup_buckets (
-                            user_id,
-                            metric_kind,
-                            bucket_kind,
-                            bucket_start,
-                            value,
-                            updated_at
-                        )
-                        VALUES ($1, $2, $3, $4, $5, $6)
-                        ON CONFLICT(user_id, metric_kind, bucket_kind, bucket_start)
-                        DO UPDATE SET
-                            value = account_usage_rollup_buckets.value + excluded.value,
-                            updated_at = excluded.updated_at
-                        "#,
-                    )
-                    .bind(&user_id)
-                    .bind(AccountUsageRollupMetricKind::RequestCount.as_str())
-                    .bind(bucket_kind.as_str())
-                    .bind(rollup_bucket_start)
-                    .bind(delta.request_count)
-                    .bind(updated_at)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            }
-            if delta.primary_success > 0 {
-                for (bucket_kind, rollup_bucket_start) in [
-                    (AccountUsageRollupBucketKind::FiveMinute, bucket_start),
-                    (AccountUsageRollupBucketKind::Day, day_bucket_start),
-                ] {
-                    sqlx::query(
-                        r#"
-                        INSERT INTO core.account_usage_rollup_buckets (
-                            user_id,
-                            metric_kind,
-                            bucket_kind,
-                            bucket_start,
-                            value,
-                            updated_at
-                        )
-                        VALUES ($1, $2, $3, $4, $5, $6)
-                        ON CONFLICT(user_id, metric_kind, bucket_kind, bucket_start)
-                        DO UPDATE SET
-                            value = account_usage_rollup_buckets.value + excluded.value,
-                            updated_at = excluded.updated_at
-                        "#,
-                    )
-                    .bind(&user_id)
-                    .bind(AccountUsageRollupMetricKind::PrimarySuccess.as_str())
-                    .bind(bucket_kind.as_str())
-                    .bind(rollup_bucket_start)
-                    .bind(delta.primary_success)
-                    .bind(updated_at)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            }
-            if delta.secondary_success > 0 {
-                for (bucket_kind, rollup_bucket_start) in [
-                    (AccountUsageRollupBucketKind::FiveMinute, bucket_start),
-                    (AccountUsageRollupBucketKind::Day, day_bucket_start),
-                ] {
-                    sqlx::query(
-                        r#"
-                        INSERT INTO core.account_usage_rollup_buckets (
-                            user_id,
-                            metric_kind,
-                            bucket_kind,
-                            bucket_start,
-                            value,
-                            updated_at
-                        )
-                        VALUES ($1, $2, $3, $4, $5, $6)
-                        ON CONFLICT(user_id, metric_kind, bucket_kind, bucket_start)
-                        DO UPDATE SET
-                            value = account_usage_rollup_buckets.value + excluded.value,
-                            updated_at = excluded.updated_at
-                        "#,
-                    )
-                    .bind(&user_id)
-                    .bind(AccountUsageRollupMetricKind::SecondarySuccess.as_str())
-                    .bind(bucket_kind.as_str())
-                    .bind(rollup_bucket_start)
-                    .bind(delta.secondary_success)
-                    .bind(updated_at)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            }
-        }
-
-        let mut request_log_catalog_entries = chunk
-            .pending_request_log_catalog
-            .iter()
-            .map(|(key, delta)| (key.clone(), *delta))
-            .collect::<Vec<_>>();
-        request_log_catalog_entries.sort_by(|left, right| left.0.cmp(&right.0));
-        for (key, delta) in request_log_catalog_entries {
-            Self::upsert_request_log_catalog_rollup_delta_pg(&mut tx, &key, delta, updated_at)
+            let mut dashboard_entries = chunk
+                .pending_dashboard_rollups
+                .iter()
+                .map(|(key, counts)| (*key, *counts))
+                .collect::<Vec<_>>();
+            dashboard_entries.sort_by(|left, right| left.0.cmp(&right.0));
+            for ((bucket_start, bucket_secs), counts) in dashboard_entries {
+                Self::upsert_dashboard_request_rollup_bucket_pg(
+                    &mut tx,
+                    bucket_start,
+                    bucket_secs,
+                    counts,
+                    updated_at,
+                )
                 .await?;
-        }
+            }
 
-        sqlx::query(
-            r#"
+            let mut api_key_usage_entries = chunk
+                .pending_api_key_usage
+                .iter()
+                .map(|(key, delta)| (key.clone(), *delta))
+                .collect::<Vec<_>>();
+            api_key_usage_entries.sort_by(|left, right| left.0.cmp(&right.0));
+            for ((key_id, bucket_start), delta) in api_key_usage_entries {
+                Self::upsert_api_key_usage_bucket_delta_pg(
+                    &mut tx,
+                    &key_id,
+                    bucket_start,
+                    delta,
+                    updated_at,
+                )
+                .await?;
+            }
+
+            let mut auth_token_activity_entries = chunk
+                .pending_auth_token_activity
+                .iter()
+                .map(|(token_id, delta)| (token_id.clone(), delta.clone()))
+                .collect::<Vec<_>>();
+            auth_token_activity_entries.sort_by(|left, right| left.0.cmp(&right.0));
+            for (token_id, delta) in auth_token_activity_entries {
+                Self::upsert_auth_token_activity_delta_pg(&mut tx, &token_id, delta).await?;
+            }
+
+            let mut account_request_rollup_entries = chunk
+                .pending_account_request_rollups
+                .iter()
+                .map(|(key, delta)| (key.clone(), *delta))
+                .collect::<Vec<_>>();
+            account_request_rollup_entries.sort_by(|left, right| left.0.cmp(&right.0));
+            for (key, delta) in account_request_rollup_entries {
+                let user_id = key.user_id;
+                let bucket_start = key.five_minute_bucket_start;
+                let day_bucket_start = key.day_bucket_start;
+                if delta.request_count > 0 {
+                    for (bucket_kind, rollup_bucket_start) in [
+                        (AccountUsageRollupBucketKind::FiveMinute, bucket_start),
+                        (AccountUsageRollupBucketKind::Day, day_bucket_start),
+                    ] {
+                        sqlx::query(
+                            r#"
+                        INSERT INTO core.account_usage_rollup_buckets (
+                            user_id,
+                            metric_kind,
+                            bucket_kind,
+                            bucket_start,
+                            value,
+                            updated_at
+                        )
+                        VALUES ($1, $2, $3, $4, $5, $6)
+                        ON CONFLICT(user_id, metric_kind, bucket_kind, bucket_start)
+                        DO UPDATE SET
+                            value = account_usage_rollup_buckets.value + excluded.value,
+                            updated_at = excluded.updated_at
+                        "#,
+                        )
+                        .bind(&user_id)
+                        .bind(AccountUsageRollupMetricKind::RequestCount.as_str())
+                        .bind(bucket_kind.as_str())
+                        .bind(rollup_bucket_start)
+                        .bind(delta.request_count)
+                        .bind(updated_at)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+                if delta.primary_success > 0 {
+                    for (bucket_kind, rollup_bucket_start) in [
+                        (AccountUsageRollupBucketKind::FiveMinute, bucket_start),
+                        (AccountUsageRollupBucketKind::Day, day_bucket_start),
+                    ] {
+                        sqlx::query(
+                            r#"
+                        INSERT INTO core.account_usage_rollup_buckets (
+                            user_id,
+                            metric_kind,
+                            bucket_kind,
+                            bucket_start,
+                            value,
+                            updated_at
+                        )
+                        VALUES ($1, $2, $3, $4, $5, $6)
+                        ON CONFLICT(user_id, metric_kind, bucket_kind, bucket_start)
+                        DO UPDATE SET
+                            value = account_usage_rollup_buckets.value + excluded.value,
+                            updated_at = excluded.updated_at
+                        "#,
+                        )
+                        .bind(&user_id)
+                        .bind(AccountUsageRollupMetricKind::PrimarySuccess.as_str())
+                        .bind(bucket_kind.as_str())
+                        .bind(rollup_bucket_start)
+                        .bind(delta.primary_success)
+                        .bind(updated_at)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+                if delta.secondary_success > 0 {
+                    for (bucket_kind, rollup_bucket_start) in [
+                        (AccountUsageRollupBucketKind::FiveMinute, bucket_start),
+                        (AccountUsageRollupBucketKind::Day, day_bucket_start),
+                    ] {
+                        sqlx::query(
+                            r#"
+                        INSERT INTO core.account_usage_rollup_buckets (
+                            user_id,
+                            metric_kind,
+                            bucket_kind,
+                            bucket_start,
+                            value,
+                            updated_at
+                        )
+                        VALUES ($1, $2, $3, $4, $5, $6)
+                        ON CONFLICT(user_id, metric_kind, bucket_kind, bucket_start)
+                        DO UPDATE SET
+                            value = account_usage_rollup_buckets.value + excluded.value,
+                            updated_at = excluded.updated_at
+                        "#,
+                        )
+                        .bind(&user_id)
+                        .bind(AccountUsageRollupMetricKind::SecondarySuccess.as_str())
+                        .bind(bucket_kind.as_str())
+                        .bind(rollup_bucket_start)
+                        .bind(delta.secondary_success)
+                        .bind(updated_at)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+            }
+
+            let mut request_log_catalog_entries = chunk
+                .pending_request_log_catalog
+                .iter()
+                .map(|(key, delta)| (key.clone(), *delta))
+                .collect::<Vec<_>>();
+            request_log_catalog_entries.sort_by(|left, right| left.0.cmp(&right.0));
+            for (key, delta) in request_log_catalog_entries {
+                Self::upsert_request_log_catalog_rollup_delta_pg(&mut tx, &key, delta, updated_at)
+                    .await?;
+            }
+
+            sqlx::query(
+                r#"
             INSERT INTO core.meta (key, value)
             VALUES ($1, $2)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             "#,
-        )
-        .bind(META_KEY_REQUEST_STATS_LAST_FLUSHED_AT_V1)
-        .bind(updated_at.to_string())
-        .execute(&mut *tx)
-        .await?;
+            )
+            .bind(META_KEY_REQUEST_STATS_LAST_FLUSHED_AT_V1)
+            .bind(updated_at.to_string())
+            .execute(&mut *tx)
+            .await?;
 
-        Ok(())
+            Ok(())
         }
         .await;
         match write_result {
@@ -412,5 +400,4 @@ impl KeyStore {
             }
         }
     }
-
 }

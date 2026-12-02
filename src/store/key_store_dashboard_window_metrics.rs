@@ -1,6 +1,6 @@
 impl KeyStore {
     pub(crate) async fn fetch_dashboard_rollup_bucket_metrics_in_range_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         bucket_secs: i64,
         bucket_start: i64,
         bucket_end: i64,
@@ -15,7 +15,7 @@ impl KeyStore {
     }
 
     async fn fetch_dashboard_rollup_window_metrics_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         bucket_secs: i64,
         bucket_start_at_least: i64,
         bucket_start_before: Option<i64>,
@@ -61,7 +61,7 @@ impl KeyStore {
     }
 
     async fn fetch_dashboard_rollup_aligned_window_metrics_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         bucket_secs: i64,
         bucket_start_at_least: i64,
         bucket_start_before: Option<i64>,
@@ -70,16 +70,16 @@ impl KeyStore {
             sqlx::query(
                 r#"
                 SELECT
-                    COALESCE(SUM(total_requests), 0) AS total_requests,
-                    COALESCE(SUM(success_count), 0) AS success_count,
-                    COALESCE(SUM(error_count), 0) AS error_count,
-                    COALESCE(SUM(quota_exhausted_count), 0) AS quota_exhausted_count,
-                    COALESCE(SUM(valuable_success_count), 0) AS valuable_success_count,
-                    COALESCE(SUM(valuable_failure_count), 0) AS valuable_failure_count,
-                    COALESCE(SUM(other_success_count), 0) AS other_success_count,
-                    COALESCE(SUM(other_failure_count), 0) AS other_failure_count,
-                    COALESCE(SUM(unknown_count), 0) AS unknown_count,
-                    COALESCE(SUM(local_estimated_credits), 0) AS local_estimated_credits
+                    COALESCE(SUM(total_requests), 0)::BIGINT AS total_requests,
+                    COALESCE(SUM(success_count), 0)::BIGINT AS success_count,
+                    COALESCE(SUM(error_count), 0)::BIGINT AS error_count,
+                    COALESCE(SUM(quota_exhausted_count), 0)::BIGINT AS quota_exhausted_count,
+                    COALESCE(SUM(valuable_success_count), 0)::BIGINT AS valuable_success_count,
+                    COALESCE(SUM(valuable_failure_count), 0)::BIGINT AS valuable_failure_count,
+                    COALESCE(SUM(other_success_count), 0)::BIGINT AS other_success_count,
+                    COALESCE(SUM(other_failure_count), 0)::BIGINT AS other_failure_count,
+                    COALESCE(SUM(unknown_count), 0)::BIGINT AS unknown_count,
+                    COALESCE(SUM(local_estimated_credits), 0)::BIGINT AS local_estimated_credits
                 FROM dashboard_request_rollup_buckets
                 WHERE bucket_secs = ?
                   AND bucket_start >= ?
@@ -95,16 +95,16 @@ impl KeyStore {
             sqlx::query(
                 r#"
                 SELECT
-                    COALESCE(SUM(total_requests), 0) AS total_requests,
-                    COALESCE(SUM(success_count), 0) AS success_count,
-                    COALESCE(SUM(error_count), 0) AS error_count,
-                    COALESCE(SUM(quota_exhausted_count), 0) AS quota_exhausted_count,
-                    COALESCE(SUM(valuable_success_count), 0) AS valuable_success_count,
-                    COALESCE(SUM(valuable_failure_count), 0) AS valuable_failure_count,
-                    COALESCE(SUM(other_success_count), 0) AS other_success_count,
-                    COALESCE(SUM(other_failure_count), 0) AS other_failure_count,
-                    COALESCE(SUM(unknown_count), 0) AS unknown_count,
-                    COALESCE(SUM(local_estimated_credits), 0) AS local_estimated_credits
+                    COALESCE(SUM(total_requests), 0)::BIGINT AS total_requests,
+                    COALESCE(SUM(success_count), 0)::BIGINT AS success_count,
+                    COALESCE(SUM(error_count), 0)::BIGINT AS error_count,
+                    COALESCE(SUM(quota_exhausted_count), 0)::BIGINT AS quota_exhausted_count,
+                    COALESCE(SUM(valuable_success_count), 0)::BIGINT AS valuable_success_count,
+                    COALESCE(SUM(valuable_failure_count), 0)::BIGINT AS valuable_failure_count,
+                    COALESCE(SUM(other_success_count), 0)::BIGINT AS other_success_count,
+                    COALESCE(SUM(other_failure_count), 0)::BIGINT AS other_failure_count,
+                    COALESCE(SUM(unknown_count), 0)::BIGINT AS unknown_count,
+                    COALESCE(SUM(local_estimated_credits), 0)::BIGINT AS local_estimated_credits
                 FROM dashboard_request_rollup_buckets
                 WHERE bucket_secs = ?
                   AND bucket_start >= ?
@@ -137,7 +137,7 @@ impl KeyStore {
     }
 
     async fn fetch_dashboard_request_log_window_metrics_tx(
-        tx: &mut Transaction<'_, Sqlite>,
+        tx: &mut Transaction<'_, Postgres>,
         start: i64,
         end: i64,
     ) -> Result<SummaryWindowMetrics, ProxyError> {

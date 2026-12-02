@@ -151,7 +151,7 @@ fn upstream_reconciliation_does_not_wait_for_db_execution_gate() {
     assert!(!scheduled_job_uses_db_execution_gate(
         RECONCILIATION_RESEARCH_DRAIN_JOB_TYPE
     ));
-    assert!(scheduled_job_uses_db_execution_gate("ha_outbox_gc"));
+    assert!(scheduled_job_uses_db_execution_gate("request_logs_gc"));
 }
 
 fn spawn_upstream_reconciliation_startup_resume(state: Arc<AppState>) {
@@ -178,7 +178,7 @@ async fn run_reconciliation_research_drain_claimed_job(
     let aged_research_turn = reconciliation_turn
         .as_ref()
         .is_some_and(|turn| turn.kind() == ReconciliationTurnKind::ResearchDrain && turn.is_aged());
-    if foreground_rps > tavily_hikari::HA_OUTBOX_GC_LOW_PRESSURE_RPS && !aged_research_turn {
+    if foreground_rps > tavily_hikari::FOREGROUND_PRESSURE_RPS && !aged_research_turn {
         let retry_at = state.proxy.backend_time().now_ts().saturating_add(30);
         return persist_claimed_research_drain(
             state,
@@ -285,7 +285,7 @@ async fn persist_claimed_research_drain(
             accepted
         }
         Ok(ClaimedResearchDrainOutcome::StaleClaim) => false,
-        Err(error) if tavily_hikari::is_transient_sqlite_write_error(&error) => {
+        Err(error) if tavily_hikari::is_transient_write_error(&error) => {
             let accepted = state
                 .proxy
                 .scheduled_job_finish_and_enqueue_auto_at(

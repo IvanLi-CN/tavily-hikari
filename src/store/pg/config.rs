@@ -18,14 +18,16 @@ pub struct PgConfig {
 /// Which storage backend this process starts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PgStartupPlan {
-    /// No database URL configured: the existing SQLite path runs unchanged.
-    Sqlite,
     /// PostgreSQL plumbing runs before the server starts.
     Postgres(PgConfig),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PgConfigError {
+    #[error(
+        "PostgreSQL is required: set --database-url or DATABASE_URL; the SQLite file store was removed"
+    )]
+    MissingDatabaseUrl,
     #[error("database URL is not a valid URL: {message}")]
     InvalidUrl { message: String },
     #[error("database URL must use the postgres:// or postgresql:// scheme, got '{scheme}'")]
@@ -78,7 +80,7 @@ impl PgStartupPlan {
     /// SQLite path instead of failing startup.
     pub fn resolve(database_url: Option<&str>, auto_migrate: bool) -> Result<Self, PgConfigError> {
         let Some(database_url) = database_url.map(str::trim).filter(|url| !url.is_empty()) else {
-            return Ok(Self::Sqlite);
+            return Err(PgConfigError::MissingDatabaseUrl);
         };
         PgConfig::new(database_url, auto_migrate).map(Self::Postgres)
     }
@@ -108,28 +110,25 @@ mod tests {
     const URL: &str = "postgres://app:pw@db.internal:5432/hikari";
 
     #[test]
-    fn startup_plan_without_database_url_keeps_sqlite() {
+    fn startup_plan_without_database_url_is_rejected() {
         assert_eq!(
-            PgStartupPlan::resolve(None, true).expect("absent url"),
-            PgStartupPlan::Sqlite
+            PgStartupPlan::resolve(None, true).unwrap_err(),
+            PgConfigError::MissingDatabaseUrl
         );
         assert_eq!(
-            PgStartupPlan::resolve(None, false).expect("absent url"),
-            PgStartupPlan::Sqlite
+            PgStartupPlan::resolve(None, false).unwrap_err(),
+            PgConfigError::MissingDatabaseUrl
         );
         assert_eq!(
-            PgStartupPlan::resolve(Some("   "), true).expect("blank url"),
-            PgStartupPlan::Sqlite
+            PgStartupPlan::resolve(Some("   "), true).unwrap_err(),
+            PgConfigError::MissingDatabaseUrl
         );
     }
 
     #[test]
     fn startup_plan_with_database_url_auto_migrates_by_default() {
         let PgStartupPlan::Postgres(config) =
-            PgStartupPlan::resolve(Some(URL), true).expect("valid url")
-        else {
-            panic!("expected the postgresql startup plan");
-        };
+            PgStartupPlan::resolve(Some(URL), true).expect("valid url");
         assert!(config.auto_migrate());
         assert_eq!(config.database_url(), URL);
         assert_eq!(config.max_connections(), DEFAULT_PG_MAX_CONNECTIONS);
@@ -138,10 +137,7 @@ mod tests {
     #[test]
     fn startup_plan_honours_no_auto_migrate() {
         let PgStartupPlan::Postgres(config) =
-            PgStartupPlan::resolve(Some(URL), false).expect("valid url")
-        else {
-            panic!("expected the postgresql startup plan");
-        };
+            PgStartupPlan::resolve(Some(URL), false).expect("valid url");
         assert!(!config.auto_migrate());
         assert_eq!(config.database_url(), URL);
     }

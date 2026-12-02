@@ -112,7 +112,7 @@ impl TavilyProxy {
             .await
         {
             Ok(()) => Ok(true),
-            Err(err) if is_transient_sqlite_write_error(&err) => {
+            Err(err) if is_transient_write_error(&err) => {
                 tracing::debug!(
                     component = "reconciliation",
                     event = "run_marker_deferred",
@@ -138,7 +138,7 @@ impl TavilyProxy {
         {
             Ok(()) => Ok(ResearchCursorAcceptance::Accepted),
             Err(ProxyError::StaleClaim { .. }) => Ok(ResearchCursorAcceptance::StaleClaim),
-            Err(err) if is_transient_sqlite_write_error(&err) => {
+            Err(err) if is_transient_write_error(&err) => {
                 Ok(ResearchCursorAcceptance::LocalPressure)
             }
             Err(err) => Err(err),
@@ -581,16 +581,6 @@ impl ReconciliationEngine {
         let finalization_proxy = proxy.clone();
         let usage_base = usage_base.to_string();
         let run_result = tokio::spawn(async move {
-            let Some(_run_lease) = proxy.key_store.sqlite_runtime.try_start_maintenance_run() else {
-                return Ok(Self::deferred(&proxy, "shutdown"));
-            };
-            let preflight = match proxy
-                .key_store
-                .preflight_upstream_reconciliation_projection()
-            {
-                Ok(preflight) => preflight,
-                Err(reason) => return Ok(Self::deferred(&proxy, reason.as_str())),
-            };
             let Some(attempt) = proxy
                 .key_store
                 .upstream_reconciliation_claim_attempt(job_id, claim_generation)
@@ -612,7 +602,6 @@ impl ReconciliationEngine {
                     RECONCILIATION_RETRY_REASON_CONTROLLED_RETRY,
                 ));
             }
-            preflight.preserve_ticket();
             proxy
                 .run_upstream_reconciliation_once_inner(
                     &usage_base,
@@ -1365,43 +1354,6 @@ async fn await_reconciliation_post_process<T>(
     operation: impl std::future::Future<Output = Result<T, ProxyError>>,
 ) -> Result<T, ProxyError> {
     operation.await
-}
-
-#[cfg(test)]
-mod privacy_status_phase_budget_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn privacy_status_stops_at_a_safe_boundary_and_closes_its_snapshot() {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let db_path = temp_dir.path().join("privacy-status-phase-budget.db");
-        let db_str = db_path.to_string_lossy().to_string();
-        let proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-privacy-status-phase-budget".to_string()],
-            crate::DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("proxy created");
-
-        let error = proxy
-            .upstream_privacy_status_after_one_safe_boundary_for_test()
-            .await
-            .expect_err("the real status builder must stop before its second SQLite phase");
-        assert!(matches!(
-            error,
-            ProxyError::Database(sqlx::Error::PoolTimedOut)
-        ));
-        assert_eq!(
-            proxy.admin_privacy_read_discards_for_test(),
-            0,
-            "phase-bound refresh aborts must close the snapshot without discarding it"
-        );
-        proxy
-            .verify_admin_privacy_read_connection_clean_for_test()
-            .await
-            .expect("the next privacy transaction is clean after a phase-bound refresh abort");
-    }
 }
 
 fn ensure_reconciliation_post_process_reserve(

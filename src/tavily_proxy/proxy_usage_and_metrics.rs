@@ -89,11 +89,11 @@ impl TavilyProxy {
             }
         };
         let committed = self.key_store.log_rebalance_audit_entries(batch.clone()).await;
-        drop(permit);
+        let _ = &permit;
         let receipts = match committed {
             Ok(receipts) => receipts,
             Err(error) => {
-                let transient = crate::store::is_transient_sqlite_write_error(&error);
+                let transient = crate::store::is_transient_write_error(&error);
                 let mut writer = self.observability_deferred_writer.lock().await;
                 writer.rebalance_audit_stale = true;
                 drop(writer);
@@ -383,14 +383,6 @@ impl TavilyProxy {
                 revoke_reason: None,
             })
             .await
-    }
-
-    pub async fn get_ha_full_master_node_id(&self) -> Result<Option<String>, ProxyError> {
-        self.key_store.get_ha_full_master_node_id().await
-    }
-
-    pub async fn set_ha_full_master_node_id(&self, node_id: &str) -> Result<(), ProxyError> {
-        self.key_store.set_ha_full_master_node_id(node_id).await
     }
 
     pub async fn update_mcp_session_rebalance_metadata(

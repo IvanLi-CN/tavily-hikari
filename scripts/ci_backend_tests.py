@@ -63,7 +63,7 @@ def load_manifest():
         shard.setdefault("isolated_prefixes", [])
         shard.setdefault("isolated_process_workers", 1)
         shard.setdefault("filtered_test_threads", 1)
-        shard.setdefault("filtered_process_workers", 3)
+        shard.setdefault("filtered_process_workers", 2)
         if (
             not isinstance(shard["isolated_process_workers"], int)
             or shard["isolated_process_workers"] < 1
@@ -122,13 +122,17 @@ def parse_json_lines(stdout: str):
 
 
 def parse_requested_targets(cargo_args):
-    expected = {"lib": False, "bins": set(), "tests": set()}
+    expected = {"lib": False, "bins": set(), "tests": set(), "packages": set()}
     idx = 0
     while idx < len(cargo_args):
         arg = cargo_args[idx]
         if arg == "--lib":
             expected["lib"] = True
             idx += 1
+            continue
+        if arg in ("-p", "--package"):
+            expected["packages"].add(cargo_args[idx + 1])
+            idx += 2
             continue
         if arg == "--bin":
             expected["bins"].add(cargo_args[idx + 1])
@@ -159,9 +163,7 @@ def artifact_target_dir_name(target_id):
 
 
 SUPPORT_BINARIES_BY_TARGET = {
-    "lib": {
-        "OBSERVABILITY_LOCK_HOLDER_BIN": "observability_lock_holder",
-    },
+    "lib": {},
     "integration:mcp_billing_regression": {
         "TAVILY_HIKARI_TEST_BIN": "tavily-hikari",
     },
@@ -189,17 +191,32 @@ def target_matches_requested(target_name, target_kind, requested):
     )
 
 
+def root_package_name():
+    import tomllib
+
+    with (ROOT / "Cargo.toml").open("rb") as handle:
+        return tomllib.load(handle)["package"]["name"]
+
+
 def combined_coverage_list_args(targets):
     combined = []
     include_lib = False
     bins = set()
     tests = set()
+    packages = set()
     for target in targets.values():
         requested = parse_requested_targets(target["list_args"])
         include_lib = include_lib or requested["lib"]
         bins.update(requested["bins"])
         tests.update(requested["tests"])
+        packages.update(requested["packages"])
 
+    if packages:
+        # Selecting any workspace member replaces the default package, so the
+        # root package has to be named explicitly to keep its bins in scope.
+        packages.add(root_package_name())
+    for package in sorted(packages):
+        combined.extend(["--package", package])
     if include_lib:
         combined.append("--lib")
     for bin_name in sorted(bins):
@@ -1179,6 +1196,10 @@ def run_shard(
 
     target_id = shard["coverage_target"]
     extra_env = os.environ.copy()
+    # CI shards share one cgroup, so SQLite admission samples the writes of the preceding
+    # shard. Product-behaviour tests must not inherit that pressure; admission tests clear the
+    # bypass on the runtime they build.
+    extra_env["TAVILY_TEST_ADMISSION_BYPASS"] = "1"
     if shard["mode"] == "all":
         if prebuilt_root:
             executables, support_binaries = load_prebuilt_executables(prebuilt_root, target_id)

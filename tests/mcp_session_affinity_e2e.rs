@@ -23,10 +23,7 @@ use nanoid::nanoid;
 use reqwest::Client;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{
-    Row,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
-};
+use sqlx::Row;
 use tavily_hikari::{TOKEN_DAILY_LIMIT, TOKEN_HOURLY_LIMIT, TOKEN_MONTHLY_LIMIT};
 use tokio::net::TcpListener;
 
@@ -63,13 +60,21 @@ impl Drop for BackendGuard {
     }
 }
 
-fn spawn_backend_process(
+fn test_database_url() -> String {
+    let base = std::env::var("TAVILY_TEST_PG_URL")
+        .expect("TAVILY_TEST_PG_URL must name the test database");
+    tavily_hikari::with_test_search_path(&tavily_hikari::test_database_url_with_isolation(&base))
+}
+
+async fn spawn_backend_process(
     keys: &[String],
     upstream: &str,
     usage_base: &str,
     port: u16,
     db_path: &Path,
 ) -> BackendGuard {
+    let database_url = test_database_url();
+    tavily_hikari::ensure_test_database(&database_url).await;
     let mut cmd = Command::new(support_binaries::resolve_support_binary(
         "TAVILY_HIKARI_TEST_BIN",
         env!("CARGO_BIN_EXE_tavily-hikari"),
@@ -80,6 +85,9 @@ fn spawn_backend_process(
         .arg(port.to_string())
         .arg("--db-path")
         .arg(db_path)
+        .arg("--database-url")
+        .arg(&database_url)
+        .arg("--no-auto-migrate")
         .arg("--upstream")
         .arg(upstream)
         .arg("--usage-base")
@@ -123,30 +131,12 @@ async fn wait_for_health(port: u16) {
     }
 }
 
-async fn connect_sqlite_test_pool(db_path: &Path) -> sqlx::SqlitePool {
-    let observability_db_path = sqlite_observability_db_path(db_path);
-    let options = SqliteConnectOptions::new()
-        .filename(db_path)
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .busy_timeout(Duration::from_secs(5));
-    SqlitePoolOptions::new()
-        .after_connect(move |conn, _meta| {
-            let observability_db_path = observability_db_path.clone();
-            Box::pin(async move {
-                let attach_sql = format!(
-                    "ATTACH DATABASE '{}' AS observability",
-                    observability_db_path.to_string_lossy().replace('\'', "''")
-                );
-                sqlx::query(&attach_sql).execute(conn).await?;
-                Ok(())
-            })
-        })
-        .min_connections(1)
-        .max_connections(5)
-        .connect_with(options)
+async fn connect_test_pool(_db_path: impl AsRef<std::path::Path>) -> sqlx::PgPool {
+    let url = test_database_url();
+    tavily_hikari::ensure_test_database(&url).await;
+    sqlx::PgPool::connect(&url)
         .await
-        .expect("connect sqlite pool")
+        .expect("connect the PostgreSQL test database")
 }
 
 fn sqlite_observability_db_path(db_path: &Path) -> PathBuf {
@@ -625,7 +615,7 @@ struct ApiKeyRecord {
 }
 
 async fn fetch_api_key_records(db_path: &Path) -> Vec<ApiKeyRecord> {
-    let pool = connect_sqlite_test_pool(db_path).await;
+    let pool = connect_test_pool(db_path).await;
     sqlx::query("SELECT id, api_key FROM api_keys WHERE deleted_at IS NULL ORDER BY id ASC")
         .fetch_all(&pool)
         .await
@@ -647,12 +637,12 @@ struct McpSessionRecord {
 }
 
 async fn fetch_mcp_session_record(db_path: &Path, proxy_session_id: &str) -> McpSessionRecord {
-    let pool = connect_sqlite_test_pool(db_path).await;
+    let pool = connect_test_pool(db_path).await;
     let row = sqlx::query(
         r#"
         SELECT proxy_session_id, upstream_session_id, upstream_key_id, revoked_at
         FROM mcp_sessions
-        WHERE proxy_session_id = ?
+        WHERE proxy_session_id = $1
         LIMIT 1
         "#,
     )
@@ -709,12 +699,12 @@ fn fixed_token_secret(seed: usize) -> String {
     format!("secret{seed:018}")
 }
 
-async fn insert_user(pool: &sqlx::SqlitePool, user_id: &str) {
+async fn insert_user(pool: &sqlx::PgPool, user_id: &str) {
     let now = Utc::now().timestamp();
     sqlx::query(
         r#"
         INSERT INTO users (id, display_name, username, avatar_template, active, created_at, updated_at, last_login_at)
-        VALUES (?, ?, ?, NULL, 1, ?, ?, ?)
+        VALUES ($1, $2, $3, NULL, 1, $4, $5, $6)
         "#,
     )
     .bind(user_id)
@@ -728,7 +718,7 @@ async fn insert_user(pool: &sqlx::SqlitePool, user_id: &str) {
     .expect("insert user");
 }
 
-async fn insert_default_account_quota_limits(pool: &sqlx::SqlitePool, user_id: &str) {
+async fn insert_default_account_quota_limits(pool: &sqlx::PgPool, user_id: &str) {
     let now = Utc::now().timestamp();
     sqlx::query(
         r#"
@@ -742,7 +732,7 @@ async fn insert_default_account_quota_limits(pool: &sqlx::SqlitePool, user_id: &
             created_at,
             updated_at
         )
-        VALUES (?, ?, ?, ?, 5, 1, ?, ?)
+        VALUES ($1, $2, $3, $4, 5, 1, $5, $6)
         "#,
     )
     .bind(user_id)
@@ -756,14 +746,14 @@ async fn insert_default_account_quota_limits(pool: &sqlx::SqlitePool, user_id: &
     .expect("insert default account quota limits");
 }
 
-async fn insert_bound_token(pool: &sqlx::SqlitePool, user_id: &str, token_id: &str, secret: &str) {
+async fn insert_bound_token(pool: &sqlx::PgPool, user_id: &str, token_id: &str, secret: &str) {
     let now = Utc::now().timestamp();
     sqlx::query(
         r#"
         INSERT INTO auth_tokens
             (id, secret, enabled, note, group_name, total_requests, created_at, last_used_at, deleted_at)
         VALUES
-            (?, ?, 1, ?, NULL, 0, ?, NULL, NULL)
+            ($1, $2, 1, $3, NULL, 0, $4, NULL, NULL)
         "#,
     )
     .bind(token_id)
@@ -777,7 +767,7 @@ async fn insert_bound_token(pool: &sqlx::SqlitePool, user_id: &str, token_id: &s
     sqlx::query(
         r#"
         INSERT INTO user_token_bindings (user_id, token_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?)
+        VALUES ($1, $2, $3, $4)
         "#,
     )
     .bind(user_id)
@@ -832,7 +822,7 @@ async fn mcp_session_affinity_settings_rebalance_new_sessions_without_breaking_e
     let upstream_url = format!("http://{}/mcp", upstream.addr);
     let usage_base = format!("http://{}", upstream.addr);
     let _backend =
-        spawn_backend_process(&upstream_keys, &upstream_url, &usage_base, port, &db_path);
+        spawn_backend_process(&upstream_keys, &upstream_url, &usage_base, port, &db_path).await;
     wait_for_health(port).await;
 
     let base_url = format!("http://127.0.0.1:{port}");
@@ -988,7 +978,7 @@ async fn mcp_session_affinity_prefers_user_subject_over_individual_token_subject
     let upstream_url = format!("http://{}/mcp", upstream.addr);
     let usage_base = format!("http://{}", upstream.addr);
     let _backend =
-        spawn_backend_process(&upstream_keys, &upstream_url, &usage_base, port, &db_path);
+        spawn_backend_process(&upstream_keys, &upstream_url, &usage_base, port, &db_path).await;
     wait_for_health(port).await;
 
     let base_url = format!("http://127.0.0.1:{port}");
@@ -1015,7 +1005,7 @@ async fn mcp_session_affinity_prefers_user_subject_over_individual_token_subject
         "need two token ids whose token-based pools differ from the user pool"
     );
 
-    let pool = connect_sqlite_test_pool(&db_path).await;
+    let pool = connect_test_pool(&db_path).await;
     insert_user(&pool, user_id).await;
     insert_default_account_quota_limits(&pool, user_id).await;
     let (token1_id, token1_top2_ids) = chosen_tokens[0].clone();
@@ -1111,7 +1101,7 @@ async fn mcp_session_init_avoids_rate_limited_key_for_new_sessions_without_movin
     let upstream_url = format!("http://{}/mcp", upstream.addr);
     let usage_base = format!("http://{}", upstream.addr);
     let _backend =
-        spawn_backend_process(&upstream_keys, &upstream_url, &usage_base, port, &db_path);
+        spawn_backend_process(&upstream_keys, &upstream_url, &usage_base, port, &db_path).await;
     wait_for_health(port).await;
 
     let key_records = fetch_api_key_records(&db_path).await;
@@ -1149,7 +1139,7 @@ async fn mcp_session_init_avoids_rate_limited_key_for_new_sessions_without_movin
         "expected upstream 429 body, got {first_body}"
     );
 
-    let pool = connect_sqlite_test_pool(&db_path).await;
+    let pool = connect_test_pool(&db_path).await;
     let (request_key_effect, request_failure_kind): (String, String) = sqlx::query_as(
         r#"
         SELECT key_effect_code, failure_kind
@@ -1168,7 +1158,7 @@ async fn mcp_session_init_avoids_rate_limited_key_for_new_sessions_without_movin
         r#"
         SELECT cooldown_until, retry_after_secs
         FROM api_key_transient_backoffs
-        WHERE key_id = ? AND scope = 'mcp_session_init'
+        WHERE key_id = $1 AND scope = 'mcp_session_init'
         LIMIT 1
         "#,
     )

@@ -10,7 +10,7 @@
 
 - Rust `1.91+`
 - Bun `1.3.10` 或与仓库锁定版本一致的更新版本
-- 本地 Rust 构建所需的 SQLite 运行时依赖
+- PostgreSQL 18（服务端的全部数据都在这里）
 
 ## 本地开发（最快）
 
@@ -121,7 +121,7 @@ docker run --rm \
   ghcr.io/ivanli-cn/tavily-hikari:latest
 ```
 
-镜像内已包含 `web/dist`，SQLite 数据默认写入 `/srv/app/data/tavily_proxy.db`。
+镜像内已包含 `web/dist`；服务端只支持 PostgreSQL，必须通过 `PROXY_DATABASE_URL` 提供 `postgres://` 连接串，否则启动即失败。
 
 验证方式与本地开发相同，只是把地址换成 `http://127.0.0.1:8787`：
 
@@ -145,7 +145,7 @@ docker compose up -d
 - 暴露 `8787`
 - 挂载 `tavily-hikari-data` volume
 - 使用 `ghcr.io/ivanli-cn/tavily-hikari:latest`
-- 把 SQLite 数据持久化到 `/srv/app/data/tavily_proxy.db`
+- 要求 `PROXY_DATABASE_URL`，数据全部写入 PostgreSQL
 
 但它只启动 Hikari 本体，不会自动帮你提供管理员入口。所以第一次跑 compose 时，你需要再选一种管理方式：
 

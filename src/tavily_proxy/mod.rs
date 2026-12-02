@@ -540,177 +540,6 @@ impl Default for AnalysisPressureCacheState {
     }
 }
 
-#[derive(Clone, Debug)]
-struct PendingHaNodeState {
-    node_id: String,
-    role: HaNodeRole,
-    edgeone_origin: Option<String>,
-    source_settings: Option<HaSourceSettingsView>,
-    message: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-struct PendingHaSyncWatermark {
-    source_node_id: Option<String>,
-    target_node_id: Option<String>,
-    watermark: i64,
-    detail: Option<String>,
-}
-
-#[derive(Debug, Default)]
-struct HaStateCoalescerState {
-    pending_node_state: Option<PendingHaNodeState>,
-    pending_sync_watermarks: HashMap<String, PendingHaSyncWatermark>,
-    last_flushed_node_state: Option<PendingHaNodeState>,
-    flush_deadline: Option<Instant>,
-    flushing: bool,
-    shutdown: bool,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct HaStateCoalescer {
-    state: Arc<Mutex<HaStateCoalescerState>>,
-    wake: Arc<Notify>,
-    flushed: Arc<Notify>,
-}
-
-impl Default for HaStateCoalescer {
-    fn default() -> Self {
-        Self {
-            state: Arc::new(Mutex::new(HaStateCoalescerState::default())),
-            wake: Arc::new(Notify::new()),
-            flushed: Arc::new(Notify::new()),
-        }
-    }
-}
-
-impl HaStateCoalescer {
-    const MAX_PENDING_KEYS: usize = 100;
-    const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
-
-    fn same_node_state(left: &PendingHaNodeState, right: &PendingHaNodeState) -> bool {
-        left.node_id == right.node_id
-            && left.role == right.role
-            && left.edgeone_origin == right.edgeone_origin
-            && left.message == right.message
-            && left.source_settings.as_ref().map(|settings| {
-                (
-                    settings.source_kind,
-                    settings.direct_origin_scheme,
-                    settings.direct_origin_host.as_deref(),
-                    settings.direct_origin_port,
-                    settings.origin_group_id.as_deref(),
-                    settings.target.as_deref(),
-                )
-            }) == right.source_settings.as_ref().map(|settings| {
-                (
-                    settings.source_kind,
-                    settings.direct_origin_scheme,
-                    settings.direct_origin_host.as_deref(),
-                    settings.direct_origin_port,
-                    settings.origin_group_id.as_deref(),
-                    settings.target.as_deref(),
-                )
-            })
-    }
-
-    fn pending_key_count(state: &HaStateCoalescerState) -> usize {
-        usize::from(state.pending_node_state.is_some()) + state.pending_sync_watermarks.len()
-    }
-
-    fn mark_flush_deadline_if_pending(state: &mut HaStateCoalescerState) {
-        if Self::pending_key_count(state) > 0 && state.flush_deadline.is_none() {
-            state.flush_deadline = Some(Instant::now() + Self::FLUSH_INTERVAL);
-        }
-    }
-
-    async fn enqueue_node_state(
-        &self,
-        node_id: &str,
-        role: HaNodeRole,
-        edgeone_origin: Option<&str>,
-        source_settings: Option<&HaSourceSettingsView>,
-        message: Option<&str>,
-    ) {
-        let next_state = PendingHaNodeState {
-            node_id: node_id.to_string(),
-            role,
-            edgeone_origin: edgeone_origin.map(str::to_string),
-            source_settings: source_settings.cloned(),
-            message: message.map(str::to_string),
-        };
-        {
-            let mut state = self.state.lock().await;
-            if state
-                .last_flushed_node_state
-                .as_ref()
-                .is_some_and(|flushed| Self::same_node_state(flushed, &next_state))
-            {
-                return;
-            }
-            if state
-                .pending_node_state
-                .as_ref()
-                .is_some_and(|pending| Self::same_node_state(pending, &next_state))
-            {
-                return;
-            }
-            state.pending_node_state = Some(next_state);
-            Self::mark_flush_deadline_if_pending(&mut state);
-        }
-        self.wake.notify_one();
-    }
-
-    async fn enqueue_sync_watermark(
-        &self,
-        name: &str,
-        source_node_id: Option<&str>,
-        target_node_id: Option<&str>,
-        watermark: i64,
-        detail: Option<&str>,
-    ) {
-        {
-            let mut state = self.state.lock().await;
-            state.pending_sync_watermarks.insert(
-                name.to_string(),
-                PendingHaSyncWatermark {
-                    source_node_id: source_node_id.map(str::to_string),
-                    target_node_id: target_node_id.map(str::to_string),
-                    watermark,
-                    detail: detail.map(str::to_string),
-                },
-            );
-            Self::mark_flush_deadline_if_pending(&mut state);
-        }
-        self.wake.notify_one();
-    }
-
-    async fn pending_sync_watermark(&self, name: &str) -> Option<PendingHaSyncWatermark> {
-        self.state
-            .lock()
-            .await
-            .pending_sync_watermarks
-            .get(name)
-            .cloned()
-    }
-
-    async fn wait_until_flushed(&self) {
-        loop {
-            let notified = {
-                let state = self.state.lock().await;
-                if !state.flushing
-                    && state.pending_node_state.is_none()
-                    && state.pending_sync_watermarks.is_empty()
-                {
-                    return;
-                }
-                self.flushed.notified()
-            };
-            notified.await;
-        }
-    }
-}
-
 struct SummaryWindowsLoadGuard {
     state: Arc<Mutex<SummaryWindowsCacheState>>,
     armed: bool,
@@ -897,7 +726,6 @@ pub struct TavilyProxy {
     dashboard_hourly_request_window_cache: Arc<Mutex<DashboardHourlyRequestWindowCacheState>>,
     user_rankings_cache: Arc<Mutex<UserRankingsCacheState>>,
     analysis_pressure_cache: Arc<Mutex<AnalysisPressureCacheState>>,
-    pub(crate) ha_state_coalescer: HaStateCoalescer,
     maintenance_runtime: MaintenanceRuntime,
     // External `TavilyProxy` clones own this token. Background loops only
     // retain a weak reference so they cannot keep a discarded runtime alive.
@@ -929,30 +757,28 @@ pub struct TavilyProxy {
 /// a runtime permit; the compatibility privacy-status admission is detached
 /// because that endpoint owns its separate bounded read session.
 #[derive(Debug)]
-pub struct SqliteMaintenanceAdmission {
-    _kind: SqliteMaintenanceAdmissionKind,
+pub struct MaintenanceAdmission {
+    _kind: MaintenanceAdmissionKind,
 }
 
-impl SqliteMaintenanceAdmission {
+impl MaintenanceAdmission {
     /// Keep a fair SQLite maintenance turn for a productive request-log GC continuation.
     pub fn retain_request_logs_gc_progress_continuation(&self) {
-        if let SqliteMaintenanceAdmissionKind::Bulk { _permit } = &self._kind {
+        if let MaintenanceAdmissionKind::Bulk { _permit } = &self._kind {
             _permit.retain_progress_continuation();
         }
     }
 }
 
 #[derive(Debug)]
-enum SqliteMaintenanceAdmissionKind {
-    Bulk {
-        _permit: SqliteMaintenanceBulkPermit,
-    },
+enum MaintenanceAdmissionKind {
+    Bulk { _permit: MaintenanceBulkPermit },
     DetachedRead,
 }
 
 #[derive(Debug)]
-pub enum SqliteAdmissionOutcome {
-    Admitted(SqliteMaintenanceAdmission),
+pub enum AdmissionOutcome {
+    Admitted(MaintenanceAdmission),
     Deferred { reason: &'static str },
 }
 
@@ -985,7 +811,23 @@ pub struct TavilyProxyOptions {
 
 impl TavilyProxyOptions {
     pub fn from_database_path(database_path: &str) -> Self {
-        let layout = SqliteDatabaseLayout::from_database_path(database_path);
+        let layout = DatabaseLayout::from_database_path(database_path);
+        Self {
+            xray_binary: forward_proxy::default_xray_binary(),
+            xray_runtime_dir: forward_proxy::default_xray_runtime_dir(&layout.core_database_path),
+            forward_proxy_trace_url: default_forward_proxy_trace_url(),
+            low_quota_depletion_threshold: low_quota_depletion_threshold_from_env(),
+            health_readiness_grace_period: Duration::from_secs(90),
+            database_url: test_database_url_override(),
+        }
+    }
+
+    /// Same fields as [`Self::from_database_path`], but the SQLite choice stands even when the
+    /// run exports `TAVILY_TEST_PG_URL`. Cross-backend contract tests need one leg pinned to
+    /// SQLite as their oracle.
+    #[cfg(test)]
+    pub fn from_database_path_without_test_override(database_path: &str) -> Self {
+        let layout = DatabaseLayout::from_database_path(database_path);
         Self {
             xray_binary: forward_proxy::default_xray_binary(),
             xray_runtime_dir: forward_proxy::default_xray_runtime_dir(&layout.core_database_path),
@@ -994,6 +836,50 @@ impl TavilyProxyOptions {
             health_readiness_grace_period: Duration::from_secs(90),
             database_url: None,
         }
+    }
+}
+
+// Set while a test builds a store that must stay on SQLite regardless of the environment.
+//
+// `tokio::task_local!` rather than `thread_local!`: constructing a store awaits, and the
+// await points must keep the suspension visible to the nested constructor.
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_PG_OVERRIDE_SUSPENDED: bool;
+}
+
+/// Runs `body` with the `TAVILY_TEST_PG_URL` override suspended.
+#[cfg(test)]
+pub async fn without_test_database_url_override<F, T>(body: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    TEST_PG_OVERRIDE_SUSPENDED.scope(true, body).await
+}
+
+/// The store layer resolves the same override, including its suspension.
+pub(crate) fn test_database_url_override_for_store() -> Option<String> {
+    test_database_url_override()
+}
+
+/// The suite selects its database through `TAVILY_TEST_PG_URL`.
+///
+/// The override is read from the environment rather than gated on `cfg(test)`: the binary
+/// targets run their tests against the library as a compiled dependency, where `cfg(test)` is
+/// absent, and they need the same database. A deployment never sets this variable.
+fn test_database_url_override() -> Option<String> {
+    #[cfg(test)]
+    if TEST_PG_OVERRIDE_SUSPENDED
+        .try_with(|suspended| *suspended)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    match std::env::var("TAVILY_TEST_PG_URL") {
+        Ok(url) if !url.trim().is_empty() => Some(crate::store::with_test_search_path(
+            &crate::store::test_database_url_with_isolation(&url),
+        )),
+        _ => None,
     }
 }
 
@@ -1208,7 +1094,7 @@ include!("reconciliation_quota_sync_api.rs");
 include!("proxy_user_dashboard_overview.rs");
 include!("proxy_quota_sync_and_jobs.rs");
 include!("proxy_forward_proxy_maintenance.rs");
-include!("proxy_ha.rs");
+include!("proxy_maintenance.rs");
 
 impl TokenQuota {
     pub(crate) fn new(store: Arc<KeyStore>, backend_time: BackendTime) -> Self {
@@ -2023,13 +1909,15 @@ impl UserBusinessCalls1hWindow {
         }
     }
 
-    async fn backfill_recent_impl(&self) -> Result<(), ProxyError> {
+    /// PostgreSQL twin of [`Self::backfill_recent_impl`]. `INDEXED BY` and `?` placeholders are
+    /// SQLite-only, so the scan is spelled out separately rather than shared.
+    async fn backfill_recent_impl_pg(&self) -> Result<(), ProxyError> {
         let now_ts = self.backend_time.now_ts();
         let since_ts = now_ts.saturating_sub(self.retention_secs);
         let upper_bound_request_log_id = sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE(MAX(id), 0) FROM observability.request_logs",
         )
-        .fetch_one(&self.store.pool)
+        .fetch_one(self.store.pg()?)
         .await?;
         if upper_bound_request_log_id == 0 {
             self.backend
@@ -2046,14 +1934,14 @@ impl UserBusinessCalls1hWindow {
             let rows = sqlx::query(
                 r#"
                 SELECT id, request_user_id, created_at, result_status
-                FROM observability.request_logs INDEXED BY idx_request_logs_time
-                WHERE created_at >= ?
+                FROM observability.request_logs
+                WHERE created_at >= $1
                   AND request_user_id IS NOT NULL
                   AND counts_business_quota = 1
-                  AND result_status != ?
+                  AND result_status != $2
                   AND upstream_operation IS NOT NULL
-                  AND (created_at > ? OR (created_at = ? AND id > ?))
-                  AND id <= ?
+                  AND (created_at > $3 OR (created_at = $4 AND id > $5))
+                  AND id <= $6
                 ORDER BY created_at ASC, id ASC
                 LIMIT 500
                 "#,
@@ -2064,7 +1952,7 @@ impl UserBusinessCalls1hWindow {
             .bind(cursor_created_at)
             .bind(cursor_id)
             .bind(upper_bound_request_log_id)
-            .fetch_all(&self.store.pool)
+            .fetch_all(self.store.pg()?)
             .await?;
             if rows.is_empty() {
                 break;
@@ -2103,6 +1991,10 @@ impl UserBusinessCalls1hWindow {
             .finish_backfill(now_ts, self.retention_secs)
             .await;
         Ok(())
+    }
+
+    async fn backfill_recent_impl(&self) -> Result<(), ProxyError> {
+        self.backfill_recent_impl_pg().await
     }
 
     pub(crate) async fn record_event(
@@ -2301,6 +2193,13 @@ impl UserBusinessCalls1hWindow {
 }
 
 impl TavilyProxy {
+    /// Test-only admission escape used by suites that assert deferral behaviour.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn disable_test_admission_bypass_for_test(&self) {
+        // PostgreSQL admission is never bypassed; there is nothing to disable.
+    }
+
     #[cfg(test)]
     pub(crate) fn enable_controlled_reconciliation_retry_for_test(&self) {
         self.reconciliation_controlled_retry

@@ -8,7 +8,7 @@ pub async fn serve(
     dev_open_admin: bool,
     usage_base: String,
     api_key_ip_geo_origin: String,
-    ha_config: tavily_hikari::HaConfig,
+    node_id: String,
     linuxdo_oauth: LinuxDoOAuthOptions,
     linuxdo_credit: LinuxDoCreditOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -21,7 +21,7 @@ pub async fn serve(
         dev_open_admin,
         usage_base,
         api_key_ip_geo_origin,
-        ha_config,
+        node_id,
         linuxdo_oauth,
         linuxdo_credit,
         shutdown_signal(),
@@ -42,7 +42,7 @@ async fn serve_with_shutdown(
     dev_open_admin: bool,
     usage_base: String,
     api_key_ip_geo_origin: String,
-    ha_config: tavily_hikari::HaConfig,
+    node_id: String,
     linuxdo_oauth: LinuxDoOAuthOptions,
     linuxdo_credit: LinuxDoCreditOptions,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
@@ -82,7 +82,7 @@ async fn serve_with_shutdown(
     }
     let admin_passkey_scope = match (&passkey_rp_id, &passkey_rp_origin) {
         (Some(rp_id), Some(rp_origin)) => Some(
-            tavily_hikari::AdminPasskeyScope::new(&ha_config.node_id, rp_id, rp_origin)
+            tavily_hikari::AdminPasskeyScope::new(&node_id, rp_id, rp_origin)
                 .map_err(|err| format!("invalid admin passkey scope: {err}"))?,
         ),
         _ => None,
@@ -98,17 +98,7 @@ async fn serve_with_shutdown(
     if let Some(scope) = admin_passkey.scope.as_ref() {
         proxy.ensure_admin_passkey_scope(scope).await?;
     }
-    let ha = tavily_hikari::HaRuntime::new(ha_config);
-    let startup_ha_status = initialize_ha_startup_state(&proxy, &ha).await;
-    if let Err(err) = sync_forward_proxy_runtime_for_status(proxy.clone(), &startup_ha_status).await {
-        tracing::warn!(
-            component = "forward_proxy",
-            event = "startup_runtime_role_sync_failed",
-            role = startup_ha_status.role.as_str(),
-            err = %err,
-            "forward-proxy startup runtime role sync failed"
-        );
-    }
+    proxy.ensure_forward_proxy_runtime_started().await?;
     let state = Arc::new(AppState {
         proxy,
         static_dir: static_dir.clone(),
@@ -118,7 +108,7 @@ async fn serve_with_shutdown(
         admin_passkey,
         linuxdo_oauth,
         linuxdo_credit,
-        ha,
+        node_id,
         dev_open_admin,
         usage_base: usage_base.clone(),
         api_key_ip_geo_origin,
@@ -209,18 +199,6 @@ async fn serve_with_shutdown(
         submit_url = %state.linuxdo_credit.submit_url,
         "linuxdo credit configuration loaded"
     );
-    let ha_status = state.ha.status().await;
-    tracing::info!(
-        component = "ha",
-        event = "startup_status",
-        mode = ?ha_status.mode,
-        node_id = %ha_status.node_id,
-        role = ?ha_status.role,
-        origin = ?ha_status.edgeone_origin,
-        edgeone_domain = ?ha_status.edgeone_domain,
-        "ha startup status loaded"
-    );
-
     let mut router = Router::new()
         .route("/health", get(health_check))
         .route("/api/debug/headers", get(debug_headers))
@@ -230,17 +208,6 @@ async fn serve_with_shutdown(
         .route("/api/public/events", get(sse_public))
         .route("/api/public/logs", get(get_public_logs))
         .route("/api/token/metrics", get(get_token_metrics_public))
-        .route("/api/ha/status", get(get_public_ha_status))
-        .route("/api/internal/ha/status", get(get_internal_ha_status))
-        .route("/api/internal/ha/leader", post(post_internal_ha_leader))
-        .route(
-            "/api/internal/ha/mcp-sessions/:proxy_session_id",
-            get(get_internal_ha_mcp_session),
-        )
-        .route(
-            "/api/internal/ha/research-requests/:request_id",
-            get(get_internal_ha_research_request),
-        )
         .route("/api/events", get(sse_dashboard))
         .route("/api/version", get(get_versions))
         .route("/api/profile", get(get_profile))
@@ -325,30 +292,6 @@ async fn serve_with_shutdown(
         .route(
             "/api/admin/passkeys/registration/finish",
             post(post_admin_passkey_registration_finish),
-        )
-        .route("/api/admin/ha/status", get(get_admin_ha_status))
-        .route("/api/admin/ha/source", put(put_admin_ha_source_settings))
-        .route(
-            "/api/admin/ha/snapshot",
-            get(get_admin_ha_snapshot)
-                .put(put_admin_ha_snapshot)
-                .layer(DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route("/api/admin/ha/baseline", get(get_admin_ha_baseline))
-        .route("/api/admin/ha/events", get(get_admin_ha_events))
-        .route("/api/admin/ha/events/ack", post(post_admin_ha_events_ack))
-        .route("/api/admin/ha/timeline", get(get_admin_ha_timeline))
-        .route("/api/admin/ha/nodes/:node_id", get(get_admin_ha_node_detail))
-        .route("/api/admin/ha/promote", post(post_admin_ha_promote))
-        .route(
-            "/api/admin/ha/planned-cutover",
-            post(post_admin_ha_planned_cutover),
-        )
-        .route("/api/admin/ha/finalize", post(post_admin_ha_finalize))
-        .route("/api/internal/ha/finalize", post(post_internal_ha_finalize))
-        .route(
-            "/api/admin/ha/recovery/import",
-            post(post_admin_ha_recovery_import),
         )
         .route("/api/tavily/search", post(tavily_http_search))
         .route("/api/tavily/extract", post(tavily_http_extract))
@@ -639,17 +582,8 @@ async fn serve_with_shutdown(
         let _ = ready.send(state.clone());
     }
 
-    // Always-on HA tasks must stay available on standby/recovery so health, role
-    // refresh, and pull-sync keep working even while business traffic is fenced.
-    // Start them after the dashboard singleflight prewarm: a cold restart must
-    // not let HA observation work consume the small SQLite pool ahead of the
-    // first administrative snapshot.
-    spawn_ha_standby_sync_task(state.clone());
-    spawn_ha_peer_observation_task(state.clone());
-    spawn_ha_edgeone_authority_task(state.clone());
-    spawn_ha_control_plane_gc_task(state.clone());
     spawn_background_tasks_for_current_role(state.clone()).await;
-    let _ = spawn_post_ready_serving_tasks_for_status(state.clone(), &startup_ha_status);
+    let _ = spawn_post_ready_serving_tasks(state.clone());
 
     let shutdown_proxy = state.proxy.clone();
     let shutdown_state = state.clone();
@@ -715,936 +649,29 @@ async fn serve_with_shutdown(
     Ok(())
 }
 
-async fn reconcile_ha_startup_role(
-    proxy: &TavilyProxy,
-    ha: &tavily_hikari::HaRuntime,
-    previous_ha_role: Option<tavily_hikari::HaNodeRole>,
-) -> tavily_hikari::HaStatusView {
-    let startup_role_checked = match ha.refresh_startup_role().await {
-        Ok(()) => true,
-        Err(err) => {
-            tracing::warn!(
-                component = "ha",
-                event = "startup_role_check_failed",
-                err = %err,
-                "HA startup role check warning"
-            );
-            false
-        }
-    };
-    if ha.dual_active_enabled() {
-        let leader = proxy.get_ha_full_master_node_id().await.unwrap_or_else(|err| {
-            tracing::warn!(
-                component = "ha",
-                event = "leader_key_lookup_failed",
-                err = %err,
-                "HA leader key lookup warning"
-            );
-            None
-        });
-        let persisted_role = previous_ha_role.unwrap_or(tavily_hikari::HaNodeRole::Standby);
-        if leader.is_none()
-            && persisted_role == tavily_hikari::HaNodeRole::FullMaster
-            && let Err(err) = proxy
-                .set_ha_full_master_node_id(&ha.status().await.node_id)
-                .await
-        {
-            tracing::warn!(
-                component = "ha",
-                event = "leader_key_seed_failed",
-                err = %err,
-                "HA leader key seed warning"
-            );
-        }
-        let leader = proxy.get_ha_full_master_node_id().await.unwrap_or(None);
-        if let Err(err) = ha.apply_dual_active_leader(leader).await {
-            tracing::warn!(
-                component = "ha",
-                event = "dual_active_leader_apply_failed",
-                err = %err,
-                "HA dual-active leader apply warning"
-            );
-        }
-    }
-    if previous_ha_role == Some(tavily_hikari::HaNodeRole::Recovery) {
-        return ha
-            .enter_recovery("previous recovery role persisted; recovery import required".to_string())
-            .await;
-    }
-    let mut status = ha.status().await;
-    if startup_role_checked
-        && status.edgeone_api_configured
-        && !status.dual_active_enabled
-        && matches!(
-            previous_ha_role,
-            Some(
-                tavily_hikari::HaNodeRole::FullMaster
-                    | tavily_hikari::HaNodeRole::ProvisionalMaster
-            )
-        )
-        && status.role == tavily_hikari::HaNodeRole::Standby
-    {
-        status = ha
-            .enter_recovery(
-                "previous active node restarted after EdgeOne origin moved; recovery import required"
-                    .to_string(),
-            )
-            .await;
-    }
-    status
-}
 
-async fn initialize_ha_startup_state(
-    proxy: &TavilyProxy,
-    ha: &tavily_hikari::HaRuntime,
-) -> tavily_hikari::HaStatusView {
-    let previous_ha_role = proxy.get_persisted_ha_node_role().await.unwrap_or_else(|err| {
-        tracing::warn!(
-            component = "ha",
-            event = "persisted_role_lookup_failed",
-            err = %err,
-            "HA persisted role lookup warning"
-        );
-        None
-    });
-    let persisted_ha_source_settings = proxy.get_ha_source_settings().await.unwrap_or_else(|err| {
-        tracing::warn!(
-            component = "ha",
-            event = "source_settings_lookup_failed",
-            err = %err,
-            "HA source settings lookup warning"
-        );
-        None
-    });
-    if let Some(settings) = persisted_ha_source_settings
-        && let Err(err) = ha.set_local_source_settings(Some(settings)).await
-    {
-        tracing::warn!(
-            component = "ha",
-            event = "source_settings_restore_failed",
-            err = %err,
-            "HA source settings restore warning"
-        );
-    }
-    // Startup role evaluation must compare against the restored node-local HA source settings.
-    let startup_ha_status = reconcile_ha_startup_role(proxy, ha, previous_ha_role).await;
-    if let Err(err) = async {
-        proxy
-            .persist_ha_node_state(
-                &startup_ha_status.node_id,
-                startup_ha_status.role,
-                startup_ha_status.edgeone_origin.as_deref(),
-                startup_ha_status.ha_source_effective.as_ref(),
-                startup_ha_status.message.as_deref(),
-            )
-            .await?;
-        proxy.flush_ha_state_writes().await
-    }
-    .await
-    {
-        tracing::warn!(
-            component = "ha",
-            event = "startup_node_state_persist_failed",
-            err = %err,
-            "HA startup node state persist warning"
-        );
-    }
-    startup_ha_status
-}
 
-async fn sync_forward_proxy_runtime_for_status(
-    proxy: TavilyProxy,
-    status: &tavily_hikari::HaStatusView,
-) -> Result<(), ProxyError> {
-    let allows_basic_business = status.allows_basic_business;
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        handle.block_on(async move {
-            if allows_basic_business {
-                proxy.ensure_forward_proxy_runtime_started().await
-            } else {
-                proxy.shutdown_forward_proxy_runtime().await
-            }
-        })
-    })
-    .await
-    .map_err(|err| ProxyError::Other(format!("forward-proxy runtime role sync join failed: {err}")))?
-}
 
-fn spawn_ha_standby_sync_task(state: Arc<AppState>) {
-    if state.ha.dual_active_enabled() {
-        spawn_ha_peer_sync_task(state);
-        return;
-    }
-    let Some(source_url) = state.ha.sync_source_url() else {
-        return;
-    };
-    let Some(internal_token) = state.ha.internal_token() else {
-        tracing::warn!(
-            component = "ha",
-            event = "standby_sync_disabled",
-            reason = "missing_internal_token",
-            source_url = source_url,
-            "HA standby sync disabled because HA_INTERNAL_TOKEN is required when HA_SYNC_SOURCE_URL is set"
-        );
-        return;
-    };
-    let interval = std::time::Duration::from_secs(state.ha.sync_interval_secs().max(1));
-    tokio::spawn(async move {
-        let client = reqwest::Client::new();
-        loop {
-            if state.ha.role().await == tavily_hikari::HaNodeRole::Standby
-                && let Err(err) =
-                    run_ha_standby_sync_once(&state, &client, &source_url, &internal_token).await
-            {
-                tracing::warn!(
-                    component = "ha",
-                    event = "standby_sync_failed",
-                    source_url = source_url,
-                    err = %err,
-                    "HA standby sync failed"
-                );
-            }
-            state.proxy.backend_time().sleep(interval).await;
-        }
-    });
-}
 
-fn spawn_ha_peer_sync_task(state: Arc<AppState>) {
-    let peer_count = state
-        .ha
-        .peer_nodes()
-        .into_iter()
-        .filter(|peer| peer.node_id != state.ha.node_id())
-        .count();
-    if peer_count == 0 {
-        tracing::warn!(
-            component = "ha",
-            event = "peer_sync_disabled",
-            peer_count,
-            sync_disabled_reason = "no_configured_peers",
-            "HA peer sync disabled because no peers are configured"
-        );
-        return;
-    }
-    let Some(internal_token) = state.ha.internal_token() else {
-        tracing::warn!(
-            component = "ha",
-            event = "peer_sync_disabled",
-            reason = "missing_internal_token",
-            "HA peer sync disabled because HA_INTERNAL_TOKEN is required in dual-active mode"
-        );
-        return;
-    };
-    let interval = std::time::Duration::from_secs(state.ha.sync_interval_secs().max(1));
-    tokio::spawn(async move {
-        let client = reqwest::Client::new();
-        loop {
-            let status = state.ha.status().await;
-            if ha_peer_sync_should_run(&status)
-                && let Err(err) = run_ha_peer_sync_once(&state, &client, &internal_token).await
-            {
-                tracing::warn!(
-                    component = "ha",
-                    event = "peer_sync_failed",
-                    err = %err,
-                    "HA peer sync failed"
-                );
-            }
-            state.proxy.backend_time().sleep(interval).await;
-        }
-    });
-}
 
-fn ha_peer_sync_should_run(status: &tavily_hikari::HaStatusView) -> bool {
-    matches!(
-        status.role,
-        tavily_hikari::HaNodeRole::FullMaster | tavily_hikari::HaNodeRole::Standby
-    )
-}
 
-struct HaSyncPerfEvent<'a> {
-    event: &'static str,
-    elapsed: Duration,
-    channel: tavily_hikari::HaSyncChannel,
-    row_count: usize,
-    payload_bytes: usize,
-    source_url: Option<&'a str>,
-    peer_node_id: Option<&'a str>,
-    high_watermark: Option<i64>,
-    after_seq: Option<i64>,
-    next_seq: Option<i64>,
-    detail: Option<&'a str>,
-}
 
-async fn emit_ha_sync_perf_event(
-    state: &AppState,
-    perf: HaSyncPerfEvent<'_>,
-) {
-    let sampling = tavily_hikari::sample_ha_perf_event(perf.event, perf.channel, perf.elapsed);
-    let outbox = if sampling.capture_heavy_stats {
-        match state
-            .proxy
-            .ha_channel_outbox_stats(perf.channel, perf.peer_node_id)
-            .await
-        {
-            Ok(stats) => Some(stats),
-            Err(_) => {
-                // Sync state has already been applied. Its sampled diagnostic
-                // must not turn a completed replication step into a retry.
-                tracing::debug!(
-                    component = "ha",
-                    event = perf.event,
-                    channel = perf.channel.as_str(),
-                    outcome = "outbox_stats_unavailable",
-                    "HA sync diagnostic sample unavailable"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-    if sampling.emit_info || sampling.capture_heavy_stats {
-        let memory = sampling
-            .capture_heavy_stats
-            .then(tavily_hikari::capture_runtime_memory_snapshot);
-        tracing::info!(
-            component = "ha",
-            event = perf.event,
-            elapsed_ms = perf.elapsed.as_millis() as u64,
-            source_url = perf.source_url.unwrap_or(""),
-            peer_node_id = perf.peer_node_id.unwrap_or(""),
-            channel = perf.channel.as_str(),
-            row_count = perf.row_count as u64,
-            payload_bytes = perf.payload_bytes as u64,
-            high_watermark = perf.high_watermark,
-            after_seq = perf.after_seq,
-            next_seq = perf.next_seq,
-            detail = perf.detail.unwrap_or(""),
-            outbox_sampled = outbox.is_some(),
-            outbox_sequence_span_estimate = outbox
-                .as_ref()
-                .map(|value| value.sequence_span_estimate)
-                .unwrap_or_default(),
-            outbox_high_watermark = outbox.as_ref().map(|value| value.high_watermark).unwrap_or_default(),
-            outbox_oldest_age_secs = outbox.as_ref().map(|value| value.oldest_age_secs),
-            outbox_ack_lag = outbox.as_ref().and_then(|value| value.ack_lag),
-            memory_sampled = memory.is_some(),
-            memory_current_bytes = memory.and_then(|value| value.memory_current_bytes),
-            memory_limit_bytes = memory.and_then(|value| value.memory_limit_bytes),
-            headroom_bytes = memory.and_then(|value| value.headroom_bytes),
-            process_rss_bytes = memory.and_then(|value| value.process_rss_bytes),
-            child_process_rss_bytes = memory.and_then(|value| value.child_process_rss_bytes),
-            process_group_rss_bytes = memory.and_then(|value| value.process_group_rss_bytes),
-            process_hwm_bytes = memory.and_then(|value| value.process_hwm_bytes),
-            process_swap_bytes = memory.and_then(|value| value.process_swap_bytes),
-            "ha perf"
-        );
-    } else {
-        tracing::debug!(
-            component = "ha",
-            event = perf.event,
-            elapsed_ms = perf.elapsed.as_millis() as u64,
-            source_url = perf.source_url.unwrap_or(""),
-            peer_node_id = perf.peer_node_id.unwrap_or(""),
-            channel = perf.channel.as_str(),
-            row_count = perf.row_count as u64,
-            payload_bytes = perf.payload_bytes as u64,
-            high_watermark = perf.high_watermark,
-            after_seq = perf.after_seq,
-            next_seq = perf.next_seq,
-            detail = perf.detail.unwrap_or(""),
-            "ha perf"
-        );
-    }
-}
 
-fn is_ha_retryable_foreign_key_gap(
-    err: &(dyn std::error::Error + 'static),
-) -> bool {
-    let mut current = Some(err);
-    while let Some(source) = current {
-        if let Some(ProxyError::Database(sqlx::Error::Database(db_err))) =
-            source.downcast_ref::<ProxyError>()
-        {
-            if db_err
-                .code()
-                .as_deref()
-                .is_some_and(|code| code == "787" || code == "SQLITE_CONSTRAINT_FOREIGNKEY")
-            {
-                return true;
-            }
-            if db_err
-                .message()
-                .to_ascii_lowercase()
-                .contains("foreign key constraint failed")
-            {
-                return true;
-            }
-        }
-        current = source.source();
-    }
-    false
-}
 
-async fn run_ha_standby_sync_once(
-    state: &Arc<AppState>,
-    client: &reqwest::Client,
-    source_url: &str,
-    internal_token: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let local_node_id = state.ha.status().await.node_id;
-    for channel in [
-        tavily_hikari::HaSyncChannel::Control,
-        tavily_hikari::HaSyncChannel::Billing,
-        tavily_hikari::HaSyncChannel::Runtime,
-    ] {
-        let seq_key = format!("standby_{}_applied_seq", channel.as_str());
-        let baseline_key = format!("standby_{}_baseline_applied", channel.as_str());
-        let baseline_report_key = format!("standby_{}_baseline", channel.as_str());
-        let applied_seq = state
-            .proxy
-            .get_ha_sync_watermark(&seq_key)
-            .await?
-            .unwrap_or(0);
-        let baseline_applied = state
-            .proxy
-            .get_ha_sync_watermark(&baseline_key)
-            .await?
-            .unwrap_or(0)
-            > 0;
-        let mut next_seq = applied_seq;
 
-        if !baseline_applied {
-            let baseline_started = Instant::now();
-            let target = format!(
-                "{}/api/admin/ha/baseline?channel={}",
-                source_url.trim_end_matches('/'),
-                channel.as_str()
-            );
-            let response = client
-                .get(target)
-                .header("x-ha-internal-token", internal_token)
-                .send()
-                .await?;
-            if !response.status().is_success() {
-                return Err(format!(
-                    "baseline request failed for {} with {}",
-                    channel.as_str(),
-                    response.status()
-                )
-                .into());
-            }
-            let result = {
-                let _maintenance = acquire_db_maintenance_read_gate().await;
-                let result = apply_ha_baseline_response_stream(
-                    state.as_ref(),
-                    channel,
-                    response,
-                    tavily_hikari::HaBaselineApplyMode::Replace,
-                    None,
-                )
-                .await?;
-                state
-                    .proxy
-                    .persist_ha_sync_watermark(
-                        &baseline_report_key,
-                        Some(source_url),
-                        Some(&local_node_id),
-                        result.high_watermark,
-                        Some(&format!("rows={}", result.row_count)),
-                    )
-                    .await?;
-                state
-                    .proxy
-                    .persist_ha_sync_watermark(
-                        &seq_key,
-                        Some(source_url),
-                        Some(&local_node_id),
-                        result.high_watermark,
-                        Some("baseline"),
-                    )
-                    .await?;
-                state
-                    .proxy
-                    .persist_ha_sync_watermark(
-                        &baseline_key,
-                        Some(source_url),
-                        Some(&local_node_id),
-                        1,
-                        Some("baseline applied"),
-                    )
-                    .await?;
-                state.proxy.flush_ha_state_writes().await?;
-                result
-            };
-            next_seq = result.high_watermark;
-            emit_ha_sync_perf_event(
-                state.as_ref(),
-                HaSyncPerfEvent {
-                    event: "standby_sync_baseline_completed",
-                    elapsed: baseline_started.elapsed(),
-                    channel,
-                    row_count: result.row_count,
-                    payload_bytes: result.payload_bytes,
-                    source_url: Some(source_url),
-                    peer_node_id: Some(&local_node_id),
-                    high_watermark: Some(result.high_watermark),
-                    after_seq: None,
-                    next_seq: Some(next_seq),
-                    detail: Some("baseline_applied"),
-                },
-            )
-            .await;
-        }
 
-        let target = format!(
-            "{}/api/admin/ha/events?channel={}&after={}&limit=1000",
-            source_url.trim_end_matches('/'),
-            channel.as_str(),
-            next_seq
-        );
-        let events_started = Instant::now();
-        let response = client
-            .get(target)
-            .header("x-ha-internal-token", internal_token)
-            .send()
-            .await?;
-        if matches!(
-            response.status(),
-            reqwest::StatusCode::GONE | reqwest::StatusCode::PAYLOAD_TOO_LARGE
-        ) {
-            let reset_detail = if response.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
-                "events batch too large; baseline required"
-            } else {
-                "retention window missed; baseline required"
-            };
-            let _maintenance = acquire_db_maintenance_read_gate().await;
-            state
-                .proxy
-                .persist_ha_sync_watermark(
-                    &seq_key,
-                    Some(source_url),
-                    Some(&local_node_id),
-                    0,
-                    Some(reset_detail),
-                )
-                .await?;
-            state
-                .proxy
-                .persist_ha_sync_watermark(
-                    &baseline_key,
-                    Some(source_url),
-                    Some(&local_node_id),
-                    0,
-                    Some(reset_detail),
-                )
-                .await?;
-            state.proxy.flush_ha_state_writes().await?;
-            continue;
-        }
-        if !response.status().is_success() {
-            return Err(format!(
-                "events request failed for {} with {}",
-                channel.as_str(),
-                response.status()
-            )
-            .into());
-        }
-        let _maintenance = acquire_db_maintenance_read_gate().await;
-        let result =
-            match apply_ha_events_response_stream(state.as_ref(), channel, response, None).await {
-            Ok(result) => result,
-            Err(err) if is_ha_retryable_foreign_key_gap(&*err) => {
-                let reset_detail =
-                    "foreign key gap during events apply; baseline required";
-                state
-                    .proxy
-                    .persist_ha_sync_watermark(
-                        &seq_key,
-                        Some(source_url),
-                        Some(&local_node_id),
-                        0,
-                        Some(reset_detail),
-                    )
-                    .await?;
-                state
-                    .proxy
-                    .persist_ha_sync_watermark(
-                        &baseline_key,
-                        Some(source_url),
-                        Some(&local_node_id),
-                        0,
-                        Some(reset_detail),
-                    )
-                    .await?;
-                state.proxy.flush_ha_state_writes().await?;
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
-        if result.high_watermark > next_seq {
-            next_seq = result.high_watermark;
-            state
-                .proxy
-                .persist_ha_sync_watermark(
-                    &seq_key,
-                    Some(source_url),
-                    Some(&local_node_id),
-                    next_seq,
-                    Some(&format!("events={}", result.row_count)),
-                )
-                .await?;
-            state.proxy.flush_ha_state_writes().await?;
-        }
-        drop(_maintenance);
-        emit_ha_sync_perf_event(
-            state.as_ref(),
-            HaSyncPerfEvent {
-                event: "standby_sync_events_completed",
-                elapsed: events_started.elapsed(),
-                channel,
-                row_count: result.row_count,
-                payload_bytes: result.payload_bytes,
-                source_url: Some(source_url),
-                peer_node_id: Some(&local_node_id),
-                high_watermark: Some(result.high_watermark),
-                after_seq: Some(applied_seq),
-                next_seq: Some(next_seq),
-                detail: None,
-            },
-        )
-        .await;
-        let ack_target = format!("{}/api/admin/ha/events/ack", source_url.trim_end_matches('/'));
-        let _ = client
-            .post(ack_target)
-            .header("x-ha-internal-token", internal_token)
-            .json(&serde_json::json!({
-                "channel": channel,
-                "peerNodeId": local_node_id,
-                "ackedSeq": next_seq
-            }))
-            .send()
-            .await?;
-    }
-    state.ha.mark_sync_success().await;
-    {
-        let _maintenance = acquire_db_maintenance_read_gate().await;
-        state.proxy.flush_ha_state_writes().await?;
-    }
-    Ok(())
-}
 
-async fn run_ha_peer_sync_once(
-    state: &Arc<AppState>,
-    client: &reqwest::Client,
-    internal_token: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let status = state.ha.status().await;
-    let local_node_id = status.node_id.clone();
-    let mut peer_views = Vec::new();
-    let mut control_source_node_id: Option<String> = None;
-    let peer_configs = state
-        .ha
-        .peer_nodes()
-        .into_iter()
-        .filter(|peer| peer.node_id != local_node_id)
-        .collect::<Vec<_>>();
-    if peer_configs.is_empty() {
-        return Err("HA peer sync has no configured peers".into());
-    }
-    for peer in peer_configs {
-        match fetch_internal_ha_status(client, &peer, internal_token, &local_node_id).await {
-            Ok(peer_status) => {
-                if peer_status.allows_full_writes && control_source_node_id.is_none() {
-                    control_source_node_id = Some(peer.node_id.clone());
-                }
-                peer_views.push((peer, peer_status));
-            }
-            Err(err) => {
-                tracing::warn!(
-                    component = "ha",
-                    event = "peer_status_discovery_failed",
-                    peer_node_id = peer.node_id,
-                    err = %err,
-                    "HA peer status discovery failed"
-                );
-            }
-        }
-    }
-    if peer_views.is_empty() {
-        return Err("HA peer sync reached no peers".into());
-    }
-    for (peer, peer_status) in peer_views {
-        let is_control_source =
-            control_source_node_id.as_deref() == Some(peer.node_id.as_str())
-                || peer_status.allows_full_writes;
-        let channels = if is_control_source {
-            vec![
-                tavily_hikari::HaSyncChannel::Control,
-                tavily_hikari::HaSyncChannel::Billing,
-                tavily_hikari::HaSyncChannel::Runtime,
-            ]
-        } else {
-            vec![
-                tavily_hikari::HaSyncChannel::Billing,
-                tavily_hikari::HaSyncChannel::Runtime,
-            ]
-        };
-        run_ha_sync_once_for_peer(
-            state,
-            client,
-            &peer.admin_base_url,
-            &peer.node_id,
-            internal_token,
-            &channels,
-        )
-        .await?;
-    }
-    state.ha.mark_sync_success().await;
-    {
-        let _maintenance = acquire_db_maintenance_read_gate().await;
-        state.proxy.flush_ha_state_writes().await?;
-    }
-    Ok(())
-}
 
-async fn run_ha_sync_once_for_peer(
-    state: &Arc<AppState>,
-    client: &reqwest::Client,
-    source_url: &str,
-    peer_node_id: &str,
-    internal_token: &str,
-    channels: &[tavily_hikari::HaSyncChannel],
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let local_node_id = state.ha.status().await.node_id;
-    for &channel in channels {
-        let seq_key = format!("peer_{peer_node_id}_{}_applied_seq", channel.as_str());
-        let baseline_key = format!("peer_{peer_node_id}_{}_baseline_applied", channel.as_str());
-        let baseline_report_key = format!("peer_{peer_node_id}_{}_baseline", channel.as_str());
-        let applied_seq = state
-            .proxy
-            .get_ha_sync_watermark(&seq_key)
-            .await?
-            .unwrap_or(0);
-        let baseline_applied = state
-            .proxy
-            .get_ha_sync_watermark(&baseline_key)
-            .await?
-            .unwrap_or(0)
-            > 0;
-        let mut next_seq = applied_seq;
 
-        if !baseline_applied {
-            let target = format!(
-                "{}/api/admin/ha/baseline?channel={}",
-                source_url.trim_end_matches('/'),
-                channel.as_str()
-            );
-            let response = client
-                .get(target)
-                .header("x-ha-internal-token", internal_token)
-                .send()
-                .await?;
-            if !response.status().is_success() {
-                return Err(format!(
-                    "peer baseline request failed for {} from {} with {}",
-                    channel.as_str(),
-                    peer_node_id,
-                    response.status()
-                )
-                .into());
-            }
-            let baseline_mode = if state.ha.dual_active_enabled()
-                && channel != tavily_hikari::HaSyncChannel::Control
-            {
-                tavily_hikari::HaBaselineApplyMode::Upsert
-            } else {
-                tavily_hikari::HaBaselineApplyMode::Replace
-            };
-            let peer_import_node_id = if state.ha.dual_active_enabled()
-                && matches!(
-                    channel,
-                    tavily_hikari::HaSyncChannel::Billing | tavily_hikari::HaSyncChannel::Runtime
-                )
-            {
-                Some(peer_node_id)
-            } else {
-                None
-            };
-            let _maintenance = acquire_db_maintenance_read_gate().await;
-            let result = apply_ha_baseline_response_stream(
-                state.as_ref(),
-                channel,
-                response,
-                baseline_mode,
-                peer_import_node_id,
-            )
-            .await?;
-            next_seq = result.high_watermark;
-            state
-                .proxy
-                .persist_ha_sync_watermark(
-                    &baseline_report_key,
-                    Some(source_url),
-                    Some(&local_node_id),
-                    result.high_watermark,
-                    Some(&format!("rows={}", result.row_count)),
-                )
-                .await?;
-            state
-                .proxy
-                .persist_ha_sync_watermark(
-                    &seq_key,
-                    Some(source_url),
-                    Some(&local_node_id),
-                    result.high_watermark,
-                    Some("baseline"),
-                )
-                .await?;
-            state
-                .proxy
-                .persist_ha_sync_watermark(
-                    &baseline_key,
-                    Some(source_url),
-                    Some(&local_node_id),
-                    1,
-                    Some("baseline applied"),
-                )
-                .await?;
-            state.proxy.flush_ha_state_writes().await?;
-        }
 
-        let target = format!(
-            "{}/api/admin/ha/events?channel={}&after={}&limit=1000",
-            source_url.trim_end_matches('/'),
-            channel.as_str(),
-            next_seq
-        );
-        let response = client
-            .get(target)
-            .header("x-ha-internal-token", internal_token)
-            .send()
-            .await?;
-        if matches!(
-            response.status(),
-            reqwest::StatusCode::GONE | reqwest::StatusCode::PAYLOAD_TOO_LARGE
-        ) {
-            let reset_detail = if response.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
-                "events batch too large; baseline required"
-            } else {
-                "retention window missed; baseline required"
-            };
-            let _maintenance = acquire_db_maintenance_read_gate().await;
-            state
-                .proxy
-                .persist_ha_sync_watermark(
-                    &seq_key,
-                    Some(source_url),
-                    Some(&local_node_id),
-                    0,
-                    Some(reset_detail),
-                )
-                .await?;
-            state
-                .proxy
-                .persist_ha_sync_watermark(
-                    &baseline_key,
-                    Some(source_url),
-                    Some(&local_node_id),
-                    0,
-                    Some(reset_detail),
-                )
-                .await?;
-            state.proxy.flush_ha_state_writes().await?;
-            continue;
-        }
-        if !response.status().is_success() {
-            return Err(format!(
-                "peer events request failed for {} from {} with {}",
-                channel.as_str(),
-                peer_node_id,
-                response.status()
-            )
-            .into());
-        }
-        let peer_import_node_id = if state.ha.dual_active_enabled()
-            && matches!(
-                channel,
-                tavily_hikari::HaSyncChannel::Billing | tavily_hikari::HaSyncChannel::Runtime
-            )
-        {
-            Some(peer_node_id)
-        } else {
-            None
-        };
-        let _maintenance = acquire_db_maintenance_read_gate().await;
-        let result = match apply_ha_events_response_stream(
-            state.as_ref(),
-            channel,
-            response,
-            peer_import_node_id,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(err) if is_ha_retryable_foreign_key_gap(&*err) => {
-                let reset_detail = "foreign key gap during events apply; baseline required";
-                state
-                    .proxy
-                    .persist_ha_sync_watermark(
-                        &seq_key,
-                        Some(source_url),
-                        Some(&local_node_id),
-                        0,
-                        Some(reset_detail),
-                    )
-                    .await?;
-                state
-                    .proxy
-                    .persist_ha_sync_watermark(
-                        &baseline_key,
-                        Some(source_url),
-                        Some(&local_node_id),
-                        0,
-                        Some(reset_detail),
-                    )
-                    .await?;
-                state.proxy.flush_ha_state_writes().await?;
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
-        if result.high_watermark > next_seq {
-            next_seq = result.high_watermark;
-            state
-                .proxy
-                .persist_ha_sync_watermark(
-                    &seq_key,
-                    Some(source_url),
-                    Some(&local_node_id),
-                    next_seq,
-                    Some(&format!("events={}", result.row_count)),
-                )
-                .await?;
-            state.proxy.flush_ha_state_writes().await?;
-        }
-        drop(_maintenance);
-        let ack_target = format!("{}/api/admin/ha/events/ack", source_url.trim_end_matches('/'));
-        let _ = client
-            .post(ack_target)
-            .header("x-ha-internal-token", internal_token)
-            .json(&serde_json::json!({
-                "channel": channel,
-                "peerNodeId": local_node_id,
-                "ackedSeq": next_seq
-            }))
-            .send()
-            .await?;
-    }
-    Ok(())
-}
+
+
+
+
+
+
+
+
 
 fn spawn_business_background_tasks(state: Arc<AppState>) {
     tavily_hikari::observability::global_metrics().record_background(
@@ -1658,7 +685,6 @@ fn spawn_business_background_tasks(state: Arc<AppState>) {
     spawn_quota_sync_scheduler(state.clone());
     spawn_token_usage_rollup_scheduler(state.clone());
     spawn_auth_token_logs_gc_scheduler(state.clone());
-    spawn_ha_outbox_gc_scheduler(state.clone());
     spawn_mcp_sessions_gc_scheduler(state.clone());
     spawn_mcp_session_init_backoffs_gc_scheduler(state.clone());
     spawn_request_logs_gc_scheduler(state.clone());
@@ -1673,7 +699,6 @@ fn spawn_business_background_tasks(state: Arc<AppState>) {
         spawn_linuxdo_credit_recharge_lifecycle_scheduler(state.clone());
     let _forward_proxy_geo_refresh_scheduler = spawn_forward_proxy_geo_refresh_scheduler(state.clone());
     spawn_forward_proxy_maintenance_scheduler(state.clone());
-    spawn_db_compaction_scheduler(state);
 }
 
 fn background_tasks_disabled_via_env() -> bool {
@@ -1689,9 +714,6 @@ fn background_tasks_disabled_via_env() -> bool {
 }
 
 async fn spawn_background_tasks_for_current_role(state: Arc<AppState>) -> bool {
-    if !state.ha.allows_full_writes().await {
-        return false;
-    }
     if background_tasks_disabled_via_env() {
         state
             .proxy
@@ -1707,16 +729,7 @@ async fn spawn_background_tasks_for_current_role(state: Arc<AppState>) -> bool {
     true
 }
 
-fn spawn_post_ready_serving_tasks_for_status(
-    state: Arc<AppState>,
-    status: &tavily_hikari::HaStatusView,
-) -> bool {
-    if !status.allows_full_writes {
-        state
-            .proxy
-            .reset_post_ready_serving_tasks_for_writable_tenure();
-        return false;
-    }
+fn spawn_post_ready_serving_tasks(state: Arc<AppState>) -> bool {
     if background_tasks_disabled_via_env() {
         state
             .proxy
@@ -1738,12 +751,11 @@ fn spawn_post_ready_serving_tasks_for_status(
                 tracing::info!(
                     component = "startup",
                     event = "post_ready_tasks_suppressed",
-                    role = status.role.as_str(),
-                    node_id = %status.node_id,
+                    node_id = %state.node_id,
                     pressure_spawned = false,
                     business_calls_spawned = false,
-                    reason = "already_started_for_writable_tenure",
-                    "post-ready non-core tasks already started for current writable tenure"
+                    reason = "already_started",
+                    "post-ready non-core tasks already started"
                 );
             }
             return false;
@@ -1757,286 +769,24 @@ fn spawn_post_ready_serving_tasks_for_status(
     tracing::info!(
         component = "startup",
         event = "post_ready_tasks_started",
-        role = status.role.as_str(),
-        node_id = %status.node_id,
+        node_id = %state.node_id,
         pressure_spawned = pressure,
         business_calls_spawned = business_calls,
-        reason = "writable_tenure_entered",
-        "post-ready non-core tasks started for writable tenure"
+        reason = "post_ready",
+        "post-ready non-core tasks started"
     );
     pressure || business_calls
 }
 
-async fn refresh_admin_password_state_after_ha_apply(
-    state: &AppState,
-    channel: tavily_hikari::HaSyncChannel,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if channel != tavily_hikari::HaSyncChannel::Control {
-        return Ok(());
-    }
-    let settings = state.proxy.get_admin_password_settings().await?;
-    let login_totp_became_required = !state.builtin_admin.login_totp_required()
-        && settings
-            .as_ref()
-            .is_some_and(|settings| settings.login_totp_required);
-    state.builtin_admin.apply_persisted_settings(settings);
-    if login_totp_became_required
-        && let Some(scope) = state.admin_passkey.scope.as_ref()
-    {
-        state.proxy.revoke_all_admin_passkey_sessions(scope).await?;
-    }
-    Ok(())
-}
 
-async fn apply_ha_baseline_response_stream(
-    state: &AppState,
-    channel: tavily_hikari::HaSyncChannel,
-    response: reqwest::Response,
-    mode: tavily_hikari::HaBaselineApplyMode,
-    peer_import_node_id: Option<&str>,
-) -> Result<tavily_hikari::HaApplyResult, Box<dyn std::error::Error + Send + Sync>> {
-    let started = Instant::now();
-    let stream = response
-        .bytes_stream()
-        .map(|chunk| chunk.map_err(std::io::Error::other));
-    let reader = StreamReader::new(stream);
-    let decoder = ZstdDecoder::new(BufReader::new(reader));
-    let mut lines = BufReader::new(decoder).lines();
-    let mut session = state
-        .proxy
-        .begin_ha_baseline_apply_with_mode(channel, mode)
-        .await?;
-    loop {
-        let next_line = match lines.next_line().await {
-            Ok(next_line) => next_line,
-            Err(err) => {
-                let _ = session.abort().await;
-                return Err(err.into());
-            }
-        };
-        let Some(line) = next_line else {
-            break;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let apply_result = if let Some(peer_node_id) = peer_import_node_id {
-            session.apply_line_with_peer_import(trimmed, peer_node_id).await
-        } else {
-            session.apply_line(trimmed).await
-        };
-        if let Err(err) = apply_result {
-            let _ = session.abort().await;
-            return Err(err.into());
-        }
-    }
-    let result = session
-        .finish()
-        .await
-        .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
-    if channel == tavily_hikari::HaSyncChannel::Runtime {
-        state.proxy.ensure_upstream_reconciliation_representative_job().await?;
-    }
-    refresh_admin_password_state_after_ha_apply(state, channel).await?;
-    let detail = match mode {
-        tavily_hikari::HaBaselineApplyMode::Replace => "replace",
-        tavily_hikari::HaBaselineApplyMode::Upsert => "upsert",
-    };
-    emit_ha_sync_perf_event(
-        state,
-        HaSyncPerfEvent {
-            event: "baseline_import_completed",
-            elapsed: started.elapsed(),
-            channel,
-            row_count: result.row_count,
-            payload_bytes: result.payload_bytes,
-            source_url: None,
-            peer_node_id: peer_import_node_id,
-            high_watermark: Some(result.high_watermark),
-            after_seq: None,
-            next_seq: None,
-            detail: Some(detail),
-        },
-    )
-    .await;
-    Ok(result)
-}
 
-async fn apply_ha_events_response_stream(
-    state: &AppState,
-    channel: tavily_hikari::HaSyncChannel,
-    response: reqwest::Response,
-    peer_import_node_id: Option<&str>,
-) -> Result<tavily_hikari::HaApplyResult, Box<dyn std::error::Error + Send + Sync>> {
-    let started = Instant::now();
-    let stream = response
-        .bytes_stream()
-        .map(|chunk| chunk.map_err(std::io::Error::other));
-    let reader = StreamReader::new(stream);
-    let decoder = ZstdDecoder::new(BufReader::new(reader));
-    let mut lines = BufReader::new(decoder).lines();
-    let mut session = state.proxy.begin_ha_events_apply(channel).await?;
-    loop {
-        let next_line = match lines.next_line().await {
-            Ok(next_line) => next_line,
-            Err(err) => {
-                let _ = session.abort().await;
-                return Err(err.into());
-            }
-        };
-        let Some(line) = next_line else {
-            break;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let apply_result = if let Some(peer_node_id) = peer_import_node_id {
-            session.apply_line_with_peer_import(trimmed, peer_node_id).await
-        } else {
-            session.apply_line(trimmed).await
-        };
-        if let Err(err) = apply_result {
-            let _ = session.abort().await;
-            return Err(err.into());
-        }
-    }
-    let result = session.finish().await.map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
-    refresh_admin_password_state_after_ha_apply(state, channel).await?;
-    emit_ha_sync_perf_event(
-        state,
-        HaSyncPerfEvent {
-            event: "events_import_completed",
-            elapsed: started.elapsed(),
-            channel,
-            row_count: result.row_count,
-            payload_bytes: result.payload_bytes,
-            source_url: None,
-            peer_node_id: peer_import_node_id,
-            high_watermark: Some(result.high_watermark),
-            after_seq: None,
-            next_seq: None,
-            detail: None,
-        },
-    )
-    .await;
-    Ok(result)
-}
 
-fn spawn_ha_edgeone_authority_task(state: Arc<AppState>) {
-    if !state.ha.edgeone_authority_enabled() {
-        return;
-    }
-    tokio::spawn(async move {
-        loop {
-            state
-                .proxy
-                .backend_time()
-                .sleep(std::time::Duration::from_secs(5))
-                .await;
-            match state.ha.refresh_authoritative_role().await {
-                Ok(mut status) => {
-                    if state.ha.dual_active_enabled() {
-                        let leader = state.proxy.get_ha_full_master_node_id().await.unwrap_or_else(|err| {
-                            tracing::warn!(
-                                component = "ha",
-                                event = "leader_key_lookup_failed",
-                                err = %err,
-                                "HA leader key lookup warning"
-                            );
-                            None
-                        });
-                        if let Err(err) = state.ha.apply_dual_active_leader(leader).await {
-                            tracing::warn!(
-                                component = "ha",
-                                event = "dual_active_leader_apply_failed",
-                                err = %err,
-                                "HA dual-active leader apply warning"
-                            );
-                        }
-                        status = state.ha.status().await;
-                    }
-                    if !status.allows_full_writes {
-                        state
-                            .proxy
-                            .reset_post_ready_serving_tasks_for_writable_tenure();
-                    }
-                    if let Err(err) =
-                        sync_forward_proxy_runtime_for_status(state.proxy.clone(), &status).await
-                    {
-                        tracing::warn!(
-                            component = "forward_proxy",
-                            event = "authority_runtime_role_sync_failed",
-                            role = status.role.as_str(),
-                            err = %err,
-                            "forward-proxy authority runtime role sync failed"
-                        );
-                    } else {
-                        let _ = spawn_post_ready_serving_tasks_for_status(state.clone(), &status);
-                    }
-                    let node_id = status.node_id.clone();
-                    let edgeone_origin = status.edgeone_origin.clone();
-                    let source_effective = status.ha_source_effective.clone();
-                    let message = status.message.clone();
-                    if let Err(err) = state
-                        .proxy
-                        .persist_ha_node_state(
-                            &node_id,
-                            status.role,
-                            edgeone_origin.as_deref(),
-                            source_effective.as_ref(),
-                            message.as_deref(),
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            component = "ha",
-                            event = "authority_state_persist_failed",
-                            err = %err,
-                            "HA authority state persist failed"
-                        );
-                    } else if let Err(err) = state.proxy.flush_ha_state_writes().await {
-                        tracing::warn!(
-                            component = "ha",
-                            event = "authority_state_persist_failed",
-                            err = %err,
-                            "HA authority state persist failed"
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        component = "ha",
-                        event = "authority_refresh_failed",
-                        err = %err,
-                        "HA authority refresh failed"
-                    );
-                }
-            }
-        }
-    });
-}
 
-fn spawn_ha_control_plane_gc_task(state: Arc<AppState>) {
-    tokio::spawn(async move {
-        loop {
-            state
-                .proxy
-                .backend_time()
-                .sleep(std::time::Duration::from_secs(60 * 60))
-                .await;
-            if let Err(err) = state.proxy.gc_ha_control_plane_events().await {
-                tracing::warn!(
-                    component = "ha",
-                    event = "control_plane_gc_failed",
-                    err = %err,
-                    "HA control-plane event GC failed"
-                );
-            }
-        }
-    });
-}
+
+
+
+
+
 
 async fn wait_for_ctrl_c() -> &'static str {
     match signal::ctrl_c().await {
@@ -2109,228 +859,6 @@ mod serve_tests {
     use super::*;
     use tavily_hikari::DEFAULT_UPSTREAM;
 
-    #[tokio::test]
-    async fn listener_ready_hook_schedules_privacy_status_prewarm() {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let db_path = temp_dir.path().join("privacy-status-ready-hook.db");
-        let db_str = db_path.to_string_lossy().to_string();
-        let proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-privacy-status-ready-hook".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("proxy created");
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let (prewarm_blocked_tx, prewarm_blocked_rx) = tokio::sync::oneshot::channel();
-        let (prewarm_gate_tx, prewarm_gate_rx) = tokio::sync::oneshot::channel();
-        let server = serve_with_shutdown(
-            "127.0.0.1:0".parse().expect("test socket address"),
-            proxy,
-            None,
-            ForwardAuthConfig::new(None, None, None, None),
-            AdminAuthOptions {
-                forward_auth_enabled: false,
-                builtin_auth_enabled: false,
-                builtin_auth_password: None,
-                builtin_auth_password_hash: None,
-                passkey_auth_enabled: false,
-                passkey_rp_id: None,
-                passkey_rp_origin: None,
-                passkey_challenge_ttl_secs: 300,
-                passkey_session_max_age_secs: 60 * 60,
-            },
-            false,
-            "http://127.0.0.1:58088".to_string(),
-            "https://api.country.is".to_string(),
-            tavily_hikari::HaConfig::default(),
-            LinuxDoOAuthOptions::disabled(),
-            LinuxDoCreditOptions::disabled(),
-            async move {
-                let _ = shutdown_rx.await;
-            },
-            Some(ready_tx),
-            Some((prewarm_blocked_tx, prewarm_gate_rx)),
-        );
-        tokio::pin!(server);
-        let state = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::select! {
-                blocked = prewarm_blocked_rx => blocked.expect("server reached prewarm gate"),
-                result = &mut server => panic!("server exited before listener-ready prewarm gate: {result:?}"),
-            }
-        })
-        .await
-        .expect("server reached listener-ready prewarm gate");
-        for _ in 0..6 {
-            state.proxy.record_foreground_activity();
-        }
-        assert!(
-            state.proxy.foreground_activity_rps() > 5,
-            "test must establish foreground pressure before startup prewarm"
-        );
-        let prewarm_deferred = admin_privacy_status_prewarm_deferred_signal_for_test(
-            state.as_ref(),
-        )
-        .await
-        .notified_owned();
-        let last_good_published =
-            admin_privacy_status_last_good_published_signal_for_test(state.as_ref())
-                .await
-                .notified_owned();
-        prewarm_gate_tx.send(()).expect("release listener-ready prewarm");
-        let state = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::select! {
-                ready = ready_rx => ready.expect("server reported ready state"),
-                result = &mut server => panic!("server exited before listener-ready hook: {result:?}"),
-            }
-        })
-            .await
-            .expect("server reached listener-ready hook");
-
-        tokio::time::timeout(Duration::from_secs(1), prewarm_deferred)
-            .await
-            .expect("startup prewarm observed foreground pressure");
-        assert!(
-            admin_privacy_status_cached(state.as_ref()).await.is_none(),
-            "startup prewarm must defer while foreground pressure is active"
-        );
-        tokio::time::timeout(Duration::from_secs(7), last_good_published)
-            .await
-            .expect("deferred listener-ready prewarm published privacy-status last-good data");
-        assert!(
-            admin_privacy_status_cached(state.as_ref()).await.is_some(),
-            "deferred listener-ready prewarm must publish privacy-status last-good data"
-        );
-        shutdown_tx.send(()).expect("signal server shutdown");
-        tokio::time::timeout(Duration::from_secs(2), &mut server)
-            .await
-            .expect("server shuts down")
-            .expect("server exits cleanly");
-    }
-
-    #[tokio::test]
-    async fn ha_control_apply_refreshes_in_memory_admin_password_state() {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let db_path = temp_dir.path().join("admin-password-ha-refresh.db");
-        let db_str = db_path.to_string_lossy().to_string();
-        let proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-ha-admin-password-refresh".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("proxy created");
-        let passkey_scope = tavily_hikari::AdminPasskeyScope::new(
-            "node-ha-refresh",
-            "admin.example.com",
-            "https://admin.example.com",
-        )
-        .expect("passkey scope");
-        proxy
-            .upsert_admin_passkey_credential(
-                &passkey_scope,
-                "credential-ha-refresh",
-                r#"{\"credential\":1}"#,
-                None,
-            )
-            .await
-            .expect("create passkey credential");
-        let passkey_session = proxy
-            .create_admin_passkey_session(
-                &passkey_scope,
-                Some("credential-ha-refresh"),
-                120,
-            )
-            .await
-            .expect("create passkey session");
-        let builtin_admin = BuiltinAdminAuth::new(true, Some("env-password".to_string()), None);
-        let state = AppState {
-            proxy: proxy.clone(),
-            static_dir: None,
-            forward_auth: ForwardAuthConfig::new(None, None, None, None),
-            forward_auth_enabled: false,
-            builtin_admin,
-            admin_passkey: AdminPasskeyOptions {
-                enabled: true,
-                rp_id: Some("admin.example.com".to_string()),
-                rp_origin: Some("https://admin.example.com".to_string()),
-                scope: Some(passkey_scope.clone()),
-                challenge_ttl_secs: 300,
-                session_max_age_secs: 120,
-            },
-            linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
-            linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
-            dev_open_admin: false,
-            usage_base: "http://127.0.0.1:58088".to_string(),
-            api_key_ip_geo_origin: "https://api.country.is".to_string(),
-            dashboard_overview_cache: new_dashboard_overview_cache(),
-        remote_attempt_admission: new_remote_attempt_admission(),
-        };
-
-        let session_token = state
-            .builtin_admin
-            .login("env-password")
-            .expect("env password login should succeed");
-        state.builtin_admin.remember_session(session_token.clone());
-        let mut session_headers = HeaderMap::new();
-        session_headers.insert(
-            COOKIE,
-            HeaderValue::from_str(&format!("{BUILTIN_ADMIN_COOKIE_NAME}={session_token}"))
-                .expect("cookie header should be valid"),
-        );
-        assert!(state.builtin_admin.is_admin(&session_headers));
-
-        proxy
-            .set_admin_login_totp_required(true)
-            .await
-            .expect("enable login TOTP requirement in store");
-        refresh_admin_password_state_after_ha_apply(
-            &state,
-            tavily_hikari::HaSyncChannel::Control,
-        )
-        .await
-        .expect("refresh login TOTP state");
-        assert!(state.builtin_admin.login_totp_required());
-        assert!(!state.builtin_admin.is_admin(&session_headers));
-        assert!(state.builtin_admin.login("env-password").is_some());
-        assert!(proxy
-            .get_active_admin_passkey_session(&passkey_scope, &passkey_session.token)
-            .await
-            .expect("read revoked passkey session")
-            .is_none());
-
-        proxy
-            .disable_admin_password_preserving_login(true, false)
-            .await
-            .expect("disable password in store");
-        refresh_admin_password_state_after_ha_apply(
-            &state,
-            tavily_hikari::HaSyncChannel::Control,
-        )
-        .await
-        .expect("refresh disabled password state");
-        assert!(!state.builtin_admin.is_enabled());
-        assert!(state.builtin_admin.login("env-password").is_none());
-
-        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{db_str}"))
-            .await
-            .expect("connect test db");
-        sqlx::query("DELETE FROM admin_password_settings")
-            .execute(&pool)
-            .await
-            .expect("delete persisted password settings");
-        pool.close().await;
-        refresh_admin_password_state_after_ha_apply(
-            &state,
-            tavily_hikari::HaSyncChannel::Control,
-        )
-        .await
-        .expect("refresh missing password state");
-        assert!(state.builtin_admin.is_enabled());
-        assert!(state.builtin_admin.login("env-password").is_some());
-    }
 
     #[tokio::test]
     async fn passkey_admin_session_sets_maintenance_actor() {
@@ -2379,7 +907,7 @@ mod serve_tests {
             },
             linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
             linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
+            node_id: "single".to_string(),
             dev_open_admin: false,
             usage_base: "http://127.0.0.1:58088".to_string(),
             api_key_ip_geo_origin: "https://api.country.is".to_string(),
@@ -2402,216 +930,11 @@ mod serve_tests {
         );
     }
 
-    #[tokio::test]
-    async fn passkey_auth_pressure_returns_a_bounded_privacy_status_retry() {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let db_path = temp_dir.path().join("passkey-privacy-status-pressure.db");
-        let db_str = db_path.to_string_lossy().to_string();
-        let proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-passkey-privacy-status-pressure".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("proxy created");
-        let scope = tavily_hikari::AdminPasskeyScope::new(
-            "node-passkey-privacy-status-pressure",
-            "admin.example.com",
-            "https://admin.example.com",
-        )
-        .expect("passkey scope");
-        let session = proxy
-            .create_admin_passkey_session(&scope, None, 120)
-            .await
-            .expect("create passkey session");
-        let state = Arc::new(AppState {
-            proxy,
-            static_dir: None,
-            forward_auth: ForwardAuthConfig::new(None, None, None, None),
-            forward_auth_enabled: false,
-            builtin_admin: BuiltinAdminAuth::new(false, None, None),
-            admin_passkey: AdminPasskeyOptions {
-                enabled: true,
-                rp_id: Some("admin.example.com".to_string()),
-                rp_origin: Some("https://admin.example.com".to_string()),
-                scope: Some(scope),
-                challenge_ttl_secs: 300,
-                session_max_age_secs: 120,
-            },
-            linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
-            linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
-            dev_open_admin: false,
-            usage_base: "http://127.0.0.1:58088".to_string(),
-            api_key_ip_geo_origin: "https://api.country.is".to_string(),
-            dashboard_overview_cache: new_dashboard_overview_cache(),
-        remote_attempt_admission: new_remote_attempt_admission(),
-        });
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            COOKIE,
-            HeaderValue::from_str(&format!("{ADMIN_PASSKEY_COOKIE_NAME}={}", session.token))
-                .expect("cookie header should be valid"),
-        );
-        assert!(
-            try_is_admin_request(state.as_ref(), &headers)
-                .await
-                .expect("session is valid before pressure")
-        );
-        prime_admin_privacy_status_for_test(state.clone()).await;
-        assert!(
-            admin_privacy_status_cached(state.as_ref()).await.is_some(),
-            "the pressure path must prove a populated immutable last-good cannot leak"
-        );
-
-        let release_pool = Arc::new(tokio::sync::Notify::new());
-        let (pool_held_tx, pool_held_rx) = tokio::sync::oneshot::channel();
-        let pool_holder = {
-            let proxy = state.proxy.clone();
-            let release_pool = release_pool.clone();
-            tokio::spawn(async move { proxy.hold_sqlite_pool_until_for_test(pool_held_tx, release_pool).await })
-        };
-        tokio::time::timeout(Duration::from_secs(1), pool_held_rx)
-            .await
-            .expect("the app SQLite pool should be exhausted")
-            .expect("the pool holder should signal readiness");
-
-        let started = std::time::Instant::now();
-        let response = get_upstream_privacy_status(State(state), headers)
-            .await
-            .expect_err("passkey auth pressure must return a retry response");
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok()),
-            Some("1")
-        );
-        assert!(started.elapsed() < Duration::from_millis(250));
-        assert!(
-            response.headers().get(CONTENT_TYPE).is_none(),
-            "a retry before authentication must not expose the cached status representation"
-        );
-        let retry_body = body::to_bytes(response.into_body(), BODY_LIMIT)
-            .await
-            .expect("read bounded retry body");
-        assert!(
-            retry_body.is_empty(),
-            "a retry before authentication must not expose cached privacy-status JSON"
-        );
-        release_pool.notify_one();
-        pool_holder
-            .await
-            .expect("pool holder joins")
-            .expect("pool holder releases cleanly");
-    }
 
     #[tokio::test]
-    async fn cache_aware_admin_auth_records_only_passkey_sqlite_lookups() {
+    async fn passkey_authentication_start_reports_conflict_before_enrollment() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let db_path = temp_dir.path().join("cache-aware-passkey-auth.db");
-        let db_str = db_path.to_string_lossy().to_string();
-        let proxy = TavilyProxy::with_endpoint(
-            vec!["tvly-cache-aware-passkey-auth".to_string()],
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("proxy created");
-        let scope = tavily_hikari::AdminPasskeyScope::new(
-            "node-cache-aware-passkey-auth",
-            "admin.example.com",
-            "https://admin.example.com",
-        )
-        .expect("passkey scope");
-        let session = proxy
-            .create_admin_passkey_session(&scope, None, 120)
-            .await
-            .expect("create passkey session");
-        let state = Arc::new(AppState {
-            proxy,
-            static_dir: None,
-            forward_auth: ForwardAuthConfig::new(None, None, None, None),
-            forward_auth_enabled: false,
-            builtin_admin: BuiltinAdminAuth::new(false, None, None),
-            admin_passkey: AdminPasskeyOptions {
-                enabled: true,
-                rp_id: Some("admin.example.com".to_string()),
-                rp_origin: Some("https://admin.example.com".to_string()),
-                scope: Some(scope),
-                challenge_ttl_secs: 300,
-                session_max_age_secs: 120,
-            },
-            linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
-            linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig::default()),
-            dev_open_admin: false,
-            usage_base: "http://127.0.0.1:58088".to_string(),
-            api_key_ip_geo_origin: "https://api.country.is".to_string(),
-            dashboard_overview_cache: new_dashboard_overview_cache(),
-            remote_attempt_admission: new_remote_attempt_admission(),
-        });
-        let empty_headers = HeaderMap::new();
-        assert!(!is_admin_cache_aware_request(state.as_ref(), &empty_headers).await);
-        assert_eq!(state.proxy.foreground_activity_rps(), 0);
-
-        let mut passkey_headers = HeaderMap::new();
-        passkey_headers.insert(
-            COOKIE,
-            HeaderValue::from_str(&format!("{ADMIN_PASSKEY_COOKIE_NAME}={}", session.token))
-                .expect("cookie header should be valid"),
-        );
-        assert!(is_admin_cache_aware_request(state.as_ref(), &passkey_headers).await);
-        assert_eq!(
-            state.proxy.foreground_activity_rps(),
-            1,
-            "passkey auth must account for its bounded SQLite lookup"
-        );
-
-        let release_pool = Arc::new(tokio::sync::Notify::new());
-        let (pool_held_tx, pool_held_rx) = tokio::sync::oneshot::channel();
-        let pool_holder = {
-            let proxy = state.proxy.clone();
-            let release_pool = release_pool.clone();
-            tokio::spawn(async move { proxy.hold_sqlite_pool_until_for_test(pool_held_tx, release_pool).await })
-        };
-        tokio::time::timeout(Duration::from_secs(1), pool_held_rx)
-            .await
-            .expect("the app SQLite pool should be exhausted")
-            .expect("the pool holder should signal readiness");
-        let lookups = (0..5)
-            .map(|_| {
-                let state = state.clone();
-                let headers = passkey_headers.clone();
-                tokio::spawn(async move { is_admin_cache_aware_request(state.as_ref(), &headers).await })
-            })
-            .collect::<Vec<_>>();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while state.proxy.foreground_activity_rps() <= 5 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("passkey lookups should record before acquiring SQLite");
-        assert_eq!(
-            state.proxy.admin_alerts_cache_warm_pressure_reason(),
-            Some("foreground_pressure")
-        );
-        release_pool.notify_waiters();
-        for lookup in lookups {
-            assert!(lookup.await.expect("passkey lookup task joins"));
-        }
-        pool_holder
-            .await
-            .expect("pool holder joins")
-            .expect("pool holder releases cleanly");
-    }
-
-    #[tokio::test]
-    async fn passkey_authentication_start_is_available_on_standby() {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let db_path = temp_dir.path().join("standby-passkey-auth.db");
+        let db_path = temp_dir.path().join("passkey-auth-start.db");
         let db_str = db_path.to_string_lossy().to_string();
         let proxy = TavilyProxy::with_endpoint(
             Vec::<String>::new(),
@@ -2621,7 +944,7 @@ mod serve_tests {
         .await
         .expect("proxy created");
         let passkey_scope = tavily_hikari::AdminPasskeyScope::new(
-            "node-passkey-standby",
+            "node-passkey-auth-start",
             "hikari.example.com",
             "https://hikari.example.com",
         )
@@ -2642,23 +965,13 @@ mod serve_tests {
             },
             linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
             linuxdo_credit: LinuxDoCreditOptions::disabled(),
-            ha: tavily_hikari::HaRuntime::new(tavily_hikari::HaConfig {
-                mode: tavily_hikari::HaMode::ActiveStandby,
-                node_id: "node-passkey-standby".to_string(),
-                database_path: Some(db_str),
-                sync_source_url: Some("http://127.0.0.1:59999".to_string()),
-                internal_token: Some("ha-test-token".to_string()),
-                sync_interval_secs: 5,
-                ..tavily_hikari::HaConfig::default()
-            }),
+            node_id: "node-passkey-auth-start".to_string(),
             dev_open_admin: false,
             usage_base: "http://127.0.0.1:58088".to_string(),
             api_key_ip_geo_origin: "https://api.country.is".to_string(),
             dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
         });
-
-        assert!(!state.ha.allows_full_writes().await);
 
         let result = post_admin_passkey_authentication_start(State(state)).await;
 

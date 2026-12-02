@@ -8,7 +8,6 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "performance-recovery.yml"
-RUNNER = ROOT / "scripts" / "run-performance-recovery-github-hosted.sh"
 
 
 class GithubPerformanceRecoveryWorkflowTests(unittest.TestCase):
@@ -26,43 +25,6 @@ class GithubPerformanceRecoveryWorkflowTests(unittest.TestCase):
         self.assertNotIn("self-hosted", self.source)
         self.assertNotIn("192.168.31.11", self.source)
         self.assertNotIn("codex-testbox", self.source)
-
-    def test_workflow_requires_fixture_duration_and_confirmation(self) -> None:
-        self.assertIn("name: Performance Recovery A/B", self.source)
-        self.assertIn("confirm:", self.source)
-        self.assertIn('          - "no"', self.source)
-        self.assertIn('          - "yes"', self.source)
-        self.assertIn("default: no", self.source)
-        self.assertIn('if [[ "${CONFIRM}" != "yes" ]]', self.source)
-        self.assertIn("DURATION_SECS < 600", self.source)
-        self.assertIn("DURATION_SECS > 1800", self.source)
-        self.assertIn("low_seconds:", self.source)
-        self.assertIn("BASELINE_REF", self.source)
-        self.assertIn("candidate_ref || github.sha", self.source)
-
-    def test_workflow_uses_the_github_hosted_fixture_comparison(self) -> None:
-        self.assertIn(
-            "scripts/run-performance-recovery-github-hosted.sh",
-            self.source,
-        )
-        self.assertIn("actions/upload-artifact@v7", self.source)
-        self.assertIn("retention-days: 14", self.source)
-        self.assertIn(
-            "Databases are generated local fixtures; no production snapshot or private network host is used.",
-            self.source,
-        )
-        self.assertNotIn("https://api.tavily.com", self.source)
-        self.assertNotIn("TAVILY_UPSTREAM", self.source)
-
-    def test_github_hosted_runner_has_no_private_network_requirements(self) -> None:
-        runner = RUNNER.read_text(encoding="utf-8")
-        self.assertIn("PERFORMANCE_RECOVERY_RUN_MODE=github-hosted", runner)
-        self.assertIn("docker compose", runner)
-        self.assertIn('git -C "$ROOT_DIR" archive', runner)
-        self.assertIn("tavily_proxy-observability.db", runner)
-        self.assertNotIn("self-hosted", runner)
-        self.assertNotIn("192.168.31.11", runner)
-        self.assertNotIn("codex-testbox", runner)
 
     def test_recovery_consistency_rejects_rollup_and_billing_corruption(self) -> None:
         spec = importlib.util.spec_from_file_location("gc_recovery_load", ROOT / "scripts" / "gc_recovery_load.py")
@@ -170,19 +132,12 @@ class GithubPerformanceRecoveryWorkflowTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             tracker.observe(360, state)
 
-    def test_fixture_container_preserves_host_mount_ownership(self) -> None:
-        runner = RUNNER.read_text(encoding="utf-8")
-        self.assertIn('RUNNER_UID="$(id -u)"', runner)
-        self.assertIn('RUNNER_GID="$(id -g)"', runner)
-        self.assertIn('--user "${RUNNER_UID}:${RUNNER_GID}"', runner)
-
     def test_gc_recovery_is_a_manual_github_hosted_suite(self) -> None:
         gc_job = self.source.split("  request-log-gc-recovery:\n", 1)[1]
         harness = (ROOT / "scripts" / "gc_recovery_load.py").read_text(encoding="utf-8")
 
         self.assertIn("      suite:\n", self.source)
         self.assertIn("          - request-log-gc", self.source)
-        self.assertIn("if: ${{ inputs.suite == 'comparison' }}", self.source)
         self.assertIn("if: ${{ inputs.suite == 'request-log-gc' }}", self.source)
         self.assertIn("runs-on: ubuntu-24.04", gc_job)
         self.assertIn("Require explicit manual confirmation", gc_job)

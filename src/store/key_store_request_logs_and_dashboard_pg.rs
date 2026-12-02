@@ -768,13 +768,13 @@ impl KeyStore {
         let legacy_request_kind_predicate_sql =
             legacy_request_kind_stored_predicate_sql(stored_request_kind_sql);
         let legacy_request_kind_sql =
-            request_log_request_kind_key_sql("path", "request_body", "request_kind_key", crate::analysis::SqlDialect::Postgres);
+            request_log_request_kind_key_sql("path", "request_body", "request_kind_key");
         let effective_request_kind_sql = format!(
             "CASE WHEN {legacy_request_kind_predicate_sql} THEN {legacy_request_kind_sql} ELSE {stored_request_kind_sql} END"
         );
         let stored_counts_business_quota_sql = format!(
             "COALESCE(counts_business_quota, {})",
-            request_log_counts_business_quota_sql(stored_request_kind_sql, "request_body", crate::analysis::SqlDialect::Postgres)
+            request_log_counts_business_quota_sql(stored_request_kind_sql, "request_body")
         );
         let stored_operational_class_case_sql = request_log_operational_class_case_sql(
             stored_request_kind_sql,
@@ -783,7 +783,7 @@ impl KeyStore {
             "COALESCE(failure_kind, '')",
         );
         let legacy_counts_business_quota_sql =
-            request_log_counts_business_quota_sql(&legacy_request_kind_sql, "request_body", crate::analysis::SqlDialect::Postgres);
+            request_log_counts_business_quota_sql(&legacy_request_kind_sql, "request_body");
         let legacy_operational_class_case_sql = request_log_operational_class_case_sql(
             &legacy_request_kind_sql,
             &legacy_counts_business_quota_sql,
@@ -1033,7 +1033,7 @@ impl KeyStore {
         let legacy_request_kind_predicate_sql =
             legacy_request_kind_stored_predicate_sql(stored_request_kind_sql);
         let legacy_request_kind_sql =
-            request_log_request_kind_key_sql("path", "request_body", "request_kind_key", crate::analysis::SqlDialect::Postgres);
+            request_log_request_kind_key_sql("path", "request_body", "request_kind_key");
         let effective_request_kind_sql = format!(
             "CASE WHEN {legacy_request_kind_predicate_sql} THEN {legacy_request_kind_sql} ELSE {stored_request_kind_sql} END"
         );
@@ -1041,7 +1041,7 @@ impl KeyStore {
             canonical_request_kind_label_sql(&effective_request_kind_sql);
         let stored_counts_business_quota_sql = format!(
             "COALESCE(counts_business_quota, {})",
-            request_log_counts_business_quota_sql(stored_request_kind_sql, "request_body", crate::analysis::SqlDialect::Postgres)
+            request_log_counts_business_quota_sql(stored_request_kind_sql, "request_body")
         );
         let stored_operational_class_case_sql = request_log_operational_class_case_sql(
             stored_request_kind_sql,
@@ -1050,7 +1050,7 @@ impl KeyStore {
             "COALESCE(failure_kind, '')",
         );
         let legacy_counts_business_quota_sql =
-            request_log_counts_business_quota_sql(&legacy_request_kind_sql, "request_body", crate::analysis::SqlDialect::Postgres);
+            request_log_counts_business_quota_sql(&legacy_request_kind_sql, "request_body");
         let legacy_operational_class_case_sql = request_log_operational_class_case_sql(
             &legacy_request_kind_sql,
             &legacy_counts_business_quota_sql,
@@ -1337,7 +1337,7 @@ impl KeyStore {
         let legacy_request_kind_predicate_sql =
             legacy_request_kind_stored_predicate_sql(stored_request_kind_sql);
         let legacy_request_kind_sql =
-            request_log_request_kind_key_sql("path", "request_body", "request_kind_key", crate::analysis::SqlDialect::Postgres);
+            request_log_request_kind_key_sql("path", "request_body", "request_kind_key");
         let effective_request_kind_sql = format!(
             "CASE WHEN {legacy_request_kind_predicate_sql} THEN {legacy_request_kind_sql} ELSE {stored_request_kind_sql} END"
         );
@@ -1345,7 +1345,7 @@ impl KeyStore {
             canonical_request_kind_label_sql(&effective_request_kind_sql);
         let stored_counts_business_quota_sql = format!(
             "COALESCE(counts_business_quota, {})",
-            request_log_counts_business_quota_sql(stored_request_kind_sql, "request_body", crate::analysis::SqlDialect::Postgres)
+            request_log_counts_business_quota_sql(stored_request_kind_sql, "request_body")
         );
         let stored_operational_class_case_sql = request_log_operational_class_case_sql(
             stored_request_kind_sql,
@@ -1354,7 +1354,7 @@ impl KeyStore {
             "COALESCE(failure_kind, '')",
         );
         let legacy_counts_business_quota_sql =
-            request_log_counts_business_quota_sql(&legacy_request_kind_sql, "request_body", crate::analysis::SqlDialect::Postgres);
+            request_log_counts_business_quota_sql(&legacy_request_kind_sql, "request_body");
         let legacy_operational_class_case_sql = request_log_operational_class_case_sql(
             &legacy_request_kind_sql,
             &legacy_counts_business_quota_sql,
@@ -1756,7 +1756,7 @@ impl KeyStore {
         record: ApiKeyMaintenanceRecord,
     ) -> Result<(), ProxyError> {
         let auth_token_id = if let Some(auth_token_id) = record.auth_token_id.as_deref() {
-            sqlx::query_scalar::<_, i64>("SELECT 1 FROM core.auth_tokens WHERE id = $1 LIMIT 1")
+            sqlx::query_scalar::<_, i64>("SELECT 1::bigint FROM core.auth_tokens WHERE id = $1 LIMIT 1")
                 .bind(auth_token_id)
                 .fetch_optional(self.pg()?)
                 .await?
@@ -2051,9 +2051,9 @@ impl KeyStore {
         }
 
         let request_kind_sql =
-            request_log_request_kind_key_sql("path", "request_body", "request_kind_key", crate::analysis::SqlDialect::Postgres);
+            request_log_request_kind_key_sql("path", "request_body", "request_kind_key");
         let request_value_bucket_case_sql =
-            request_value_bucket_sql(&request_kind_sql, "request_body", crate::analysis::SqlDialect::Postgres);
+            request_value_bucket_sql(&request_kind_sql, "request_body");
         let query = format!(
             r#"
             WITH scoped_logs AS (
@@ -2231,5 +2231,44 @@ impl KeyStore {
                 + dashboard_month_success,
             daily_success,
         })
+    }
+}
+
+impl KeyStore {
+    /// Whether `observability.request_logs` still carries a column. The SQLite pragma helper
+    /// went away with the file store; this answers the same question from the catalogue.
+    pub(crate) async fn request_logs_column_exists(
+        &self,
+        column: &str,
+    ) -> Result<bool, ProxyError> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.columns \
+             WHERE table_schema = 'observability' AND table_name = 'request_logs' \
+               AND column_name = $1)",
+        )
+        .bind(column)
+        .fetch_one(self.pg()?)
+        .await?;
+        Ok(exists)
+    }
+}
+
+impl KeyStore {
+    /// Whether a table still carries a column, resolved across both application schemas.
+    pub(crate) async fn table_column_exists(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Result<bool, ProxyError> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.columns \
+             WHERE table_name = $1 AND column_name = $2 \
+               AND table_schema IN ('core', 'observability'))",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(self.pg()?)
+        .await?;
+        Ok(exists)
     }
 }

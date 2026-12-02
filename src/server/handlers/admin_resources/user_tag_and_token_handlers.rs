@@ -1023,7 +1023,6 @@ async fn create_user_entitlement(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
     }
-    require_full_master_write(state.as_ref()).await?;
     let Some(_) = state
         .proxy
         .get_admin_user_identity(&id)
@@ -1207,7 +1206,6 @@ async fn create_user_token(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
     }
-    require_full_master_write(state.as_ref()).await?;
 
     match state.proxy.create_user_bound_access_token(&id, None).await {
         Ok(secret) => Ok((
@@ -1234,7 +1232,6 @@ async fn delete_user_token(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
     }
-    require_full_master_write(state.as_ref()).await?;
 
     match state
         .proxy
@@ -1512,9 +1509,6 @@ async fn create_token(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
     }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Ok((StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")]).into_response());
-    }
     state
         .proxy
         .create_access_token(payload.note.as_deref())
@@ -1529,7 +1523,7 @@ async fn create_token(
                 .into_response()
         })
         .map_err(|err| {
-            if err.is_deferred() || tavily_hikari::is_transient_sqlite_write_error(&err) {
+            if err.is_deferred() || tavily_hikari::is_transient_write_error(&err) {
                 return StatusCode::SERVICE_UNAVAILABLE;
             }
             eprintln!("create token error: {err}");
@@ -1551,9 +1545,6 @@ async fn delete_token(
 ) -> Result<StatusCode, StatusCode> {
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
-    }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     state
         .proxy
@@ -1580,9 +1571,6 @@ async fn update_token_status(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
     }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
     state
         .proxy
         .set_access_token_enabled(&id, payload.enabled)
@@ -1601,9 +1589,6 @@ async fn update_tokens_status_batch(
 ) -> Result<Json<BatchTokenMutationResponse>, StatusCode> {
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
-    }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let ids = normalize_token_ids(payload.ids);
     if ids.is_empty() {
@@ -1630,9 +1615,6 @@ async fn delete_tokens_batch(
 ) -> Result<Json<BatchTokenMutationResponse>, StatusCode> {
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
-    }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let ids = normalize_token_ids(payload.ids);
     if ids.is_empty() {
@@ -1665,9 +1647,6 @@ async fn update_token_note(
 ) -> Result<StatusCode, StatusCode> {
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
-    }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     state
         .proxy
@@ -1709,9 +1688,6 @@ async fn rotate_token_secret(
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
     }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
     state
         .proxy
         .rotate_access_token_secret(&id)
@@ -1747,9 +1723,6 @@ async fn create_tokens_batch(
 ) -> Result<Json<BatchCreateTokenResponse>, StatusCode> {
     if !is_admin_request(state.as_ref(), &headers).await {
         return Err(StatusCode::FORBIDDEN);
-    }
-    if require_full_master_write(state.as_ref()).await.is_err() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let group = payload.group.trim();
     if group.is_empty() {

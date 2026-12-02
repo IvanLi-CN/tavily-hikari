@@ -786,8 +786,8 @@ impl KeyStore {
                 {stored_request_kind_sql} AS request_kind_key,
                 {stored_label_sql} AS request_kind_label,
                 COUNT(*) AS request_count,
-                MAX(CASE WHEN auth_token_logs.counts_business_quota = 1 THEN 1 ELSE 0 END) AS has_billable,
-                MAX(CASE WHEN auth_token_logs.counts_business_quota = 0 THEN 1 ELSE 0 END) AS has_non_billable
+                MAX(CASE WHEN auth_token_logs.counts_business_quota = 1 THEN 1 ELSE 0 END)::bigint AS has_billable,
+                MAX(CASE WHEN auth_token_logs.counts_business_quota = 0 THEN 1 ELSE 0 END)::bigint AS has_non_billable
             FROM core.auth_token_logs
             "
         ));
@@ -844,8 +844,8 @@ impl KeyStore {
                 {legacy_request_kind_sql} AS request_kind_key,
                 {legacy_label_sql} AS request_kind_label,
                 COUNT(*) AS request_count,
-                MAX(CASE WHEN auth_token_logs.counts_business_quota = 1 THEN 1 ELSE 0 END) AS has_billable,
-                MAX(CASE WHEN auth_token_logs.counts_business_quota = 0 THEN 1 ELSE 0 END) AS has_non_billable
+                MAX(CASE WHEN auth_token_logs.counts_business_quota = 1 THEN 1 ELSE 0 END)::bigint AS has_billable,
+                MAX(CASE WHEN auth_token_logs.counts_business_quota = 0 THEN 1 ELSE 0 END)::bigint AS has_non_billable
             FROM core.auth_token_logs
             "
         ));
