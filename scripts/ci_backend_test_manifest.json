@@ -31,6 +31,8 @@
     },
     "bin-s2pg": {
       "list_args": [
+        "-p",
+        "s2pg",
         "--bin",
         "s2pg"
       ]
@@ -1162,6 +1164,8 @@
       "estimated_seconds": 8,
       "coverage_target": "bin-s2pg",
       "run_args": [
+        "-p",
+        "s2pg",
         "--bin",
         "s2pg"
       ]
