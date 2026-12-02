@@ -122,13 +122,17 @@ def parse_json_lines(stdout: str):
 
 
 def parse_requested_targets(cargo_args):
-    expected = {"lib": False, "bins": set(), "tests": set()}
+    expected = {"lib": False, "bins": set(), "tests": set(), "packages": set()}
     idx = 0
     while idx < len(cargo_args):
         arg = cargo_args[idx]
         if arg == "--lib":
             expected["lib"] = True
             idx += 1
+            continue
+        if arg in ("-p", "--package"):
+            expected["packages"].add(cargo_args[idx + 1])
+            idx += 2
             continue
         if arg == "--bin":
             expected["bins"].add(cargo_args[idx + 1])
@@ -187,17 +191,32 @@ def target_matches_requested(target_name, target_kind, requested):
     )
 
 
+def root_package_name():
+    import tomllib
+
+    with (ROOT / "Cargo.toml").open("rb") as handle:
+        return tomllib.load(handle)["package"]["name"]
+
+
 def combined_coverage_list_args(targets):
     combined = []
     include_lib = False
     bins = set()
     tests = set()
+    packages = set()
     for target in targets.values():
         requested = parse_requested_targets(target["list_args"])
         include_lib = include_lib or requested["lib"]
         bins.update(requested["bins"])
         tests.update(requested["tests"])
+        packages.update(requested["packages"])
 
+    if packages:
+        # Selecting any workspace member replaces the default package, so the
+        # root package has to be named explicitly to keep its bins in scope.
+        packages.add(root_package_name())
+    for package in sorted(packages):
+        combined.extend(["--package", package])
     if include_lib:
         combined.append("--lib")
     for bin_name in sorted(bins):
