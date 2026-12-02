@@ -258,7 +258,25 @@ check_image_contract() {
     --env TAVILY_UPSTREAM=http://127.0.0.1:9/mcp \
     --env DEV_OPEN_ADMIN=true \
     "$image" >/dev/null
-  port="$(docker port "$container_name" 8787/tcp | sed -n 's/.*://p' | head -n 1)"
+  port=""
+  for _ in $(seq 1 30); do
+    if ! port="$(docker port "$container_name" 8787/tcp 2>/dev/null | sed -n 's/.*://p' | head -n 1)" \
+      || [[ -z "$port" ]]; then
+      if [[ "$(docker inspect --format '{{.State.Running}}' "$container_name" 2>/dev/null)" != "true" ]]; then
+        docker logs "$container_name" >&2 || true
+        echo "$image exited before publishing its service port" >&2
+        return 1
+      fi
+      sleep 1
+      continue
+    fi
+    break
+  done
+  if [[ -z "$port" ]]; then
+    docker logs "$container_name" >&2 || true
+    echo "$image never published its service port" >&2
+    return 1
+  fi
 
   local api_ok=false
   api_response=""
