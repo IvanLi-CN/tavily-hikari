@@ -638,7 +638,7 @@ impl KeyStore {
         .fetch_one(self.pg()?)
         .await?;
         let token_belongs_to_user = sqlx::query_scalar::<_, Option<i64>>(
-            r#"SELECT 1
+            r#"SELECT 1::bigint
                FROM core.user_token_bindings b
                JOIN core.auth_tokens t ON t.id = b.token_id
                WHERE b.user_id = $1 AND b.token_id = $2 AND t.deleted_at IS NULL
