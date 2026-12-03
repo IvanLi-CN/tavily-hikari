@@ -97,6 +97,9 @@ impl TavilyProxy {
         user_id: &str,
         old_key_id: Option<&str>,
     ) -> Result<ApiKeyLease, ProxyError> {
+        if self.core_runtime().is_some() {
+            return self.core_key_lease(old_key_id);
+        }
         let lease = match self
             .key_store
             .acquire_key_avoiding_transient_backoff_excluding(
@@ -127,6 +130,9 @@ impl TavilyProxy {
         token_id: &str,
         old_key_id: Option<&str>,
     ) -> Result<ApiKeyLease, ProxyError> {
+        if self.core_runtime().is_some() {
+            return self.core_key_lease(old_key_id);
+        }
         let lease = match self
             .key_store
             .acquire_key_avoiding_transient_backoff_excluding(
@@ -261,6 +267,9 @@ impl TavilyProxy {
         headers: &HeaderMap,
         analysis: &AttemptAnalysis,
     ) -> Result<bool, ProxyError> {
+        if self.core_runtime().is_some() {
+            return Ok(false);
+        }
         let Some(reason_code) = Self::transient_backoff_reason_code(analysis) else {
             return Ok(false);
         };
@@ -289,6 +298,12 @@ impl TavilyProxy {
         &self,
         auth_token_id: Option<&str>,
     ) -> Result<McpSessionInitSelection, ProxyError> {
+        if self.core_runtime().is_some() {
+            return Ok(McpSessionInitSelection {
+                lease: self.core_key_lease(None)?,
+                key_effect: KeyEffect::none(),
+            });
+        }
         let Some(token_id) = auth_token_id else {
             return Ok(McpSessionInitSelection {
                 lease: self.key_store.acquire_key().await?,
@@ -602,6 +617,9 @@ impl TavilyProxy {
         headers: &HeaderMap,
         analysis: &AttemptAnalysis,
     ) -> Result<bool, ProxyError> {
+        if self.core_runtime().is_some() {
+            return Ok(false);
+        }
         let Some(reason_code) = Self::transient_backoff_reason_code(analysis) else {
             return Ok(false);
         };
@@ -632,6 +650,14 @@ impl TavilyProxy {
         auth_token_id: Option<&str>,
         project_id: Option<&str>,
     ) -> Result<Option<HttpProjectAffinitySelection>, ProxyError> {
+        if self.core_runtime().is_some() {
+            let lease = self.core_key_lease(None)?;
+            return Ok(Some(HttpProjectAffinitySelection {
+                lease,
+                binding_effect: KeyEffect::none(),
+                selection_effect: KeyEffect::none(),
+            }));
+        }
         let Some(context) = self
             .resolve_http_project_affinity_context(auth_token_id, project_id)
             .await?
@@ -762,6 +788,14 @@ impl TavilyProxy {
         auth_token_id: Option<&str>,
         route_key: Option<&str>,
     ) -> Result<ApiRouteAffinitySelection, ProxyError> {
+        if self.core_runtime().is_some() {
+            let lease = self.core_key_lease(None)?;
+            return Ok(ApiRouteAffinitySelection {
+                lease,
+                binding_effect: KeyEffect::none(),
+                selection_effect: KeyEffect::none(),
+            });
+        }
         let context = self
             .resolve_api_route_affinity_context(auth_token_id, route_key)
             .await?;
@@ -919,6 +953,9 @@ impl TavilyProxy {
     pub(crate) async fn acquire_key_for_rebalance_mcp_http_call(
         &self,
     ) -> Result<ApiKeyLease, ProxyError> {
+        if self.core_runtime().is_some() {
+            return self.core_key_lease(None);
+        }
         let ranked = self.key_store.list_mcp_session_candidate_key_ids().await?;
         if ranked.is_empty() {
             return Err(ProxyError::NoAvailableKeys);
@@ -994,6 +1031,9 @@ impl TavilyProxy {
         headers: &HeaderMap,
         analysis: &AttemptAnalysis,
     ) -> Result<bool, ProxyError> {
+        if self.core_runtime().is_some() {
+            return Ok(false);
+        }
         let Some(reason_code) = Self::transient_backoff_reason_code(analysis) else {
             return Ok(false);
         };
@@ -1022,6 +1062,9 @@ impl TavilyProxy {
         &self,
         auth_token_id: Option<&str>,
     ) -> Result<ApiKeyLease, ProxyError> {
+        if self.core_runtime().is_some() {
+            return self.core_key_lease(None);
+        }
         let Some(token_id) = auth_token_id else {
             // No token id (e.g. certain internal or dev flows) → plain global scheduling.
             return self
@@ -1137,6 +1180,9 @@ impl TavilyProxy {
         auth_token_id: Option<&str>,
         research_request_id: Option<&str>,
     ) -> Result<ApiKeyLease, ProxyError> {
+        if self.core_runtime().is_some() {
+            return self.core_key_lease(None);
+        }
         let now = self.backend_time.now_ts();
 
         if let Some(request_id) = research_request_id {
@@ -1278,6 +1324,11 @@ impl TavilyProxy {
         analysis: &AttemptAnalysis,
         auth_token_id: Option<&str>,
     ) -> Result<KeyEffect, ProxyError> {
+        if self.core_runtime().is_some() {
+            // Key health changes are control-plane facts. The core reports the terminal
+            // attempt through the usage spool and keeps its local snapshot unchanged.
+            return Ok(KeyEffect::none());
+        }
         match &analysis.key_health_action {
             KeyHealthAction::None => {
                 if analysis.status != OUTCOME_SUCCESS {
@@ -1418,6 +1469,9 @@ impl TavilyProxy {
         source: &str,
         auth_token_id: Option<&str>,
     ) -> Result<KeyEffect, ProxyError> {
+        if self.core_runtime().is_some() {
+            return Ok(KeyEffect::none());
+        }
         let now = self.backend_time.now_ts();
         let before = self.key_store.fetch_key_state_snapshot(key_id).await?;
         let cleared = self
@@ -1470,6 +1524,9 @@ impl TavilyProxy {
         key_id: &str,
         request_log_id: i64,
     ) -> Result<(), ProxyError> {
+        if self.core_runtime().is_some() {
+            return Ok(());
+        }
         if key_effect.code != KEY_EFFECT_TRANSIENT_BACKOFF_CLEARED {
             return Ok(());
         }

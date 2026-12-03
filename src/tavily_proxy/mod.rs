@@ -751,6 +751,9 @@ pub struct TavilyProxy {
     reconciliation_controlled_retry: Arc<AtomicBool>,
     health_readiness_grace_until: tokio::time::Instant,
     pub(crate) backend_time: BackendTime,
+    /// Attached only in the dedicated core role. The combined `all` role keeps the
+    /// database-backed rollback path and never populates this slot.
+    core_runtime: Arc<std::sync::OnceLock<Arc<crate::core::CoreRuntime>>>,
 }
 
 /// Admission token for a bounded maintenance SQLite slice. Bulk work retains

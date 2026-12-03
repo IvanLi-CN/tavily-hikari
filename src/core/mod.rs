@@ -1,4 +1,21 @@
-//! Core role.
+//! Core role: configuration snapshots, control client, quota leases, and the durable
+//! usage spool.
 //!
-//! Shared wire types live in the `hikari-protocol` crate. Snapshot application,
-//! quota leases, and the durable usage spool are implemented in follow-up tasks.
+//! The shared wire types live in the `hikari-protocol` crate. This module owns the
+//! instance-local state described by `docs/specs/core-control-plane-split/contracts/
+//! core-state.md`: an encrypted snapshot cache, a local lease journal, and an append-only
+//! usage spool that is replayed after a crash.
+
+pub mod api;
+pub mod cache;
+pub mod client;
+pub mod crypto;
+pub mod lease;
+pub mod runtime;
+pub mod spool;
+
+pub use cache::{CachedSnapshot, SnapshotCache, SnapshotMeta, SnapshotSource};
+pub use client::{ConfigFetch, ControlClient, ControlError, RegisterReply, UsageAck};
+pub use lease::{HeldLease, LeaseDenial, LeaseJournal, LeaseManager, LeaseReservation};
+pub use runtime::{CoreRuntime, CoreRuntimeConfig, CoreStatus};
+pub use spool::{SpoolLimits, SpoolRecord, UsageSpool};
