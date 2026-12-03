@@ -40,13 +40,13 @@ impl TavilyProxy {
         &self,
         settings: &SystemSettings,
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .upstream_reconciliation_shadow_compare_active_with_settings(settings)
             .await
     }
 
     pub async fn upstream_privacy_status(&self) -> Result<UpstreamPrivacyStatus, ProxyError> {
-        let status = self.key_store.upstream_privacy_status_pg().await?;
+        let status = self.store()?.upstream_privacy_status_pg().await?;
         Ok(Self::with_research_drain_runtime_diagnostics(status))
     }
 
@@ -67,7 +67,10 @@ impl TavilyProxy {
     pub async fn install_admin_privacy_read_pause_for_test(
         &self,
     ) -> crate::store::RequestStatsPostFlushPause {
-        self.key_store.install_admin_privacy_read_pause().await
+        match self.key_store.get() {
+            Some(store) => store.install_admin_privacy_read_pause().await,
+            None => detached_request_stats_pause(),
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -88,7 +91,7 @@ impl TavilyProxy {
     #[doc(hidden)]
     pub async fn verify_admin_privacy_read_connection_clean_for_test(&self) -> Result<(), ProxyError> {
         // A clean connection check has no PostgreSQL analogue beyond a successful round trip.
-        self.key_store.pg().map(|pool| {
+        self.store()?.pg().map(|pool| {
             let _ = pool;
         })
     }
@@ -101,7 +104,7 @@ impl TavilyProxy {
         research_request_id: Option<&str>,
     ) -> Result<Option<BusinessPeriod>, ProxyError> {
         let result = self
-            .key_store
+            .store()?
             .record_upstream_reconciliation_usage(
                 token_id,
                 key_id,
@@ -120,7 +123,7 @@ impl TavilyProxy {
         request_id: &str,
     ) -> Result<bool, ProxyError> {
         let changed = self
-            .key_store
+            .store()?
             .mark_upstream_reconciliation_research_terminal(request_id)
             .await?;
         if changed {
@@ -135,7 +138,7 @@ impl TavilyProxy {
     ) -> Result<HashMap<String, i64>, ProxyError> {
         let now = self.backend_time.now_utc().with_timezone(&Local);
         let window = server_local_day_window_utc(now);
-        self.key_store
+        self.store()?
             .shadow_daily_reconciled_usage_for_accounts(user_ids, window.start, window.end)
             .await
     }
@@ -146,7 +149,7 @@ impl TavilyProxy {
     ) -> Result<HashMap<String, AccountShadowDailyProjection>, ProxyError> {
         let now = self.backend_time.now_utc().with_timezone(&Local);
         let window = server_local_day_window_utc(now);
-        self.key_store
+        self.store()?
             .shadow_daily_projection_for_accounts(user_ids, window.start, window.end)
             .await
     }
@@ -155,7 +158,7 @@ impl TavilyProxy {
         &self,
         timestamp: i64,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .mark_upstream_reconciliation_enqueue_error_at(timestamp)
             .await
     }
@@ -166,7 +169,7 @@ impl TavilyProxy {
         now: i64,
     ) -> Result<Option<i64>, ProxyError> {
         Ok(self
-            .key_store
+            .store()?
             .list_active_api_key_transient_backoffs(
                 &[key_id.to_string()],
                 Self::RECONCILIATION_BACKOFF_SCOPE,
@@ -267,7 +270,7 @@ impl TavilyProxy {
                 .await;
             if let Some((job_id, claim_generation)) = claimed_job
                 && !self
-                    .key_store
+                    .store()?
                     .scheduled_job_claim_is_current(job_id, claim_generation)
                     .await?
             {
@@ -304,7 +307,7 @@ impl TavilyProxy {
                     });
                     match claimed_job {
                         Some((job_id, claim_generation)) => {
-                            self.key_store
+                            self.store()?
                                 .record_upstream_reconciliation_research_poll_claimed(
                                     &candidate.request_id,
                                     next_poll_at,
@@ -316,7 +319,7 @@ impl TavilyProxy {
                                 .await?
                         }
                         None => {
-                            self.key_store
+                            self.store()?
                                 .record_upstream_reconciliation_research_poll(
                                     &candidate.request_id,
                                     next_poll_at,
@@ -337,7 +340,7 @@ impl TavilyProxy {
                         break;
                     }
                     if claimed_job.is_none() {
-                        self.key_store
+                        self.store()?
                             .clear_api_key_transient_backoff_scope(
                                 &candidate.key_id,
                                 Self::RESEARCH_CREDENTIALS_BACKOFF_SCOPE,
@@ -347,7 +350,7 @@ impl TavilyProxy {
                     }
                     match claimed_job {
                         Some((job_id, claim_generation)) => {
-                            self.key_store
+                            self.store()?
                                 .mark_upstream_reconciliation_research_terminal_claimed(
                                     &candidate.request_id,
                                     job_id,
@@ -356,7 +359,7 @@ impl TavilyProxy {
                                 .await?;
                         }
                         None => {
-                            self.key_store
+                            self.store()?
                                 .mark_upstream_reconciliation_research_terminal(
                                     &candidate.request_id,
                                 )
@@ -379,7 +382,7 @@ impl TavilyProxy {
                         break;
                     }
                     if claimed_job.is_none() {
-                        self.key_store
+                        self.store()?
                             .clear_api_key_transient_backoff_scope(
                                 &candidate.key_id,
                                 Self::RESEARCH_CREDENTIALS_BACKOFF_SCOPE,
@@ -389,7 +392,7 @@ impl TavilyProxy {
                     }
                     match claimed_job {
                         Some((job_id, claim_generation)) => {
-                            self.key_store
+                            self.store()?
                                 .record_upstream_reconciliation_research_poll_claimed(
                                     &candidate.request_id,
                                     now.saturating_add(120),
@@ -401,7 +404,7 @@ impl TavilyProxy {
                                 .await?
                         }
                         None => {
-                            self.key_store
+                            self.store()?
                                 .record_upstream_reconciliation_research_poll(
                                     &candidate.request_id,
                                     now.saturating_add(120),
@@ -419,7 +422,7 @@ impl TavilyProxy {
                             "durable Research drain must handle unavailable polls".to_string(),
                         ));
                     }
-                    self.key_store
+                    self.store()?
                         .mark_upstream_reconciliation_research_unavailable(
                             &candidate.request_id,
                             "not_found",
@@ -502,7 +505,7 @@ impl TavilyProxy {
                     };
                     match claimed_job {
                         Some((job_id, claim_generation)) => {
-                            self.key_store
+                            self.store()?
                                 .record_upstream_reconciliation_research_poll_claimed(
                                     &candidate.request_id,
                                     next_poll_at,
@@ -514,7 +517,7 @@ impl TavilyProxy {
                                 .await?
                         }
                         None => {
-                            self.key_store
+                            self.store()?
                                 .record_upstream_reconciliation_research_poll(
                                     &candidate.request_id,
                                     next_poll_at,
@@ -595,7 +598,7 @@ impl TavilyProxy {
         job_id: i64,
         claim_generation: i64,
     ) -> Result<ReconciliationProjectionSliceOutcome, ProxyError> {
-        let store = Arc::clone(&self.key_store);
+        let store = Arc::clone(self.store()?);
         tokio::spawn(async move {
             store
                 .advance_upstream_reconciliation_work_projection_claimed(
@@ -689,7 +692,7 @@ impl TavilyProxy {
         // A PostgreSQL deployment has no single-writer pool to admit against, so the SQLite
         // bulk permit that used to gate candidate preparation here has no analogue.
         let run_admission_state = match self
-            .key_store
+            .store()?
             .upstream_reconciliation_run_admission_state(claimed_job)
             .await
         {
@@ -718,10 +721,10 @@ impl TavilyProxy {
                 job_type = "upstream_reconciliation",
                 candidate_count = 0_i64,
             );
-            self.key_store
+            self.store()?
                 .mark_upstream_reconciliation_run_completed_at(self.backend_time.now_ts())
                 .await?;
-            self.key_store
+            self.store()?
                 .record_upstream_reconciliation_engine_observation(
                     ReconciliationRunObservationWrite {
                         claimed_job,
@@ -768,7 +771,7 @@ impl TavilyProxy {
         let local_backoff_level = run_admission_state.local_backoff_level;
         let local_backoff_until = run_admission_state.local_backoff_until;
         if local_backoff_until > now {
-            self.key_store
+            self.store()?
                 .mark_upstream_reconciliation_run_completed_at(now)
                 .await?;
             tracing::debug!(
@@ -812,7 +815,7 @@ impl TavilyProxy {
             return Ok(ReconciliationEngine::deferred(self, "local_pressure"));
         } else {
             candidate_batch = match self
-                .key_store
+                .store()?
                 .next_upstream_reconciliation_candidates(20)
                 .await
             {
@@ -845,7 +848,7 @@ impl TavilyProxy {
                         .advance_claimed_reconciliation_projection_safe(job_id, claim_generation)
                         .await,
                     None => {
-                        self.key_store
+                        self.store()?
                             .advance_upstream_reconciliation_work_projection()
                             .await
                     }
@@ -858,7 +861,7 @@ impl TavilyProxy {
                             && std::time::Instant::now() < preparation_deadline
                         {
                             candidate_batch = match self
-                                .key_store
+                                .store()?
                                 .next_upstream_reconciliation_candidates(20)
                                 .await
                             {
@@ -929,7 +932,7 @@ impl TavilyProxy {
             deferred!("local_pressure");
             } else {
                 match self
-                    .key_store
+                    .store()?
                     .reconciliation_key_ids_batch(&candidate_keys)
                     .await
                 {
@@ -960,7 +963,7 @@ impl TavilyProxy {
                 deferred!("local_pressure");
             } else {
                 match self
-                    .key_store
+                    .store()?
                     .list_active_api_key_transient_backoffs(
                         &all_key_ids.into_iter().collect::<Vec<_>>(),
                         Self::RECONCILIATION_BACKOFF_SCOPE,
@@ -990,7 +993,7 @@ impl TavilyProxy {
                 deferred!("local_pressure");
             }
             match self
-                .key_store
+                .store()?
                 .reconciliation_local_billed_credits_batch(&candidates)
                 .await
             {
@@ -1017,7 +1020,7 @@ impl TavilyProxy {
         // finalization.
         let mut research_reservation_read_budget_deferred = false;
         let research_reservation_required = claimed_job.is_none() && match self
-            .key_store
+            .store()?
             .has_due_upstream_reconciliation_research()
             .await
         {
@@ -1141,7 +1144,7 @@ impl TavilyProxy {
                     .cloned()
                     .unwrap_or_default();
                 let observed_key_usage = self
-                    .key_store
+                    .store()?
                     .reconciliation_key_observations(&candidate, work_generation, &key_ids)
                     .await?;
                 if !remote_request_started
@@ -1164,7 +1167,7 @@ impl TavilyProxy {
                 let mut successful_key_count = observed_key_usage.len();
                 if key_count == 0 {
                     other_retry_windows += 1;
-                    self.key_store
+                    self.store()?
                         .mark_reconciliation_retry(
                             &candidate,
                             "waiting",
@@ -1233,7 +1236,7 @@ impl TavilyProxy {
                         break;
                     }
                     let reservation_id = match self
-                        .key_store
+                        .store()?
                         .reserve_upstream_usage_attempt(&key_id)
                         .await?
                     {
@@ -1248,7 +1251,7 @@ impl TavilyProxy {
                         }
                     };
                     let mut reservation = UpstreamUsageAttemptReservation::new(
-                        Arc::clone(&self.key_store),
+                        Arc::clone(self.store()?),
                         reservation_id,
                     );
                     if !remote_request_started
@@ -1337,7 +1340,7 @@ impl TavilyProxy {
                             upstream_usage = upstream_usage.saturating_add(usage);
                             successful_key_count += 1;
                             let persisted = self
-                                .key_store
+                                .store()?
                                 .persist_reconciliation_key_observations(
                                     &candidate,
                                     work_generation,
@@ -1456,7 +1459,7 @@ impl TavilyProxy {
                         }
                         if let Some((job_id, claim_generation)) = claimed_job
                             && !self
-                                .key_store
+                                .store()?
                                 .scheduled_job_claim_is_current(job_id, claim_generation)
                                 .await?
                         {
@@ -1495,7 +1498,7 @@ impl TavilyProxy {
                                     .map_or(cooldown_until, |current| current.min(cooldown_until)),
                             );
                         }
-                        self.key_store
+                        self.store()?
                             .mark_reconciliation_retry(
                                 &candidate,
                                 if reason_kind == RECONCILIATION_RETRY_REASON_UPSTREAM_429 {
@@ -1552,7 +1555,7 @@ impl TavilyProxy {
                     if key_count > 1 {
                         multi_key_pending = multi_key_pending.saturating_add(1);
                     }
-                    self.key_store
+                    self.store()?
                         .mark_reconciliation_retry(
                             &candidate,
                             "waiting",
@@ -1572,7 +1575,7 @@ impl TavilyProxy {
                     remote_attempt_limit_reached = true;
                     budget_exhausted = true;
                     other_retry_windows += 1;
-                    self.key_store
+                    self.store()?
                         .mark_reconciliation_retry(
                             &candidate,
                             "waiting",
@@ -1674,7 +1677,7 @@ impl TavilyProxy {
         }
         if let Some((job_id, claim_generation)) = claimed_job
             && !self
-                .key_store
+                .store()?
                 .scheduled_job_claim_is_current(job_id, claim_generation)
                 .await?
         {
@@ -1720,7 +1723,7 @@ impl TavilyProxy {
             && !(remote_attempt_budget_deferred || main_remote_budget_deferred)
         {
             match self
-                .key_store
+                .store()?
                 .next_upstream_reconciliation_research_candidates(80)
                 .await
             {
@@ -1975,12 +1978,12 @@ impl TavilyProxy {
                     previous_budget_exhausted,
                 ) = await_reconciliation_post_process(
                     post_process_deadline,
-                    self.key_store.upstream_reconciliation_last_run_stats(),
+                    self.store()?.upstream_reconciliation_last_run_stats(),
                 )
                 .await?;
                 let observation_result = await_reconciliation_post_process(
                     post_process_deadline,
-                    self.key_store.record_upstream_reconciliation_run_stats(
+                    self.store()?.record_upstream_reconciliation_run_stats(
                         started_at.elapsed().as_millis().min(i64::MAX as u128) as i64,
                         attempted_candidate_count,
                         settled,
@@ -2032,7 +2035,7 @@ impl TavilyProxy {
                 );
                 let (_, previous_local_backoff_level, _) = await_reconciliation_post_process(
                     post_process_deadline,
-                    self.key_store.upstream_reconciliation_local_backoff_state(),
+                    self.store()?.upstream_reconciliation_local_backoff_state(),
                 )
                 .await?;
                 let (local_pressure_streak, local_backoff_level, local_backoff_until) =
@@ -2042,7 +2045,7 @@ impl TavilyProxy {
                             Some((job_id, claim_generation)) => {
                                 await_reconciliation_post_process(
                                     post_process_deadline,
-                                    self.key_store
+                                    self.store()?
                                         .update_upstream_reconciliation_local_backoff_claimed(
                                             true,
                                             now,
@@ -2055,7 +2058,7 @@ impl TavilyProxy {
                             None => {
                                 await_reconciliation_post_process(
                                     post_process_deadline,
-                                    self.key_store
+                                    self.store()?
                                         .update_upstream_reconciliation_local_backoff(true, now),
                                 )
                                 .await?
@@ -2069,7 +2072,7 @@ impl TavilyProxy {
                             Some((job_id, claim_generation)) => {
                                 await_reconciliation_post_process(
                                     post_process_deadline,
-                                    self.key_store
+                                    self.store()?
                                         .update_upstream_reconciliation_local_backoff_claimed(
                                             false,
                                             now,
@@ -2082,7 +2085,7 @@ impl TavilyProxy {
                             None => {
                                 await_reconciliation_post_process(
                                     post_process_deadline,
-                                    self.key_store.update_upstream_reconciliation_local_backoff(
+                                    self.store()?.update_upstream_reconciliation_local_backoff(
                                         false, now,
                                     ),
                                 )
@@ -2090,7 +2093,7 @@ impl TavilyProxy {
                             }
                         }
                     } else {
-                        self.key_store.upstream_reconciliation_local_backoff_state().await?
+                        self.store()?.upstream_reconciliation_local_backoff_state().await?
                     };
                 if local_backoff_level > previous_local_backoff_level {
                     tracing::warn!(
@@ -2128,7 +2131,7 @@ impl TavilyProxy {
                     .max();
                 await_reconciliation_post_process(
                     post_process_deadline,
-                    self.key_store.record_upstream_reconciliation_engine_observation(
+                    self.store()?.record_upstream_reconciliation_engine_observation(
                         ReconciliationRunObservationWrite {
                             claimed_job,
                             mode: run_mode,
@@ -2296,7 +2299,7 @@ impl TavilyProxy {
         &self,
         older_than_secs: i64,
     ) -> Result<Vec<String>, ProxyError> {
-        self.key_store
+        self.store()?
             .list_keys_pending_quota_sync(older_than_secs)
             .await
     }
@@ -2306,7 +2309,7 @@ impl TavilyProxy {
         active_within_secs: i64,
         stale_after_secs: i64,
     ) -> Result<Vec<String>, ProxyError> {
-        self.key_store
+        self.store()?
             .list_keys_pending_hot_quota_sync(active_within_secs, stale_after_secs)
             .await
     }
@@ -2328,7 +2331,7 @@ impl TavilyProxy {
         source: &str,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
-        self.key_store
+        self.store()?
             .record_quota_sync_sample(key_id, limit, remaining, now, source)
             .await?;
         self.clear_transient_backoffs_after_success(key_id, source, None)
@@ -2404,15 +2407,15 @@ impl TavilyProxy {
         api_key: &str,
         actor: MaintenanceActor,
     ) -> Result<bool, ProxyError> {
-        let Some(key_id) = self.key_store.fetch_api_key_id_by_secret(api_key).await? else {
+        let Some(key_id) = self.store()?.fetch_api_key_id_by_secret(api_key).await? else {
             return Ok(false);
         };
-        let before = self.key_store.fetch_key_state_snapshot(&key_id).await?;
-        let changed = self.key_store.mark_quota_exhausted(api_key).await?;
+        let before = self.store()?.fetch_key_state_snapshot(&key_id).await?;
+        let changed = self.store()?.mark_quota_exhausted(api_key).await?;
         if changed {
             let created_at = self.backend_time.now_ts();
-            let after = self.key_store.fetch_key_state_snapshot(&key_id).await?;
-            self.key_store
+            let after = self.store()?.fetch_key_state_snapshot(&key_id).await?;
+            self.store()?
                 .insert_api_key_maintenance_record(ApiKeyMaintenanceRecord {
                     id: nanoid!(12),
                     key_id: key_id.clone(),
@@ -2434,7 +2437,7 @@ impl TavilyProxy {
                     created_at,
                 })
                 .await?;
-            self.key_store
+            self.store()?
                 .record_manual_key_breakage_fanout(
                     &key_id,
                     STATUS_EXHAUSTED,
@@ -2607,7 +2610,7 @@ impl TavilyProxy {
     pub async fn rollup_token_usage_stats(&self) -> Result<(i64, Option<i64>), ProxyError> {
         let mut retry_idx = 0usize;
         loop {
-            match self.key_store.rollup_token_usage_stats().await {
+            match self.store()?.rollup_token_usage_stats().await {
                 Ok(result) => return Ok(result),
                 Err(err)
                     if is_transient_write_error(&err)
@@ -2639,7 +2642,7 @@ impl TavilyProxy {
         let mut retry_idx = 0usize;
         loop {
             match self
-                .key_store
+                .store()?
                 .rebuild_token_usage_stats_for_tokens(token_ids)
                 .await
             {
@@ -2673,14 +2676,14 @@ impl TavilyProxy {
     pub async fn gc_auth_token_logs(&self) -> Result<i64, ProxyError> {
         let current_local_day_start = local_day_bucket_start_utc_ts(self.backend_time.now_ts());
         let retention_days = self
-            .key_store
+            .store()?
             .effective_auth_token_log_retention_days()
             .await?;
         let threshold = shift_local_day_start_utc_ts(
             current_local_day_start,
             -((retention_days - 1) as i32),
         );
-        let deleted = self.key_store.delete_old_auth_token_logs(threshold).await?;
+        let deleted = self.store()?.delete_old_auth_token_logs(threshold).await?;
         Ok(deleted)
     }
 
@@ -2712,13 +2715,13 @@ impl TavilyProxy {
         &self,
         options: RequestLogsGcOptions,
     ) -> Result<RequestLogsGcReport, ProxyError> {
-        let settings = self.key_store.get_system_settings().await?;
+        let settings = self.store()?.get_system_settings().await?;
         let retention_days = settings.request_log_retention.max_log_retention_days;
         let threshold = configured_request_logs_retention_threshold_utc_ts_at(
             retention_days,
             self.backend_time.local_now(),
         );
-        self.key_store
+        self.store()?
             .delete_old_request_logs_bounded(
                 threshold,
                 options,
@@ -2730,20 +2733,22 @@ impl TavilyProxy {
 
     pub async fn gc_mcp_sessions(&self) -> Result<i64, ProxyError> {
         let now = self.backend_time.now_ts();
-        self.key_store
+        self.store()?
             .delete_stale_mcp_sessions(now, now - MCP_SESSION_RETENTION_SECS)
             .await
     }
 
     pub async fn gc_mcp_session_init_backoffs(&self) -> Result<i64, ProxyError> {
-        self.key_store
+        self.store()?
             .delete_expired_api_key_transient_backoffs(self.backend_time.now_ts())
             .await
     }
 
     pub async fn linuxdo_user_tag_binding_refresh_wait_secs(&self, max_age_secs: i64) -> i64 {
-        match self
-            .key_store
+        let Some(store) = self.key_store.get() else {
+            return max_age_secs.max(0);
+        };
+        match store
             .linuxdo_user_tag_binding_refresh_wait_secs(max_age_secs)
             .await
         {
@@ -2760,8 +2765,10 @@ impl TavilyProxy {
     }
 
     pub async fn linuxdo_user_tag_binding_refresh_due(&self, max_age_secs: i64) -> bool {
-        match self
-            .key_store
+        let Some(store) = self.key_store.get() else {
+            return false;
+        };
+        match store
             .linuxdo_user_tag_binding_refresh_due(max_age_secs)
             .await
         {
@@ -2778,7 +2785,7 @@ impl TavilyProxy {
     }
 
     pub async fn refresh_linuxdo_user_tag_bindings(&self) -> Result<i64, ProxyError> {
-        self.key_store.refresh_linuxdo_user_tag_bindings().await
+        self.store()?.refresh_linuxdo_user_tag_bindings().await
     }
 
     /// Job logging helpers
@@ -2788,7 +2795,7 @@ impl TavilyProxy {
         key_id: Option<&str>,
         attempt: i64,
     ) -> Result<i64, ProxyError> {
-        self.key_store
+        self.store()?
             .scheduled_job_start(job_type, key_id, attempt)
             .await
     }
@@ -2800,7 +2807,7 @@ impl TavilyProxy {
         key_id: Option<&str>,
         attempt: i64,
     ) -> Result<i64, ProxyError> {
-        self.key_store
+        self.store()?
             .scheduled_job_start_with_source(job_type, trigger_source, key_id, attempt)
             .await
     }
@@ -2812,7 +2819,7 @@ impl TavilyProxy {
         key_id: Option<&str>,
         attempt: i64,
     ) -> Result<Option<i64>, ProxyError> {
-        self.key_store
+        self.store()?
             .scheduled_job_claim(job_type, trigger_source, key_id, attempt)
             .await
     }
@@ -2824,7 +2831,7 @@ impl TavilyProxy {
         key_id: Option<&str>,
         attempt: i64,
     ) -> Result<ScheduledJobEnqueueResult, ProxyError> {
-        self.key_store
+        self.store()?
             .scheduled_job_enqueue(job_type, trigger_source, key_id, attempt)
             .await
     }
@@ -2836,7 +2843,7 @@ impl TavilyProxy {
         key_id: Option<&str>,
         attempt: i64,
     ) -> Result<ScheduledJobEnqueueResult, ProxyError> {
-        self.key_store
+        self.store()?
             .scheduled_job_enqueue_foreground(job_type, trigger_source, key_id, attempt)
             .await
     }
@@ -2849,13 +2856,13 @@ impl TavilyProxy {
         attempt: i64,
         available_at: i64,
     ) -> Result<ScheduledJobEnqueueResult, ProxyError> {
-        self.key_store
+        self.store()?
             .scheduled_job_enqueue_at(job_type, trigger_source, key_id, attempt, available_at)
             .await
     }
 
     pub async fn ensure_upstream_reconciliation_research_drain_job(&self) -> Result<(), ProxyError> {
-        self.key_store.ensure_upstream_reconciliation_research_drain_job().await
+        self.store()?.ensure_upstream_reconciliation_research_drain_job().await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2869,7 +2876,7 @@ impl TavilyProxy {
         message: Option<&str>,
         available_at: i64,
     ) -> Result<ScheduledJobEnqueueResult, ProxyError> {
-        self.key_store
+        self.store()?
             .scheduled_job_finish_and_enqueue_auto_at(
                 job_id,
                 claim_generation,
@@ -2894,7 +2901,7 @@ impl TavilyProxy {
         message: Option<&str>,
         available_at: i64,
     ) -> Result<ScheduledJobEnqueueResult, ProxyError> {
-        self.key_store
+        self.store()?
             .scheduled_job_finish_and_enqueue_auto_at_with_status(
                 job_id,
                 claim_generation,
@@ -2934,7 +2941,7 @@ impl TavilyProxy {
         retry_at: i64,
         projection_accepted_progress: bool,
     ) -> Result<ScheduledJobEnqueueResult, ProxyError> {
-        self.key_store
+        self.store()?
             .finalize_deferred_upstream_reconciliation_claim_with_progress(
                 job_id,
                 claim_generation,
@@ -2951,7 +2958,7 @@ impl TavilyProxy {
         job_id: i64,
         claim_generation: i64,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .update_upstream_reconciliation_local_backoff_claimed(
                 false,
                 self.backend_time.now_ts(),
@@ -2969,20 +2976,20 @@ impl TavilyProxy {
         status: &str,
         message: Option<&str>,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .scheduled_job_finish_claimed(job_id, claim_generation, status, message)
             .await
     }
 
     pub async fn ensure_auth_token_logs_alert_time_index(&self) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .ensure_auth_token_logs_alert_time_index()
             .await
     }
 
     pub async fn upstream_reconciliation_backoff_until(&self) -> Result<i64, ProxyError> {
         let (_, _, local_backoff_until) = self
-            .key_store
+            .store()?
             .upstream_reconciliation_local_backoff_state()
             .await?;
         Ok(local_backoff_until)
@@ -2991,26 +2998,26 @@ impl TavilyProxy {
     pub async fn upstream_reconciliation_continuation_at(
         &self,
     ) -> Result<Option<i64>, ProxyError> {
-        self.key_store.upstream_reconciliation_continuation_at().await
+        self.store()?.upstream_reconciliation_continuation_at().await
     }
 
     pub async fn upstream_reconciliation_representative_available_at(
         &self,
     ) -> Result<Option<i64>, ProxyError> {
-        self.key_store
+        self.store()?
             .upstream_reconciliation_representative_available_at()
             .await
     }
 
     pub async fn ensure_upstream_reconciliation_representative_job(&self) -> Result<(), ProxyError> {
-        self.key_store.ensure_upstream_reconciliation_representative_job().await
+        self.store()?.ensure_upstream_reconciliation_representative_job().await
     }
 
     pub async fn record_upstream_reconciliation_budget_exhausted(
         &self,
         duration_ms: i64,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .record_upstream_reconciliation_run_stats(duration_ms, 0, 0, 0, 0, true)
             .await
     }
@@ -3019,7 +3026,7 @@ impl TavilyProxy {
         &self,
         limit: usize,
     ) -> Result<Vec<QueuedScheduledJob>, ProxyError> {
-        self.key_store.fetch_queued_scheduled_jobs(limit).await
+        self.store()?.fetch_queued_scheduled_jobs(limit).await
     }
 
     pub async fn fetch_aged_queued_scheduled_job_by_type(
@@ -3027,7 +3034,7 @@ impl TavilyProxy {
         job_type: &str,
         minimum_eligible_wait_secs: i64,
     ) -> Result<Option<QueuedScheduledJob>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_aged_queued_scheduled_job_by_type(job_type, minimum_eligible_wait_secs)
             .await
     }
@@ -3036,44 +3043,50 @@ impl TavilyProxy {
         &self,
         excluded_job_types: &[&str],
     ) -> Result<Option<QueuedScheduledJob>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_next_queued_scheduled_job_excluding_types(excluded_job_types)
             .await
     }
 
     pub async fn next_queued_scheduled_job_available_at(&self) -> Result<Option<i64>, ProxyError> {
-        self.key_store.next_queued_scheduled_job_available_at().await
+        self.store()?.next_queued_scheduled_job_available_at().await
     }
 
     pub async fn scheduled_job_mark_running(
         &self,
         job_id: i64,
     ) -> Result<Option<JobLog>, ProxyError> {
-        self.key_store.scheduled_job_mark_running(job_id).await
+        self.store()?.scheduled_job_mark_running(job_id).await
     }
 
     pub async fn scheduled_job_by_id(&self, job_id: i64) -> Result<Option<JobLog>, ProxyError> {
-        self.key_store.scheduled_job_by_id(job_id).await
+        self.store()?.scheduled_job_by_id(job_id).await
     }
 
     pub async fn abandon_running_scheduled_jobs(&self) -> Result<u64, ProxyError> {
-        self.key_store.abandon_running_scheduled_jobs().await
+        self.store()?.abandon_running_scheduled_jobs().await
     }
 
     pub async fn abandon_active_scheduled_jobs(&self) -> Result<u64, ProxyError> {
-        self.key_store.abandon_active_scheduled_jobs().await
+        self.store()?.abandon_active_scheduled_jobs().await
     }
 
     pub async fn recover_stale_scheduled_jobs(&self) -> Result<u64, ProxyError> {
-        self.key_store.recover_stale_scheduled_jobs().await
+        self.store()?.recover_stale_scheduled_jobs().await
     }
 
     pub fn sqlite_database_path(&self) -> &str {
-        &self.key_store.database_path
+        self.key_store
+            .get()
+            .map(|store| store.database_path.as_str())
+            .unwrap_or("")
     }
 
     pub fn sqlite_observability_database_path(&self) -> Option<&str> {
-        self.key_store.observability_database_path.as_deref()
+        self.key_store
+            .get()?
+            .observability_database_path
+            .as_deref()
     }
 
     pub async fn scheduled_job_finish(
@@ -3082,7 +3095,7 @@ impl TavilyProxy {
         status: &str,
         message: Option<&str>,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .scheduled_job_finish(job_id, status, message)
             .await
     }
@@ -3092,20 +3105,20 @@ impl TavilyProxy {
         job_id: i64,
         message: Option<&str>,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .scheduled_job_update_message(job_id, message)
             .await
     }
 
     pub async fn list_recent_jobs(&self, limit: usize) -> Result<Vec<JobLog>, ProxyError> {
-        self.key_store.list_recent_jobs(limit).await
+        self.store()?.list_recent_jobs(limit).await
     }
 
     pub async fn list_recent_job_signatures(
         &self,
         limit: usize,
     ) -> Result<Vec<(i64, String, Option<i64>)>, ProxyError> {
-        self.key_store.list_recent_job_signatures(limit).await
+        self.store()?.list_recent_job_signatures(limit).await
     }
 
     pub async fn list_recent_jobs_paginated(
@@ -3114,7 +3127,7 @@ impl TavilyProxy {
         page: usize,
         per_page: usize,
     ) -> Result<(Vec<JobLog>, i64, JobGroupCounts), ProxyError> {
-        self.key_store
+        self.store()?
             .list_recent_jobs_paginated(group, page, per_page)
             .await
     }

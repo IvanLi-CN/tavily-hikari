@@ -16,7 +16,7 @@ use std::sync::{
 
 #[derive(Clone, Debug)]
 struct TokenQuota {
-    store: Arc<KeyStore>,
+    store: Option<Arc<KeyStore>>,
     cleanup: Arc<Mutex<CleanupState>>,
     hourly_limit: i64,
     daily_limit: i64,
@@ -28,7 +28,7 @@ struct TokenQuota {
 /// requests, regardless of MCP method or HTTP endpoint.
 #[derive(Clone, Debug)]
 struct TokenRequestLimit {
-    store: Arc<KeyStore>,
+    store: Option<Arc<KeyStore>>,
     backend: RequestRateLimitBackend,
     request_limit: Arc<AtomicI64>,
     window_minutes: i64,
@@ -38,7 +38,7 @@ struct TokenRequestLimit {
 
 #[derive(Clone, Debug)]
 struct UserBusinessCalls1hWindow {
-    store: Arc<KeyStore>,
+    store: Option<Arc<KeyStore>>,
     backend: UserBusinessCalls1hBackend,
     window_minutes: i64,
     rolling_window_secs: i64,
@@ -700,8 +700,51 @@ impl Drop for AnalysisPressureLoadGuard {
     }
 }
 
+/// Store attachment for one proxy runtime.
+///
+/// The combined `all` role and the dedicated `control` role always attach a store. The
+/// dedicated `core` role starts without one and reaches storage only through
+/// [`TavilyProxy::store`], which reports `ProxyError::StoreUnavailable` instead of panicking.
+///
+/// `Deref` stays available for the storeful control plane and for tests that inspect the
+/// database directly; it is a guard rail, not an API for request paths.
+#[derive(Debug)]
+pub(crate) struct KeyStoreSlot(Option<Arc<KeyStore>>);
+
+impl KeyStoreSlot {
+    pub(crate) fn attached(store: Arc<KeyStore>) -> Self {
+        Self(Some(store))
+    }
+
+    pub(crate) fn detached() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn get(&self) -> Option<&Arc<KeyStore>> {
+        self.0.as_ref()
+    }
+
+    pub(crate) fn require(&self) -> Result<&Arc<KeyStore>, ProxyError> {
+        self.0.as_ref().ok_or(ProxyError::StoreUnavailable)
+    }
+
+    fn clone_slot(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl std::ops::Deref for KeyStoreSlot {
+    type Target = Arc<KeyStore>;
+
+    fn deref(&self) -> &Arc<KeyStore> {
+        self.0
+            .as_ref()
+            .expect("key store is not attached in the core-only role")
+    }
+}
+
 /// 负责均衡 Tavily API key 并透传请求的代理。
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct TavilyProxy {
     pub(crate) client: Client,
     pub(crate) forward_proxy_clients: forward_proxy::ForwardProxyClientPool,
@@ -712,7 +755,7 @@ pub struct TavilyProxy {
     pub(crate) forward_proxy_trace_overrides: Arc<Mutex<HashMap<String, (String, String)>>>,
     pub(crate) xray_supervisor: Arc<Mutex<forward_proxy::XraySupervisor>>,
     pub(crate) upstream: Url,
-    pub(crate) key_store: Arc<KeyStore>,
+    pub(crate) key_store: KeyStoreSlot,
     pub(crate) upstream_origin: String,
     pub(crate) api_key_geo_origin: String,
     token_quota: TokenQuota,
@@ -754,6 +797,73 @@ pub struct TavilyProxy {
     /// Attached only in the dedicated core role. The combined `all` role keeps the
     /// database-backed rollback path and never populates this slot.
     core_runtime: Arc<std::sync::OnceLock<Arc<crate::core::CoreRuntime>>>,
+}
+
+impl Clone for TavilyProxy {
+    fn clone(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            forward_proxy_clients: self.forward_proxy_clients.clone(),
+            forward_proxy: self.forward_proxy.clone(),
+            forward_proxy_affinity: self.forward_proxy_affinity.clone(),
+            forward_proxy_trace_url: self.forward_proxy_trace_url.clone(),
+            #[cfg(test)]
+            forward_proxy_trace_overrides: self.forward_proxy_trace_overrides.clone(),
+            xray_supervisor: self.xray_supervisor.clone(),
+            upstream: self.upstream.clone(),
+            key_store: self.key_store.clone_slot(),
+            upstream_origin: self.upstream_origin.clone(),
+            api_key_geo_origin: self.api_key_geo_origin.clone(),
+            token_quota: self.token_quota.clone(),
+            token_request_limit: self.token_request_limit.clone(),
+            user_business_calls_1h_window: self.user_business_calls_1h_window.clone(),
+            user_business_call_bridge_diagnostics: self
+                .user_business_call_bridge_diagnostics
+                .clone(),
+            research_request_affinity: self.research_request_affinity.clone(),
+            research_request_owner_affinity: self.research_request_owner_affinity.clone(),
+            summary_windows_cache: self.summary_windows_cache.clone(),
+            dashboard_quota_charge_cache: self.dashboard_quota_charge_cache.clone(),
+            dashboard_hourly_request_window_cache: self
+                .dashboard_hourly_request_window_cache
+                .clone(),
+            user_rankings_cache: self.user_rankings_cache.clone(),
+            analysis_pressure_cache: self.analysis_pressure_cache.clone(),
+            maintenance_runtime: self.maintenance_runtime.clone(),
+            background_task_owner: self.background_task_owner.clone(),
+            token_billing_locks: self.token_billing_locks.clone(),
+            mcp_session_init_locks: self.mcp_session_init_locks.clone(),
+            mcp_session_request_locks: self.mcp_session_request_locks.clone(),
+            low_quota_depletion_threshold: self.low_quota_depletion_threshold,
+            forward_proxy_runtime_started: self.forward_proxy_runtime_started.clone(),
+            forward_proxy_runtime_transition_lock: self
+                .forward_proxy_runtime_transition_lock
+                .clone(),
+            post_ready_serving_tasks_started: self.post_ready_serving_tasks_started.clone(),
+            post_ready_serving_tasks_suppressed_logged: self
+                .post_ready_serving_tasks_suppressed_logged
+                .clone(),
+            user_business_calls_backfill_started: self.user_business_calls_backfill_started.clone(),
+            server_pressure_rebuild_phase: self.server_pressure_rebuild_phase.clone(),
+            server_pressure_rebuild_generation: self.server_pressure_rebuild_generation.clone(),
+            server_pressure_rebuild_transition_gate: self
+                .server_pressure_rebuild_transition_gate
+                .clone(),
+            server_pressure_rebuild_buffered_events: self
+                .server_pressure_rebuild_buffered_events
+                .clone(),
+            observability_deferred_writer: self.observability_deferred_writer.clone(),
+            #[cfg(test)]
+            server_pressure_tail_replay_test_gate: self
+                .server_pressure_tail_replay_test_gate
+                .clone(),
+            #[cfg(test)]
+            reconciliation_controlled_retry: self.reconciliation_controlled_retry.clone(),
+            health_readiness_grace_until: self.health_readiness_grace_until,
+            backend_time: self.backend_time.clone(),
+            core_runtime: self.core_runtime.clone(),
+        }
+    }
 }
 
 /// Admission token for a bounded maintenance SQLite slice. Bulk work retains
@@ -1100,7 +1210,7 @@ include!("proxy_forward_proxy_maintenance.rs");
 include!("proxy_maintenance.rs");
 
 impl TokenQuota {
-    pub(crate) fn new(store: Arc<KeyStore>, backend_time: BackendTime) -> Self {
+    pub(crate) fn new(store: Option<Arc<KeyStore>>, backend_time: BackendTime) -> Self {
         Self {
             store,
             cleanup: Arc::new(Mutex::new(CleanupState::default())),
@@ -1111,8 +1221,16 @@ impl TokenQuota {
         }
     }
 
+    fn require_store(&self) -> Result<&Arc<KeyStore>, ProxyError> {
+        self.store.as_ref().ok_or(ProxyError::StoreUnavailable)
+    }
+
     pub(crate) async fn resolve_subject(&self, token_id: &str) -> Result<QuotaSubject, ProxyError> {
-        if let Some(user_id) = self.store.find_user_id_by_token_fresh(token_id).await? {
+        if let Some(user_id) = self
+            .require_store()?
+            .find_user_id_by_token_fresh(token_id)
+            .await?
+        {
             Ok(QuotaSubject::Account(user_id))
         } else {
             Ok(QuotaSubject::Token(token_id.to_string()))
@@ -1126,11 +1244,11 @@ impl TokenQuota {
         day_end: i64,
     ) -> Result<i64, ProxyError> {
         let current_day = self
-            .store
+            .require_store()?
             .sum_usage_buckets(token_id, GRANULARITY_DAY, day_start)
             .await?;
         let legacy_same_day = self
-            .store
+            .require_store()?
             .sum_usage_buckets_between(token_id, GRANULARITY_HOUR, day_start, day_end)
             .await?;
         Ok(current_day + legacy_same_day)
@@ -1143,11 +1261,11 @@ impl TokenQuota {
         day_end: i64,
     ) -> Result<i64, ProxyError> {
         let current_day = self
-            .store
+            .require_store()?
             .sum_account_usage_buckets(user_id, GRANULARITY_DAY, day_start)
             .await?;
         let legacy_same_day = self
-            .store
+            .require_store()?
             .sum_account_usage_buckets_between(user_id, GRANULARITY_HOUR, day_start, day_end)
             .await?;
         Ok(current_day + legacy_same_day)
@@ -1167,7 +1285,7 @@ impl TokenQuota {
         let verdict = match self.resolve_subject(token_id).await? {
             QuotaSubject::Account(user_id) => {
                 let resolution = self
-                    .store
+                    .require_store()?
                     .resolve_account_quota_resolution(&user_id)
                     .await?;
                 let limits = resolution.effective;
@@ -1176,14 +1294,14 @@ impl TokenQuota {
                     || limits.monthly_credits_limit <= 0
                 {
                     let hourly_used = self
-                        .store
+                        .require_store()?
                         .sum_account_usage_buckets(&user_id, GRANULARITY_MINUTE, hour_window_start)
                         .await?;
                     let daily_used = self
                         .current_account_daily_used(&user_id, day_bucket, day_bucket_end)
                         .await?;
                     let monthly_used = self
-                        .store
+                        .require_store()?
                         .fetch_account_monthly_count(&user_id, month_start)
                         .await?;
                     TokenQuotaVerdict::new_without_hourly_enforcement(
@@ -1195,21 +1313,21 @@ impl TokenQuota {
                         limits.monthly_credits_limit,
                     )
                 } else {
-                    self.store
+                    self.require_store()?
                         .increment_account_usage_bucket(&user_id, minute_bucket, GRANULARITY_MINUTE)
                         .await?;
-                    self.store
+                    self.require_store()?
                         .increment_account_usage_bucket(&user_id, day_bucket, GRANULARITY_DAY)
                         .await?;
                     let hourly_used = self
-                        .store
+                        .require_store()?
                         .sum_account_usage_buckets(&user_id, GRANULARITY_MINUTE, hour_window_start)
                         .await?;
                     let daily_used = self
                         .current_account_daily_used(&user_id, day_bucket, day_bucket_end)
                         .await?;
                     let monthly_used = self
-                        .store
+                        .require_store()?
                         .increment_account_monthly_quota(&user_id, month_start)
                         .await?;
                     TokenQuotaVerdict::new_without_hourly_enforcement(
@@ -1226,22 +1344,22 @@ impl TokenQuota {
                 // Increment usage buckets and monthly quota as an approximate, cheap counter
                 // for *business* quota decisions. This path is allowed to drift slightly
                 // from the detailed logs in exchange for lower per-request overhead.
-                self.store
+                self.require_store()?
                     .increment_usage_bucket(&token_id, minute_bucket, GRANULARITY_MINUTE)
                     .await?;
-                self.store
+                self.require_store()?
                     .increment_usage_bucket(&token_id, day_bucket, GRANULARITY_DAY)
                     .await?;
 
                 let hourly_used = self
-                    .store
+                    .require_store()?
                     .sum_usage_buckets(&token_id, GRANULARITY_MINUTE, hour_window_start)
                     .await?;
                 let daily_used = self
                     .current_token_daily_used(&token_id, day_bucket, day_bucket_end)
                     .await?;
                 let monthly_used = self
-                    .store
+                    .require_store()?
                     .increment_monthly_quota(&token_id, month_start)
                     .await?;
 
@@ -1273,7 +1391,7 @@ impl TokenQuota {
 
         match self.resolve_subject(token_id).await? {
             QuotaSubject::Account(user_id) => {
-                self.store
+                self.require_store()?
                     .increment_account_usage_bucket_by(
                         &user_id,
                         minute_bucket,
@@ -1281,7 +1399,7 @@ impl TokenQuota {
                         credits,
                     )
                     .await?;
-                self.store
+                self.require_store()?
                     .increment_account_usage_bucket_by(
                         &user_id,
                         day_bucket,
@@ -1290,12 +1408,12 @@ impl TokenQuota {
                     )
                     .await?;
                 let _ = self
-                    .store
+                    .require_store()?
                     .increment_account_monthly_quota_by(&user_id, month_start, credits)
                     .await?;
             }
             QuotaSubject::Token(token_id) => {
-                self.store
+                self.require_store()?
                     .increment_usage_bucket_by(
                         &token_id,
                         minute_bucket,
@@ -1303,11 +1421,11 @@ impl TokenQuota {
                         credits,
                     )
                     .await?;
-                self.store
+                self.require_store()?
                     .increment_usage_bucket_by(&token_id, day_bucket, GRANULARITY_DAY, credits)
                     .await?;
                 let _ = self
-                    .store
+                    .require_store()?
                     .increment_monthly_quota_by(&token_id, month_start, credits)
                     .await?;
             }
@@ -1350,19 +1468,19 @@ impl TokenQuota {
         match subject {
             QuotaSubject::Account(user_id) => {
                 let limits = self
-                    .store
+                    .require_store()?
                     .resolve_account_quota_resolution(user_id)
                     .await?
                     .effective;
                 let hourly_used = self
-                    .store
+                    .require_store()?
                     .sum_account_usage_buckets(user_id, GRANULARITY_MINUTE, hour_window_start)
                     .await?;
                 let daily_used = self
                     .current_account_daily_used(user_id, day_window_start, day_window_end)
                     .await?;
                 let monthly_used = self
-                    .store
+                    .require_store()?
                     .fetch_account_monthly_count(user_id, month_start)
                     .await?;
                 Ok(TokenQuotaVerdict::new_without_hourly_enforcement(
@@ -1376,14 +1494,14 @@ impl TokenQuota {
             }
             QuotaSubject::Token(token_id) => {
                 let hourly_used = self
-                    .store
+                    .require_store()?
                     .sum_usage_buckets(token_id, GRANULARITY_MINUTE, hour_window_start)
                     .await?;
                 let daily_used = self
                     .current_token_daily_used(token_id, day_window_start, day_window_end)
                     .await?;
                 let monthly_used = self
-                    .store
+                    .require_store()?
                     .fetch_monthly_count(token_id, month_start)
                     .await?;
                 Ok(TokenQuotaVerdict::new(
@@ -1414,7 +1532,10 @@ impl TokenQuota {
         let day_window_end = next_local_day_start_utc_ts(day_window_start);
         let month_start = start_of_month(now).timestamp();
 
-        let token_bindings = self.store.list_user_bindings_for_tokens(token_ids).await?;
+        let token_bindings = self
+            .require_store()?
+            .list_user_bindings_for_tokens(token_ids)
+            .await?;
         let mut token_subjects: Vec<String> = Vec::new();
         let mut account_subjects: Vec<(String, String)> = Vec::new();
         let mut account_user_ids: Vec<String> = Vec::new();
@@ -1430,15 +1551,15 @@ impl TokenQuota {
         account_user_ids.dedup();
 
         let token_hourly_totals = self
-            .store
+            .require_store()?
             .sum_usage_buckets_bulk(&token_subjects, GRANULARITY_MINUTE, hour_window_start)
             .await?;
         let token_daily_totals = self
-            .store
+            .require_store()?
             .sum_usage_buckets_bulk(&token_subjects, GRANULARITY_DAY, day_window_start)
             .await?;
         let token_legacy_daily_totals = self
-            .store
+            .require_store()?
             .sum_usage_buckets_bulk_between(
                 &token_subjects,
                 GRANULARITY_HOUR,
@@ -1447,7 +1568,7 @@ impl TokenQuota {
             )
             .await?;
         let token_monthly_totals = self
-            .store
+            .require_store()?
             .fetch_monthly_counts(&token_subjects, month_start)
             .await?;
 
@@ -1474,11 +1595,11 @@ impl TokenQuota {
         }
         if !account_user_ids.is_empty() {
             let account_limits = self
-                .store
+                .require_store()?
                 .resolve_account_quota_limits_bulk(&account_user_ids)
                 .await?;
             let account_hourly_totals = self
-                .store
+                .require_store()?
                 .sum_account_usage_buckets_bulk(
                     &account_user_ids,
                     GRANULARITY_MINUTE,
@@ -1486,7 +1607,7 @@ impl TokenQuota {
                 )
                 .await?;
             let account_daily_totals = self
-                .store
+                .require_store()?
                 .sum_account_usage_buckets_bulk(
                     &account_user_ids,
                     GRANULARITY_DAY,
@@ -1494,7 +1615,7 @@ impl TokenQuota {
                 )
                 .await?;
             let account_legacy_daily_totals = self
-                .store
+                .require_store()?
                 .sum_account_usage_buckets_bulk_between(
                     &account_user_ids,
                     GRANULARITY_HOUR,
@@ -1503,7 +1624,7 @@ impl TokenQuota {
                 )
                 .await?;
             let account_monthly_totals = self
-                .store
+                .require_store()?
                 .fetch_account_monthly_counts(&account_user_ids, month_start)
                 .await?;
             let default_limits = AccountQuotaLimits::zero_base();
@@ -1549,81 +1670,81 @@ impl TokenQuota {
 
         if should_prune {
             let threshold = now_ts - BUCKET_RETENTION_SECS;
-            self.store
+            self.require_store()?
                 .delete_old_usage_buckets(GRANULARITY_MINUTE, threshold)
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_usage_buckets(GRANULARITY_HOUR, threshold)
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_usage_buckets(GRANULARITY_DAY, threshold)
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_account_usage_buckets(GRANULARITY_MINUTE, threshold)
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_account_usage_buckets(GRANULARITY_HOUR, threshold)
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_account_usage_buckets(GRANULARITY_DAY, threshold)
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_account_usage_rollup_buckets(
                     AccountUsageRollupMetricKind::RequestCount,
                     AccountUsageRollupBucketKind::FiveMinute,
                     now_ts.saturating_sub(ACCOUNT_USAGE_ROLLUP_FIVE_MINUTE_RETENTION_SECS),
                 )
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_account_usage_rollup_buckets(
                     AccountUsageRollupMetricKind::PrimarySuccess,
                     AccountUsageRollupBucketKind::FiveMinute,
                     now_ts.saturating_sub(ACCOUNT_USAGE_ROLLUP_FIVE_MINUTE_RETENTION_SECS),
                 )
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_account_usage_rollup_buckets(
                     AccountUsageRollupMetricKind::RequestCount,
                     AccountUsageRollupBucketKind::Day,
                     now_ts.saturating_sub(ACCOUNT_USAGE_ROLLUP_REQUEST_DAY_RETENTION_SECS),
                 )
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_account_usage_rollup_buckets(
                     AccountUsageRollupMetricKind::PrimarySuccess,
                     AccountUsageRollupBucketKind::Day,
                     now_ts.saturating_sub(ACCOUNT_USAGE_ROLLUP_REQUEST_DAY_RETENTION_SECS),
                 )
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_account_usage_rollup_buckets(
                     AccountUsageRollupMetricKind::SecondarySuccess,
                     AccountUsageRollupBucketKind::FiveMinute,
                     now_ts.saturating_sub(ACCOUNT_USAGE_ROLLUP_FIVE_MINUTE_RETENTION_SECS),
                 )
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_account_usage_rollup_buckets(
                     AccountUsageRollupMetricKind::SecondarySuccess,
                     AccountUsageRollupBucketKind::Day,
                     now_ts.saturating_sub(ACCOUNT_USAGE_ROLLUP_REQUEST_DAY_RETENTION_SECS),
                 )
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_account_usage_rollup_buckets(
                     AccountUsageRollupMetricKind::BusinessCredits,
                     AccountUsageRollupBucketKind::Hour,
                     now_ts.saturating_sub(ACCOUNT_USAGE_ROLLUP_HOUR_RETENTION_SECS),
                 )
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_account_usage_rollup_buckets(
                     AccountUsageRollupMetricKind::BusinessCredits,
                     AccountUsageRollupBucketKind::Day,
                     now_ts.saturating_sub(ACCOUNT_USAGE_ROLLUP_DAY_RETENTION_SECS),
                 )
                 .await?;
-            self.store
+            self.require_store()?
                 .delete_old_account_usage_rollup_buckets(
                     AccountUsageRollupMetricKind::BusinessCredits,
                     AccountUsageRollupBucketKind::Month,
@@ -1640,7 +1761,7 @@ impl TokenQuota {
 }
 
 impl TokenRequestLimit {
-    pub(crate) fn new(store: Arc<KeyStore>, backend_time: BackendTime) -> Self {
+    pub(crate) fn new(store: Option<Arc<KeyStore>>, backend_time: BackendTime) -> Self {
         Self {
             store,
             backend: RequestRateLimitBackend::Memory(Arc::new(
@@ -1651,6 +1772,10 @@ impl TokenRequestLimit {
             window_secs: request_rate_limit_window_secs(),
             backend_time,
         }
+    }
+
+    fn require_store(&self) -> Result<&Arc<KeyStore>, ProxyError> {
+        self.store.as_ref().ok_or(ProxyError::StoreUnavailable)
     }
 
     pub(crate) fn current_request_limit(&self) -> i64 {
@@ -1781,7 +1906,11 @@ impl TokenRequestLimit {
         token_id: &str,
     ) -> Result<RequestRateSubject, ProxyError> {
         Ok(
-            if let Some(user_id) = self.store.find_user_id_by_token_fresh(token_id).await? {
+            if let Some(user_id) = self
+                .require_store()?
+                .find_user_id_by_token_fresh(token_id)
+                .await?
+            {
                 RequestRateSubject::user(&user_id)
             } else {
                 RequestRateSubject::token(token_id)
@@ -1793,7 +1922,10 @@ impl TokenRequestLimit {
         &self,
         token_ids: &[String],
     ) -> Result<HashMap<String, RequestRateSubject>, ProxyError> {
-        let bindings = self.store.list_user_bindings_for_tokens(token_ids).await?;
+        let bindings = self
+            .require_store()?
+            .list_user_bindings_for_tokens(token_ids)
+            .await?;
         Ok(token_ids
             .iter()
             .map(|token_id| {
@@ -1865,7 +1997,7 @@ impl UserBusinessCalls1hWindow {
     const RETENTION_SECS: i64 = 25 * SECS_PER_HOUR;
     const RESERVATION_TTL_SECS: i64 = 5 * SECS_PER_MINUTE;
 
-    pub(crate) fn new(store: Arc<KeyStore>, backend_time: BackendTime) -> Self {
+    pub(crate) fn new(store: Option<Arc<KeyStore>>, backend_time: BackendTime) -> Self {
         Self {
             store,
             backend: UserBusinessCalls1hBackend::Memory(Arc::new(
@@ -1876,6 +2008,10 @@ impl UserBusinessCalls1hWindow {
             retention_secs: Self::RETENTION_SECS,
             backend_time,
         }
+    }
+
+    fn require_store(&self) -> Result<&Arc<KeyStore>, ProxyError> {
+        self.store.as_ref().ok_or(ProxyError::StoreUnavailable)
     }
 
     pub(crate) async fn backfill_recent(&self) -> Result<(), ProxyError> {
@@ -1920,7 +2056,7 @@ impl UserBusinessCalls1hWindow {
         let upper_bound_request_log_id = sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE(MAX(id), 0) FROM observability.request_logs",
         )
-        .fetch_one(self.store.pg()?)
+        .fetch_one(self.require_store()?.pg()?)
         .await?;
         if upper_bound_request_log_id == 0 {
             self.backend
@@ -1955,7 +2091,7 @@ impl UserBusinessCalls1hWindow {
             .bind(cursor_created_at)
             .bind(cursor_id)
             .bind(upper_bound_request_log_id)
-            .fetch_all(self.store.pg()?)
+            .fetch_all(self.require_store()?.pg()?)
             .await?;
             if rows.is_empty() {
                 break;
@@ -2226,7 +2362,7 @@ impl TavilyProxy {
             return Ok(None);
         };
         let limit = self
-            .key_store
+            .store()?
             .resolve_account_quota_resolution(user_id)
             .await?
             .effective
@@ -2265,7 +2401,7 @@ impl TavilyProxy {
             return Ok(BusinessCalls1hReservationOutcome::NotApplicable);
         };
         let limit = self
-            .key_store
+            .store()?
             .resolve_account_quota_resolution(user_id)
             .await?
             .effective
@@ -2739,5 +2875,63 @@ impl MemoryRequestRateLimitBackend {
         let mut state = self.state.lock().await;
         state.next_gc_at = 0;
         Self::maybe_gc(&mut state, now_ts, window_secs);
+    }
+}
+
+#[cfg(test)]
+mod store_optional_shell_tests {
+    use super::*;
+
+    async fn offline_core_runtime() -> (Arc<crate::core::CoreRuntime>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("create core state dir");
+        let config =
+            crate::core::CoreRuntimeConfig::offline(dir.path().to_path_buf(), "core-shell-test");
+        let runtime = crate::core::CoreRuntime::open(config).expect("open offline core runtime");
+        (runtime, dir)
+    }
+
+    #[tokio::test]
+    async fn core_shell_assembles_without_a_key_store() {
+        let (runtime, _dir) = offline_core_runtime().await;
+        let proxy = TavilyProxy::for_core(
+            "https://api.tavily.com",
+            TavilyProxyOptions::from_database_path("unused.db"),
+            runtime.clone(),
+        )
+        .await
+        .expect("assemble the core shell");
+
+        assert!(proxy.store().is_err(), "core shell must not attach a store");
+        assert!(
+            proxy.core_runtime().is_some(),
+            "core shell keeps the attached runtime"
+        );
+        assert!(
+            matches!(proxy.store(), Err(ProxyError::StoreUnavailable)),
+            "detached slot must report the typed error"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_only_reads_report_store_unavailable_without_a_store() {
+        let (runtime, _dir) = offline_core_runtime().await;
+        let proxy = TavilyProxy::for_core(
+            "https://api.tavily.com",
+            TavilyProxyOptions::from_database_path("unused.db"),
+            runtime,
+        )
+        .await
+        .expect("assemble the core shell");
+
+        let settings = proxy.get_system_settings().await;
+        assert!(
+            matches!(settings, Err(ProxyError::StoreUnavailable)),
+            "settings read must not panic without a store: {settings:?}"
+        );
+        let verdict = proxy.peek_token_business_calls_1h_limit("token").await;
+        assert!(
+            matches!(verdict, Err(ProxyError::StoreUnavailable)),
+            "control-only quota read must report StoreUnavailable: {verdict:?}"
+        );
     }
 }

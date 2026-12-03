@@ -26,7 +26,7 @@ impl TavilyProxy {
         let local_guard = lock.lock_owned().await;
         Ok(Some(McpSessionInitGuard {
             _local: local_guard,
-            _subject_lock: QuotaSubjectLockGuard::new(self.key_store.clone(), subject),
+            _subject_lock: QuotaSubjectLockGuard::new(self.store()?.clone(), subject),
         }))
     }
 
@@ -52,7 +52,7 @@ impl TavilyProxy {
         let local_guard = lock.lock_owned().await;
         Ok(McpSessionRequestGuard {
             _local: local_guard,
-            _subject_lock: QuotaSubjectLockGuard::new(self.key_store.clone(), subject),
+            _subject_lock: QuotaSubjectLockGuard::new(self.store()?.clone(), subject),
         })
     }
 
@@ -64,7 +64,7 @@ impl TavilyProxy {
     ) -> Result<TokenBillingGuard, ProxyError> {
         let current_subject = self.billing_subject_for_token(token_id).await?;
         let mut subjects = self
-            .key_store
+            .store()?
             .list_pending_billing_subjects_for_token(token_id)
             .await?;
         subjects.push(current_subject.clone());
@@ -101,7 +101,7 @@ impl TavilyProxy {
             return self.core_key_lease(old_key_id);
         }
         let lease = match self
-            .key_store
+            .store()?
             .acquire_key_avoiding_transient_backoff_excluding(
                 HTTP_GLOBAL_BACKOFF_SCOPE,
                 old_key_id,
@@ -109,16 +109,16 @@ impl TavilyProxy {
             .await
         {
             Ok(lease) => lease,
-            Err(ProxyError::NoAvailableKeys) => self.key_store.acquire_key().await?,
+            Err(ProxyError::NoAvailableKeys) => self.store()?.acquire_key().await?,
             Err(err) => return Err(err),
         };
-        self.key_store
+        self.store()?
             .sync_user_primary_api_key_affinity(user_id, &lease.id)
             .await?;
         if let Some(old_key_id) = old_key_id
             && old_key_id != lease.id
         {
-            self.key_store
+            self.store()?
                 .revoke_mcp_sessions_for_user_key(user_id, old_key_id, "primary_api_key_rebound")
                 .await?;
         }
@@ -134,7 +134,7 @@ impl TavilyProxy {
             return self.core_key_lease(old_key_id);
         }
         let lease = match self
-            .key_store
+            .store()?
             .acquire_key_avoiding_transient_backoff_excluding(
                 HTTP_GLOBAL_BACKOFF_SCOPE,
                 old_key_id,
@@ -142,16 +142,16 @@ impl TavilyProxy {
             .await
         {
             Ok(lease) => lease,
-            Err(ProxyError::NoAvailableKeys) => self.key_store.acquire_key().await?,
+            Err(ProxyError::NoAvailableKeys) => self.store()?.acquire_key().await?,
             Err(err) => return Err(err),
         };
-        self.key_store
+        self.store()?
             .set_token_primary_api_key_affinity(token_id, None, &lease.id)
             .await?;
         if let Some(old_key_id) = old_key_id
             && old_key_id != lease.id
         {
-            self.key_store
+            self.store()?
                 .revoke_mcp_sessions_for_token_key(token_id, old_key_id, "primary_api_key_rebound")
                 .await?;
         }
@@ -164,7 +164,7 @@ impl TavilyProxy {
         user_id: Option<&str>,
         desired_count: i64,
     ) -> Result<Vec<String>, ProxyError> {
-        let mut candidates = self.key_store.list_mcp_session_candidate_key_ids().await?;
+        let mut candidates = self.store()?.list_mcp_session_candidate_key_ids().await?;
         if candidates.is_empty() {
             return Err(ProxyError::NoAvailableKeys);
         }
@@ -187,33 +187,33 @@ impl TavilyProxy {
         now: i64,
     ) -> Result<Vec<McpSessionInitCandidate>, ProxyError> {
         let cooldowns = self
-            .key_store
+            .store()?
             .list_active_api_key_transient_backoffs(ranked, MCP_SESSION_INIT_BACKOFF_SCOPE, now)
             .await?;
         let recent_rate_limited_counts = self
-            .key_store
+            .store()?
             .list_recent_rate_limited_request_counts_for_keys(
                 ranked,
                 now - MCP_SESSION_INIT_RECENT_PRESSURE_WINDOW_SECS,
             )
             .await?;
         let recent_counts = self
-            .key_store
+            .store()?
             .list_recent_billable_request_counts_for_keys(
                 ranked,
                 now - MCP_SESSION_INIT_RECENT_PRESSURE_WINDOW_SECS,
             )
             .await?;
         let active_counts = if let Some(user_id) = user_id {
-            self.key_store
+            self.store()?
                 .list_active_mcp_session_counts_for_user(user_id, ranked, now)
                 .await?
         } else {
-            self.key_store
+            self.store()?
                 .list_active_mcp_session_counts_for_token(token_id, ranked, now)
                 .await?
         };
-        let last_used_at = self.key_store.list_api_key_last_used_at(ranked).await?;
+        let last_used_at = self.store()?.list_api_key_last_used_at(ranked).await?;
 
         let mut candidates = ranked
             .iter()
@@ -280,7 +280,7 @@ impl TavilyProxy {
         let cooldown_until = now + retry_after_secs;
 
         Ok(self
-            .key_store
+            .store()?
             .arm_api_key_transient_backoff(ApiKeyTransientBackoffArm {
                 key_id,
                 scope: MCP_SESSION_INIT_BACKOFF_SCOPE,
@@ -306,13 +306,13 @@ impl TavilyProxy {
         }
         let Some(token_id) = auth_token_id else {
             return Ok(McpSessionInitSelection {
-                lease: self.key_store.acquire_key().await?,
+                lease: self.store()?.acquire_key().await?,
                 key_effect: KeyEffect::none(),
             });
         };
 
-        let user_id = self.key_store.find_user_id_by_token(token_id).await?;
-        let settings = self.key_store.get_system_settings().await?;
+        let user_id = self.store()?.find_user_id_by_token(token_id).await?;
+        let settings = self.store()?.get_system_settings().await?;
         let ranked = self
             .rank_mcp_session_affinity_candidate_keys(
                 token_id,
@@ -330,7 +330,7 @@ impl TavilyProxy {
         for candidate in ordered {
             let key_id = candidate.key_id.clone();
             if let Some(lease) = self
-                .key_store
+                .store()?
                 .try_acquire_affinity_specific_key(&key_id)
                 .await?
             {
@@ -359,7 +359,7 @@ impl TavilyProxy {
             return Ok(None);
         };
 
-        let user_id = self.key_store.find_user_id_by_token(token_id).await?;
+        let user_id = self.store()?.find_user_id_by_token(token_id).await?;
         let owner_subject = match user_id.as_deref() {
             Some(user_id) => format!("user:{user_id}"),
             None => format!("token:{token_id}"),
@@ -384,7 +384,7 @@ impl TavilyProxy {
             return Ok(None);
         };
 
-        let user_id = self.key_store.find_user_id_by_token(token_id).await?;
+        let user_id = self.store()?.find_user_id_by_token(token_id).await?;
         let owner_subject = match user_id.as_deref() {
             Some(user_id) => format!("user:{user_id}"),
             None => format!("token:{token_id}"),
@@ -403,7 +403,7 @@ impl TavilyProxy {
         affinity_subject: &str,
         desired_count: i64,
     ) -> Result<Vec<String>, ProxyError> {
-        let mut candidates = self.key_store.list_mcp_session_candidate_key_ids().await?;
+        let mut candidates = self.store()?.list_mcp_session_candidate_key_ids().await?;
         if candidates.is_empty() {
             return Err(ProxyError::NoAvailableKeys);
         }
@@ -422,7 +422,7 @@ impl TavilyProxy {
         affinity_subject: &str,
         desired_count: Option<i64>,
     ) -> Result<Vec<String>, ProxyError> {
-        let mut candidates = self.key_store.list_mcp_session_candidate_key_ids().await?;
+        let mut candidates = self.store()?.list_mcp_session_candidate_key_ids().await?;
         if candidates.is_empty() {
             return Err(ProxyError::NoAvailableKeys);
         }
@@ -445,7 +445,7 @@ impl TavilyProxy {
         now: i64,
     ) -> Result<Vec<HttpProjectAffinityCandidate>, ProxyError> {
         let project_cooldowns = self
-            .key_store
+            .store()?
             .list_active_api_key_transient_backoffs(
                 ranked,
                 HTTP_PROJECT_AFFINITY_BACKOFF_SCOPE,
@@ -453,24 +453,24 @@ impl TavilyProxy {
             )
             .await?;
         let global_cooldowns = self
-            .key_store
+            .store()?
             .list_active_api_key_transient_backoffs(ranked, HTTP_GLOBAL_BACKOFF_SCOPE, now)
             .await?;
         let recent_rate_limited_counts = self
-            .key_store
+            .store()?
             .list_recent_rate_limited_request_counts_for_keys(
                 ranked,
                 now - HTTP_PROJECT_AFFINITY_RECENT_PRESSURE_WINDOW_SECS,
             )
             .await?;
         let recent_billable_counts = self
-            .key_store
+            .store()?
             .list_recent_billable_request_counts_for_keys(
                 ranked,
                 now - HTTP_PROJECT_AFFINITY_RECENT_PRESSURE_WINDOW_SECS,
             )
             .await?;
-        let last_used_at = self.key_store.list_api_key_last_used_at(ranked).await?;
+        let last_used_at = self.store()?.list_api_key_last_used_at(ranked).await?;
 
         let mut candidates = ranked
             .iter()
@@ -505,24 +505,24 @@ impl TavilyProxy {
         now: i64,
     ) -> Result<Vec<HttpProjectAffinityCandidate>, ProxyError> {
         let cooldowns = self
-            .key_store
+            .store()?
             .list_active_api_key_transient_backoffs(ranked, API_REBALANCE_HTTP_BACKOFF_SCOPE, now)
             .await?;
         let recent_rate_limited_counts = self
-            .key_store
+            .store()?
             .list_recent_rate_limited_request_counts_for_keys(
                 ranked,
                 now - HTTP_PROJECT_AFFINITY_RECENT_PRESSURE_WINDOW_SECS,
             )
             .await?;
         let recent_billable_counts = self
-            .key_store
+            .store()?
             .list_recent_billable_request_counts_for_keys(
                 ranked,
                 now - HTTP_PROJECT_AFFINITY_RECENT_PRESSURE_WINDOW_SECS,
             )
             .await?;
-        let last_used_at = self.key_store.list_api_key_last_used_at(ranked).await?;
+        let last_used_at = self.store()?.list_api_key_last_used_at(ranked).await?;
 
         let mut candidates = ranked
             .iter()
@@ -567,7 +567,7 @@ impl TavilyProxy {
         let cooldown_until = now + retry_after_secs;
 
         Ok(self
-            .key_store
+            .store()?
             .arm_api_key_transient_backoff(ApiKeyTransientBackoffArm {
                 key_id,
                 scope: HTTP_PROJECT_AFFINITY_BACKOFF_SCOPE,
@@ -597,7 +597,7 @@ impl TavilyProxy {
         let cooldown_until = now + retry_after_secs;
 
         Ok(self
-            .key_store
+            .store()?
             .arm_api_key_transient_backoff(ApiKeyTransientBackoffArm {
                 key_id,
                 scope: HTTP_GLOBAL_BACKOFF_SCOPE,
@@ -630,7 +630,7 @@ impl TavilyProxy {
         let cooldown_until = now + retry_after_secs;
 
         Ok(self
-            .key_store
+            .store()?
             .arm_api_key_transient_backoff(ApiKeyTransientBackoffArm {
                 key_id,
                 scope: API_REBALANCE_HTTP_BACKOFF_SCOPE,
@@ -666,7 +666,7 @@ impl TavilyProxy {
         };
 
         let existing_binding = self
-            .key_store
+            .store()?
             .get_http_project_api_key_affinity(&context.owner_subject, &context.project_id_hash)
             .await?;
         let existing_key_id = existing_binding
@@ -676,7 +676,7 @@ impl TavilyProxy {
 
         if let Some(existing_key_id) = existing_key_id.as_deref() {
             let project_backoff = self
-                .key_store
+                .store()?
                 .list_active_api_key_transient_backoffs(
                     &[existing_key_id.to_string()],
                     HTTP_PROJECT_AFFINITY_BACKOFF_SCOPE,
@@ -684,7 +684,7 @@ impl TavilyProxy {
                 )
                 .await?;
             let global_backoff = self
-                .key_store
+                .store()?
                 .list_active_api_key_transient_backoffs(
                     &[existing_key_id.to_string()],
                     HTTP_GLOBAL_BACKOFF_SCOPE,
@@ -695,7 +695,7 @@ impl TavilyProxy {
                 || global_backoff.contains_key(existing_key_id);
             if !is_cooled
                 && let Some(lease) = self
-                    .key_store
+                    .store()?
                     .try_acquire_affinity_specific_key(existing_key_id)
                     .await?
             {
@@ -708,7 +708,7 @@ impl TavilyProxy {
         }
 
         let desired_count = self
-            .key_store
+            .store()?
             .get_system_settings()
             .await?
             .mcp_session_affinity_key_count;
@@ -730,11 +730,11 @@ impl TavilyProxy {
         for candidate in ordered {
             let key_id = candidate.key_id.clone();
             if let Some(lease) = self
-                .key_store
+                .store()?
                 .try_acquire_affinity_specific_key(&key_id)
                 .await?
             {
-                self.key_store
+                self.store()?
                     .set_http_project_api_key_affinity(
                         &context.owner_subject,
                         &context.project_id_hash,
@@ -803,7 +803,7 @@ impl TavilyProxy {
 
         if let Some(context) = context.as_ref() {
             let existing_binding = self
-                .key_store
+                .store()?
                 .get_api_route_api_key_affinity(&context.owner_subject, &context.route_key_hash)
                 .await?;
             let existing_key_id = existing_binding
@@ -812,7 +812,7 @@ impl TavilyProxy {
 
             if let Some(existing_key_id) = existing_key_id.as_deref() {
                 let backoff = self
-                    .key_store
+                    .store()?
                     .list_active_api_key_transient_backoffs(
                         &[existing_key_id.to_string()],
                         API_REBALANCE_HTTP_BACKOFF_SCOPE,
@@ -821,7 +821,7 @@ impl TavilyProxy {
                     .await?;
                 if !backoff.contains_key(existing_key_id)
                     && let Some(lease) = self
-                        .key_store
+                        .store()?
                         .try_acquire_affinity_specific_key(existing_key_id)
                         .await?
                 {
@@ -834,7 +834,7 @@ impl TavilyProxy {
             }
 
             let desired_count = self
-                .key_store
+                .store()?
                 .get_system_settings()
                 .await?
                 .mcp_session_affinity_key_count;
@@ -857,11 +857,11 @@ impl TavilyProxy {
             for candidate in ordered {
                 let key_id = candidate.key_id.clone();
                 if let Some(lease) = self
-                    .key_store
+                    .store()?
                     .try_acquire_affinity_specific_key(&key_id)
                     .await?
                 {
-                    self.key_store
+                    self.store()?
                         .set_api_route_api_key_affinity(
                             &context.owner_subject,
                             &context.route_key_hash,
@@ -912,7 +912,7 @@ impl TavilyProxy {
 
         let affinity_subject = match auth_token_id {
             Some(token_id) => {
-                let user_id = self.key_store.find_user_id_by_token(token_id).await?;
+                let user_id = self.store()?.find_user_id_by_token(token_id).await?;
                 match user_id {
                     Some(user_id) => format!("user:{user_id}:api"),
                     None => format!("token:{token_id}:api"),
@@ -930,7 +930,7 @@ impl TavilyProxy {
         for candidate in ordered {
             let key_id = candidate.key_id.clone();
             if let Some(lease) = self
-                .key_store
+                .store()?
                 .try_acquire_affinity_specific_key(&key_id)
                 .await?
             {
@@ -956,7 +956,7 @@ impl TavilyProxy {
         if self.core_runtime().is_some() {
             return self.core_key_lease(None);
         }
-        let ranked = self.key_store.list_mcp_session_candidate_key_ids().await?;
+        let ranked = self.store()?.list_mcp_session_candidate_key_ids().await?;
         if ranked.is_empty() {
             return Err(ProxyError::NoAvailableKeys);
         }
@@ -967,7 +967,7 @@ impl TavilyProxy {
             .await?;
         for candidate in ordered {
             if let Some(lease) = self
-                .key_store
+                .store()?
                 .try_acquire_affinity_specific_key(&candidate.key_id)
                 .await?
             {
@@ -984,24 +984,24 @@ impl TavilyProxy {
         now: i64,
     ) -> Result<Vec<HttpProjectAffinityCandidate>, ProxyError> {
         let cooldowns = self
-            .key_store
+            .store()?
             .list_active_api_key_transient_backoffs(ranked, REBALANCE_MCP_HTTP_BACKOFF_SCOPE, now)
             .await?;
         let recent_rate_limited_counts = self
-            .key_store
+            .store()?
             .list_recent_rate_limited_request_counts_for_keys(
                 ranked,
                 now - HTTP_PROJECT_AFFINITY_RECENT_PRESSURE_WINDOW_SECS,
             )
             .await?;
         let recent_billable_counts = self
-            .key_store
+            .store()?
             .list_recent_billable_request_counts_for_keys(
                 ranked,
                 now - HTTP_PROJECT_AFFINITY_RECENT_PRESSURE_WINDOW_SECS,
             )
             .await?;
-        let last_used_at = self.key_store.list_api_key_last_used_at(ranked).await?;
+        let last_used_at = self.store()?.list_api_key_last_used_at(ranked).await?;
 
         let mut candidates = ranked
             .iter()
@@ -1044,7 +1044,7 @@ impl TavilyProxy {
         let cooldown_until = now + retry_after_secs;
 
         Ok(self
-            .key_store
+            .store()?
             .arm_api_key_transient_backoff(ApiKeyTransientBackoffArm {
                 key_id,
                 scope: REBALANCE_MCP_HTTP_BACKOFF_SCOPE,
@@ -1068,22 +1068,22 @@ impl TavilyProxy {
         let Some(token_id) = auth_token_id else {
             // No token id (e.g. certain internal or dev flows) → plain global scheduling.
             return self
-                .key_store
+                .store()?
                 .acquire_key_avoiding_transient_backoff(HTTP_GLOBAL_BACKOFF_SCOPE)
                 .await;
         };
 
-        if let Some(user_id) = self.key_store.find_user_id_by_token(token_id).await? {
+        if let Some(user_id) = self.store()?.find_user_id_by_token(token_id).await? {
             let user_primary = self
-                .key_store
+                .store()?
                 .get_user_primary_api_key_affinity(&user_id)
                 .await?;
             let token_primary = self
-                .key_store
+                .store()?
                 .get_token_primary_api_key_affinity(token_id)
                 .await?;
             let legacy_primary = if user_primary.is_none() && token_primary.is_none() {
-                self.key_store
+                self.store()?
                     .find_recent_primary_candidate_for_user(&user_id)
                     .await?
             } else {
@@ -1112,7 +1112,7 @@ impl TavilyProxy {
 
             for (key_id, sync_on_acquire) in candidates {
                 if let Some(lease) = self
-                    .key_store
+                    .store()?
                     .try_acquire_affinity_specific_key_avoiding_transient_backoff(
                         &key_id,
                         HTTP_GLOBAL_BACKOFF_SCOPE,
@@ -1120,7 +1120,7 @@ impl TavilyProxy {
                     .await?
                 {
                     if sync_on_acquire {
-                        self.key_store
+                        self.store()?
                             .sync_user_primary_api_key_affinity(&user_id, &lease.id)
                             .await?;
                     }
@@ -1135,22 +1135,22 @@ impl TavilyProxy {
             }
 
             let lease = self
-                .key_store
+                .store()?
                 .acquire_key_avoiding_transient_backoff(HTTP_GLOBAL_BACKOFF_SCOPE)
                 .await?;
-            self.key_store
+            self.store()?
                 .sync_user_primary_api_key_affinity(&user_id, &lease.id)
                 .await?;
             return Ok(lease);
         }
 
         if let Some(token_primary) = self
-            .key_store
+            .store()?
             .get_token_primary_api_key_affinity(token_id)
             .await?
         {
             if let Some(lease) = self
-                .key_store
+                .store()?
                 .try_acquire_affinity_specific_key_avoiding_transient_backoff(
                     &token_primary.api_key_id,
                     HTTP_GLOBAL_BACKOFF_SCOPE,
@@ -1166,10 +1166,10 @@ impl TavilyProxy {
         }
 
         let lease = self
-            .key_store
+            .store()?
             .acquire_key_avoiding_transient_backoff(HTTP_GLOBAL_BACKOFF_SCOPE)
             .await?;
-        self.key_store
+        self.store()?
             .set_token_primary_api_key_affinity(token_id, None, &lease.id)
             .await?;
         Ok(lease)
@@ -1193,7 +1193,7 @@ impl TavilyProxy {
 
             if candidate_key_id.is_none()
                 && let Some((key_id, owner_token_id, _expires_at)) = self
-                    .key_store
+                    .store()?
                     .get_research_request_affinity(request_id, now)
                     .await?
             {
@@ -1209,7 +1209,7 @@ impl TavilyProxy {
 
             if let Some(key_id) = candidate_key_id {
                 if let Some(lease) = self
-                    .key_store
+                    .store()?
                     .try_acquire_affinity_specific_key(&key_id)
                     .await?
                 {
@@ -1246,7 +1246,7 @@ impl TavilyProxy {
         let now = self.backend_time.now_ts();
         self.populate_research_request_affinity_caches(request_id, key_id, token_id, now)
             .await;
-        self.key_store
+        self.store()?
             .save_research_request_affinity(
                 request_id,
                 key_id,
@@ -1266,7 +1266,7 @@ impl TavilyProxy {
         let now = self.backend_time.now_ts();
         self.populate_research_request_affinity_caches(request_id, key_id, token_id, now)
             .await;
-        self.key_store
+        self.store()?
             .save_research_request_affinity(request_id, key_id, token_id, expires_at)
             .await
     }
@@ -1275,7 +1275,7 @@ impl TavilyProxy {
         &self,
         request_id: &str,
     ) -> Result<Option<(String, String, i64)>, ProxyError> {
-        self.key_store
+        self.store()?
             .get_research_request_affinity(request_id, self.backend_time.now_ts())
             .await
     }
@@ -1298,7 +1298,7 @@ impl TavilyProxy {
         }
 
         match self
-            .key_store
+            .store()?
             .get_research_request_affinity(request_id, now)
             .await
         {
@@ -1335,19 +1335,19 @@ impl TavilyProxy {
                     return Ok(KeyEffect::none());
                 }
                 if self
-                    .key_store
+                    .store()?
                     .is_low_quota_depleted_this_month(&lease.id)
                     .await?
                 {
                     return Ok(KeyEffect::none());
                 }
-                let before = self.key_store.fetch_key_state_snapshot(&lease.id).await?;
-                let changed = self.key_store.restore_active_status(&lease.secret).await?;
+                let before = self.store()?.fetch_key_state_snapshot(&lease.id).await?;
+                let changed = self.store()?.restore_active_status(&lease.secret).await?;
                 if !changed {
                     return Ok(KeyEffect::none());
                 }
-                let after = self.key_store.fetch_key_state_snapshot(&lease.id).await?;
-                self.key_store
+                let after = self.store()?.fetch_key_state_snapshot(&lease.id).await?;
+                self.store()?
                     .insert_api_key_maintenance_record(ApiKeyMaintenanceRecord {
                         id: nanoid!(12),
                         key_id: lease.id.clone(),
@@ -1375,11 +1375,11 @@ impl TavilyProxy {
                 ))
             }
             KeyHealthAction::MarkExhausted => {
-                let before = self.key_store.fetch_key_state_snapshot(&lease.id).await?;
-                let changed = self.key_store.mark_quota_exhausted(&lease.secret).await?;
+                let before = self.store()?.fetch_key_state_snapshot(&lease.id).await?;
+                let changed = self.store()?.mark_quota_exhausted(&lease.secret).await?;
                 if analysis.tavily_status_code == Some(432) {
                     let _ = self
-                        .key_store
+                        .store()?
                         .record_low_quota_depletion_if_needed(
                             &lease.id,
                             self.low_quota_depletion_threshold,
@@ -1389,8 +1389,8 @@ impl TavilyProxy {
                 if !changed {
                     return Ok(KeyEffect::none());
                 }
-                let after = self.key_store.fetch_key_state_snapshot(&lease.id).await?;
-                self.key_store
+                let after = self.store()?.fetch_key_state_snapshot(&lease.id).await?;
+                self.store()?
                     .insert_api_key_maintenance_record(ApiKeyMaintenanceRecord {
                         id: nanoid!(12),
                         key_id: lease.id.clone(),
@@ -1418,9 +1418,9 @@ impl TavilyProxy {
                 ))
             }
             KeyHealthAction::Quarantine(decision) => {
-                let before = self.key_store.fetch_key_state_snapshot(&lease.id).await?;
+                let before = self.store()?.fetch_key_state_snapshot(&lease.id).await?;
                 let inserted = self
-                    .key_store
+                    .store()?
                     .quarantine_key_by_id(
                         &lease.id,
                         source,
@@ -1432,8 +1432,8 @@ impl TavilyProxy {
                 if !inserted {
                     return Ok(KeyEffect::none());
                 }
-                let after = self.key_store.fetch_key_state_snapshot(&lease.id).await?;
-                self.key_store
+                let after = self.store()?.fetch_key_state_snapshot(&lease.id).await?;
+                self.store()?
                     .insert_api_key_maintenance_record(ApiKeyMaintenanceRecord {
                         id: nanoid!(12),
                         key_id: lease.id.clone(),
@@ -1473,9 +1473,9 @@ impl TavilyProxy {
             return Ok(KeyEffect::none());
         }
         let now = self.backend_time.now_ts();
-        let before = self.key_store.fetch_key_state_snapshot(key_id).await?;
+        let before = self.store()?.fetch_key_state_snapshot(key_id).await?;
         let cleared = self
-            .key_store
+            .store()?
             .clear_api_key_transient_backoffs(
                 key_id,
                 &[
@@ -1492,8 +1492,8 @@ impl TavilyProxy {
         if cleared <= 0 {
             return Ok(KeyEffect::none());
         }
-        let after = self.key_store.fetch_key_state_snapshot(key_id).await?;
-        self.key_store
+        let after = self.store()?.fetch_key_state_snapshot(key_id).await?;
+        self.store()?
             .insert_api_key_maintenance_record(ApiKeyMaintenanceRecord {
                 id: nanoid!(12),
                 key_id: key_id.to_string(),
@@ -1530,7 +1530,7 @@ impl TavilyProxy {
         if key_effect.code != KEY_EFFECT_TRANSIENT_BACKOFF_CLEARED {
             return Ok(());
         }
-        self.key_store
+        self.store()?
             .link_latest_transient_backoff_clear_record(
                 key_id,
                 request_log_id,
@@ -1553,9 +1553,9 @@ impl TavilyProxy {
         else {
             return Ok(());
         };
-        let before = self.key_store.fetch_key_state_snapshot(key_id).await?;
+        let before = self.store()?.fetch_key_state_snapshot(key_id).await?;
         let inserted = self
-            .key_store
+            .store()?
             .quarantine_key_by_id(
                 key_id,
                 source,
@@ -1565,8 +1565,8 @@ impl TavilyProxy {
             )
             .await?;
         if inserted {
-            let after = self.key_store.fetch_key_state_snapshot(key_id).await?;
-            self.key_store
+            let after = self.store()?.fetch_key_state_snapshot(key_id).await?;
+            self.store()?
                 .insert_api_key_maintenance_record(ApiKeyMaintenanceRecord {
                     id: nanoid!(12),
                     key_id: key_id.to_string(),

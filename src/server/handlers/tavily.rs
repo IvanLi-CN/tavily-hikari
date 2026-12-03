@@ -677,6 +677,7 @@ async fn tavily_http_research_result(
                 | ProxyError::NoAvailableKeys
                 | ProxyError::PinnedMcpSessionUnavailable => StatusCode::BAD_GATEWAY,
                 ProxyError::Database(_)
+                | ProxyError::StoreUnavailable
                 | ProxyError::InvalidEndpoint { .. }
                 | ProxyError::LastAdminLoginMethod
                 | ProxyError::QuotaDataMissing { .. }
@@ -1297,6 +1298,7 @@ async fn proxy_tavily_http_endpoint(
                     | ProxyError::QuotaDataMissing { .. }
                     | ProxyError::UsageHttp { .. } => StatusCode::BAD_GATEWAY,
                     ProxyError::Database(_)
+                    | ProxyError::StoreUnavailable
                     | ProxyError::InvalidEndpoint { .. }
                     | ProxyError::LastAdminLoginMethod
                     | ProxyError::StaleClaim { .. }
@@ -1578,6 +1580,7 @@ async fn proxy_tavily_http_endpoint(
                 | ProxyError::NoAvailableKeys
                 | ProxyError::PinnedMcpSessionUnavailable => StatusCode::BAD_GATEWAY,
                 ProxyError::Database(_)
+                | ProxyError::StoreUnavailable
                 | ProxyError::InvalidEndpoint { .. }
                 | ProxyError::LastAdminLoginMethod
                 | ProxyError::QuotaDataMissing { .. }

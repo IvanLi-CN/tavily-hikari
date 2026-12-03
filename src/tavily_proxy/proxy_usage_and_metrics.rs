@@ -36,7 +36,7 @@ impl TavilyProxy {
         now: i64,
         historical_quota_timestamps: &[i64],
     ) -> Result<PublicBlogRuntimeData, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_public_blog_runtime_data(
                 metric_start,
                 history_start,
@@ -76,7 +76,10 @@ impl TavilyProxy {
         &self,
         batch: Vec<RebalanceAuditEntry>,
     ) -> Result<(), Duration> {
-        let permit = match self.key_store.try_admit_observability_deferred_write() {
+        let Some(store) = self.key_store.get() else {
+            return Err(self.requeue_rebalance_audits(batch, true).await);
+        };
+        let permit = match store.try_admit_observability_deferred_write() {
             Ok(permit) => permit,
             Err(reason) => {
                 let delay = self.requeue_rebalance_audits(batch, true).await;
@@ -88,7 +91,7 @@ impl TavilyProxy {
                 return Err(delay);
             }
         };
-        let committed = self.key_store.log_rebalance_audit_entries(batch.clone()).await;
+        let committed = store.log_rebalance_audit_entries(batch.clone()).await;
         let _ = &permit;
         let receipts = match committed {
             Ok(receipts) => receipts,
@@ -311,7 +314,7 @@ impl TavilyProxy {
         request_log_id: i64,
     ) -> Result<(), ProxyError> {
         let event = self
-            .key_store
+            .store()?
             .fetch_server_pressure_event_for_request_log(request_log_id)
             .await?;
         if let Some(event) = event {
@@ -337,7 +340,7 @@ impl TavilyProxy {
         &self,
         binding: &McpSessionBinding,
     ) -> Result<(), ProxyError> {
-        self.key_store.create_or_replace_mcp_session(binding).await
+        self.store()?.create_or_replace_mcp_session(binding).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -357,7 +360,7 @@ impl TavilyProxy {
         fallback_reason: Option<&str>,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
-        self.key_store
+        self.store()?
             .create_or_replace_mcp_session(&McpSessionBinding {
                 proxy_session_id: proxy_session_id.to_string(),
                 upstream_session_id: upstream_session_id.map(str::to_string),
@@ -390,7 +393,7 @@ impl TavilyProxy {
         fallback_reason: Option<&str>,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
-        self.key_store
+        self.store()?
             .update_mcp_session_rebalance_metadata(
                 proxy_session_id,
                 routing_subject_hash,
@@ -655,7 +658,7 @@ impl TavilyProxy {
         request_log_id: Option<i64>,
     ) -> Result<UserBusinessCallEventBridgeReceipt, ProxyError> {
         let decision = self
-            .key_store
+            .store()?
             .insert_token_log(
                 token_id,
                 method,
@@ -1239,7 +1242,7 @@ impl TavilyProxy {
         request_log_id: Option<i64>,
     ) -> Result<i64, ProxyError> {
         let (log_id, event) = self
-            .key_store
+            .store()?
             .insert_token_log_pending_billing(
                 token_id,
                 method,
@@ -1288,7 +1291,7 @@ impl TavilyProxy {
         &self,
         log_id: i64,
     ) -> Result<PendingBillingSettleOutcome, ProxyError> {
-        self.key_store.apply_pending_billing_log(log_id).await
+        self.store()?.apply_pending_billing_log(log_id).await
     }
 
     pub async fn annotate_pending_billing_attempt(
@@ -1296,26 +1299,27 @@ impl TavilyProxy {
         log_id: i64,
         message: &str,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .annotate_pending_billing_log(log_id, message)
             .await
     }
 
     #[cfg(test)]
     pub(crate) async fn force_pending_billing_claim_miss_once(&self, log_id: i64) {
-        let mut forced = self
-            .key_store
-            .forced_pending_claim_miss_log_ids
-            .lock()
-            .await;
+        let Some(store) = self.key_store.get() else {
+            return;
+        };
+        let mut forced = store.forced_pending_claim_miss_log_ids.lock().await;
         forced.insert(log_id);
     }
 
     #[doc(hidden)]
     #[allow(dead_code)]
     pub fn force_quota_subject_lock_loss_once_for_subject(&self, billing_subject: &str) {
-        let mut forced = self
-            .key_store
+        let Some(store) = self.key_store.get() else {
+            return;
+        };
+        let mut forced = store
             .forced_quota_subject_lock_loss_subjects
             .lock()
             .expect("forced quota subject lock loss mutex poisoned");
@@ -1329,7 +1333,7 @@ impl TavilyProxy {
         since: i64,
         until: Option<i64>,
     ) -> Result<TokenSummary, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_token_summary_since(token_id, since, until)
             .await
     }
@@ -1341,7 +1345,7 @@ impl TavilyProxy {
         limit: usize,
         before_id: Option<i64>,
     ) -> Result<Vec<TokenLogRecord>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_token_logs(token_id, limit, before_id)
             .await
     }
@@ -1353,7 +1357,7 @@ impl TavilyProxy {
         before_id: Option<i64>,
         billing_filter: TokenLogBillingFilter,
     ) -> Result<Vec<TokenLogRecord>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_token_logs_by_billing(token_id, limit, before_id, billing_filter)
             .await
     }

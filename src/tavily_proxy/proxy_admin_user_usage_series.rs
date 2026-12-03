@@ -142,7 +142,7 @@ impl TavilyProxy {
                     cursor = shift_local_day_start_utc_ts(cursor, 1);
                 }
                 let limit = self
-                    .key_store
+                    .store()?
                     .resolve_account_quota_resolution(user_id)
                     .await?
                     .effective
@@ -167,7 +167,7 @@ impl TavilyProxy {
                     cursor = shift_month_start_utc_ts(cursor, 1);
                 }
                 let limit = self
-                    .key_store
+                    .store()?
                     .resolve_account_quota_resolution(user_id)
                     .await?
                     .effective
@@ -185,8 +185,8 @@ impl TavilyProxy {
             AdminUserUsageSeriesKind::BusinessCalls1h => unreachable!(),
         };
 
-        let coverage_start = self.key_store.get_meta_i64(coverage_key).await?;
-        let user_created_at = self.key_store.fetch_user_created_at(user_id).await?;
+        let coverage_start = self.store()?.get_meta_i64(coverage_key).await?;
+        let user_created_at = self.store()?.fetch_user_created_at(user_id).await?;
         let bucket_start_at_least = bucket_starts.first().copied().unwrap_or(bucket_start_before);
         let first_bucket_end = bucket_starts
             .get(1)
@@ -194,7 +194,7 @@ impl TavilyProxy {
             .unwrap_or(bucket_start_before)
             .max(bucket_start_at_least);
         let values = self
-            .key_store
+            .store()?
             .fetch_account_usage_rollup_values(
                 user_id,
                 metric_kind,
@@ -209,7 +209,7 @@ impl TavilyProxy {
                 &bucket_starts,
                 bucket_start_before,
                 &self
-                    .key_store
+                    .store()?
                     .fetch_request_rate_limit_snapshots_for_window(first_bucket_end, bucket_start_before)
                     .await?,
                 |snapshot| snapshot.changed_at,
@@ -219,7 +219,7 @@ impl TavilyProxy {
                 &bucket_starts,
                 bucket_start_before,
                 &self
-                    .key_store
+                    .store()?
                     .fetch_account_quota_limit_snapshots_for_window(
                         user_id,
                         first_bucket_end,
@@ -251,7 +251,7 @@ impl TavilyProxy {
     ) -> Result<AdminUserBusinessCalls1hSeries, ProxyError> {
         let now_ts = self.backend_time.now_ts();
         let limit = self
-            .key_store
+            .store()?
             .resolve_account_quota_resolution(user_id)
             .await?
             .effective
@@ -269,7 +269,7 @@ impl TavilyProxy {
             &bucket_starts,
             bucket_start_before,
             &self
-                .key_store
+                .store()?
                 .fetch_account_quota_limit_snapshots_for_window(
                     user_id,
                     first_bucket_end,

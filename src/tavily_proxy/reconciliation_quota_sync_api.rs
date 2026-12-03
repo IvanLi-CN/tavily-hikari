@@ -6,7 +6,7 @@ impl TavilyProxy {
         usage_base: &str,
         source: &str,
     ) -> Result<(i64, i64), ProxyError> {
-        let Some(secret) = self.key_store.fetch_api_key_secret(key_id).await? else {
+        let Some(secret) = self.store()?.fetch_api_key_secret(key_id).await? else {
             return Err(ProxyError::Database(sqlx::Error::RowNotFound));
         };
         let (limit, remaining) = match self
@@ -29,7 +29,7 @@ impl TavilyProxy {
             }
         };
         let now = self.backend_time.now_ts();
-        self.key_store
+        self.store()?
             .record_quota_sync_sample(key_id, limit, remaining, now, source)
             .await?;
         self.clear_transient_backoffs_after_success(key_id, source, None)
@@ -38,7 +38,7 @@ impl TavilyProxy {
     }
 
     pub async fn quota_sync_api_key_secret(&self, key_id: &str) -> Result<String, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_api_key_secret(key_id)
             .await?
             .ok_or_else(|| ProxyError::Database(sqlx::Error::RowNotFound))

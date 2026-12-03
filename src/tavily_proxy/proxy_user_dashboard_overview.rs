@@ -121,7 +121,7 @@ impl TavilyProxy {
         let summary = self.user_dashboard_summary(user_id, daily_window).await?;
         let now = self.backend_time.now_utc();
         let now_ts = now.timestamp();
-        let user_created_at = self.key_store.fetch_user_created_at(user_id).await?;
+        let user_created_at = self.store()?.fetch_user_created_at(user_id).await?;
 
         let request_rate = self
             .build_user_dashboard_request_rate_progress(
@@ -190,7 +190,7 @@ impl TavilyProxy {
                 &bucket_starts,
                 now_ts.saturating_add(1),
                 &self
-                    .key_store
+                    .store()?
                     .fetch_request_rate_limit_snapshots_for_window(window_start, now_ts.saturating_add(1))
                     .await?,
                 |snapshot| snapshot.changed_at,
@@ -250,7 +250,7 @@ impl TavilyProxy {
             cursor = cursor.saturating_add(SECS_PER_HOUR);
         }
         let values = self
-            .key_store
+            .store()?
             .fetch_account_usage_rollup_values(
                 user_id,
                 AccountUsageRollupMetricKind::BusinessCredits,
@@ -264,7 +264,7 @@ impl TavilyProxy {
                 &bucket_starts,
                 day_window.end,
                 &self
-                    .key_store
+                    .store()?
                     .fetch_account_quota_limit_snapshots_for_window(
                         user_id,
                         day_window.start,
@@ -313,7 +313,7 @@ impl TavilyProxy {
             cursor = cursor.saturating_add(SECS_PER_DAY);
         }
         let values = self
-            .key_store
+            .store()?
             .fetch_account_usage_rollup_values(
                 user_id,
                 AccountUsageRollupMetricKind::BusinessCredits,
@@ -327,7 +327,7 @@ impl TavilyProxy {
                 &bucket_starts,
                 month_end,
                 &self
-                    .key_store
+                    .store()?
                     .fetch_account_quota_limit_snapshots_for_window(user_id, month_start, month_end)
                     .await?,
                 |snapshot| snapshot.changed_at,

@@ -174,7 +174,7 @@ impl TavilyProxy {
             "credentials"
         };
         let cooldown_until = now.saturating_add(Self::RESEARCH_CREDENTIALS_COOLDOWN_SECS);
-        self.key_store
+        self.store()?
             .arm_api_key_transient_backoff(crate::store::ApiKeyTransientBackoffArm {
                 key_id: &candidate.key_id,
                 scope: Self::RESEARCH_CREDENTIALS_BACKOFF_SCOPE,
@@ -190,7 +190,7 @@ impl TavilyProxy {
             earliest_cooldown_until
                 .map_or(cooldown_until, |current| current.min(cooldown_until)),
         );
-        self.key_store
+        self.store()?
             .record_upstream_reconciliation_research_poll(
                 &candidate.request_id,
                 cooldown_until,
@@ -231,7 +231,7 @@ impl TavilyProxy {
         // its own locking, so the drain proceeds without them.
         let page = {
             match self
-                .key_store
+                .store()?
                 .next_upstream_reconciliation_research_candidates(80)
                 .await
             {
@@ -260,7 +260,7 @@ impl TavilyProxy {
         if page.candidates.is_empty() {
             let minimum_next_at = now.saturating_add(Self::RESEARCH_DRAIN_INTERVAL_SECS);
             let next_at = self
-                .key_store
+                .store()?
                 .upstream_reconciliation_research_drain_available_at()
                 .await?
                 .map(|available_at| available_at.max(minimum_next_at));
@@ -281,7 +281,7 @@ impl TavilyProxy {
             .into_iter()
             .collect::<Vec<_>>();
         let mut cooldowns = self
-            .key_store
+            .store()?
             .list_active_api_key_transient_backoffs(
                 &key_ids,
                 Self::RECONCILIATION_BACKOFF_SCOPE,
@@ -289,7 +289,7 @@ impl TavilyProxy {
             )
             .await?;
         for (key_id, state) in self
-            .key_store
+            .store()?
             .list_active_api_key_transient_backoffs(
                 &key_ids,
                 Self::RESEARCH_CREDENTIALS_BACKOFF_SCOPE,
@@ -426,7 +426,7 @@ impl TavilyProxy {
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS =>
             {
                 let prior_retry_after_secs = self
-                    .key_store
+                    .store()?
                     .api_key_transient_backoff_state(
                         &candidate.key_id,
                         Self::RECONCILIATION_BACKOFF_SCOPE,
@@ -485,7 +485,7 @@ impl TavilyProxy {
         );
         let credentials_backoff = key_backoff.is_some();
         let receipt = self
-            .key_store
+            .store()?
             .commit_upstream_reconciliation_research_drain(
                 crate::store::UpstreamReconciliationResearchDrainCommit {
                     request_id: &candidate.request_id,

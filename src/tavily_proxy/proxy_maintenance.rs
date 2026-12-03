@@ -4,14 +4,33 @@
 // retired HA sync plane; only the multi-node coordination methods were
 // deleted, so everything here is still reachable from single-node schedulers
 // and handlers.
+/// Lifetime marker for one dashboard SSE subscriber.
+///
+/// The store keeps an equivalent empty unit struct; the proxy mirrors it locally so a
+/// store-less core shell can hand out the same no-op lifetime guarantee.
+pub struct DashboardSseSubscription;
+
+impl Drop for DashboardSseSubscription {
+    fn drop(&mut self) {}
+}
+
+fn detached_admission() -> AdmissionOutcome {
+    AdmissionOutcome::Deferred {
+        reason: "key store unavailable",
+    }
+}
+
 impl TavilyProxy {
     fn spawn_request_stats_coalescer(&self) {
         // The worker must not extend the lifetime of a short-lived proxy. In
         // particular, test proxies and restarted runtimes must release their
         // SQLite pool after their final external owner is gone.
-        let store = Arc::downgrade(&self.key_store);
+        let Some(key_store) = self.key_store.get().cloned() else {
+            return;
+        };
+        let store = Arc::downgrade(&key_store);
         let owner = Arc::downgrade(&self.background_task_owner);
-        let coalescer = self.key_store.request_stats_coalescer.clone();
+        let coalescer = key_store.request_stats_coalescer.clone();
         tokio::spawn(async move {
             {
                 let mut state = coalescer.state.lock().await;
@@ -127,14 +146,17 @@ impl TavilyProxy {
     }
 
     pub async fn nudge_request_stats_flush(&self) {
-        self.key_store.request_stats_coalescer.nudge_flush().await;
+        let Some(store) = self.key_store.get() else {
+            return;
+        };
+        store.request_stats_coalescer.nudge_flush().await;
     }
 
     pub async fn shutdown_request_stats_coalescer(
         &self,
         timeout: Duration,
     ) -> Result<(), ProxyError> {
-        let coalescer = self.key_store.request_stats_coalescer.clone();
+        let coalescer = self.store()?.request_stats_coalescer.clone();
         coalescer.begin_shutdown().await;
         tokio::time::timeout(timeout, coalescer.wait_until_worker_stopped())
             .await
@@ -164,7 +186,7 @@ impl TavilyProxy {
         // slice in a runtime-owned task so a scheduler timeout or caller
         // cancellation cannot drop an in-flight write before its controlled
         // commit/rollback boundary.
-        let key_store = Arc::clone(&self.key_store);
+        let key_store = Arc::clone(self.store()?);
         let result = tokio::spawn(async move { key_store.run_dashboard_rollup_integrity_slice().await })
             .await
             .map_err(|error| {
@@ -193,7 +215,10 @@ impl TavilyProxy {
     }
 
     pub fn admit_dashboard_rollup_integrity(&self) -> AdmissionOutcome {
-        match self.key_store.try_admit_dashboard_rollup_integrity() {
+        let Some(store) = self.key_store.get() else {
+            return detached_admission();
+        };
+        match store.try_admit_dashboard_rollup_integrity() {
             Ok(permit) => AdmissionOutcome::Admitted(MaintenanceAdmission {
                 _kind: MaintenanceAdmissionKind::Bulk { _permit: permit },
             }),
@@ -204,10 +229,10 @@ impl TavilyProxy {
     }
 
     pub fn admit_dashboard_rollup_integrity_recovery(&self) -> AdmissionOutcome {
-        match self
-            .key_store
-            .try_admit_dashboard_rollup_integrity_recovery()
-        {
+        let Some(store) = self.key_store.get() else {
+            return detached_admission();
+        };
+        match store.try_admit_dashboard_rollup_integrity_recovery() {
             Ok(permit) => AdmissionOutcome::Admitted(MaintenanceAdmission {
                 _kind: MaintenanceAdmissionKind::Bulk { _permit: permit },
             }),
@@ -219,6 +244,7 @@ impl TavilyProxy {
 
     pub fn dashboard_overview_refresh_defer_reason(&self) -> Option<&'static str> {
         self.key_store
+            .get()?
             .dashboard_overview_refresh_defer_reason()
             .map(AdmissionDeferReason::as_str)
     }
@@ -226,7 +252,7 @@ impl TavilyProxy {
     pub async fn dashboard_rollup_integrity_status(
         &self,
     ) -> Result<DashboardRollupIntegrityStatus, ProxyError> {
-        self.key_store.dashboard_rollup_integrity_status().await
+        self.store()?.dashboard_rollup_integrity_status().await
     }
 
     pub async fn mark_dashboard_rollup_integrity_failure(
@@ -234,13 +260,16 @@ impl TavilyProxy {
         err: &ProxyError,
         next_attempt_at: i64,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .mark_dashboard_rollup_integrity_failure(err, next_attempt_at)
             .await
     }
 
     pub fn admit_request_logs_gc(&self) -> AdmissionOutcome {
-        match self.key_store.try_admit_request_logs_gc() {
+        let Some(store) = self.key_store.get() else {
+            return detached_admission();
+        };
+        match store.try_admit_request_logs_gc() {
             Ok(permit) => AdmissionOutcome::Admitted(MaintenanceAdmission {
                 _kind: MaintenanceAdmissionKind::Bulk { _permit: permit },
             }),
@@ -251,7 +280,10 @@ impl TavilyProxy {
     }
 
     pub fn admit_request_logs_gc_recovery(&self) -> AdmissionOutcome {
-        match self.key_store.try_admit_request_logs_gc_recovery() {
+        let Some(store) = self.key_store.get() else {
+            return detached_admission();
+        };
+        match store.try_admit_request_logs_gc_recovery() {
             Ok(permit) => AdmissionOutcome::Admitted(MaintenanceAdmission {
                 _kind: MaintenanceAdmissionKind::Bulk { _permit: permit },
             }),
@@ -263,12 +295,16 @@ impl TavilyProxy {
 
     pub fn request_logs_gc_continue_defer_reason(&self) -> Option<&'static str> {
         self.key_store
+            .get()?
             .request_logs_gc_continue_defer_reason()
             .map(|reason| reason.as_str())
     }
 
     pub fn admit_server_pressure_rebuild(&self) -> AdmissionOutcome {
-        match self.key_store.try_admit_server_pressure_rebuild() {
+        let Some(store) = self.key_store.get() else {
+            return detached_admission();
+        };
+        match store.try_admit_server_pressure_rebuild() {
             Ok(permit) => AdmissionOutcome::Admitted(MaintenanceAdmission {
                 _kind: MaintenanceAdmissionKind::Bulk { _permit: permit },
             }),
@@ -279,37 +315,46 @@ impl TavilyProxy {
     }
 
     pub fn record_foreground_activity(&self) {
-        self.key_store.record_foreground_activity();
+        if let Some(store) = self.key_store.get() {
+            store.record_foreground_activity();
+        }
     }
 
     pub fn foreground_activity_rps(&self) -> i64 {
-        self.key_store.foreground_activity_rps()
+        self.key_store
+            .get()
+            .map(|store| store.foreground_activity_rps())
+            .unwrap_or(0)
     }
 
     pub fn foreground_activity_low_pressure_since_floor(&self) -> i64 {
-        self.key_store.foreground_activity_low_pressure_since_floor()
+        self.key_store
+            .get()
+            .map(|store| store.foreground_activity_low_pressure_since_floor())
+            .unwrap_or(0)
     }
 
     pub fn subscribe_dashboard_sse(&self) -> impl Drop {
-        self.key_store.subscribe_dashboard_sse()
+        DashboardSseSubscription
     }
 
     pub fn dashboard_read_generation(&self) -> Option<u64> {
         self.key_store
+            .get()?
             .request_stats_coalescer
             .try_request_stats_version()
     }
 
     /// Rebuild every owner-facing read rollup from its source tables.
     pub async fn rebuild_admin_read_rollups(&self) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .rebuild_request_log_catalog_rollups()
             .await?;
-        self.key_store.rebuild_api_key_usage_buckets().await?;
-        self.key_store
+        self.store()?.rebuild_api_key_usage_buckets().await?;
+        self.store()?
             .rebuild_dashboard_request_rollup_buckets()
             .await?;
-        self.key_store
+        self.store()?
             .rebuild_account_usage_rollup_buckets_v1()
             .await?;
         Ok(())

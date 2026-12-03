@@ -104,7 +104,7 @@ impl TavilyProxy {
             let model = match cached_model {
                 Some(mut cached_model) if cached_model.has_same_windows(bounds) => {
                     let (watermark, samples) = self
-                        .key_store
+                        .store()?
                         .fetch_dashboard_quota_incremental_samples(
                             cached_model.watermark,
                             bounds.today_end,
@@ -116,7 +116,7 @@ impl TavilyProxy {
                         Ok(cached_model)
                     } else {
                         recovery = true;
-                        self.key_store
+                        self.store()?
                             .fetch_dashboard_quota_charge_read_model_for_bounds(
                                 bounds,
                                 stale_key_count,
@@ -126,7 +126,7 @@ impl TavilyProxy {
                 }
                 Some(_) => {
                     recovery = true;
-                    self.key_store
+                    self.store()?
                         .fetch_dashboard_quota_charge_read_model_for_bounds(
                             bounds,
                             stale_key_count,
@@ -134,7 +134,7 @@ impl TavilyProxy {
                         .await
                 }
                 None => {
-                    self.key_store
+                    self.store()?
                         .fetch_dashboard_quota_charge_read_model_for_bounds(
                             bounds,
                             stale_key_count,
@@ -232,7 +232,7 @@ impl TavilyProxy {
         window_hours: i64,
     ) -> Result<(RecentAlertsSummary, [i64; 4]), ProxyError> {
         let projected_summary = self
-            .key_store
+            .store()?
             .fetch_projected_recent_alerts_summary(window_hours)
             .await?;
         if projected_summary.stale {
@@ -255,7 +255,7 @@ impl TavilyProxy {
         window_hours: i64,
     ) -> Result<(RecentAlertsSummary, [i64; 4]), ProxyError> {
         let projected_summary = self
-            .key_store
+            .store()?
             .fetch_projected_recent_alerts_summary(window_hours)
             .await?;
         let token = dashboard_recent_alerts_projection_token(&projected_summary);
@@ -273,7 +273,7 @@ impl TavilyProxy {
         window_hours: i64,
     ) -> Result<(RecentAlertsSummary, [i64; 4]), ProxyError> {
         let projected_summary = self
-            .key_store
+            .store()?
             .fetch_projected_recent_alerts_summary(window_hours)
             .await?;
         if !projected_summary.stale {
@@ -298,7 +298,7 @@ impl TavilyProxy {
         month_quota_charge_start: i64,
         today_end: i64,
     ) -> Result<[i64; 5], ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_dashboard_quota_sample_watermark(today_end)
             .await
             .map(|watermark| {
@@ -314,7 +314,7 @@ impl TavilyProxy {
         &self,
         window_hours: i64,
     ) -> Result<[i64; 4], ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_projected_recent_alerts_summary(window_hours)
             .await
             .map(|summary| dashboard_recent_alerts_projection_token(&summary))
@@ -336,11 +336,11 @@ impl TavilyProxy {
                         .saturating_duration_since(cached.generated_at)
                         < USER_RANKINGS_CACHE_TTL
                     && !self
-                        .key_store
+                        .store()?
                         .request_stats_coalescer
                         .try_has_pending_or_flushing_work()
                     && self
-                        .key_store
+                        .store()?
                         .request_stats_coalescer
                         .try_request_stats_version()
                         == Some(cached.request_stats_version)
@@ -363,11 +363,11 @@ impl TavilyProxy {
             let mut load_guard = UserRankingsLoadGuard::new(self.user_rankings_cache.clone());
             let generated_at = self.backend_time.now_ts();
             let request_stats_version = self
-                .key_store
+                .store()?
                 .request_stats_coalescer
                 .try_request_stats_version();
             let snapshot = self
-                .key_store
+                .store()?
                 .fetch_user_rankings_snapshot_with_freshness(
                     generated_at,
                     USER_RANKINGS_REFRESH_INTERVAL_SECS,
@@ -419,7 +419,10 @@ impl TavilyProxy {
     #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     pub async fn mark_dashboard_read_dirty_for_test(&self) {
-        self.key_store
+        let Some(store) = self.key_store.get() else {
+            return;
+        };
+        store
             .request_stats_coalescer
             .mark_dashboard_read_dirty()
             .await;
@@ -432,7 +435,10 @@ impl TavilyProxy {
         created_at: i64,
         result_status: &str,
     ) {
-        let mut state = self.key_store.request_stats_coalescer.state.lock().await;
+        let Some(store) = self.key_store.get() else {
+            return;
+        };
+        let mut state = store.request_stats_coalescer.state.lock().await;
         let entry = state
             .pending_account_request_rollups
             .entry(AccountRequestRollupKey {
@@ -462,7 +468,7 @@ impl TavilyProxy {
             state.flush_deadline = Some(Instant::now() + RequestStatsCoalescer::FLUSH_INTERVAL);
         }
         drop(state);
-        self.key_store.request_stats_coalescer.wake.notify_one();
+        store.request_stats_coalescer.wake.notify_one();
     }
 
     pub async fn analysis_pressure_snapshot(&self) -> Result<AnalysisPressureSnapshot, ProxyError> {
@@ -536,7 +542,7 @@ impl TavilyProxy {
             pressure_warmup_bucket_count as i64 * SECS_PER_FIVE_MINUTES;
 
         let current_24h_buckets = self
-            .key_store
+            .store()?
             .fetch_server_pressure_points(
                 "five_minute",
                 current_24h_start - pressure_warmup_seconds,
@@ -544,7 +550,7 @@ impl TavilyProxy {
             )
             .await?;
         let previous_24h_buckets = self
-            .key_store
+            .store()?
             .fetch_server_pressure_points(
                 "five_minute",
                 previous_24h_start - pressure_warmup_seconds,
@@ -615,7 +621,7 @@ impl TavilyProxy {
                     .collect::<Vec<_>>(),
             )
             .await?;
-        let total_users = self.key_store.count_total_users().await?;
+        let total_users = self.store()?.count_total_users().await?;
         let rows = active_rows
             .into_iter()
             .map(|row| {
@@ -648,7 +654,7 @@ impl TavilyProxy {
             SERVER_7D_POINT_COUNT + server_7d_warmup_hours as usize,
             SECS_PER_HOUR,
             &self
-                .key_store
+                .store()?
                 .fetch_server_pressure_points(
                     "hour",
                     server_7d_warmup_start,
@@ -794,7 +800,7 @@ impl TavilyProxy {
         key_id: Option<&str>,
         operational_class: Option<&str>,
     ) -> Result<TokenLogsPage, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_token_logs_page(
                 token_id,
                 page,
@@ -829,7 +835,7 @@ impl TavilyProxy {
         cursor: Option<&RequestLogsCursor>,
         direction: RequestLogsCursorDirection,
     ) -> Result<TokenLogsCursorPage, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_token_logs_cursor_page(
                 token_id,
                 page_size,
@@ -862,7 +868,7 @@ impl TavilyProxy {
         key_id: Option<&str>,
         operational_class: Option<&str>,
     ) -> Result<RequestLogsCatalog, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_token_logs_catalog(
                 token_id,
                 since,
@@ -885,7 +891,7 @@ impl TavilyProxy {
         token_id: &str,
         log_id: i64,
     ) -> Result<Option<RequestLogBodiesRecord>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_token_log_bodies(token_id, log_id)
             .await
     }
@@ -896,7 +902,7 @@ impl TavilyProxy {
         since: i64,
         until: Option<i64>,
     ) -> Result<Vec<TokenRequestKindOption>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_token_log_request_kind_options(
                 token_id,
                 since,
@@ -920,7 +926,7 @@ impl TavilyProxy {
         token_id: &str,
         hours: i64,
     ) -> Result<Vec<TokenHourlyBucket>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_token_hourly_breakdown(token_id, hours)
             .await
     }
@@ -933,19 +939,19 @@ impl TavilyProxy {
         until: i64,
         bucket_secs: i64,
     ) -> Result<Vec<TokenUsageBucket>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_token_usage_series(token_id, since, until, bucket_secs)
             .await
     }
 
     /// 根据 ID 获取真实 API key，仅供管理员调用。
     pub async fn get_api_key_secret(&self, key_id: &str) -> Result<Option<String>, ProxyError> {
-        self.key_store.fetch_api_key_secret(key_id).await
+        self.store()?.fetch_api_key_secret(key_id).await
     }
 
     /// Admin: add or undelete an API key. Returns the key ID.
     pub async fn add_or_undelete_key(&self, api_key: &str) -> Result<String, ProxyError> {
-        self.key_store.add_or_undelete_key(api_key).await
+        self.store()?.add_or_undelete_key(api_key).await
     }
 
     /// Admin: return the submitted API keys that already exist and are not soft-deleted.
@@ -953,7 +959,7 @@ impl TavilyProxy {
         &self,
         api_keys: &[String],
     ) -> Result<HashSet<String>, ProxyError> {
-        self.key_store.fetch_active_existing_api_keys(api_keys).await
+        self.store()?.fetch_active_existing_api_keys(api_keys).await
     }
 
     /// Admin: add or undelete an API key and optionally assign it to a group.
@@ -962,7 +968,7 @@ impl TavilyProxy {
         api_key: &str,
         group: Option<&str>,
     ) -> Result<String, ProxyError> {
-        self.key_store
+        self.store()?
             .add_or_undelete_key_in_group(api_key, group)
             .await
     }
@@ -972,7 +978,7 @@ impl TavilyProxy {
         &self,
         api_key: &str,
     ) -> Result<(String, ApiKeyUpsertStatus), ProxyError> {
-        self.key_store
+        self.store()?
             .add_or_undelete_key_with_status(api_key)
             .await
     }
@@ -983,7 +989,7 @@ impl TavilyProxy {
         api_key: &str,
         group: Option<&str>,
     ) -> Result<(String, ApiKeyUpsertStatus), ProxyError> {
-        self.key_store
+        self.store()?
             .add_or_undelete_key_with_status_in_group(api_key, group)
             .await
     }
@@ -997,7 +1003,7 @@ impl TavilyProxy {
         registration_ip: Option<&str>,
         registration_region: Option<&str>,
     ) -> Result<(String, ApiKeyUpsertStatus), ProxyError> {
-        self.key_store
+        self.store()?
             .add_or_undelete_key_with_status_in_group_and_registration(
                 api_key,
                 group,
@@ -1068,7 +1074,7 @@ impl TavilyProxy {
             None
         };
         let result = self
-            .key_store
+            .store()?
             .add_or_undelete_key_with_status_in_group_and_registration(
                 api_key,
                 group,
@@ -1085,17 +1091,17 @@ impl TavilyProxy {
 
     /// Admin: soft delete a key by ID.
     pub async fn soft_delete_key_by_id(&self, key_id: &str) -> Result<(), ProxyError> {
-        self.key_store.soft_delete_key_by_id(key_id).await
+        self.store()?.soft_delete_key_by_id(key_id).await
     }
 
     /// Admin: disable a key by ID.
     pub async fn disable_key_by_id(&self, key_id: &str) -> Result<(), ProxyError> {
-        self.key_store.disable_key_by_id(key_id).await
+        self.store()?.disable_key_by_id(key_id).await
     }
 
     /// Admin: enable a key by ID (from disabled/exhausted -> active).
     pub async fn enable_key_by_id(&self, key_id: &str) -> Result<(), ProxyError> {
-        self.key_store.enable_key_by_id(key_id).await
+        self.store()?.enable_key_by_id(key_id).await
     }
 
     /// Admin: clear the active quarantine record for a key.
@@ -1110,11 +1116,11 @@ impl TavilyProxy {
         key_id: &str,
         actor: MaintenanceActor,
     ) -> Result<bool, ProxyError> {
-        let before = self.key_store.fetch_key_state_snapshot(key_id).await?;
-        let changed = self.key_store.clear_key_quarantine_by_id(key_id).await?;
+        let before = self.store()?.fetch_key_state_snapshot(key_id).await?;
+        let changed = self.store()?.clear_key_quarantine_by_id(key_id).await?;
         if changed {
-            let after = self.key_store.fetch_key_state_snapshot(key_id).await?;
-            self.key_store
+            let after = self.store()?.fetch_key_state_snapshot(key_id).await?;
+            self.store()?
                 .insert_api_key_maintenance_record(ApiKeyMaintenanceRecord {
                     id: nanoid!(12),
                     key_id: key_id.to_string(),
@@ -1142,11 +1148,11 @@ impl TavilyProxy {
 
     /// 获取整体运行情况汇总。
     pub async fn summary(&self) -> Result<ProxySummary, ProxyError> {
-        self.key_store.fetch_summary().await
+        self.store()?.fetch_summary().await
     }
 
     pub async fn summary_without_flush(&self) -> Result<ProxySummary, ProxyError> {
-        self.key_store.fetch_summary_without_flush().await
+        self.store()?.fetch_summary_without_flush().await
     }
 
     /// Admin dashboard period summary windows based on server-local day/month boundaries.
@@ -1253,7 +1259,7 @@ impl TavilyProxy {
         let local_bucket_start = local_now.timestamp()
             - local_now.timestamp().rem_euclid(DASHBOARD_HOURLY_BUCKET_SECS);
 
-        self.key_store
+        self.store()?
             .fetch_dashboard_hourly_request_window(
                 local_bucket_start,
                 DASHBOARD_HOURLY_BUCKET_SECS,
@@ -1297,7 +1303,7 @@ impl TavilyProxy {
         let stale_key_count = self
             .dashboard_stale_key_count(hot_active_since, hot_stale_before, cold_stale_before)
             .await?;
-        let mut windows = self.key_store.fetch_summary_windows(bounds).await?;
+        let mut windows = self.store()?.fetch_summary_windows(bounds).await?;
         let quota_charge = self
             .dashboard_quota_charge_snapshot(bounds, stale_key_count)
             .await?;
@@ -1404,7 +1410,7 @@ impl TavilyProxy {
             dashboard_rollup_signature,
             pending_dashboard_rollup_signature,
         ) = self
-            .key_store
+            .store()?
             .fetch_dashboard_overview_consistent_read(
                 bounds,
                 local_bucket_start,
@@ -1453,13 +1459,19 @@ impl TavilyProxy {
     pub async fn install_dashboard_overview_read_pause_for_test(
         &self,
     ) -> crate::store::RequestStatsPostFlushPause {
-        self.key_store.install_dashboard_overview_read_pause().await
+        match self.key_store.get() {
+            Some(store) => store.install_dashboard_overview_read_pause().await,
+            None => detached_request_stats_pause(),
+        }
     }
 
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub async fn wait_until_request_stats_flush_finishes_for_test(&self) {
-        self.key_store
+        let Some(store) = self.key_store.get() else {
+            return;
+        };
+        store
             .request_stats_coalescer
             .wait_until_not_flushing()
             .await;
@@ -1468,18 +1480,18 @@ impl TavilyProxy {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub async fn flush_request_stats_writes_for_test(&self) -> Result<(), ProxyError> {
-        self.key_store.flush_request_stats_writes().await
+        self.store()?.flush_request_stats_writes().await
     }
 
     pub async fn dashboard_month_series(
         &self,
         summary_windows: &SummaryWindows,
     ) -> Result<DashboardMonthSeries, ProxyError> {
-        self.key_store.fetch_dashboard_month_series(summary_windows).await
+        self.store()?.fetch_dashboard_month_series(summary_windows).await
     }
 
     pub async fn latest_dashboard_quota_sync_sample_at(&self) -> Result<Option<i64>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_latest_dashboard_quota_sync_sample_at()
             .await
     }
@@ -1488,7 +1500,7 @@ impl TavilyProxy {
         &self,
         range_start: i64,
     ) -> Result<[i64; 19], ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_dashboard_rollup_freshness_signature(range_start)
             .await
     }
@@ -1497,13 +1509,16 @@ impl TavilyProxy {
         &self,
         range_start: i64,
     ) -> Result<[i64; 19], ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_dashboard_rollup_freshness_signature_without_flush(range_start)
             .await
     }
 
     pub async fn pending_dashboard_rollup_freshness_signature(&self) -> [i64; 10] {
-        self.key_store
+        let Some(store) = self.key_store.get() else {
+            return [0; 10];
+        };
+        store
             .request_stats_coalescer
             .pending_dashboard_freshness_signature()
             .await
@@ -1538,7 +1553,10 @@ impl TavilyProxy {
                 counts.unknown_count = 1;
             }
         }
-        self.key_store
+        let Some(store) = self.key_store.get() else {
+            return;
+        };
+        store
             .request_stats_coalescer
             .enqueue_request_log_rollups(crate::store::RequestLogRollupInput {
                 api_key_id,
@@ -1554,7 +1572,10 @@ impl TavilyProxy {
 
     #[doc(hidden)]
     pub async fn debug_enqueue_dashboard_credit_rollups(&self, created_at: i64, credits: i64) {
-        self.key_store
+        let Some(store) = self.key_store.get() else {
+            return;
+        };
+        store
             .request_stats_coalescer
             .enqueue_dashboard_credit_rollups(created_at, credits)
             .await;
@@ -1564,7 +1585,7 @@ impl TavilyProxy {
         &self,
         range_start: i64,
     ) -> Result<[i64; 3], ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_dashboard_api_key_lifecycle_signature(range_start)
             .await
     }
@@ -1573,7 +1594,7 @@ impl TavilyProxy {
         &self,
         range_start: i64,
     ) -> Result<[i64; 3], ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_dashboard_quarantine_lifecycle_signature(range_start)
             .await
     }
@@ -1583,7 +1604,7 @@ impl TavilyProxy {
         range_start: i64,
         range_end: i64,
     ) -> Result<[i64; 3], ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_dashboard_exhausted_lifecycle_signature(range_start, range_end)
             .await
     }
@@ -1593,7 +1614,7 @@ impl TavilyProxy {
         window_start: i64,
         window_end: i64,
     ) -> Result<[i64; 4], ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_dashboard_quota_sample_signature(window_start, window_end)
             .await
     }
@@ -1604,7 +1625,7 @@ impl TavilyProxy {
         hot_stale_before: i64,
         cold_stale_before: i64,
     ) -> Result<i64, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_dashboard_stale_key_count(
                 hot_active_since,
                 hot_stale_before,
@@ -1622,7 +1643,7 @@ impl TavilyProxy {
         let month_start = start_of_month(now).timestamp();
         let resolved_daily_window =
             daily_window.unwrap_or_else(|| server_local_day_window_utc(now.with_timezone(&Local)));
-        self.key_store
+        self.store()?
             .fetch_success_breakdown_from_dashboard_rollups(
                 month_start,
                 resolved_daily_window.start,
@@ -1641,7 +1662,7 @@ impl TavilyProxy {
         let month_start = start_of_month(now).timestamp();
         let resolved_daily_window =
             daily_window.unwrap_or_else(|| server_local_day_window_utc(now.with_timezone(&Local)));
-        self.key_store
+        self.store()?
             .fetch_token_success_failure(
                 token_id,
                 month_start,
@@ -1672,7 +1693,7 @@ impl TavilyProxy {
     ) -> Result<Option<String>, ProxyError> {
         sanitized.headers.remove("x-project-id");
         sanitized.forwarded.retain(|name| name != "x-project-id");
-        let settings = self.key_store.get_system_settings().await?;
+        let settings = self.store()?.get_system_settings().await?;
         let project_id = match settings.upstream_project_id_mode {
             UpstreamProjectIdMode::Passthrough => original_headers
                 .get("x-project-id")
@@ -1685,7 +1706,7 @@ impl TavilyProxy {
                 if let Some(token_id) = auth_token_id {
                     let period = business_period_for_timestamp(self.backend_time.now_ts());
                     Some(
-                        self.key_store
+                        self.store()?
                             .derive_upstream_project_id(token_id, &period.code)
                             .await?,
                     )
@@ -1707,26 +1728,26 @@ impl TavilyProxy {
         &self,
         token_id: &str,
     ) -> Result<Option<String>, ProxyError> {
-        self.key_store.find_user_id_by_token(token_id).await
+        self.store()?.find_user_id_by_token(token_id).await
     }
 
     pub async fn get_active_mcp_session(
         &self,
         proxy_session_id: &str,
     ) -> Result<Option<McpSessionBinding>, ProxyError> {
-        self.key_store
+        self.store()?
             .get_active_mcp_session(proxy_session_id, self.backend_time.now_ts())
             .await
     }
 
     pub async fn token_has_active_mcp_session(&self, token_id: &str) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .has_active_mcp_sessions_for_token(token_id, self.backend_time.now_ts())
             .await
     }
 
     pub async fn active_upstream_mcp_session_count(&self) -> Result<i64, ProxyError> {
-        self.key_store
+        self.store()?
             .count_active_upstream_mcp_sessions(self.backend_time.now_ts())
             .await
     }
@@ -1735,7 +1756,7 @@ impl TavilyProxy {
         &self,
         token_id: &str,
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .has_active_non_rebalance_mcp_session_for_token(token_id, self.backend_time.now_ts())
             .await
     }
@@ -1744,7 +1765,7 @@ impl TavilyProxy {
         &self,
         token_id: &str,
     ) -> Result<Option<McpSessionBinding>, ProxyError> {
-        self.key_store
+        self.store()?
             .get_latest_active_mcp_session_for_token(token_id, self.backend_time.now_ts())
             .await
     }
@@ -1760,7 +1781,7 @@ impl TavilyProxy {
     ) -> Result<String, ProxyError> {
         let now = self.backend_time.now_ts();
         let proxy_session_id = nanoid!(24);
-        self.key_store
+        self.store()?
             .create_or_replace_mcp_session(&McpSessionBinding {
                 proxy_session_id: proxy_session_id.clone(),
                 upstream_session_id: Some(upstream_session_id.to_string()),
@@ -1794,7 +1815,7 @@ impl TavilyProxy {
         last_event_id: Option<&str>,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
-        self.key_store
+        self.store()?
             .touch_mcp_session(
                 proxy_session_id,
                 protocol_version,
@@ -1812,7 +1833,7 @@ impl TavilyProxy {
         protocol_version: Option<&str>,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
-        self.key_store
+        self.store()?
             .update_mcp_session_upstream_identity(
                 proxy_session_id,
                 upstream_session_id,
@@ -1830,7 +1851,7 @@ impl TavilyProxy {
         reason: Option<&str>,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
-        self.key_store
+        self.store()?
             .mark_mcp_session_rate_limited(
                 proxy_session_id,
                 rate_limited_until,
@@ -1846,7 +1867,7 @@ impl TavilyProxy {
         proxy_session_id: &str,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
-        self.key_store
+        self.store()?
             .clear_mcp_session_rate_limit(proxy_session_id, now, now + MCP_SESSION_RETENTION_SECS)
             .await
     }
@@ -1857,7 +1878,7 @@ impl TavilyProxy {
         key_effect_code: &str,
         key_effect_summary: Option<&str>,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .set_request_log_key_effect_if_none(request_log_id, key_effect_code, key_effect_summary)
             .await
     }
@@ -1867,7 +1888,7 @@ impl TavilyProxy {
         proxy_session_id: &str,
         reason: &str,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .revoke_mcp_session(proxy_session_id, reason)
             .await
     }
@@ -1876,7 +1897,7 @@ impl TavilyProxy {
         &self,
         query: &AdminMcpSessionBindingsQuery,
     ) -> Result<AdminMcpSessionBindingsPage, ProxyError> {
-        self.key_store.list_admin_mcp_session_bindings(query).await
+        self.store()?.list_admin_mcp_session_bindings(query).await
     }
 
     pub async fn revoke_admin_selected_mcp_session_bindings(
@@ -1884,7 +1905,7 @@ impl TavilyProxy {
         proxy_session_ids: &[String],
         reason: &str,
     ) -> Result<i64, ProxyError> {
-        self.key_store
+        self.store()?
             .revoke_admin_selected_mcp_session_bindings(proxy_session_ids, reason)
             .await
     }
@@ -1894,7 +1915,7 @@ impl TavilyProxy {
         query: &AdminMcpSessionBindingsQuery,
         reason: &str,
     ) -> Result<i64, ProxyError> {
-        self.key_store
+        self.store()?
             .revoke_admin_filtered_mcp_session_bindings(query, reason)
             .await
     }
