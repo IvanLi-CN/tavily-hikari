@@ -60,19 +60,34 @@ Client → Tavily Hikari (Axum) ──┬─> Tavily upstream (/mcp)
 ### Local dev
 
 ```bash
-# Start backend (high port recommended during dev)
-DEV_OPEN_ADMIN=true cargo run -- --bind 127.0.0.1 --port 58087
+# 1. Start the control plane (admin API, SPA, schedulers) in one terminal
+DEV_OPEN_ADMIN=true scripts/start-control-dev.sh
 
-# Optional: start SPA dev server
-cd web && bun install --frozen-lockfile && bun run --bun dev -- --host 127.0.0.1 --port 55173
+# 2. Start the data-plane core (`/mcp`, `/api/tavily/*`) in a second terminal
+scripts/start-core-dev.sh
 
-# Register Tavily keys via admin API in local dev mode
+# 3. Start the SPA dev server in a third terminal
+scripts/start-frontend-dev.sh
+
+# Register Tavily keys through the control plane in local dev mode
 curl -X POST http://127.0.0.1:58087/api/keys \
   -H "Content-Type: application/json" \
   -d '{"api_key":"key_a"}'
 ```
 
-Visit `http://127.0.0.1:58087/health` for a health check or `http://127.0.0.1:55173` for the console. Keys should be managed via the admin API or SPA instead of environment variables.
+Both processes share the PostgreSQL database named by `PROXY_DATABASE_URL` (or the repo `.env`).
+The Vite dev server proxies `/mcp` and `/api/tavily/*` to core (`VITE_CORE_PROXY_TARGET`, default
+`http://127.0.0.1:58088`) and the remaining `/api`, `/auth`, and `/health` routes to control
+(`VITE_PROXY_TARGET`, default `http://127.0.0.1:58087`); `/api/tavily/usage` is routed to control
+despite the shared prefix. Production Caddy applies the same split, so browser paths stay unchanged
+and `web/src/**` needs no split-specific changes.
+
+Visit `http://127.0.0.1:58087/health` for the control-plane health check,
+`http://127.0.0.1:58088/healthz` for the core probe, or `http://127.0.0.1:55173` for the console.
+Keys should be managed via the admin API or SPA instead of environment variables. To roll back to
+the previous single-process shape, run
+`scripts/start-backend-dev.sh`, which serves both planes on `58087`, and point the SPA at it with
+`VITE_CORE_PROXY_TARGET=http://127.0.0.1:58087`.
 
 ### Pure web demo
 
@@ -115,6 +130,47 @@ curl -X POST http://127.0.0.1:8787/api/keys \
 
 The stock [`docker-compose.yml`](docker-compose.yml) exposes port 8787 and mounts a `tavily-hikari-data` volume. Override any CLI flag with additional environment variables if needed.
 
+### Split Compose (Caddy edge, core + control)
+
+[`docker-compose.split.yml`](docker-compose.split.yml) runs the same image twice with
+`--role core` and `--role control`, behind the Caddy edge in
+[`ops/caddy/bootstrap.json`](ops/caddy/bootstrap.json). Caddy listens only on host loopback
+(`127.0.0.1:8080` by default); neither role publishes a host port.
+
+```bash
+export PROXY_DATABASE_URL='postgres://user:pass@host:5432/tavily_hikari?sslmode=disable'
+# Optionally pin the release image: export TAVILY_HIKARI_IMAGE=ghcr.io/ivanli-cn/tavily-hikari:<tag>
+docker compose -f docker-compose.split.yml up -d
+
+curl -i http://127.0.0.1:8080/api/version        # control plane
+curl -i http://127.0.0.1:8080/mcp                # core, 401 without credentials
+curl -i http://127.0.0.1:8080/internal/v1/meta   # 404 directly from the edge
+
+docker compose -f docker-compose.split.yml down
+```
+
+Data routes (`/mcp`, `/api/tavily/search|extract|crawl|map|research`, and
+`/api/tavily/research/<request_id>`) go to `core`; `/api/tavily/usage` and every other
+`/api/*`, `/auth/*`, SPA, and PWA path go to `control`. `/internal` and `/internal/*` are
+never proxied. MCP/SSE responses are flushed immediately, and if `core` is unavailable its
+routes return `503` while `control` stays reachable. Caddy's admin endpoint is a Unix socket
+(`/run/caddy/admin.sock` inside the container), not a host TCP port.
+
+The single-process [`docker-compose.yml`](docker-compose.yml) remains the rollback entrypoint.
+
+The split bridge network is pinned to `172.31.240.0/24`. Add that CIDR to the admin system
+setting `trusted_proxy_cidrs` when deploying (the default trusts only `127.0.0.0/8` and
+`::1/128`); otherwise the client IP of every request resolves to Caddy's container address
+and `client_ip_trusted` stays false, so IP-scoped logs, geo, registration, and rate limiting
+attribute traffic to the edge.
+
+For the same client-IP settings, keep `trusted_client_ip_headers` to only `x-forwarded-for` on
+the split edge. Caddy deletes client-supplied `CF-Connecting-IP`, `True-Client-IP`, `X-Real-IP`,
+and `Forwarded` before proxying, but the application's default header order would otherwise
+let a spoofed CDN header win over Caddy's own `X-Forwarded-For`. Do not trust CDN headers
+unless you deliberately configure Caddy's `trusted_proxies` and strip or overwrite them at
+the edge first.
+
 ## CLI Flags & Environment Variables
 
 | Flag / Env                                                                          | Description                                                                                                          |
@@ -123,8 +179,9 @@ The stock [`docker-compose.yml`](docker-compose.yml) exposes port 8787 and mount
 | `--upstream` / `TAVILY_UPSTREAM`                                                    | Tavily MCP upstream endpoint (default `https://mcp.tavily.com/mcp`); path-prefixed reverse-proxy URLs are supported. |
 | `--bind` / `PROXY_BIND`                                                             | Listen address (default `127.0.0.1`).                                                                                |
 | `--port` / `PROXY_PORT`                                                             | Listen port (default `8787`).                                                                                        |
+| `--role` / `HIKARI_ROLE`                                                            | `all` (default) both planes; `core` data only; `control` API/SPA/schedulers; keep `all` to roll back.                |
 | `--database-url` / `PROXY_DATABASE_URL`                                             | Required PostgreSQL DSN. Any other scheme is rejected at startup.                                                    |
-| `--db-path` / `PROXY_DB_PATH`                                                       | Directory anchor for the forwarded-proxy runtime (default `tavily_proxy.db`); no data is stored in a file.            |
+| `--db-path` / `PROXY_DB_PATH`                                                       | Directory anchor for the forwarded-proxy runtime (default `tavily_proxy.db`); no data is stored in a file.           |
 | `--log-format` / `RUNTIME_LOG_FORMAT`                                               | Runtime log formatter (`json` by default, `text` for fallback grep workflows).                                       |
 | `--low-quota-depletion-threshold` / `LOW_QUOTA_DEPLETION_THRESHOLD`                 | Remaining-credit threshold for keeping 432-exhausted upstream keys out of normal monthly pools (default `15`).       |
 | `--static-dir` / `WEB_STATIC_DIR`                                                   | Directory for static assets; auto-detected if `web/dist` exists.                                                     |

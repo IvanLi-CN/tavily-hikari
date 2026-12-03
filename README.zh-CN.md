@@ -54,19 +54,32 @@ Client → Tavily Hikari (Axum) ──┬─> Tavily upstream (/mcp)
 ### 本地运行
 
 ```bash
-# 1. 启动代理（示例绑定高位端口，本地开发显式放开管理员接口）
-DEV_OPEN_ADMIN=true cargo run -- --bind 127.0.0.1 --port 58087
+# 1. 在一个终端启动控制面（管理 API、SPA、调度器）
+DEV_OPEN_ADMIN=true scripts/start-control-dev.sh
 
-# 2. （可选）启动前端 Dev Server
-cd web && bun install --frozen-lockfile && bun run --bun dev -- --host 127.0.0.1 --port 55173
+# 2. 在第二个终端启动数据面核心（`/mcp`、`/api/tavily/*`）
+scripts/start-core-dev.sh
 
-# 3. 通过管理员接口注册 Tavily key（仅本地开发模式）
+# 3. 在第三个终端启动前端 Dev Server
+scripts/start-frontend-dev.sh
+
+# 通过控制面的管理员接口注册 Tavily key（仅本地开发模式）
 curl -X POST http://127.0.0.1:58087/api/keys \
   -H "Content-Type: application/json" \
   -d '{"api_key":"key_a"}'
 ```
 
-服务启动后可访问 `http://127.0.0.1:58087/health` 验证状态，或在浏览器打开 `http://127.0.0.1:55173` 使用控制台。所有 Tavily key 建议通过管理员 API 或 Web 控制台录入，避免把敏感密钥写入环境变量。
+control 与 core 共享 `PROXY_DATABASE_URL`（或仓库 `.env`）指向的 PostgreSQL 数据库。Vite Dev Server 将 `/mcp`
+与 `/api/tavily/*` 代理到 core（`VITE_CORE_PROXY_TARGET`，默认 `http://127.0.0.1:58088`），
+其余 `/api`、`/auth`、`/health` 代理到 control（`VITE_PROXY_TARGET`，默认
+`http://127.0.0.1:58087`）；`/api/tavily/usage` 虽然共享前缀，但固定路由到 control。生产 Caddy
+使用相同的路径分流，因此浏览器路径保持不变，`web/src/**` 业务代码不需要为拆分做修改。
+
+服务启动后可访问 `http://127.0.0.1:58087/health` 验证控制面状态，访问
+`http://127.0.0.1:58088/healthz` 验证 core 探针，或在浏览器打开 `http://127.0.0.1:55173` 使用控制台。
+所有 Tavily key 建议通过管理员 API 或 Web 控制台录入，避免把敏感密钥写入环境变量。需要回退到
+旧单进程形态时，运行 `scripts/start-backend-dev.sh`，并在启动前端时设置
+`VITE_CORE_PROXY_TARGET=http://127.0.0.1:58087`，它会在此端口上同时提供两个平面。
 
 ### Docker 部署
 
@@ -106,6 +119,41 @@ curl -X POST http://127.0.0.1:8787/api/keys \
 
 若需要运行自定义镜像，可在 compose 文件里将 `image` 替换为 `build: .` 并在本地构建 `web/dist` 后执行 `docker compose up --build`。
 
+### Split Compose（Caddy 边缘 + core/control 双进程）
+
+[`docker-compose.split.yml`](docker-compose.split.yml) 让同一镜像分别以 `--role core` 与
+`--role control` 启动，并由 [`ops/caddy/bootstrap.json`](ops/caddy/bootstrap.json) 定义的
+Caddy 边缘分流。Caddy 只绑定宿主 loopback（默认 `127.0.0.1:8080`），core 与 control 都不发布宿主端口。
+
+```bash
+export PROXY_DATABASE_URL='postgres://user:pass@host:5432/tavily_hikari?sslmode=disable'
+# 可选：export TAVILY_HIKARI_IMAGE=ghcr.io/ivanli-cn/tavily-hikari:<tag>
+docker compose -f docker-compose.split.yml up -d
+
+curl -i http://127.0.0.1:8080/api/version        # control
+curl -i http://127.0.0.1:8080/mcp                # core；无凭据返回 401
+curl -i http://127.0.0.1:8080/internal/v1/meta   # 边缘直接返回 404
+
+docker compose -f docker-compose.split.yml down
+```
+
+数据路由（`/mcp`、`/api/tavily/search|extract|crawl|map|research`、
+`/api/tavily/research/<request_id>`）进入 core；`/api/tavily/usage`、其余 `/api/*`、
+`/auth/*`、SPA 与 PWA 路径进入 control。`/internal` 与 `/internal/*` 不会转发到任何后端。
+MCP/SSE 响应即时 flush；core 不可用时数据路由返回 `503`，control 仍可访问。Caddy 管理面只监听
+Unix socket（容器内 `/run/caddy/admin.sock`），不暴露宿主 TCP 端口。
+
+split 的 bridge 网络固定为 `172.31.240.0/24`。部署时请把该 CIDR 加入管理员系统设置
+`trusted_proxy_cidrs`（默认只信任 `127.0.0.0/8` 与 `::1/128`）；否则所有请求的客户端 IP 都会
+归属 Caddy 容器地址且 `client_ip_trusted=false`，按 IP 的日志、区域、注册与限流都会记到边缘上。
+
+同一处的 `trusted_client_ip_headers` 在 split 边缘应只保留 `x-forwarded-for`。Caddy 会在转发前
+删除客户端自带的 `CF-Connecting-IP`、`True-Client-IP`、`X-Real-IP` 与 `Forwarded`，否则应用默认
+的头部顺序会让伪造的 CDN 头压过 Caddy 写入的 `X-Forwarded-For`。只有在明确配置 Caddy 自身的
+`trusted_proxies` 并在边缘先删除或覆盖这些头之后，才考虑信任 CDN 头。
+
+单进程 [`docker-compose.yml`](docker-compose.yml) 继续作为回滚入口。
+
 ## CLI / 环境变量
 
 | Flag / Env                                                                          | 说明                                                                                                                         |
@@ -114,6 +162,7 @@ curl -X POST http://127.0.0.1:8787/api/keys \
 | `--upstream` / `TAVILY_UPSTREAM`                                                    | Tavily MCP 上游端点，默认 `https://mcp.tavily.com/mcp`；支持带 path prefix 的反代 URL。                                      |
 | `--bind` / `PROXY_BIND`                                                             | 监听地址，默认 `127.0.0.1`。                                                                                                 |
 | `--port` / `PROXY_PORT`                                                             | 监听端口，默认 `8787`。建议开发期使用高位端口（如 `58087`）。                                                                |
+| `--role` / `HIKARI_ROLE`                                                            | 进程角色：默认 `all` 提供数据面与控制面，`core` 仅数据面，`control` 提供 API/SPA/调度器；保留 `all` 可用于回滚。             |
 | `--database-url` / `PROXY_DATABASE_URL`                                             | 必填 PostgreSQL 连接串；非 `postgres://` 直接拒绝启动。                                                                      |
 | `--db-path` / `PROXY_DB_PATH`                                                       | 转发代理运行时目录锚点，默认 `tavily_proxy.db`；不再写入任何文件。                                                           |
 | `--log-format` / `RUNTIME_LOG_FORMAT`                                               | 运行期日志格式，默认 `json`；需要本地 `grep`/迁移期排障时可显式切到 `text`。                                                 |

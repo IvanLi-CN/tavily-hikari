@@ -43,6 +43,7 @@ mod tests {
     mod mcp_rebalance_and_follow_up;
     mod observability_audit_support;
     mod research_result_and_mcp_subpath;
+    mod routing_split_compat;
     mod system_settings_and_forward_proxy;
     mod system_settings_reconciliation_status;
     mod tavily_http_free_account_boundary;

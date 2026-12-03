@@ -984,6 +984,7 @@
       "include_prefixes": [
         "server::upstream_reconciliation_does_not_wait_for_db_execution_gate",
         "server::serve_tests::",
+        "server::tests::routing_split_compat::",
         "server::tests::system_settings_and_forward_proxy::startup_",
         "server::tests::admin_token_filters_and_maintenance::maintenance_",
         "server::tests::admin_logs_and_summary::summary_",
