@@ -1,0 +1,10 @@
+{
+  "protocol_version": 1,
+  "code": "stale_revision",
+  "message": "config revision is older than the applied revision",
+  "retryable": false,
+  "details": {
+    "applied_revision": 43,
+    "received_revision": 42
+  }
+}

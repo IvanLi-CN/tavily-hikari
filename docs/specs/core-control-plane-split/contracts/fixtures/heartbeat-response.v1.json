@@ -1,0 +1,8 @@
+{
+  "protocol_version": 1,
+  "desired_state": "active",
+  "drain_deadline": null,
+  "config_revision": 43,
+  "affinity_epoch": 7,
+  "retry_after_secs": 5
+}

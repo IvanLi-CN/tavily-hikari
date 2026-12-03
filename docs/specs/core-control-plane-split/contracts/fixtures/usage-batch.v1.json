@@ -1,0 +1,52 @@
+{
+  "protocol_version": 1,
+  "message_id": "0193f0c2-7b1a-7c3e-9f00-000000000006",
+  "sent_at": "2026-12-03T00:00:00Z",
+  "type": "usage_batch",
+  "instance_id": "0193f0c2-7b1a-7c3e-9f00-000000000002",
+  "payload": {
+    "batch_id": "0193f0c2-7b1a-7c3e-9f00-000000000007",
+    "core_version": "0.3.0",
+    "events": [
+      {
+        "event_id": "0193f0c2-7b1a-7c3e-9f00-000000000001",
+        "kind": "request_event",
+        "request_id": "0193f0c2-7b1a-7c3e-9f00-000000000005",
+        "occurred_at": "2026-12-03T00:00:00Z",
+        "token_id": "abcd",
+        "account_id": "usr_placeholder",
+        "quota_leases": [
+          {
+            "scope": "user",
+            "subject_id": "usr_placeholder",
+            "lease_id": "0193f0c2-7b1a-7c3e-9f00-000000000011"
+          }
+        ],
+        "endpoint": "/api/tavily/search",
+        "request_kind": "api:search",
+        "outcome": "success",
+        "http_status": 200,
+        "credits": 2,
+        "attempts": []
+      },
+      {
+        "event_id": "0193f0c2-7b1a-7c3e-9f00-000000000012",
+        "kind": "lease_settlement",
+        "lease_id": "0193f0c2-7b1a-7c3e-9f00-000000000011",
+        "scope": "user",
+        "subject_id": "usr_placeholder",
+        "consumed": {
+          "credits": 2,
+          "raw_requests": 1,
+          "business_calls": 1
+        },
+        "released": {
+          "credits": 0,
+          "raw_requests": 0,
+          "business_calls": 0
+        },
+        "reason": null
+      }
+    ]
+  }
+}

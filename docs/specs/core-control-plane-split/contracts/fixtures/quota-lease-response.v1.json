@@ -1,0 +1,22 @@
+{
+  "protocol_version": 1,
+  "request_id": "0193f0c2-7b1a-7c3e-9f00-000000000010",
+  "decision": "granted",
+  "leases": [
+    {
+      "scope": "user",
+      "subject_id": "usr_placeholder",
+      "lease_id": "0193f0c2-7b1a-7c3e-9f00-000000000011",
+      "granted": {
+        "credits": 100,
+        "raw_requests": 50,
+        "business_calls": 50
+      },
+      "expires_at": 1769904600
+    }
+  ],
+  "snapshot_revision": 42,
+  "denied_scope": null,
+  "reason": null,
+  "retry_after_secs": 0
+}
