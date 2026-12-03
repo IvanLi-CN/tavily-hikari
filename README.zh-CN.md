@@ -106,6 +106,32 @@ curl -X POST http://127.0.0.1:8787/api/keys \
 
 若需要运行自定义镜像，可在 compose 文件里将 `image` 替换为 `build: .` 并在本地构建 `web/dist` 后执行 `docker compose up --build`。
 
+### Split Compose（Caddy 边缘 + core/control 双进程）
+
+[`docker-compose.split.yml`](docker-compose.split.yml) 让同一镜像分别以 `--role core` 与
+`--role control` 启动，并由 [`ops/caddy/bootstrap.json`](ops/caddy/bootstrap.json) 定义的
+Caddy 边缘分流。Caddy 只绑定宿主 loopback（默认 `127.0.0.1:8080`），core 与 control 都不发布宿主端口。
+
+```bash
+export PROXY_DATABASE_URL='postgres://user:pass@host:5432/tavily_hikari?sslmode=disable'
+# 可选：export TAVILY_HIKARI_IMAGE=ghcr.io/ivanli-cn/tavily-hikari:<tag>
+docker compose -f docker-compose.split.yml up -d
+
+curl -i http://127.0.0.1:8080/api/version        # control
+curl -i http://127.0.0.1:8080/mcp                # core；无凭据返回 401
+curl -i http://127.0.0.1:8080/internal/v1/meta   # 边缘直接返回 404
+
+docker compose -f docker-compose.split.yml down
+```
+
+数据路由（`/mcp`、`/api/tavily/search|extract|crawl|map|research`、
+`/api/tavily/research/<request_id>`）进入 core；`/api/tavily/usage`、其余 `/api/*`、
+`/auth/*`、SPA 与 PWA 路径进入 control。`/internal` 与 `/internal/*` 不会转发到任何后端。
+MCP/SSE 响应即时 flush；core 不可用时数据路由返回 `503`，control 仍可访问。Caddy 管理面只监听
+Unix socket（容器内 `/run/caddy/admin.sock`），不暴露宿主 TCP 端口。
+
+单进程 [`docker-compose.yml`](docker-compose.yml) 继续作为回滚入口。
+
 ## CLI / 环境变量
 
 | Flag / Env                                                                          | 说明                                                                                                                         |

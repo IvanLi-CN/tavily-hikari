@@ -1,0 +1,140 @@
+{
+  "admin": {
+    "listen": "unix//run/caddy/admin.sock"
+  },
+  "apps": {
+    "http": {
+      "grace_period": "10s",
+      "servers": {
+        "edge": {
+          "listen": [":8080"],
+          "automatic_https": {
+            "disable": true
+          },
+          "routes": [
+            {
+              "@id": "internal-not-found",
+              "match": [
+                {
+                  "path": ["/internal", "/internal/*"]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404,
+                  "body": "not found\n"
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "@id": "core-data-plane",
+              "match": [
+                {
+                  "path": ["/mcp", "/mcp/*"]
+                },
+                {
+                  "path": [
+                    "/api/tavily/search",
+                    "/api/tavily/extract",
+                    "/api/tavily/crawl",
+                    "/api/tavily/map",
+                    "/api/tavily/research"
+                  ]
+                },
+                {
+                  "path_regexp": {
+                    "name": "research_result",
+                    "pattern": "^/api/tavily/research/[^/]+/?$"
+                  }
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "core:8787"
+                    }
+                  ],
+                  "flush_interval": -1
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "@id": "usage-control-plane",
+              "match": [
+                {
+                  "path": ["/api/tavily/usage"]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "control:8787"
+                    }
+                  ],
+                  "flush_interval": -1
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "@id": "control-plane-default",
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "control:8787"
+                    }
+                  ],
+                  "flush_interval": -1
+                }
+              ],
+              "terminal": true
+            }
+          ],
+          "errors": {
+            "routes": [
+              {
+                "@id": "core-data-plane-unavailable",
+                "match": [
+                  {
+                    "path": ["/mcp", "/mcp/*"]
+                  },
+                  {
+                    "path": [
+                      "/api/tavily/search",
+                      "/api/tavily/extract",
+                      "/api/tavily/crawl",
+                      "/api/tavily/map",
+                      "/api/tavily/research"
+                    ]
+                  },
+                  {
+                    "path_regexp": {
+                      "name": "research_result_unavailable",
+                      "pattern": "^/api/tavily/research/[^/]+/?$"
+                    }
+                  }
+                ],
+                "handle": [
+                  {
+                    "handler": "static_response",
+                    "status_code": 503,
+                    "body": "core unavailable\n"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}
