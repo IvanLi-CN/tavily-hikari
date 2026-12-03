@@ -11,6 +11,7 @@
 //! plumbing, persistence, and accounting. Core-side clients, the spool, and the config
 //! cache are intentionally out of scope.
 
+mod affinity;
 mod api;
 mod auth;
 mod config;
@@ -163,6 +164,13 @@ impl ControlPlane {
             upstream_http_base: DEFAULT_UPSTREAM_HTTP_BASE.to_string(),
             materializer: Arc::new(ingest::DeferredMaterializer),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests_with_pg(token: Option<&str>, pg: PgPool) -> Self {
+        let mut plane = Self::for_tests(token);
+        plane.pg = Some(pg);
+        plane
     }
 }
 

@@ -64,6 +64,15 @@ impl ControlError {
         Self::new(StatusCode::CONFLICT, "stale_revision", message, Value::Null)
     }
 
+    pub(crate) fn revision_conflict(revision: u64) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            format!("affinity revision {revision} was already applied with different bindings"),
+            json!({ "revision": revision }),
+        )
+    }
+
     pub(crate) fn quota_exhausted(
         scope: LeaseScope,
         reason: &'static str,

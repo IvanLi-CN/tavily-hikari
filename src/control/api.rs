@@ -17,18 +17,20 @@ use axum::{
     routing::{get, post},
 };
 use hikari_protocol::{
+    AffinityInvalidate, AffinityObserveEvent, AffinityResolveRequest, AffinityResolveResponse,
     Heartbeat, HeartbeatResponse, HeartbeatType, PROTOCOL_VERSION, QuotaLeaseRequest,
     QuotaLeaseResponse, RegisterRequest, UsageBatch,
 };
 use serde::Serialize;
 
-use super::{ControlError, ControlPlane, auth::is_authorized, config, ingest, lease};
+use super::{ControlError, ControlPlane, affinity, auth::is_authorized, config, ingest, lease};
 
 /// Per-route body limits from the exchange contract.
 const CONFIG_BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 const USAGE_BODY_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 const LEASE_BODY_LIMIT_BYTES: usize = 8 * 1024;
 const HEARTBEAT_BODY_LIMIT_BYTES: usize = 64 * 1024;
+const AFFINITY_BODY_LIMIT_BYTES: usize = 64 * 1024;
 const RETRY_AFTER_SECS: u64 = 5;
 
 /// Builds the `/internal/v1/*` router for the control role.
@@ -45,6 +47,14 @@ where
     let lease_router = Router::new()
         .route("/internal/v1/quota/lease", post(post_quota_lease))
         .layer(DefaultBodyLimit::max(LEASE_BODY_LIMIT_BYTES));
+    let affinity_router = Router::new()
+        .route("/internal/v1/affinity/resolve", post(post_affinity_resolve))
+        .route("/internal/v1/affinity/observe", post(post_affinity_observe))
+        .route(
+            "/internal/v1/affinity/invalidate",
+            post(post_affinity_invalidate),
+        )
+        .layer(DefaultBodyLimit::max(AFFINITY_BODY_LIMIT_BYTES));
 
     Router::new()
         .route("/internal/v1/register", post(register))
@@ -53,6 +63,7 @@ where
         .merge(config_router)
         .merge(usage_router)
         .merge(lease_router)
+        .merge(affinity_router)
         .layer(middleware::from_fn(require_control_token))
         .layer(Extension(plane))
 }
@@ -188,6 +199,31 @@ async fn post_usage_batch(
     Ok((StatusCode::ACCEPTED, Json(ack)))
 }
 
+async fn post_affinity_resolve(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+    payload: Result<Json<AffinityResolveRequest>, JsonRejection>,
+) -> Result<Json<AffinityResolveResponse>, ControlError> {
+    let request = parse_json(payload)?;
+    Ok(Json(affinity::resolve(&plane, request).await?))
+}
+
+async fn post_affinity_observe(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+    payload: Result<Json<AffinityObserveEvent>, JsonRejection>,
+) -> Result<(StatusCode, Json<affinity::ObserveAck>), ControlError> {
+    let event = parse_json(payload)?;
+    let ack = affinity::observe(&plane, event).await?;
+    Ok((StatusCode::ACCEPTED, Json(ack)))
+}
+
+async fn post_affinity_invalidate(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+    payload: Result<Json<AffinityInvalidate>, JsonRejection>,
+) -> Result<Json<affinity::InvalidateAck>, ControlError> {
+    let request = parse_json(payload)?;
+    Ok(Json(affinity::invalidate(&plane, request).await?))
+}
+
 fn parse_json<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, ControlError> {
     payload
         .map(|Json(value)| value)
@@ -265,6 +301,9 @@ mod tests {
             (Method::PUT, "/internal/v1/config"),
             (Method::POST, "/internal/v1/quota/lease"),
             (Method::POST, "/internal/v1/usage/batch"),
+            (Method::POST, "/internal/v1/affinity/resolve"),
+            (Method::POST, "/internal/v1/affinity/observe"),
+            (Method::POST, "/internal/v1/affinity/invalidate"),
         ] {
             assert_eq!(
                 status_for(&app, method.clone(), path, None).await,
@@ -299,5 +338,54 @@ mod tests {
             status_for(&app, Method::GET, "/internal/v1/config", Some("s3cret")).await,
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    async fn post_json(app: &Router, path: &str, body: &str) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("authorization", "Bearer s3cret")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("test request");
+        let response = app.clone().oneshot(request).await.expect("router response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("response body");
+        let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn affinity_observe_rejects_unknown_binding_kind() {
+        let app: Router = router(plane(Some("s3cret")));
+        let (status, body) = post_json(
+            &app,
+            "/internal/v1/affinity/observe",
+            r#"{
+                "event_id": "evt-1",
+                "binding_kind": "forward_proxy",
+                "subject_hash": "sha256:abc",
+                "key_id": "key-1",
+                "observed_at": "2026-12-04T00:00:00Z"
+            }"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_payload");
+    }
+
+    #[tokio::test]
+    async fn affinity_invalidate_rejects_zero_revision_before_storage() {
+        let app: Router = router(plane(Some("s3cret")));
+        let (status, body) = post_json(
+            &app,
+            "/internal/v1/affinity/invalidate",
+            r#"{ "protocol_version": 1, "revision": 0, "bindings": [] }"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_payload");
     }
 }
