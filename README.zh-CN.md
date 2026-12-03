@@ -54,19 +54,32 @@ Client → Tavily Hikari (Axum) ──┬─> Tavily upstream (/mcp)
 ### 本地运行
 
 ```bash
-# 1. 启动代理（示例绑定高位端口，本地开发显式放开管理员接口）
-DEV_OPEN_ADMIN=true cargo run -- --bind 127.0.0.1 --port 58087
+# 1. 在一个终端启动控制面（管理 API、SPA、调度器）
+DEV_OPEN_ADMIN=true scripts/start-control-dev.sh
 
-# 2. （可选）启动前端 Dev Server
-cd web && bun install --frozen-lockfile && bun run --bun dev -- --host 127.0.0.1 --port 55173
+# 2. 在第二个终端启动数据面核心（`/mcp`、`/api/tavily/*`）
+scripts/start-core-dev.sh
 
-# 3. 通过管理员接口注册 Tavily key（仅本地开发模式）
+# 3. 在第三个终端启动前端 Dev Server
+scripts/start-frontend-dev.sh
+
+# 通过控制面的管理员接口注册 Tavily key（仅本地开发模式）
 curl -X POST http://127.0.0.1:58087/api/keys \
   -H "Content-Type: application/json" \
   -d '{"api_key":"key_a"}'
 ```
 
-服务启动后可访问 `http://127.0.0.1:58087/health` 验证状态，或在浏览器打开 `http://127.0.0.1:55173` 使用控制台。所有 Tavily key 建议通过管理员 API 或 Web 控制台录入，避免把敏感密钥写入环境变量。
+control 与 core 共享 `PROXY_DATABASE_URL`（或仓库 `.env`）指向的 PostgreSQL 数据库。Vite Dev Server 将 `/mcp`
+与 `/api/tavily/*` 代理到 core（`VITE_CORE_PROXY_TARGET`，默认 `http://127.0.0.1:58088`），
+其余 `/api`、`/auth`、`/health` 代理到 control（`VITE_PROXY_TARGET`，默认
+`http://127.0.0.1:58087`）；`/api/tavily/usage` 虽然共享前缀，但固定路由到 control。生产 Caddy
+使用相同的路径分流，因此浏览器路径保持不变，`web/src/**` 业务代码不需要为拆分做修改。
+
+服务启动后可访问 `http://127.0.0.1:58087/health` 验证控制面状态，访问
+`http://127.0.0.1:58088/healthz` 验证 core 探针，或在浏览器打开 `http://127.0.0.1:55173` 使用控制台。
+所有 Tavily key 建议通过管理员 API 或 Web 控制台录入，避免把敏感密钥写入环境变量。需要回退到
+旧单进程形态时，运行 `scripts/start-backend-dev.sh`，并在启动前端时设置
+`VITE_CORE_PROXY_TARGET=http://127.0.0.1:58087`，它会在此端口上同时提供两个平面。
 
 ### Docker 部署
 

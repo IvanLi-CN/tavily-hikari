@@ -21,7 +21,9 @@ function withForwardAuth(target: string, forwardAuthValue: string): Partial<Prox
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, rootDir, '')
   const forwardAuthValue = env.VITE_FORWARD_EMAIL || process.env.VITE_FORWARD_EMAIL || 'admin@example.com'
-  const proxyTarget = env.VITE_PROXY_TARGET || process.env.VITE_PROXY_TARGET || 'http://127.0.0.1:58087'
+  const controlProxyTarget = env.VITE_PROXY_TARGET || process.env.VITE_PROXY_TARGET || 'http://127.0.0.1:58087'
+  const coreProxyTarget =
+    env.VITE_CORE_PROXY_TARGET || process.env.VITE_CORE_PROXY_TARGET || 'http://127.0.0.1:58088'
   const appVersion = env.VITE_APP_VERSION?.trim() || process.env.VITE_APP_VERSION?.trim() || webPackage.version
 
   return {
@@ -66,12 +68,19 @@ export default defineConfig(({ mode }) => {
       port: 55173, // high port to avoid conflicts
       strictPort: true,
       proxy: {
-        '/api': withForwardAuth(proxyTarget, forwardAuthValue),
+        // Vite checks these entries in insertion order and the first match wins.
+        // `/api/tavily/usage` belongs to control even though it shares the
+        // `/api/tavily` prefix with core data endpoints, so match it first.
+        '^/api/tavily/usage(?:\\?|$)': withForwardAuth(controlProxyTarget, forwardAuthValue),
+        // All other Tavily HTTP data endpoints, including `/research/:request_id`.
+        '^/api/tavily(?:[/?]|$)': withForwardAuth(coreProxyTarget, forwardAuthValue),
         '/mcp': {
-          target: proxyTarget,
+          target: coreProxyTarget,
           changeOrigin: true,
         },
-        '/health': withForwardAuth(proxyTarget, forwardAuthValue),
+        '/api': withForwardAuth(controlProxyTarget, forwardAuthValue),
+        '/auth': withForwardAuth(controlProxyTarget, forwardAuthValue),
+        '/health': withForwardAuth(controlProxyTarget, forwardAuthValue),
       },
     },
     build: {
