@@ -8,9 +8,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 PORT="${PORT:-58088}"
 BIND_ADDR="${BIND_ADDR:-127.0.0.1}"
-# Local dev only: a role-specific anchor keeps the derived xray runtime
-# directory (./data/xray-runtime) separate from the control process.
+# Local dev only: role-specific anchors keep the derived xray runtime
+# directory separate from the other process.
 DB_PATH="${DB_PATH:-tavily_proxy-core.db}"
+XRAY_RUNTIME_DIR="${XRAY_RUNTIME_DIR:-data/xray-runtime-core}"
 RUST_LOG="${RUST_LOG:-info}"
 
 pushd "$ROOT_DIR" >/dev/null
@@ -18,4 +19,4 @@ pushd "$ROOT_DIR" >/dev/null
 CMD=(cargo run --bin tavily-hikari -- --role core --bind "$BIND_ADDR" --port "$PORT" --db-path "$DB_PATH")
 
 echo "Starting data-plane core in foreground on $BIND_ADDR:$PORT..."
-exec env RUST_LOG="$RUST_LOG" "${CMD[@]}"
+exec env RUST_LOG="$RUST_LOG" XRAY_RUNTIME_DIR="$XRAY_RUNTIME_DIR" "${CMD[@]}"
