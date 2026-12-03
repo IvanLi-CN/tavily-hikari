@@ -14,13 +14,25 @@ x-healthcheck: &healthcheck
 x-healthcheck-core: &healthcheck-core
   <<: *healthcheck
   # core serves no /health route and runs no control-plane health surface;
-  # /readyz is its readiness (xray/forward-proxy) probe, /healthz is liveness only.
+  # /readyz is its snapshot readiness probe (503 until a valid snapshot is
+  # attached), /healthz is liveness only.
   test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8787/readyz"]
 
 x-healthcheck-control: &healthcheck-control
   <<: *healthcheck
   # /health keeps the pre-split strict xray readiness semantics for control.
   test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8787/health"]
+
+x-hikari-env: &hikari-env
+  PROXY_BIND: 0.0.0.0
+  PROXY_PORT: 8787
+  # Both roles share this PostgreSQL database in phase 1.
+  PROXY_DATABASE_URL: ${PROXY_DATABASE_URL:?set PROXY_DATABASE_URL to a postgres:// DSN}
+  PROXY_DB_PATH: /srv/app/data/tavily_proxy.db
+  WEB_STATIC_DIR: /srv/app/web
+  # core authenticates its control-plane calls with this bearer token; control
+  # validates the same value, so the two processes share one secret.
+  CORE_CONTROL_TOKEN: ${CORE_CONTROL_TOKEN:?set CORE_CONTROL_TOKEN to the shared core/control bearer token}
 
 x-hikari: &hikari
   image: ${TAVILY_HIKARI_IMAGE:-ghcr.io/ivanli-cn/tavily-hikari:latest}
@@ -31,17 +43,16 @@ x-hikari: &hikari
   networks:
     - hikari-split
   environment:
-    PROXY_BIND: 0.0.0.0
-    PROXY_PORT: 8787
-    # Both roles share this PostgreSQL database in phase 1.
-    PROXY_DATABASE_URL: ${PROXY_DATABASE_URL:?set PROXY_DATABASE_URL to a postgres:// DSN}
-    PROXY_DB_PATH: /srv/app/data/tavily_proxy.db
-    WEB_STATIC_DIR: /srv/app/web
+    <<: *hikari-env
 services:
   core:
     <<: *hikari
     command: ["--role", "core"]
     healthcheck: *healthcheck-core
+    environment:
+      <<: *hikari-env
+      # In-cluster control plane origin; Caddy never proxies this route.
+      CORE_CONTROL_URL: http://control:8787
     # Role-local xray/runtime state must not be shared between the two processes.
     volumes:
       - tavily-hikari-core-data:/srv/app/data
