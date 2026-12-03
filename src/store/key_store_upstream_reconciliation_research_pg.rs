@@ -127,32 +127,11 @@ impl KeyStore {
                  WHERE r.terminal_at IS NULL
                    AND r.poll_resolution = 'pollable'
                    AND r.next_poll_at <= $1
-                   AND EXISTS (
-                       SELECT 1 FROM core.upstream_reconciliation_usage eligible_u
-                        WHERE eligible_u.token_id = r.token_id
-                          AND eligible_u.period_code = r.period_code
-                          AND eligible_u.period_end <= $2
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM core.upstream_reconciliation_usage future_u
-                        WHERE future_u.token_id = r.token_id
-                          AND future_u.period_code = r.period_code
-                          AND future_u.period_end > $3
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM core.api_key_transient_backoffs b
-                        WHERE b.key_id = r.key_id
-                          AND b.scope IN ('period_reconciliation', 'reconciliation_research_credentials')
-                          AND b.cooldown_until > $4
-                   )
-                   AND (r.next_poll_at, r.key_id, r.request_id) > ($5, $6, $7)
+                   AND (r.next_poll_at, r.key_id, r.request_id) > ($2, $3, $4)
                  ORDER BY r.next_poll_at, r.key_id, r.request_id
-                 LIMIT $8
+                 LIMIT $5
                 "#,
             )
-            .bind(now)
-            .bind(now)
-            .bind(now)
             .bind(now)
             .bind(cursor_next_poll_at)
             .bind(&cursor_key_id)
@@ -183,7 +162,10 @@ impl KeyStore {
                     separated.push_bind(request_id);
                 }
             }
-            query.push(" ) GROUP BY r.request_id, r.token_id, r.key_id, r.period_code, r.poll_attempt_count HAVING MAX(u.period_end) <= ");
+            query.push(")");
+            query.push(" AND NOT EXISTS (SELECT 1 FROM core.api_key_transient_backoffs b WHERE b.key_id = r.key_id AND b.scope IN ('period_reconciliation', 'reconciliation_research_credentials') AND b.cooldown_until > ");
+            query.push_bind(now);
+            query.push(") GROUP BY r.request_id, r.token_id, r.key_id, r.period_code, r.poll_attempt_count HAVING MAX(u.period_end) <= ");
             query.push_bind(now);
             query.push(
                 r#")
