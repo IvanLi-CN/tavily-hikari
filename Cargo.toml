@@ -5,7 +5,7 @@ edition = "2024"
 build = "build.rs"
 
 [workspace]
-members = ["crates/s2pg"]
+members = ["crates/hikari-protocol", "crates/s2pg"]
 resolver = "2"
 
 [profile.ci-test]
