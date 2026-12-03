@@ -1,3 +1,43 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Core,
+    Control,
+    All,
+}
+
+impl Role {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "core" => Ok(Self::Core),
+            "control" => Ok(Self::Control),
+            "all" => Ok(Self::All),
+            other => Err(format!(
+                "invalid role '{other}'; expected core, control, or all"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Control => "control",
+            Self::All => "all",
+        }
+    }
+
+    pub fn serves_control(self) -> bool {
+        matches!(self, Self::Control | Self::All)
+    }
+
+    pub fn serves_core(self) -> bool {
+        matches!(self, Self::Core | Self::All)
+    }
+
+    pub fn runs_schedulers(self) -> bool {
+        self.serves_control()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(
     addr: SocketAddr,
@@ -11,6 +51,7 @@ pub async fn serve(
     node_id: String,
     linuxdo_oauth: LinuxDoOAuthOptions,
     linuxdo_credit: LinuxDoCreditOptions,
+    role: Role,
 ) -> Result<(), Box<dyn std::error::Error>> {
     serve_with_shutdown(
         addr,
@@ -24,6 +65,7 @@ pub async fn serve(
         node_id,
         linuxdo_oauth,
         linuxdo_credit,
+        role,
         shutdown_signal(),
         None,
         #[cfg(test)]
@@ -45,6 +87,7 @@ async fn serve_with_shutdown(
     node_id: String,
     linuxdo_oauth: LinuxDoOAuthOptions,
     linuxdo_credit: LinuxDoCreditOptions,
+    role: Role,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ready: Option<tokio::sync::oneshot::Sender<Arc<AppState>>>,
     #[cfg(test)] prewarm_gate: Option<(
@@ -52,9 +95,14 @@ async fn serve_with_shutdown(
         tokio::sync::oneshot::Receiver<()>,
     )>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let blog_runtime_cors = public_blog_runtime_cors_layer_from_env().map_err(|error| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
-    })?;
+    let blog_runtime_cors = if role.serves_control() {
+        public_blog_runtime_cors_layer_from_env()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?
+    } else {
+        // The data plane does not serve the public blog metrics route, so control-plane
+        // CORS configuration must not be able to block core startup.
+        public_blog_runtime_cors_layer(Vec::new())
+    };
     let AdminAuthOptions {
         forward_auth_enabled,
         builtin_auth_enabled,
@@ -71,14 +119,16 @@ async fn serve_with_shutdown(
         builtin_auth_password,
         builtin_auth_password_hash,
     );
-    match proxy.get_admin_password_settings().await {
-        Ok(settings) => builtin_admin.apply_persisted_settings(settings),
-        Err(err) => tracing::warn!(
-            component = "startup",
-            event = "admin_password_settings_load_failed",
-            err = %err,
-            "admin password settings load failed; using startup configuration"
-        ),
+    if role.serves_control() {
+        match proxy.get_admin_password_settings().await {
+            Ok(settings) => builtin_admin.apply_persisted_settings(settings),
+            Err(err) => tracing::warn!(
+                component = "startup",
+                event = "admin_password_settings_load_failed",
+                err = %err,
+                "admin password settings load failed; using startup configuration"
+            ),
+        }
     }
     let admin_passkey_scope = match (&passkey_rp_id, &passkey_rp_origin) {
         (Some(rp_id), Some(rp_origin)) => Some(
@@ -95,7 +145,9 @@ async fn serve_with_shutdown(
         challenge_ttl_secs: passkey_challenge_ttl_secs.max(60),
         session_max_age_secs: passkey_session_max_age_secs.max(60),
     };
-    if let Some(scope) = admin_passkey.scope.as_ref() {
+    if let Some(scope) = admin_passkey.scope.as_ref()
+        && role.serves_control()
+    {
         proxy.ensure_admin_passkey_scope(scope).await?;
     }
     proxy.ensure_forward_proxy_runtime_started().await?;
@@ -115,7 +167,8 @@ async fn serve_with_shutdown(
         dashboard_overview_cache: new_dashboard_overview_cache(),
         remote_attempt_admission: new_remote_attempt_admission(),
     });
-    match state.proxy.abandon_active_scheduled_jobs().await {
+    if role.serves_control() {
+        match state.proxy.abandon_active_scheduled_jobs().await {
         Ok(count) if count > 0 => {
             tracing::warn!(
                 component = "scheduler",
@@ -131,17 +184,20 @@ async fn serve_with_shutdown(
             err = %err,
             "scheduled-jobs: stale queued/running cleanup warning"
         ),
+        }
     }
-    tracing::info!(
-        component = "startup",
-        event = "admin_auth_modes",
+    if role.serves_control() {
+        tracing::info!(
+            component = "startup",
+            role = role.as_str(),
+            event = "admin_auth_modes",
         forward_enabled = state.forward_auth_enabled,
         builtin_enabled = state.builtin_admin.is_enabled(),
         passkey_enabled = state.admin_passkey.enabled,
         passkey_configured = state.admin_passkey.is_configured(),
         dev_open_admin = state.dev_open_admin,
         "configured admin auth modes"
-    );
+        );
 
     if !state.forward_auth_enabled {
         tracing::info!(
@@ -199,7 +255,143 @@ async fn serve_with_shutdown(
         submit_url = %state.linuxdo_credit.submit_url,
         "linuxdo credit configuration loaded"
     );
-    let mut router = Router::new()
+    }
+    let router = build_app_router(state.clone(), role, blog_runtime_cors);
+
+    // Reuse the same bounded singleflight that serves cold dashboard reads so
+    // the first external clients after a rolling restart inherit its head
+    // start instead of racing a one-second cold build.
+    if role.serves_control() {
+        prewarm_dashboard_overview_snapshot(&state).await;
+    }
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound_addr = listener.local_addr()?;
+    tracing::info!(
+        component = "startup",
+        event = "server_listening",
+        role = role.as_str(),
+        bind_addr = %bound_addr,
+        "tavily proxy listening"
+    );
+
+    let mut metrics_exporter = tavily_hikari::observability::start_exporter(
+        tavily_hikari::observability::global_metrics(),
+    )
+    .await;
+
+    #[cfg(test)]
+    if let Some((prewarm_blocked, prewarm_gate)) = prewarm_gate {
+        let _ = prewarm_blocked.send(state.clone());
+        let _ = prewarm_gate.await;
+    }
+
+    // Privacy status is an owner-facing derived read model. It must populate
+    // last-good after readiness without delaying the listener or competing
+    // with foreground work; requests only ever copy the immutable result.
+    if role.serves_control() {
+        prewarm_owner_read_models_after_ready(state.clone()).await;
+    }
+    if let Some(ready) = ready {
+        let _ = ready.send(state.clone());
+    }
+
+    if role.runs_schedulers() {
+        spawn_background_tasks_for_current_role(role, state.clone()).await;
+        let _ = spawn_post_ready_serving_tasks(state.clone());
+    } else {
+        tracing::info!(
+            component = "startup",
+            event = "schedulers_not_started",
+            role = role.as_str(),
+            "core role does not start control-plane schedulers or post-ready maintenance tasks"
+        );
+    }
+
+    let shutdown_proxy = state.proxy.clone();
+    let shutdown_state = state.clone();
+    let post_shutdown_state = state.clone();
+    let serve_result = axum::serve(
+        listener,
+        router
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        if role.serves_control() {
+            fence_admin_privacy_status_refresh(shutdown_state.as_ref()).await;
+            fence_admin_alerts_workers(shutdown_state.as_ref()).await;
+        }
+        shutdown_proxy.shutdown_maintenance_runtime();
+        shutdown_proxy.begin_sqlite_maintenance_run_shutdown();
+        shutdown_proxy.nudge_request_stats_flush().await;
+    })
+    .await;
+    if let Some(exporter) = metrics_exporter.take() {
+        exporter.shutdown().await;
+    }
+    serve_result?;
+    if role.serves_control() {
+        shutdown_admin_privacy_status_refresh(post_shutdown_state.as_ref()).await;
+        shutdown_admin_alerts_workers(post_shutdown_state.as_ref()).await;
+    }
+    if let Err(err) = post_shutdown_state
+        .proxy
+        .shutdown_request_stats_coalescer(Duration::from_secs(20))
+        .await
+    {
+        tracing::warn!(
+            component = "shutdown",
+            event = "request_stats_drain_timeout",
+            err = %err,
+            "request stats coalescer did not drain before shutdown grace period"
+        );
+    }
+    if !post_shutdown_state
+        .proxy
+        .shutdown_sqlite_maintenance_bulk(Duration::from_secs(5))
+        .await
+    {
+        tracing::warn!(
+            component = "shutdown",
+            event = "sqlite_maintenance_drain_timeout",
+            "SQLite maintenance did not reach a safe boundary before shutdown"
+        );
+    }
+    tracing::info!(
+        component = "shutdown",
+        event = "server_shutdown_complete",
+        "server shut down gracefully"
+    );
+    Ok(())
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
+    Router::new()
         .route("/health", get(health_check))
         .route("/api/debug/headers", get(debug_headers))
         .route("/api/debug/is-admin", get(debug_is_admin))
@@ -292,15 +484,6 @@ async fn serve_with_shutdown(
         .route(
             "/api/admin/passkeys/registration/finish",
             post(post_admin_passkey_registration_finish),
-        )
-        .route("/api/tavily/search", post(tavily_http_search))
-        .route("/api/tavily/extract", post(tavily_http_extract))
-        .route("/api/tavily/crawl", post(tavily_http_crawl))
-        .route("/api/tavily/map", post(tavily_http_map))
-        .route("/api/tavily/research", post(tavily_http_research))
-        .route(
-            "/api/tavily/research/:request_id",
-            get(tavily_http_research_result),
         )
         .route("/api/tavily/usage", get(tavily_http_usage))
         .route("/api/summary", get(fetch_summary))
@@ -503,175 +686,110 @@ async fn serve_with_shutdown(
         .route("/sw-admin.js", get(serve_admin_sw))
         .route("/pwa/*path", get(serve_pwa_asset))
         .route("/assets", get(serve_assets_root))
-        .route("/assets/*path", get(serve_asset));
-
-    router = router
-        .route("/mcp", any(proxy_handler))
-        .route("/mcp/*path", any(mcp_subpath_reject_handler));
-
-    // 404 landing page that updates URL back to original via history API
-    router = router.route("/__404", get(not_found_landing));
-
-    // Fallback: if UA/Accept 支持 HTML 则重定向到 __404；否则返回纯 404
-    async fn supports_html(headers: &HeaderMap) -> bool {
-        let accept = headers
-            .get(axum::http::header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if accept.contains("text/html") {
-            return true;
-        }
-        let ua = headers
-            .get(axum::http::header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        ua.contains("mozilla/")
-    }
-
-    router = router.fallback(|req: Request<Body>| async move {
-        let headers = req.headers().clone();
-        if supports_html(&headers).await {
-            // 302 for GET/HEAD; 303 for others
-            let uri = req.uri();
-            let pq = uri
-                .path_and_query()
-                .map(|v| v.as_str())
-                .unwrap_or(uri.path());
-            let target = format!("/__404?path={}", urlencoding::encode(pq));
-            match *req.method() {
-                Method::GET | Method::HEAD => Redirect::temporary(&target).into_response(),
-                _ => Redirect::to(&target).into_response(), // 303 See Other
-            }
-        } else {
-            (StatusCode::NOT_FOUND, Body::empty()).into_response()
-        }
-    });
-
-    // Reuse the same bounded singleflight that serves cold dashboard reads so
-    // the first external clients after a rolling restart inherit its head
-    // start instead of racing a one-second cold build.
-    prewarm_dashboard_overview_snapshot(&state).await;
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let bound_addr = listener.local_addr()?;
-    tracing::info!(
-        component = "startup",
-        event = "server_listening",
-        bind_addr = %bound_addr,
-        "tavily proxy listening"
-    );
-
-    let mut metrics_exporter = tavily_hikari::observability::start_exporter(
-        tavily_hikari::observability::global_metrics(),
-    )
-    .await;
-
-    #[cfg(test)]
-    if let Some((prewarm_blocked, prewarm_gate)) = prewarm_gate {
-        let _ = prewarm_blocked.send(state.clone());
-        let _ = prewarm_gate.await;
-    }
-
-    // Privacy status is an owner-facing derived read model. It must populate
-    // last-good after readiness without delaying the listener or competing
-    // with foreground work; requests only ever copy the immutable result.
-    prewarm_owner_read_models_after_ready(state.clone()).await;
-    if let Some(ready) = ready {
-        let _ = ready.send(state.clone());
-    }
-
-    spawn_background_tasks_for_current_role(state.clone()).await;
-    let _ = spawn_post_ready_serving_tasks(state.clone());
-
-    let shutdown_proxy = state.proxy.clone();
-    let shutdown_state = state.clone();
-    let post_shutdown_state = state.clone();
-    let serve_result = axum::serve(
-        listener,
-        router
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                db_maintenance_http_gate,
-            ))
-            // Keep operational request metrics on the complete business router,
-            // including fallback and maintenance-gated terminal responses.
-            .layer(axum::middleware::from_fn(
-                tavily_hikari::observability::http_metrics_middleware,
-            ))
-            .with_state(state)
-            .into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown.await;
-        fence_admin_privacy_status_refresh(shutdown_state.as_ref()).await;
-        fence_admin_alerts_workers(shutdown_state.as_ref()).await;
-        shutdown_proxy.shutdown_maintenance_runtime();
-        shutdown_proxy.begin_sqlite_maintenance_run_shutdown();
-        shutdown_proxy.nudge_request_stats_flush().await;
-    })
-    .await;
-    if let Some(exporter) = metrics_exporter.take() {
-        exporter.shutdown().await;
-    }
-    serve_result?;
-    shutdown_admin_privacy_status_refresh(post_shutdown_state.as_ref()).await;
-    shutdown_admin_alerts_workers(post_shutdown_state.as_ref()).await;
-    if let Err(err) = post_shutdown_state
-        .proxy
-        .shutdown_request_stats_coalescer(Duration::from_secs(20))
-        .await
-    {
-        tracing::warn!(
-            component = "shutdown",
-            event = "request_stats_drain_timeout",
-            err = %err,
-            "request stats coalescer did not drain before shutdown grace period"
-        );
-    }
-    if !post_shutdown_state
-        .proxy
-        .shutdown_sqlite_maintenance_bulk(Duration::from_secs(5))
-        .await
-    {
-        tracing::warn!(
-            component = "shutdown",
-            event = "sqlite_maintenance_drain_timeout",
-            "SQLite maintenance did not reach a safe boundary before shutdown"
-        );
-    }
-    tracing::info!(
-        component = "shutdown",
-        event = "server_shutdown_complete",
-        "server shut down gracefully"
-    );
-    Ok(())
+        .route("/assets/*path", get(serve_asset))
 }
 
+fn build_data_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/mcp", any(proxy_handler))
+        .route("/mcp/*path", any(mcp_subpath_reject_handler))
+        .route("/api/tavily/search", post(tavily_http_search))
+        .route("/api/tavily/extract", post(tavily_http_extract))
+        .route("/api/tavily/crawl", post(tavily_http_crawl))
+        .route("/api/tavily/map", post(tavily_http_map))
+        .route("/api/tavily/research", post(tavily_http_research))
+        .route(
+            "/api/tavily/research/:request_id",
+            get(tavily_http_research_result),
+        )
+}
 
+fn build_app_router(
+    state: Arc<AppState>,
+    role: Role,
+    blog_runtime_cors: CorsLayer,
+) -> Router {
+    let mut router = Router::<Arc<AppState>>::new();
+    if role.serves_control() {
+        router = router.merge(build_control_router(blog_runtime_cors));
+    }
+    if role.serves_core() {
+        router = router.merge(build_data_router());
+    }
+    router = router
+        .route("/healthz", get(healthz_probe))
+        .route("/readyz", get(readyz_probe));
+    if role.serves_control() {
+        router = router
+            .route("/__404", get(not_found_landing))
+            .fallback(spa_not_found_fallback);
+    } else {
+        router = router.fallback(plain_not_found_fallback);
+    }
+    router
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            db_maintenance_http_gate,
+        ))
+        // Keep operational request metrics on the complete business router,
+        // including fallback and maintenance-gated terminal responses.
+        .layer(axum::middleware::from_fn(
+            tavily_hikari::observability::http_metrics_middleware,
+        ))
+        .with_state(state)
+}
 
+async fn healthz_probe() -> impl IntoResponse {
+    (StatusCode::OK, "ok")
+}
 
+async fn readyz_probe(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if state.proxy.is_forward_proxy_xray_ready_strict().await {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "xray not ready")
+    }
+}
 
+async fn supports_html(headers: &HeaderMap) -> bool {
+    let accept = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if accept.contains("text/html") {
+        return true;
+    }
+    let ua = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ua.contains("mozilla/")
+}
 
+async fn spa_not_found_fallback(req: Request<Body>) -> Response<Body> {
+    let headers = req.headers().clone();
+    if supports_html(&headers).await {
+        // 302 for GET/HEAD; 303 for others
+        let uri = req.uri();
+        let pq = uri
+            .path_and_query()
+            .map(|v| v.as_str())
+            .unwrap_or(uri.path());
+        let target = format!("/__404?path={}", urlencoding::encode(pq));
+        match *req.method() {
+            Method::GET | Method::HEAD => Redirect::temporary(&target).into_response(),
+            _ => Redirect::to(&target).into_response(), // 303 See Other
+        }
+    } else {
+        (StatusCode::NOT_FOUND, Body::empty()).into_response()
+    }
+}
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+async fn plain_not_found_fallback() -> Response<Body> {
+    (StatusCode::NOT_FOUND, Body::empty()).into_response()
+}
 
 fn spawn_business_background_tasks(state: Arc<AppState>) {
     tavily_hikari::observability::global_metrics().record_background(
@@ -713,7 +831,16 @@ fn background_tasks_disabled_via_env() -> bool {
         .unwrap_or(false)
 }
 
-async fn spawn_background_tasks_for_current_role(state: Arc<AppState>) -> bool {
+async fn spawn_background_tasks_for_current_role(role: Role, state: Arc<AppState>) -> bool {
+    if !role.runs_schedulers() {
+        tracing::info!(
+            component = "startup",
+            event = "schedulers_not_started",
+            role = role.as_str(),
+            "background schedulers are owned by the control role"
+        );
+        return false;
+    }
     if background_tasks_disabled_via_env() {
         state
             .proxy
@@ -858,6 +985,7 @@ const DEFAULT_LOG_LIMIT: usize = 200;
 mod serve_tests {
     use super::*;
     use tavily_hikari::DEFAULT_UPSTREAM;
+    use tower::ServiceExt;
 
 
     #[tokio::test]
@@ -976,5 +1104,199 @@ mod serve_tests {
         let result = post_admin_passkey_authentication_start(State(state)).await;
 
         assert_eq!(result.expect_err("no passkey credentials yet"), StatusCode::CONFLICT);
+    }
+
+    async fn build_role_test_state(
+        db_path: &std::path::Path,
+        static_dir: Option<PathBuf>,
+        dev_open_admin: bool,
+    ) -> Arc<AppState> {
+        let db_str = db_path.to_string_lossy().to_string();
+        let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
+            .await
+            .expect("proxy created");
+        Arc::new(AppState {
+            proxy,
+            static_dir,
+            forward_auth: ForwardAuthConfig::new(None, None, None, None),
+            forward_auth_enabled: false,
+            builtin_admin: BuiltinAdminAuth::new(false, None, None),
+            admin_passkey: AdminPasskeyOptions::disabled(),
+            linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
+            linuxdo_credit: LinuxDoCreditOptions::disabled(),
+            node_id: "single".to_string(),
+            dev_open_admin,
+            usage_base: "http://127.0.0.1:58088".to_string(),
+            api_key_ip_geo_origin: "https://api.country.is".to_string(),
+            dashboard_overview_cache: new_dashboard_overview_cache(),
+            remote_attempt_admission: new_remote_attempt_admission(),
+        })
+    }
+
+    async fn status_for(app: &Router, method: Method, path: &str) -> StatusCode {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .expect("test request");
+        app.clone()
+            .oneshot(request)
+            .await
+            .expect("router response")
+            .status()
+    }
+
+    #[test]
+    fn role_parser_accepts_supported_roles() {
+        assert_eq!(Role::parse("core").expect("core role"), Role::Core);
+        assert_eq!(Role::parse("control").expect("control role"), Role::Control);
+        assert_eq!(Role::parse("all").expect("all role"), Role::All);
+        assert!(Role::parse("data").is_err());
+    }
+
+    #[tokio::test]
+    async fn control_role_owns_control_routes_and_rejects_data_routes() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let static_dir = temp_dir.path().join("dist");
+        std::fs::create_dir_all(&static_dir).expect("static dir");
+        std::fs::write(static_dir.join("index.html"), "<html>public</html>").expect("index");
+        std::fs::write(static_dir.join("admin.html"), "<html>admin</html>").expect("admin");
+        let state = build_role_test_state(
+            &temp_dir.path().join("control-role.db"),
+            Some(static_dir),
+            true,
+        )
+        .await;
+        let app = build_app_router(
+            state,
+            Role::Control,
+            public_blog_runtime_cors_layer(Vec::new()),
+        );
+
+        assert_eq!(
+            status_for(&app, Method::GET, "/api/version").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status_for(&app, Method::GET, "/").await,
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        assert_eq!(
+            status_for(&app, Method::GET, "/admin").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status_for(&app, Method::POST, "/mcp").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_for(&app, Method::POST, "/api/tavily/search").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_for(&app, Method::POST, "/api/tavily/usage").await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
+    #[tokio::test]
+    async fn core_role_owns_data_routes_and_rejects_control_routes() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let state = build_role_test_state(&temp_dir.path().join("core-role.db"), None, false).await;
+        let app = build_app_router(
+            state,
+            Role::Core,
+            public_blog_runtime_cors_layer(Vec::new()),
+        );
+
+        assert_eq!(
+            status_for(&app, Method::POST, "/mcp").await,
+            StatusCode::UNAUTHORIZED
+        );
+        let search = Request::builder()
+            .method(Method::POST)
+            .uri("/api/tavily/search")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"query":"hikari"}"#))
+            .expect("search request");
+        assert_eq!(
+            app.clone()
+                .oneshot(search)
+                .await
+                .expect("search response")
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status_for(&app, Method::GET, "/healthz").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status_for(&app, Method::GET, "/api/version").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_for(&app, Method::GET, "/api/keys").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_for(&app, Method::GET, "/admin").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_for(&app, Method::GET, "/health").await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn core_role_never_starts_schedulers() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let state = build_role_test_state(
+            &temp_dir.path().join("core-schedulers.db"),
+            None,
+            false,
+        )
+        .await;
+
+        assert!(!spawn_background_tasks_for_current_role(Role::Core, state).await);
+    }
+
+    #[tokio::test]
+    async fn all_role_serves_both_planes_without_route_conflicts() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let state = build_role_test_state(&temp_dir.path().join("all-role.db"), None, false).await;
+        let app = build_app_router(
+            state,
+            Role::All,
+            public_blog_runtime_cors_layer(Vec::new()),
+        );
+
+        assert_eq!(
+            status_for(&app, Method::GET, "/api/version").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status_for(&app, Method::POST, "/mcp").await,
+            StatusCode::UNAUTHORIZED
+        );
+        let search = Request::builder()
+            .method(Method::POST)
+            .uri("/api/tavily/search")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"query":"hikari"}"#))
+            .expect("search request");
+        assert_eq!(
+            app.clone()
+                .oneshot(search)
+                .await
+                .expect("search response")
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status_for(&app, Method::GET, "/healthz").await,
+            StatusCode::OK
+        );
     }
 }

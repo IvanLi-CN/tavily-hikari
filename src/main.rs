@@ -305,6 +305,11 @@ struct Cli {
     #[arg(long, env = "NODE_ID", default_value = "single")]
     node_id: String,
 
+    /// Process role: `all` serves both planes (default), `control` owns API/SPA/schedulers,
+    /// `core` owns only the data plane (`/mcp` and `/api/tavily/*`).
+    #[arg(long, env = "HIKARI_ROLE", default_value = "all", value_parser = server::Role::parse)]
+    role: server::Role,
+
     /// Runtime log formatter (`json` by default, `text` for fallback grep workflows).
     #[arg(long, env = "RUNTIME_LOG_FORMAT", value_enum, default_value_t = RuntimeLogFormat::Json)]
     log_format: RuntimeLogFormat,
@@ -362,6 +367,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
+    let role = cli.role;
+    info!(
+        component = "startup",
+        event = "role_resolved",
+        role = role.as_str(),
+        serves_core = role.serves_core(),
+        serves_control = role.serves_control(),
+        schedulers = role.runs_schedulers(),
+        "resolved process role"
+    );
 
     // Ensure parent directory for database exists when using nested path like data/tavily_proxy.db
     let db_path = Path::new(&cli.db_path);
@@ -633,6 +648,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.node_id.trim().to_string(),
         linuxdo_oauth,
         linuxdo_credit,
+        role,
     )
     .await?;
 
