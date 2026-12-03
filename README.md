@@ -60,19 +60,34 @@ Client → Tavily Hikari (Axum) ──┬─> Tavily upstream (/mcp)
 ### Local dev
 
 ```bash
-# Start backend (high port recommended during dev)
-DEV_OPEN_ADMIN=true cargo run -- --bind 127.0.0.1 --port 58087
+# 1. Start the control plane (admin API, SPA, schedulers) in one terminal
+DEV_OPEN_ADMIN=true scripts/start-control-dev.sh
 
-# Optional: start SPA dev server
-cd web && bun install --frozen-lockfile && bun run --bun dev -- --host 127.0.0.1 --port 55173
+# 2. Start the data-plane core (`/mcp`, `/api/tavily/*`) in a second terminal
+scripts/start-core-dev.sh
 
-# Register Tavily keys via admin API in local dev mode
+# 3. Start the SPA dev server in a third terminal
+scripts/start-frontend-dev.sh
+
+# Register Tavily keys through the control plane in local dev mode
 curl -X POST http://127.0.0.1:58087/api/keys \
   -H "Content-Type: application/json" \
   -d '{"api_key":"key_a"}'
 ```
 
-Visit `http://127.0.0.1:58087/health` for a health check or `http://127.0.0.1:55173` for the console. Keys should be managed via the admin API or SPA instead of environment variables.
+Both processes share the PostgreSQL database named by `PROXY_DATABASE_URL` (or the repo `.env`).
+The Vite dev server proxies `/mcp` and `/api/tavily/*` to core (`VITE_CORE_PROXY_TARGET`, default
+`http://127.0.0.1:58088`) and the remaining `/api`, `/auth`, and `/health` routes to control
+(`VITE_PROXY_TARGET`, default `http://127.0.0.1:58087`); `/api/tavily/usage` is routed to control
+despite the shared prefix. Production Caddy applies the same split, so browser paths stay unchanged
+and `web/src/**` needs no split-specific changes.
+
+Visit `http://127.0.0.1:58087/health` for the control-plane health check,
+`http://127.0.0.1:58088/healthz` for the core probe, or `http://127.0.0.1:55173` for the console.
+Keys should be managed via the admin API or SPA instead of environment variables. To roll back to
+the previous single-process shape, run
+`scripts/start-backend-dev.sh`, which serves both planes on `58087`, and point the SPA at it with
+`VITE_CORE_PROXY_TARGET=http://127.0.0.1:58087`.
 
 ### Pure web demo
 
