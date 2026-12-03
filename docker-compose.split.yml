@@ -1,0 +1,66 @@
+# Split data-plane/control-plane topology (phase 1).
+#
+# One image runs twice: `core` owns /mcp and /api/tavily data routes, `control`
+# owns the API/SPA/schedulers. Caddy is the only host-facing listener.
+# Rollback stays on docker-compose.yml (single process, role=all).
+name: tavily-hikari-split
+
+x-hikari: &hikari
+  image: ${TAVILY_HIKARI_IMAGE:-ghcr.io/ivanli-cn/tavily-hikari:latest}
+  restart: unless-stopped
+  stop_grace_period: 30s
+  environment:
+    PROXY_BIND: 0.0.0.0
+    PROXY_PORT: 8787
+    # Both roles share this PostgreSQL database in phase 1.
+    PROXY_DATABASE_URL: ${PROXY_DATABASE_URL:?set PROXY_DATABASE_URL to a postgres:// DSN}
+    PROXY_DB_PATH: /srv/app/data/tavily_proxy.db
+    WEB_STATIC_DIR: /srv/app/web
+  healthcheck:
+    # /healthz exists on both roles; /health only exists on control.
+    test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8787/healthz"]
+    interval: 5s
+    timeout: 5s
+    start_period: 20s
+    retries: 18
+
+services:
+  core:
+    <<: *hikari
+    command: ["--role", "core"]
+    # Role-local xray/runtime state must not be shared between the two processes.
+    volumes:
+      - tavily-hikari-core-data:/srv/app/data
+
+  control:
+    <<: *hikari
+    command: ["--role", "control"]
+    volumes:
+      - tavily-hikari-control-data:/srv/app/data
+
+  caddy:
+    image: ${CADDY_IMAGE:-caddy:2}
+    restart: unless-stopped
+    depends_on:
+      core:
+        condition: service_started
+      control:
+        condition: service_started
+    # Edge only; core and control stay off the host network.
+    ports:
+      - "127.0.0.1:${SPLIT_EDGE_PORT:-8080}:8080"
+    volumes:
+      - ./ops/caddy/bootstrap.json:/etc/caddy/bootstrap.json:ro
+      # Admin API is a Unix socket, never a host TCP port.
+      - tavily-hikari-caddy-admin:/run/caddy
+    # The official image has no ENTRYPOINT, so name the binary explicitly; JSON is
+    # Caddy's native config format and needs no adapter flag.
+    command: ["caddy", "run", "--config", "/etc/caddy/bootstrap.json"]
+
+volumes:
+  tavily-hikari-core-data:
+    driver: local
+  tavily-hikari-control-data:
+    driver: local
+  tavily-hikari-caddy-admin:
+    driver: local

@@ -115,6 +115,34 @@ curl -X POST http://127.0.0.1:8787/api/keys \
 
 The stock [`docker-compose.yml`](docker-compose.yml) exposes port 8787 and mounts a `tavily-hikari-data` volume. Override any CLI flag with additional environment variables if needed.
 
+### Split Compose (Caddy edge, core + control)
+
+[`docker-compose.split.yml`](docker-compose.split.yml) runs the same image twice with
+`--role core` and `--role control`, behind the Caddy edge in
+[`ops/caddy/bootstrap.json`](ops/caddy/bootstrap.json). Caddy listens only on host loopback
+(`127.0.0.1:8080` by default); neither role publishes a host port.
+
+```bash
+export PROXY_DATABASE_URL='postgres://user:pass@host:5432/tavily_hikari?sslmode=disable'
+# Optionally pin the release image: export TAVILY_HIKARI_IMAGE=ghcr.io/ivanli-cn/tavily-hikari:<tag>
+docker compose -f docker-compose.split.yml up -d
+
+curl -i http://127.0.0.1:8080/api/version        # control plane
+curl -i http://127.0.0.1:8080/mcp                # core, 401 without credentials
+curl -i http://127.0.0.1:8080/internal/v1/meta   # 404 directly from the edge
+
+docker compose -f docker-compose.split.yml down
+```
+
+Data routes (`/mcp`, `/api/tavily/search|extract|crawl|map|research`, and
+`/api/tavily/research/<request_id>`) go to `core`; `/api/tavily/usage` and every other
+`/api/*`, `/auth/*`, SPA, and PWA path go to `control`. `/internal` and `/internal/*` are
+never proxied. MCP/SSE responses are flushed immediately, and if `core` is unavailable its
+routes return `503` while `control` stays reachable. Caddy's admin endpoint is a Unix socket
+(`/run/caddy/admin.sock` inside the container), not a host TCP port.
+
+The single-process [`docker-compose.yml`](docker-compose.yml) remains the rollback entrypoint.
+
 ## CLI Flags & Environment Variables
 
 | Flag / Env                                                                          | Description                                                                                                          |
@@ -124,7 +152,7 @@ The stock [`docker-compose.yml`](docker-compose.yml) exposes port 8787 and mount
 | `--bind` / `PROXY_BIND`                                                             | Listen address (default `127.0.0.1`).                                                                                |
 | `--port` / `PROXY_PORT`                                                             | Listen port (default `8787`).                                                                                        |
 | `--database-url` / `PROXY_DATABASE_URL`                                             | Required PostgreSQL DSN. Any other scheme is rejected at startup.                                                    |
-| `--db-path` / `PROXY_DB_PATH`                                                       | Directory anchor for the forwarded-proxy runtime (default `tavily_proxy.db`); no data is stored in a file.            |
+| `--db-path` / `PROXY_DB_PATH`                                                       | Directory anchor for the forwarded-proxy runtime (default `tavily_proxy.db`); no data is stored in a file.           |
 | `--log-format` / `RUNTIME_LOG_FORMAT`                                               | Runtime log formatter (`json` by default, `text` for fallback grep workflows).                                       |
 | `--low-quota-depletion-threshold` / `LOW_QUOTA_DEPLETION_THRESHOLD`                 | Remaining-credit threshold for keeping 432-exhausted upstream keys out of normal monthly pools (default `15`).       |
 | `--static-dir` / `WEB_STATIC_DIR`                                                   | Directory for static assets; auto-detected if `web/dist` exists.                                                     |
