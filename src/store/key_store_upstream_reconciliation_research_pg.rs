@@ -145,11 +145,7 @@ impl KeyStore {
                           AND b.scope IN ('period_reconciliation', 'reconciliation_research_credentials')
                           AND b.cooldown_until > $4
                    )
-                   AND (
-                       r.next_poll_at > $5
-                       OR (r.next_poll_at = $5 AND r.key_id > $6)
-                       OR (r.next_poll_at = $5 AND r.key_id = $6 AND r.request_id > $7)
-                   )
+                   AND (r.next_poll_at, r.key_id, r.request_id) > ($5, $6, $7)
                  ORDER BY r.next_poll_at, r.key_id, r.request_id
                  LIMIT $8
                 "#,
