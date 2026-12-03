@@ -240,23 +240,21 @@ impl KeyStore {
             now
         };
         let (terminal_count, pending_count, unavailable_count, pollable_pending_count) = sqlx::query_as::<_, (i64, i64, i64, i64)>(
-                r#"SELECT COUNT(DISTINCT CASE
-                                WHEN r.terminal_at IS NOT NULL AND r.terminal_at <= $1 THEN r.request_id
-                            END),
-                           COUNT(DISTINCT CASE
-                                WHEN r.terminal_at IS NULL OR r.terminal_at > $2 THEN r.request_id
-                            END),
-                           COUNT(DISTINCT CASE
-                                WHEN r.terminal_at IS NULL AND r.poll_resolution = 'unavailable' THEN r.request_id
-                            END),
-                           COUNT(DISTINCT CASE
-                                WHEN r.terminal_at IS NULL AND r.poll_resolution = 'pollable' THEN r.request_id
-                            END)
+                r#"SELECT COUNT(*) FILTER (
+                                WHERE r.terminal_at IS NOT NULL AND r.terminal_at <= $1),
+                           COUNT(*) FILTER (
+                                WHERE r.terminal_at IS NULL OR r.terminal_at > $2),
+                           COUNT(*) FILTER (
+                                WHERE r.terminal_at IS NULL AND r.poll_resolution = 'unavailable'),
+                           COUNT(*) FILTER (
+                                WHERE r.terminal_at IS NULL AND r.poll_resolution = 'pollable')
                       FROM core.upstream_reconciliation_research r
-                      JOIN core.upstream_reconciliation_usage u
-                        ON u.token_id = r.token_id AND u.period_code = r.period_code
-                     WHERE u.period_start >= $3 AND u.period_start < $4
-                       AND r.created_at <= $5"#,
+                     WHERE r.created_at <= $5
+                       AND EXISTS (
+                           SELECT 1 FROM core.upstream_reconciliation_usage u
+                            WHERE u.token_id = r.token_id
+                              AND u.period_code = r.period_code
+                              AND u.period_start >= $3 AND u.period_start < $4)"#,
             )
             .bind(sample_at)
             .bind(sample_at)

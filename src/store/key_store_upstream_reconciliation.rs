@@ -721,16 +721,26 @@ impl KeyStore {
         let now = self.backend_time.now_ts();
         let mut session = self.begin_pg_read_session().await?;
         let available_at: Option<i64> = sqlx::query_scalar(
-            "SELECT MIN(GREATEST(CASE WHEN r.next_poll_at > 0 THEN r.next_poll_at ELSE $1 END, \
-             COALESCE((SELECT MAX(b.cooldown_until) FROM core.api_key_transient_backoffs b \
-             WHERE b.key_id = r.key_id \
-             AND b.scope IN ('period_reconciliation', 'reconciliation_research_credentials') \
-             AND b.cooldown_until > $2), 0)))::bigint \
-             FROM core.upstream_reconciliation_research r WHERE r.terminal_at IS NULL \
-             AND r.poll_resolution = 'pollable' \
-             AND EXISTS (SELECT 1 FROM core.upstream_reconciliation_usage u \
-             WHERE u.token_id = r.token_id AND u.period_code = r.period_code \
-             AND u.period_end <= $3)",
+            "WITH cooling AS ( \
+                 SELECT key_id, MAX(cooldown_until) AS until \
+                   FROM core.api_key_transient_backoffs \
+                  WHERE scope IN ('period_reconciliation', 'reconciliation_research_credentials') \
+                    AND cooldown_until > $2 \
+                  GROUP BY key_id \
+             ), eligible AS ( \
+                 SELECT DISTINCT token_id, period_code \
+                   FROM core.upstream_reconciliation_usage \
+                  WHERE period_end <= $3 \
+             ) \
+             SELECT MIN(GREATEST( \
+                        CASE WHEN r.next_poll_at > 0 THEN r.next_poll_at ELSE $1 END, \
+                        COALESCE(c.until, 0)))::bigint \
+               FROM core.upstream_reconciliation_research r \
+               JOIN eligible e \
+                 ON e.token_id = r.token_id AND e.period_code = r.period_code \
+               LEFT JOIN cooling c ON c.key_id = r.key_id \
+              WHERE r.terminal_at IS NULL \
+                AND r.poll_resolution = 'pollable'",
         )
         .bind(now)
         .bind(now)

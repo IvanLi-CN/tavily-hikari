@@ -59,15 +59,17 @@ impl KeyStore {
             .await?;
         let (research_total, research_terminal, research_pending, research_unavailable, research_pollable_pending) = sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
             r#"
-            SELECT COUNT(DISTINCT r.request_id),
-                   COUNT(DISTINCT CASE WHEN r.terminal_at IS NOT NULL THEN r.request_id END),
-                   COUNT(DISTINCT CASE WHEN r.terminal_at IS NULL THEN r.request_id END),
-                   COUNT(DISTINCT CASE WHEN r.terminal_at IS NULL AND r.poll_resolution = 'unavailable' THEN r.request_id END),
-                   COUNT(DISTINCT CASE WHEN r.terminal_at IS NULL AND r.poll_resolution = 'pollable' THEN r.request_id END)
+            SELECT COUNT(*),
+                   COUNT(*) FILTER (WHERE r.terminal_at IS NOT NULL),
+                   COUNT(*) FILTER (WHERE r.terminal_at IS NULL),
+                   COUNT(*) FILTER (WHERE r.terminal_at IS NULL AND r.poll_resolution = 'unavailable'),
+                   COUNT(*) FILTER (WHERE r.terminal_at IS NULL AND r.poll_resolution = 'pollable')
               FROM core.upstream_reconciliation_research r
-              JOIN core.upstream_reconciliation_usage u
-                ON u.token_id = r.token_id AND u.period_code = r.period_code
-             WHERE u.period_start >= $1 AND u.period_start < $2"#,
+             WHERE EXISTS (
+                   SELECT 1 FROM core.upstream_reconciliation_usage u
+                    WHERE u.token_id = r.token_id
+                      AND u.period_code = r.period_code
+                      AND u.period_start >= $1 AND u.period_start < $2)"#,
         )
         .bind(day_window.start)
         .bind(day_window.end)
