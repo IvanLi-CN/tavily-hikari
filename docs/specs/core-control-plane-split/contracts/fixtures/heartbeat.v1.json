@@ -1,0 +1,31 @@
+{
+  "protocol_version": 1,
+  "message_id": "0193f0c2-7b1a-7c3e-9f00-000000000006",
+  "sent_at": "2026-12-03T00:00:00Z",
+  "type": "heartbeat",
+  "instance_id": "0193f0c2-7b1a-7c3e-9f00-000000000002",
+  "payload": {
+    "desired_state": "active",
+    "state": "ready",
+    "version": "0.3.0",
+    "config_revision": 42,
+    "config_source": "cache",
+    "config_expires_at": "2026-12-03T00:30:00Z",
+    "config_refresh_at": "2026-12-03T00:15:00Z",
+    "inflight": 3,
+    "spool": {
+      "attached": true,
+      "bytes": 123456,
+      "unacked_events": 12,
+      "oldest_unacked_at": "2026-12-03T00:00:00Z",
+      "last_ack_seq": 998,
+      "dropped_total": 0
+    },
+    "leases": {
+      "open": 4,
+      "expiring_soon": 1,
+      "denied_total": 2
+    },
+    "last_error": null
+  }
+}

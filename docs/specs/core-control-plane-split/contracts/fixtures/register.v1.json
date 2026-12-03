@@ -1,0 +1,19 @@
+{
+  "protocol_version": 1,
+  "instance_id": "0193f0c2-7b1a-7c3e-9f00-000000000002",
+  "version": "0.3.0",
+  "build": {
+    "commit": "abc123",
+    "built_at": "2026-12-03T00:00:00Z"
+  },
+  "config_schema_min": 1,
+  "config_schema_max": 1,
+  "features": [
+    "mcp",
+    "http_tavily",
+    "stream_usage",
+    "affinity",
+    "forward_proxy",
+    "body_retention"
+  ]
+}

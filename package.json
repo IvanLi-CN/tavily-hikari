@@ -8,6 +8,7 @@
     "hooks:install": "bash ./scripts/install-hooks.sh",
     "worktree:setup": "bash ./scripts/worktree-setup.sh",
     "test:worktree-bootstrap": "bash ./scripts/test-worktree-bootstrap.sh",
+    "contracts:check": "python3 ./scripts/check-contracts.py",
     "test:tavily-http": "bun ./tests/e2e/tavily_http_smoke.ts",
     "test:e2e:admin-login": "bun ./tests/e2e/admin_login_browser_e2e.ts",
     "test:e2e:system-settings-browser": "bun ./tests/e2e/system_settings_browser_e2e.ts",

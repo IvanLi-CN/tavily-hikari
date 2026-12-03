@@ -1,0 +1,78 @@
+{
+  "protocol_version": 1,
+  "config_schema_version": 1,
+  "revision": 42,
+  "issued_at": "2026-12-03T00:00:00Z",
+  "refresh_after": "2026-12-03T00:15:00Z",
+  "expires_at": "2026-12-03T00:30:00Z",
+  "signature": null,
+  "features": [
+    "mcp",
+    "http_tavily",
+    "stream_usage",
+    "affinity"
+  ],
+  "lease_policy": {
+    "grant_block_credits": 100,
+    "grant_block_raw_requests": 50,
+    "grant_block_business_calls": 50,
+    "lease_ttl_secs": 600,
+    "control_timeout_ms": 150
+  },
+  "tokens": [
+    {
+      "id": "abcd",
+      "secret_sha256": "sha256:placeholder",
+      "enabled": true,
+      "user_id": "usr_placeholder",
+      "scope_mode": "unlimited"
+    }
+  ],
+  "accounts": [
+    {
+      "id": "usr_placeholder",
+      "enabled": true,
+      "scope_mode": "limited",
+      "limits": {
+        "credits_hour": 100,
+        "credits_day": 1000,
+        "credits_month": 10000,
+        "raw_requests_hour": 60,
+        "business_calls_1h": 60
+      }
+    }
+  ],
+  "keys": [
+    {
+      "id": "key_placeholder",
+      "secret": "tvly-placeholder",
+      "status": "active",
+      "quota_limit": 1000,
+      "quota_remaining": 900,
+      "quota_synced_at": "2026-12-03T00:00:00Z",
+      "transient_backoff": null
+    }
+  ],
+  "settings": {
+    "request_rate_limit": 60,
+    "trusted_proxy_cidrs": [],
+    "trusted_client_ip_headers": []
+  },
+  "routing": {
+    "mcp_rebalance_enabled": false,
+    "api_rebalance_enabled": false,
+    "mcp_session_affinity_key_count": 3
+  },
+  "upstream": {
+    "mcp_url": "https://mcp.tavily.com/mcp",
+    "http_base": "https://api.tavily.com",
+    "mcp_user_agent": "tavily-hikari"
+  },
+  "forward_proxy": null,
+  "retention": {
+    "body_enabled": false,
+    "body_profile": "default"
+  },
+  "affinity_epoch": 7,
+  "config_hash": "sha256:placeholder"
+}
