@@ -147,6 +147,11 @@ split 的 bridge 网络固定为 `172.31.240.0/24`。部署时请把该 CIDR 加
 `trusted_proxy_cidrs`（默认只信任 `127.0.0.0/8` 与 `::1/128`）；否则所有请求的客户端 IP 都会
 归属 Caddy 容器地址且 `client_ip_trusted=false`，按 IP 的日志、区域、注册与限流都会记到边缘上。
 
+同一处的 `trusted_client_ip_headers` 在 split 边缘应只保留 `x-forwarded-for`。Caddy 会在转发前
+删除客户端自带的 `CF-Connecting-IP`、`True-Client-IP`、`X-Real-IP` 与 `Forwarded`，否则应用默认
+的头部顺序会让伪造的 CDN 头压过 Caddy 写入的 `X-Forwarded-For`。只有在明确配置 Caddy 自身的
+`trusted_proxies` 并在边缘先删除或覆盖这些头之后，才考虑信任 CDN 头。
+
 单进程 [`docker-compose.yml`](docker-compose.yml) 继续作为回滚入口。
 
 ## CLI / 环境变量

@@ -164,6 +164,13 @@ setting `trusted_proxy_cidrs` when deploying (the default trusts only `127.0.0.0
 and `client_ip_trusted` stays false, so IP-scoped logs, geo, registration, and rate limiting
 attribute traffic to the edge.
 
+For the same client-IP settings, keep `trusted_client_ip_headers` to only `x-forwarded-for` on
+the split edge. Caddy deletes client-supplied `CF-Connecting-IP`, `True-Client-IP`, `X-Real-IP`,
+and `Forwarded` before proxying, but the application's default header order would otherwise
+let a spoofed CDN header win over Caddy's own `X-Forwarded-For`. Do not trust CDN headers
+unless you deliberately configure Caddy's `trusted_proxies` and strip or overwrite them at
+the edge first.
+
 ## CLI Flags & Environment Variables
 
 | Flag / Env                                                                          | Description                                                                                                          |

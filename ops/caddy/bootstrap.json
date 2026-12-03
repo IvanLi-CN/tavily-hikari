@@ -52,6 +52,12 @@
               ],
               "handle": [
                 {
+                  "handler": "headers",
+                  "request": {
+                    "delete": ["CF-Connecting-IP", "True-Client-IP", "X-Real-IP", "Forwarded"]
+                  }
+                },
+                {
                   "handler": "reverse_proxy",
                   "upstreams": [
                     {
@@ -72,6 +78,12 @@
               ],
               "handle": [
                 {
+                  "handler": "headers",
+                  "request": {
+                    "delete": ["CF-Connecting-IP", "True-Client-IP", "X-Real-IP", "Forwarded"]
+                  }
+                },
+                {
                   "handler": "reverse_proxy",
                   "upstreams": [
                     {
@@ -86,6 +98,12 @@
             {
               "@id": "control-plane-default",
               "handle": [
+                {
+                  "handler": "headers",
+                  "request": {
+                    "delete": ["CF-Connecting-IP", "True-Client-IP", "X-Real-IP", "Forwarded"]
+                  }
+                },
                 {
                   "handler": "reverse_proxy",
                   "upstreams": [
