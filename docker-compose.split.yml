@@ -5,10 +5,31 @@
 # Rollback stays on docker-compose.yml (single process, role=all).
 name: tavily-hikari-split
 
+x-healthcheck: &healthcheck
+  interval: 5s
+  timeout: 5s
+  start_period: 20s
+  retries: 18
+
+x-healthcheck-core: &healthcheck-core
+  <<: *healthcheck
+  # core serves no /health route and runs no control-plane health surface;
+  # /readyz is its readiness (xray/forward-proxy) probe, /healthz is liveness only.
+  test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8787/readyz"]
+
+x-healthcheck-control: &healthcheck-control
+  <<: *healthcheck
+  # /health keeps the pre-split strict xray readiness semantics for control.
+  test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8787/health"]
+
 x-hikari: &hikari
   image: ${TAVILY_HIKARI_IMAGE:-ghcr.io/ivanli-cn/tavily-hikari:latest}
   restart: unless-stopped
   stop_grace_period: 30s
+  # Dedicated bridge so the edge address space is fixed and can be trusted
+  # through the admin system setting `trusted_proxy_cidrs`.
+  networks:
+    - hikari-split
   environment:
     PROXY_BIND: 0.0.0.0
     PROXY_PORT: 8787
@@ -16,18 +37,11 @@ x-hikari: &hikari
     PROXY_DATABASE_URL: ${PROXY_DATABASE_URL:?set PROXY_DATABASE_URL to a postgres:// DSN}
     PROXY_DB_PATH: /srv/app/data/tavily_proxy.db
     WEB_STATIC_DIR: /srv/app/web
-  healthcheck:
-    # /healthz exists on both roles; /health only exists on control.
-    test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8787/healthz"]
-    interval: 5s
-    timeout: 5s
-    start_period: 20s
-    retries: 18
-
 services:
   core:
     <<: *hikari
     command: ["--role", "core"]
+    healthcheck: *healthcheck-core
     # Role-local xray/runtime state must not be shared between the two processes.
     volumes:
       - tavily-hikari-core-data:/srv/app/data
@@ -35,12 +49,15 @@ services:
   control:
     <<: *hikari
     command: ["--role", "control"]
+    healthcheck: *healthcheck-control
     volumes:
       - tavily-hikari-control-data:/srv/app/data
 
   caddy:
     image: ${CADDY_IMAGE:-caddy:2}
     restart: unless-stopped
+    networks:
+      - hikari-split
     depends_on:
       core:
         condition: service_started
@@ -64,3 +81,12 @@ volumes:
     driver: local
   tavily-hikari-caddy-admin:
     driver: local
+
+networks:
+  hikari-split:
+    driver: bridge
+    ipam:
+      config:
+        # Fixed edge network. Add this CIDR to the admin system setting
+        # `trusted_proxy_cidrs` so forwarded client IPs replace Caddy's address.
+        - subnet: 172.31.240.0/24

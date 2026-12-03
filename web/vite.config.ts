@@ -71,7 +71,7 @@ export default defineConfig(({ mode }) => {
         // Vite checks these entries in insertion order and the first match wins.
         // `/api/tavily/usage` belongs to control even though it shares the
         // `/api/tavily` prefix with core data endpoints, so match it first.
-        '^/api/tavily/usage(?:\\?|$)': withForwardAuth(controlProxyTarget, forwardAuthValue),
+        '^/api/tavily/usage(?:[/?]|$)': withForwardAuth(controlProxyTarget, forwardAuthValue),
         // All other Tavily HTTP data endpoints, including `/research/:request_id`.
         '^/api/tavily(?:[/?]|$)': withForwardAuth(coreProxyTarget, forwardAuthValue),
         '/mcp': {

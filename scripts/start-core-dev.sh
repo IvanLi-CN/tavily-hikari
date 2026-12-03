@@ -8,7 +8,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 PORT="${PORT:-58088}"
 BIND_ADDR="${BIND_ADDR:-127.0.0.1}"
-DB_PATH="${DB_PATH:-tavily_proxy.db}"
+# Local dev only: a role-specific anchor keeps the derived xray runtime
+# directory (./data/xray-runtime) separate from the control process.
+DB_PATH="${DB_PATH:-tavily_proxy-core.db}"
 RUST_LOG="${RUST_LOG:-info}"
 
 pushd "$ROOT_DIR" >/dev/null

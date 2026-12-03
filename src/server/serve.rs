@@ -130,12 +130,18 @@ async fn serve_with_shutdown(
             ),
         }
     }
-    let admin_passkey_scope = match (&passkey_rp_id, &passkey_rp_origin) {
-        (Some(rp_id), Some(rp_origin)) => Some(
-            tavily_hikari::AdminPasskeyScope::new(&node_id, rp_id, rp_origin)
-                .map_err(|err| format!("invalid admin passkey scope: {err}"))?,
-        ),
-        _ => None,
+    // The data plane serves no passkey endpoints, so control-plane passkey
+    // configuration must not be able to block core startup either.
+    let admin_passkey_scope = if role.serves_control() {
+        match (&passkey_rp_id, &passkey_rp_origin) {
+            (Some(rp_id), Some(rp_origin)) => Some(
+                tavily_hikari::AdminPasskeyScope::new(&node_id, rp_id, rp_origin)
+                    .map_err(|err| format!("invalid admin passkey scope: {err}"))?,
+            ),
+            _ => None,
+        }
+    } else {
+        None
     };
     let admin_passkey = AdminPasskeyOptions {
         enabled: passkey_auth_enabled,
@@ -169,21 +175,21 @@ async fn serve_with_shutdown(
     });
     if role.serves_control() {
         match state.proxy.abandon_active_scheduled_jobs().await {
-        Ok(count) if count > 0 => {
-            tracing::warn!(
+            Ok(count) if count > 0 => {
+                tracing::warn!(
+                    component = "scheduler",
+                    event = "stale_jobs_abandoned",
+                    count,
+                    "scheduled-jobs: abandoned stale queued/running jobs from previous process"
+                )
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!(
                 component = "scheduler",
-                event = "stale_jobs_abandoned",
-                count,
-                "scheduled-jobs: abandoned stale queued/running jobs from previous process"
-            )
-        }
-        Ok(_) => {}
-        Err(err) => tracing::warn!(
-            component = "scheduler",
-            event = "stale_jobs_cleanup_failed",
-            err = %err,
-            "scheduled-jobs: stale queued/running cleanup warning"
-        ),
+                event = "stale_jobs_cleanup_failed",
+                err = %err,
+                "scheduled-jobs: stale queued/running cleanup warning"
+            ),
         }
     }
     if role.serves_control() {
@@ -191,70 +197,71 @@ async fn serve_with_shutdown(
             component = "startup",
             role = role.as_str(),
             event = "admin_auth_modes",
-        forward_enabled = state.forward_auth_enabled,
-        builtin_enabled = state.builtin_admin.is_enabled(),
-        passkey_enabled = state.admin_passkey.enabled,
-        passkey_configured = state.admin_passkey.is_configured(),
-        dev_open_admin = state.dev_open_admin,
-        "configured admin auth modes"
-        );
-
-    if !state.forward_auth_enabled {
-        tracing::info!(
-            component = "startup",
-            event = "forward_auth_configuration",
-            enabled = false,
-            reason = "ADMIN_AUTH_FORWARD_ENABLED=false",
-            "forward auth disabled"
-        );
-    } else if let Some(h) = state.forward_auth.user_header() {
-        tracing::info!(
-            component = "startup",
-            event = "forward_auth_configuration",
-            enabled = true,
-            header = %h,
-            admin_value_present = state.forward_auth.admin_value().is_some(),
-            "forward auth enabled"
-        );
-    } else {
-        tracing::warn!(
-            component = "startup",
-            event = "forward_auth_configuration",
-            enabled = false,
-            reason = "missing_user_header",
-            admin_override_present = state.forward_auth.admin_override_name().is_some(),
+            forward_enabled = state.forward_auth_enabled,
+            builtin_enabled = state.builtin_admin.is_enabled(),
+            passkey_enabled = state.admin_passkey.enabled,
+            passkey_configured = state.admin_passkey.is_configured(),
             dev_open_admin = state.dev_open_admin,
-            "forward auth disabled because no user header is configured"
+            "configured admin auth modes"
         );
-    }
 
-    tracing::info!(
-        component = "startup",
-        event = "linuxdo_oauth_configuration",
-        enabled = state.linuxdo_oauth.enabled,
-        configured = state.linuxdo_oauth.is_enabled_and_configured(),
-        redirect_configured = state.linuxdo_oauth.redirect_url.is_some(),
-        "linuxdo oauth configuration loaded"
-    );
-    let (linuxdo_user_sync_hour, linuxdo_user_sync_minute) = state.linuxdo_oauth.user_sync_time();
-    tracing::info!(
-        component = "startup",
-        event = "linuxdo_user_sync_configuration",
-        scheduler_enabled = state.linuxdo_oauth.is_user_sync_scheduler_enabled(),
-        oauth_ready = state.linuxdo_oauth.is_enabled_and_configured(),
-        refresh_token_key = state.linuxdo_oauth.has_refresh_token_crypt_key(),
-        sync_hour = linuxdo_user_sync_hour,
-        sync_minute = linuxdo_user_sync_minute,
-        "linuxdo user sync configuration loaded"
-    );
-    tracing::info!(
-        component = "startup",
-        event = "linuxdo_credit_configuration",
-        enabled = state.linuxdo_credit.enabled,
-        configured = state.linuxdo_credit.is_enabled_and_configured(),
-        submit_url = %state.linuxdo_credit.submit_url,
-        "linuxdo credit configuration loaded"
-    );
+        if !state.forward_auth_enabled {
+            tracing::info!(
+                component = "startup",
+                event = "forward_auth_configuration",
+                enabled = false,
+                reason = "ADMIN_AUTH_FORWARD_ENABLED=false",
+                "forward auth disabled"
+            );
+        } else if let Some(h) = state.forward_auth.user_header() {
+            tracing::info!(
+                component = "startup",
+                event = "forward_auth_configuration",
+                enabled = true,
+                header = %h,
+                admin_value_present = state.forward_auth.admin_value().is_some(),
+                "forward auth enabled"
+            );
+        } else {
+            tracing::warn!(
+                component = "startup",
+                event = "forward_auth_configuration",
+                enabled = false,
+                reason = "missing_user_header",
+                admin_override_present = state.forward_auth.admin_override_name().is_some(),
+                dev_open_admin = state.dev_open_admin,
+                "forward auth disabled because no user header is configured"
+            );
+        }
+
+        tracing::info!(
+            component = "startup",
+            event = "linuxdo_oauth_configuration",
+            enabled = state.linuxdo_oauth.enabled,
+            configured = state.linuxdo_oauth.is_enabled_and_configured(),
+            redirect_configured = state.linuxdo_oauth.redirect_url.is_some(),
+            "linuxdo oauth configuration loaded"
+        );
+        let (linuxdo_user_sync_hour, linuxdo_user_sync_minute) =
+            state.linuxdo_oauth.user_sync_time();
+        tracing::info!(
+            component = "startup",
+            event = "linuxdo_user_sync_configuration",
+            scheduler_enabled = state.linuxdo_oauth.is_user_sync_scheduler_enabled(),
+            oauth_ready = state.linuxdo_oauth.is_enabled_and_configured(),
+            refresh_token_key = state.linuxdo_oauth.has_refresh_token_crypt_key(),
+            sync_hour = linuxdo_user_sync_hour,
+            sync_minute = linuxdo_user_sync_minute,
+            "linuxdo user sync configuration loaded"
+        );
+        tracing::info!(
+            component = "startup",
+            event = "linuxdo_credit_configuration",
+            enabled = state.linuxdo_credit.enabled,
+            configured = state.linuxdo_credit.is_enabled_and_configured(),
+            submit_url = %state.linuxdo_credit.submit_url,
+            "linuxdo credit configuration loaded"
+        );
     }
     let router = build_app_router(state.clone(), role, blog_runtime_cors);
 
@@ -313,8 +320,7 @@ async fn serve_with_shutdown(
     let post_shutdown_state = state.clone();
     let serve_result = axum::serve(
         listener,
-        router
-            .into_make_service_with_connect_info::<SocketAddr>(),
+        router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         shutdown.await;
@@ -366,30 +372,6 @@ async fn serve_with_shutdown(
     Ok(())
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
     Router::new()
         .route("/health", get(health_check))
@@ -404,13 +386,19 @@ fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
         .route("/api/version", get(get_versions))
         .route("/api/profile", get(get_profile))
         .route("/api/dashboard/overview", get(get_dashboard_overview))
-        .route("/auth/linuxdo", get(get_linuxdo_auth).post(post_linuxdo_auth))
+        .route(
+            "/auth/linuxdo",
+            get(get_linuxdo_auth).post(post_linuxdo_auth),
+        )
         .route("/auth/linuxdo/callback", get(get_linuxdo_callback))
         .route("/auth/linuxdo/finalize", post(post_linuxdo_finalize))
         .route("/api/user/logout", post(post_user_logout))
         .route("/api/user/token", get(get_user_token))
         .route("/api/user/dashboard", get(get_user_dashboard))
-        .route("/api/user/dashboard/overview", get(get_user_dashboard_overview))
+        .route(
+            "/api/user/dashboard/overview",
+            get(get_user_dashboard_overview),
+        )
         .route("/api/user/dashboard/events", get(sse_user_dashboard))
         .route("/api/user/billing/summary", get(get_user_billing_summary))
         .route(
@@ -442,7 +430,10 @@ fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
         )
         .route("/api/user/tokens/:id/logs", get(get_user_token_logs))
         .route("/api/user/tokens/:id/events", get(sse_user_token))
-        .route("/api/admin/registration", get(get_admin_registration_settings))
+        .route(
+            "/api/admin/registration",
+            get(get_admin_registration_settings),
+        )
         .route(
             "/api/admin/registration",
             patch(patch_admin_registration_settings),
@@ -488,7 +479,10 @@ fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
         .route("/api/tavily/usage", get(tavily_http_usage))
         .route("/api/summary", get(fetch_summary))
         .route("/api/summary/windows", get(fetch_summary_windows))
-        .route("/api/analysis/pressure", get(get_analysis_pressure_snapshot))
+        .route(
+            "/api/analysis/pressure",
+            get(get_analysis_pressure_snapshot),
+        )
         .route("/api/users/rankings", get(get_user_rankings))
         .route("/api/users/rankings/events", get(sse_user_rankings))
         .route("/api/settings", get(get_settings))
@@ -555,7 +549,10 @@ fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
             "/api/stats/forward-proxy/errors",
             get(get_forward_proxy_error_stats),
         )
-        .route("/api/stats/forward-proxy", get(get_forward_proxy_live_stats))
+        .route(
+            "/api/stats/forward-proxy",
+            get(get_forward_proxy_live_stats),
+        )
         .route("/api/public/metrics", get(get_public_metrics))
         .route(
             "/api/public/metrics/v1/tavily-hikari",
@@ -567,7 +564,10 @@ fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
         .route("/api/keys/batch", post(create_api_keys_batch))
         .route("/api/keys/bulk-actions", post(post_api_key_bulk_actions))
         .route("/api/keys/:id", get(get_api_key_detail))
-        .route("/api/keys/:id/quarantine", delete(delete_api_key_quarantine))
+        .route(
+            "/api/keys/:id/quarantine",
+            delete(delete_api_key_quarantine),
+        )
         .route("/api/keys/:id/sync-usage", post(post_sync_key_usage))
         .route("/api/keys/:id/secret", get(get_api_key_secret))
         .route("/api/keys/:id", delete(delete_api_key))
@@ -581,14 +581,8 @@ fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
         .route("/api/announcements", get(get_announcements))
         .route("/api/announcements", post(create_announcement))
         .route("/api/announcements/:id", patch(update_announcement))
-        .route(
-            "/api/announcements/:id/publish",
-            post(publish_announcement),
-        )
-        .route(
-            "/api/announcements/:id/archive",
-            post(archive_announcement),
-        )
+        .route("/api/announcements/:id/publish", post(publish_announcement))
+        .route("/api/announcements/:id/archive", post(archive_announcement))
         .route("/api/alerts/catalog", get(get_alert_catalog))
         .route("/api/alerts/events", get(get_alert_events))
         .route("/api/alerts/groups", get(get_alert_groups))
@@ -609,7 +603,10 @@ fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
             "/api/users/:id/broken-key-limit",
             patch(update_user_broken_key_limit),
         )
-        .route("/api/users/:id/broken-keys", get(get_user_monthly_broken_keys))
+        .route(
+            "/api/users/:id/broken-keys",
+            get(get_user_monthly_broken_keys),
+        )
         .route("/api/users/:id/tags", post(bind_user_tag))
         .route("/api/users/:id/tags/:tag_id", delete(unbind_user_tag))
         // Key details
@@ -618,7 +615,10 @@ fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
         .route("/api/keys/:id/logs/list", get(get_key_logs_list))
         .route("/api/keys/:id/logs/catalog", get(get_key_logs_catalog))
         .route("/api/keys/:id/logs/page", get(get_key_logs_page))
-        .route("/api/keys/:id/logs/:log_id/details", get(get_key_log_details))
+        .route(
+            "/api/keys/:id/logs/:log_id/details",
+            get(get_key_log_details),
+        )
         .route("/api/keys/:id/sticky-users", get(get_key_sticky_users))
         .route("/api/keys/:id/sticky-nodes", get(get_key_sticky_nodes))
         // Token details
@@ -638,15 +638,24 @@ fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
         .route("/api/tokens/:id/logs/list", get(get_token_logs_list))
         .route("/api/tokens/:id/logs/catalog", get(get_token_logs_catalog))
         .route("/api/tokens/:id/logs/page", get(get_token_logs_page))
-        .route("/api/tokens/:id/logs/:log_id/details", get(get_token_log_details))
-        .route("/api/tokens/:id/broken-keys", get(get_token_monthly_broken_keys))
+        .route(
+            "/api/tokens/:id/logs/:log_id/details",
+            get(get_token_log_details),
+        )
+        .route(
+            "/api/tokens/:id/broken-keys",
+            get(get_token_monthly_broken_keys),
+        )
         .route("/api/tokens/:id/events", get(sse_token))
         // Access token management (admin only)
         .route("/api/tokens", get(list_tokens))
         .route("/api/tokens", post(create_token))
         .route("/api/tokens/groups", get(list_token_groups))
         .route("/api/tokens/batch", post(create_tokens_batch))
-        .route("/api/tokens/batch/status", patch(update_tokens_status_batch))
+        .route(
+            "/api/tokens/batch/status",
+            patch(update_tokens_status_batch),
+        )
         .route("/api/tokens/batch", delete(delete_tokens_batch))
         .route("/api/tokens/:id", delete(delete_token))
         .route("/api/tokens/:id/status", patch(update_token_status))
@@ -666,10 +675,7 @@ fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
         .route("/login", get(serve_login))
         .route("/login/", get(serve_login))
         .route("/login.html", get(serve_login_shell))
-        .route(
-            "/registration-paused",
-            get(serve_registration_paused_index),
-        )
+        .route("/registration-paused", get(serve_registration_paused_index))
         .route(
             "/registration-paused/",
             get(serve_registration_paused_index),
@@ -704,11 +710,7 @@ fn build_data_router() -> Router<Arc<AppState>> {
         )
 }
 
-fn build_app_router(
-    state: Arc<AppState>,
-    role: Role,
-    blog_runtime_cors: CorsLayer,
-) -> Router {
+fn build_app_router(state: Arc<AppState>, role: Role, blog_runtime_cors: CorsLayer) -> Router {
     let mut router = Router::<Arc<AppState>>::new();
     if role.serves_control() {
         router = router.merge(build_control_router(blog_runtime_cors));
@@ -815,7 +817,8 @@ fn spawn_business_background_tasks(state: Arc<AppState>) {
     spawn_linuxdo_user_tag_binding_refresh_scheduler(state.clone());
     let _linuxdo_credit_recharge_lifecycle_scheduler =
         spawn_linuxdo_credit_recharge_lifecycle_scheduler(state.clone());
-    let _forward_proxy_geo_refresh_scheduler = spawn_forward_proxy_geo_refresh_scheduler(state.clone());
+    let _forward_proxy_geo_refresh_scheduler =
+        spawn_forward_proxy_geo_refresh_scheduler(state.clone());
     spawn_forward_proxy_maintenance_scheduler(state.clone());
 }
 
@@ -842,9 +845,7 @@ async fn spawn_background_tasks_for_current_role(role: Role, state: Arc<AppState
         return false;
     }
     if background_tasks_disabled_via_env() {
-        state
-            .proxy
-            .stop_maintenance_runtime_for_writable_tenure();
+        state.proxy.stop_maintenance_runtime_for_writable_tenure();
         tracing::info!(
             component = "startup",
             event = "background_tasks_disabled_via_env",
@@ -858,9 +859,7 @@ async fn spawn_background_tasks_for_current_role(role: Role, state: Arc<AppState
 
 fn spawn_post_ready_serving_tasks(state: Arc<AppState>) -> bool {
     if background_tasks_disabled_via_env() {
-        state
-            .proxy
-            .stop_maintenance_runtime_for_writable_tenure();
+        state.proxy.stop_maintenance_runtime_for_writable_tenure();
         tracing::info!(
             component = "startup",
             event = "post_ready_tasks_disabled_via_env",
@@ -888,9 +887,11 @@ fn spawn_post_ready_serving_tasks(state: Arc<AppState>) -> bool {
             return false;
         }
     }
-    state.proxy.start_maintenance_runtime_for_writable_tenure(
-        maintenance_worker_wake_for_state(state.as_ref()),
-    );
+    state
+        .proxy
+        .start_maintenance_runtime_for_writable_tenure(maintenance_worker_wake_for_state(
+            state.as_ref(),
+        ));
     let pressure = state.proxy.spawn_server_pressure_buckets_rebuild_once();
     let business_calls = state.proxy.spawn_user_business_calls_1h_backfill_once();
     tracing::info!(
@@ -904,16 +905,6 @@ fn spawn_post_ready_serving_tasks(state: Arc<AppState>) -> bool {
     );
     pressure || business_calls
 }
-
-
-
-
-
-
-
-
-
-
 
 async fn wait_for_ctrl_c() -> &'static str {
     match signal::ctrl_c().await {
@@ -987,7 +978,6 @@ mod serve_tests {
     use tavily_hikari::DEFAULT_UPSTREAM;
     use tower::ServiceExt;
 
-
     #[tokio::test]
     async fn passkey_admin_session_sets_maintenance_actor() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
@@ -1040,7 +1030,7 @@ mod serve_tests {
             usage_base: "http://127.0.0.1:58088".to_string(),
             api_key_ip_geo_origin: "https://api.country.is".to_string(),
             dashboard_overview_cache: new_dashboard_overview_cache(),
-        remote_attempt_admission: new_remote_attempt_admission(),
+            remote_attempt_admission: new_remote_attempt_admission(),
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1058,19 +1048,14 @@ mod serve_tests {
         );
     }
 
-
     #[tokio::test]
     async fn passkey_authentication_start_reports_conflict_before_enrollment() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let db_path = temp_dir.path().join("passkey-auth-start.db");
         let db_str = db_path.to_string_lossy().to_string();
-        let proxy = TavilyProxy::with_endpoint(
-            Vec::<String>::new(),
-            DEFAULT_UPSTREAM,
-            &db_str,
-        )
-        .await
-        .expect("proxy created");
+        let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
+            .await
+            .expect("proxy created");
         let passkey_scope = tavily_hikari::AdminPasskeyScope::new(
             "node-passkey-auth-start",
             "hikari.example.com",
@@ -1098,12 +1083,15 @@ mod serve_tests {
             usage_base: "http://127.0.0.1:58088".to_string(),
             api_key_ip_geo_origin: "https://api.country.is".to_string(),
             dashboard_overview_cache: new_dashboard_overview_cache(),
-        remote_attempt_admission: new_remote_attempt_admission(),
+            remote_attempt_admission: new_remote_attempt_admission(),
         });
 
         let result = post_admin_passkey_authentication_start(State(state)).await;
 
-        assert_eq!(result.expect_err("no passkey credentials yet"), StatusCode::CONFLICT);
+        assert_eq!(
+            result.expect_err("no passkey credentials yet"),
+            StatusCode::CONFLICT
+        );
     }
 
     async fn build_role_test_state(
@@ -1252,12 +1240,8 @@ mod serve_tests {
     #[tokio::test]
     async fn core_role_never_starts_schedulers() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let state = build_role_test_state(
-            &temp_dir.path().join("core-schedulers.db"),
-            None,
-            false,
-        )
-        .await;
+        let state =
+            build_role_test_state(&temp_dir.path().join("core-schedulers.db"), None, false).await;
 
         assert!(!spawn_background_tasks_for_current_role(Role::Core, state).await);
     }
@@ -1266,11 +1250,7 @@ mod serve_tests {
     async fn all_role_serves_both_planes_without_route_conflicts() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let state = build_role_test_state(&temp_dir.path().join("all-role.db"), None, false).await;
-        let app = build_app_router(
-            state,
-            Role::All,
-            public_blog_runtime_cors_layer(Vec::new()),
-        );
+        let app = build_app_router(state, Role::All, public_blog_runtime_cors_layer(Vec::new()));
 
         assert_eq!(
             status_for(&app, Method::GET, "/api/version").await,

@@ -158,6 +158,12 @@ routes return `503` while `control` stays reachable. Caddy's admin endpoint is a
 
 The single-process [`docker-compose.yml`](docker-compose.yml) remains the rollback entrypoint.
 
+The split bridge network is pinned to `172.31.240.0/24`. Add that CIDR to the admin system
+setting `trusted_proxy_cidrs` when deploying (the default trusts only `127.0.0.0/8` and
+`::1/128`); otherwise the client IP of every request resolves to Caddy's container address
+and `client_ip_trusted` stays false, so IP-scoped logs, geo, registration, and rate limiting
+attribute traffic to the edge.
+
 ## CLI Flags & Environment Variables
 
 | Flag / Env                                                                          | Description                                                                                                          |
@@ -166,6 +172,7 @@ The single-process [`docker-compose.yml`](docker-compose.yml) remains the rollba
 | `--upstream` / `TAVILY_UPSTREAM`                                                    | Tavily MCP upstream endpoint (default `https://mcp.tavily.com/mcp`); path-prefixed reverse-proxy URLs are supported. |
 | `--bind` / `PROXY_BIND`                                                             | Listen address (default `127.0.0.1`).                                                                                |
 | `--port` / `PROXY_PORT`                                                             | Listen port (default `8787`).                                                                                        |
+| `--role` / `HIKARI_ROLE`                                                            | `all` (default) both planes; `core` data only; `control` API/SPA/schedulers; keep `all` to roll back.                |
 | `--database-url` / `PROXY_DATABASE_URL`                                             | Required PostgreSQL DSN. Any other scheme is rejected at startup.                                                    |
 | `--db-path` / `PROXY_DB_PATH`                                                       | Directory anchor for the forwarded-proxy runtime (default `tavily_proxy.db`); no data is stored in a file.           |
 | `--log-format` / `RUNTIME_LOG_FORMAT`                                               | Runtime log formatter (`json` by default, `text` for fallback grep workflows).                                       |

@@ -143,6 +143,10 @@ docker compose -f docker-compose.split.yml down
 MCP/SSE 响应即时 flush；core 不可用时数据路由返回 `503`，control 仍可访问。Caddy 管理面只监听
 Unix socket（容器内 `/run/caddy/admin.sock`），不暴露宿主 TCP 端口。
 
+split 的 bridge 网络固定为 `172.31.240.0/24`。部署时请把该 CIDR 加入管理员系统设置
+`trusted_proxy_cidrs`（默认只信任 `127.0.0.0/8` 与 `::1/128`）；否则所有请求的客户端 IP 都会
+归属 Caddy 容器地址且 `client_ip_trusted=false`，按 IP 的日志、区域、注册与限流都会记到边缘上。
+
 单进程 [`docker-compose.yml`](docker-compose.yml) 继续作为回滚入口。
 
 ## CLI / 环境变量
@@ -153,6 +157,7 @@ Unix socket（容器内 `/run/caddy/admin.sock`），不暴露宿主 TCP 端口�
 | `--upstream` / `TAVILY_UPSTREAM`                                                    | Tavily MCP 上游端点，默认 `https://mcp.tavily.com/mcp`；支持带 path prefix 的反代 URL。                                      |
 | `--bind` / `PROXY_BIND`                                                             | 监听地址，默认 `127.0.0.1`。                                                                                                 |
 | `--port` / `PROXY_PORT`                                                             | 监听端口，默认 `8787`。建议开发期使用高位端口（如 `58087`）。                                                                |
+| `--role` / `HIKARI_ROLE`                                                            | 进程角色：默认 `all` 提供数据面与控制面，`core` 仅数据面，`control` 提供 API/SPA/调度器；保留 `all` 可用于回滚。             |
 | `--database-url` / `PROXY_DATABASE_URL`                                             | 必填 PostgreSQL 连接串；非 `postgres://` 直接拒绝启动。                                                                      |
 | `--db-path` / `PROXY_DB_PATH`                                                       | 转发代理运行时目录锚点，默认 `tavily_proxy.db`；不再写入任何文件。                                                           |
 | `--log-format` / `RUNTIME_LOG_FORMAT`                                               | 运行期日志格式，默认 `json`；需要本地 `grep`/迁移期排障时可显式切到 `text`。                                                 |
