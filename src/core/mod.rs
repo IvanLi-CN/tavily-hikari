@@ -14,6 +14,9 @@ pub mod lease;
 pub mod runtime;
 pub mod spool;
 
+#[cfg(test)]
+mod contract_tests;
+
 pub use cache::{CachedSnapshot, SnapshotCache, SnapshotMeta, SnapshotSource};
 pub use client::{ConfigFetch, ControlClient, ControlError, RegisterReply, UsageAck};
 pub use lease::{HeldLease, LeaseDenial, LeaseJournal, LeaseManager, LeaseReservation};

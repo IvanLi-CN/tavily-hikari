@@ -352,29 +352,88 @@
     }
 
     #[tokio::test]
-    async fn internal_paths_are_not_served_by_any_role() {
+    async fn internal_control_routes_mount_only_on_the_control_role() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        for (role, db_name) in [
-            (Role::Control, "split-internal-control.db"),
-            (Role::Core, "split-internal-core.db"),
-            (Role::All, "split-internal-all.db"),
+
+        // The control role mounts the internal protocol endpoints behind the bearer gate.
+        let control_state = split_state(
+            &temp_dir.path().join("split-internal-control.db"),
+            None,
+            false,
+        )
+        .await;
+        let control = build_split_router(control_state, Role::Control);
+        for (method, path) in [
+            (Method::GET, "/internal/v1/config"),
+            (Method::POST, "/internal/v1/register"),
+            (Method::POST, "/internal/v1/heartbeat"),
+            (Method::POST, "/internal/v1/quota/lease"),
+            (Method::POST, "/internal/v1/usage/batch"),
         ] {
-            let state = split_state(&temp_dir.path().join(db_name), None, false).await;
-            let app = build_split_router(state, role);
-            for (method, path) in [
-                (Method::GET, "/internal"),
-                (Method::POST, "/internal/v1/register"),
-                (Method::POST, "/internal/v1/usage/batch"),
-                (Method::GET, "/internal/v1/status"),
-            ] {
-                let (status, _, _) = split_request(&app, method.clone(), path, None).await;
-                assert_eq!(
-                    status,
-                    StatusCode::NOT_FOUND,
-                    "{path} must stay at the edge on the {} role",
-                    role.as_str()
-                );
-            }
+            let (status, _, _) = split_request(&control, method.clone(), path, None).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{path} must be mounted on the control role behind auth"
+            );
+        }
+        // Core-owned status/meta paths are not part of the control internal router.
+        for path in ["/internal", "/internal/v1/status"] {
+            assert_eq!(
+                split_status(&control, Method::GET, path).await,
+                StatusCode::NOT_FOUND,
+                "{path} is not owned by the control role"
+            );
+        }
+
+        // The core role owns only its own meta/status endpoints; it never exposes the
+        // control protocol routes. Without an attached runtime the core endpoints report
+        // unavailable, which still proves they are mounted.
+        let core_state =
+            split_state(&temp_dir.path().join("split-internal-core.db"), None, false).await;
+        let core = build_split_router(core_state, Role::Core);
+        assert_eq!(
+            split_status(&core, Method::GET, "/internal/v1/meta").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            split_status(&core, Method::GET, "/internal/v1/status").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        for (method, path) in [
+            (Method::GET, "/internal"),
+            (Method::GET, "/internal/v1/config"),
+            (Method::POST, "/internal/v1/register"),
+            (Method::POST, "/internal/v1/heartbeat"),
+            (Method::POST, "/internal/v1/quota/lease"),
+            (Method::POST, "/internal/v1/usage/batch"),
+        ] {
+            let (status, _, _) = split_request(&core, method.clone(), path, None).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{path} must not be exposed by the core role"
+            );
+        }
+
+        // The combined role deliberately keeps both internal planes unmounted.
+        let all_state =
+            split_state(&temp_dir.path().join("split-internal-all.db"), None, false).await;
+        let all = build_split_router(all_state, Role::All);
+        for (method, path) in [
+            (Method::GET, "/internal"),
+            (Method::GET, "/internal/v1/meta"),
+            (Method::GET, "/internal/v1/status"),
+            (Method::GET, "/internal/v1/config"),
+            (Method::POST, "/internal/v1/register"),
+            (Method::POST, "/internal/v1/usage/batch"),
+        ] {
+            let (status, _, _) = split_request(&all, method.clone(), path, None).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{path} must stay at the edge on the all role"
+            );
         }
     }
 

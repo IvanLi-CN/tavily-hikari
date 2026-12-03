@@ -35,6 +35,7 @@ mod tests {
     mod api_keys_and_registration;
     mod branded_assets_contract;
     mod blog_runtime_public;
+    mod core_control_contracts;
     mod core_support_and_parsing;
     mod dashboard_overview_snapshot;
     mod linuxdo_oauth_and_admin_keys;
