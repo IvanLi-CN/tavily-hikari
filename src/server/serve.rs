@@ -710,10 +710,29 @@ fn build_data_router() -> Router<Arc<AppState>> {
         )
 }
 
+/// Internal core/control endpoints belong to the dedicated control role only; the
+/// combined `all` role intentionally keeps them unmounted.
+fn mounts_internal_control_plane(role: Role) -> bool {
+    role == Role::Control
+}
+
 fn build_app_router(state: Arc<AppState>, role: Role, blog_runtime_cors: CorsLayer) -> Router {
     let mut router = Router::<Arc<AppState>>::new();
     if role.serves_control() {
         router = router.merge(build_control_router(blog_runtime_cors));
+    }
+    if mounts_internal_control_plane(role) {
+        let control_plane = Arc::new(
+            tavily_hikari::control::ControlPlane::from_proxy(&state.proxy),
+        );
+        tracing::info!(
+            component = "startup",
+            event = "control_internal_plane_mounted",
+            token_configured = control_plane.control_token_configured(),
+            postgresql_attached = control_plane.postgresql_attached(),
+            "mounted control internal protocol routes"
+        );
+        router = router.merge(tavily_hikari::control::internal_router(control_plane));
     }
     if role.serves_core() {
         router = router.merge(build_data_router());
@@ -1278,5 +1297,84 @@ mod serve_tests {
             status_for(&app, Method::GET, "/healthz").await,
             StatusCode::OK
         );
+    }
+
+    #[test]
+    fn internal_control_plane_is_mounted_only_for_control_role() {
+        assert!(mounts_internal_control_plane(Role::Control));
+        assert!(!mounts_internal_control_plane(Role::Core));
+        assert!(!mounts_internal_control_plane(Role::All));
+    }
+
+    #[tokio::test]
+    async fn internal_control_routes_are_control_role_only_and_require_auth() {
+        // The remaining assertions need a PostgreSQL-backed proxy; CI provides it through
+        // TAVILY_TEST_PG_URL, while a bare local checkout cannot construct one.
+        let pg_configured = std::env::var("TAVILY_TEST_PG_URL")
+            .ok()
+            .is_some_and(|url| !url.trim().is_empty());
+        if !pg_configured {
+            return;
+        }
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let control_state = build_role_test_state(
+            &temp_dir.path().join("internal-control.db"),
+            None,
+            false,
+        )
+        .await;
+        let control_app = build_app_router(
+            control_state,
+            Role::Control,
+            public_blog_runtime_cors_layer(Vec::new()),
+        );
+        for (method, path) in [
+            (Method::GET, "/internal/v1/config"),
+            (Method::POST, "/internal/v1/register"),
+            (Method::POST, "/internal/v1/heartbeat"),
+            (Method::POST, "/internal/v1/quota/lease"),
+            (Method::POST, "/internal/v1/usage/batch"),
+        ] {
+            assert_eq!(
+                status_for(&control_app, method.clone(), path).await,
+                StatusCode::UNAUTHORIZED,
+                "control role must mount {method} {path} behind auth"
+            );
+        }
+
+        let core_state = build_role_test_state(
+            &temp_dir.path().join("internal-core.db"),
+            None,
+            false,
+        )
+        .await;
+        let core_app = build_app_router(
+            core_state,
+            Role::Core,
+            public_blog_runtime_cors_layer(Vec::new()),
+        );
+        let all_state = build_role_test_state(
+            &temp_dir.path().join("internal-all.db"),
+            None,
+            false,
+        )
+        .await;
+        let all_app = build_app_router(
+            all_state,
+            Role::All,
+            public_blog_runtime_cors_layer(Vec::new()),
+        );
+        for app in [&core_app, &all_app] {
+            for (method, path) in [
+                (Method::GET, "/internal/v1/config"),
+                (Method::POST, "/internal/v1/usage/batch"),
+            ] {
+                assert_eq!(
+                    status_for(app, method.clone(), path).await,
+                    StatusCode::NOT_FOUND,
+                    "{method} {path} must not be exposed outside the control role"
+                );
+            }
+        }
     }
 }

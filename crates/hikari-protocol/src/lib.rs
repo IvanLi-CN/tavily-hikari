@@ -339,6 +339,7 @@ pub struct UsageBatchPayload {
 }
 
 /// A single usage event, tagged by `kind`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UsageEvent {
