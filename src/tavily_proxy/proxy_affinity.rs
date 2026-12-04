@@ -26,7 +26,7 @@ impl TavilyProxy {
         let local_guard = lock.lock_owned().await;
         Ok(Some(McpSessionInitGuard {
             _local: local_guard,
-            _subject_lock: QuotaSubjectLockGuard::new(self.store()?.clone(), subject),
+            _subject_lock: self.quota_subject_lock(subject)?,
         }))
     }
 
@@ -52,8 +52,23 @@ impl TavilyProxy {
         let local_guard = lock.lock_owned().await;
         Ok(McpSessionRequestGuard {
             _local: local_guard,
-            _subject_lock: QuotaSubjectLockGuard::new(self.store()?.clone(), subject),
+            _subject_lock: self.quota_subject_lock(subject)?,
         })
+    }
+
+    /// Cross-process subject lease for the storeful roles; the dedicated core role has
+    /// no store and returns `None` so the local mutex is the only serialization.
+    fn quota_subject_lock(
+        &self,
+        subject: String,
+    ) -> Result<Option<QuotaSubjectLockGuard>, ProxyError> {
+        if self.core_runtime().is_some() {
+            return Ok(None);
+        }
+        Ok(Some(QuotaSubjectLockGuard::new(
+            self.store()?.clone(),
+            subject,
+        )))
     }
 
     /// Serialize quota/billing work per effective quota subject across both the local process
@@ -1265,6 +1280,22 @@ impl TavilyProxy {
         let now = self.backend_time.now_ts();
         self.populate_research_request_affinity_caches(request_id, key_id, token_id, now)
             .await;
+        if let Some(core) = self.core_runtime() {
+            core.record_research_affinity(
+                request_id,
+                key_id,
+                token_id,
+                now + RESEARCH_REQUEST_AFFINITY_TTL_SECS,
+                now,
+            );
+            core.observe_affinity(
+                hikari_protocol::AffinityKind::ResearchRequest,
+                request_id,
+                key_id,
+                Some(request_id),
+            );
+            return Ok(());
+        }
         self.store()?
             .save_research_request_affinity(
                 request_id,
@@ -1285,6 +1316,10 @@ impl TavilyProxy {
         let now = self.backend_time.now_ts();
         self.populate_research_request_affinity_caches(request_id, key_id, token_id, now)
             .await;
+        if let Some(core) = self.core_runtime() {
+            core.record_research_affinity(request_id, key_id, token_id, expires_at, now);
+            return Ok(());
+        }
         self.store()?
             .save_research_request_affinity(request_id, key_id, token_id, expires_at)
             .await
@@ -1294,6 +1329,11 @@ impl TavilyProxy {
         &self,
         request_id: &str,
     ) -> Result<Option<(String, String, i64)>, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            // The record is written by this instance on the terminal research response;
+            // after a restart it is gone and the request is re-created by the client.
+            return Ok(core.research_affinity(request_id, self.backend_time.now_ts()));
+        }
         self.store()?
             .get_research_request_affinity(request_id, self.backend_time.now_ts())
             .await
@@ -1314,6 +1354,32 @@ impl TavilyProxy {
             state.get_candidate(request_id, now)
         } {
             return Ok(owner == token_id);
+        }
+
+        if let Some(core) = self.core_runtime() {
+            if let Some((key_id, owner_token_id, _expires_at)) =
+                core.research_affinity(request_id, now)
+            {
+                self.populate_research_request_affinity_caches(
+                    request_id,
+                    &key_id,
+                    &owner_token_id,
+                    now,
+                )
+                .await;
+                return Ok(owner_token_id == token_id);
+            }
+            // The record is instance-local. Ask control whether the request still has a
+            // binding so the key affinity is warm, but ownership cannot be proven from a
+            // resolve answer alone, so the request is not attributed to this token.
+            core.resolve_affinity(
+                hikari_protocol::AffinityKind::ResearchRequest,
+                request_id,
+                Some(token_id),
+                None,
+            )
+            .await;
+            return Ok(false);
         }
 
         match self

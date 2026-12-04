@@ -340,6 +340,22 @@ impl TavilyProxy {
         &self,
         binding: &McpSessionBinding,
     ) -> Result<(), ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            if let Some(key_id) = binding.upstream_key_id.as_deref() {
+                let subject = binding
+                    .routing_subject_hash
+                    .as_deref()
+                    .unwrap_or(&binding.proxy_session_id);
+                core.observe_affinity(
+                    hikari_protocol::AffinityKind::McpSession,
+                    subject,
+                    key_id,
+                    Some(&binding.proxy_session_id),
+                );
+            }
+            core.put_mcp_session(binding.clone());
+            return Ok(());
+        }
         self.store()?.create_or_replace_mcp_session(binding).await
     }
 
@@ -360,30 +376,45 @@ impl TavilyProxy {
         fallback_reason: Option<&str>,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
-        self.store()?
-            .create_or_replace_mcp_session(&McpSessionBinding {
-                proxy_session_id: proxy_session_id.to_string(),
-                upstream_session_id: upstream_session_id.map(str::to_string),
-                upstream_key_id: upstream_key_id.map(str::to_string),
-                auth_token_id: auth_token_id.map(str::to_string),
-                user_id: user_id.map(str::to_string),
-                protocol_version: protocol_version.map(str::to_string),
-                last_event_id: last_event_id.map(str::to_string),
-                gateway_mode: gateway_mode.to_string(),
-                experiment_variant: experiment_variant.to_string(),
-                ab_bucket,
-                routing_subject_hash: routing_subject_hash.map(str::to_string),
-                fallback_reason: fallback_reason.map(str::to_string),
-                rate_limited_until: None,
-                last_rate_limited_at: None,
-                last_rate_limit_reason: None,
-                created_at: now,
-                updated_at: now,
-                expires_at: now + MCP_SESSION_RETENTION_SECS,
-                revoked_at: None,
-                revoke_reason: None,
-            })
-            .await
+        let binding = McpSessionBinding {
+            proxy_session_id: proxy_session_id.to_string(),
+            upstream_session_id: upstream_session_id.map(str::to_string),
+            upstream_key_id: upstream_key_id.map(str::to_string),
+            auth_token_id: auth_token_id.map(str::to_string),
+            user_id: user_id.map(str::to_string),
+            protocol_version: protocol_version.map(str::to_string),
+            last_event_id: last_event_id.map(str::to_string),
+            gateway_mode: gateway_mode.to_string(),
+            experiment_variant: experiment_variant.to_string(),
+            ab_bucket,
+            routing_subject_hash: routing_subject_hash.map(str::to_string),
+            fallback_reason: fallback_reason.map(str::to_string),
+            rate_limited_until: None,
+            last_rate_limited_at: None,
+            last_rate_limit_reason: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: now + MCP_SESSION_RETENTION_SECS,
+            revoked_at: None,
+            revoke_reason: None,
+        };
+        if let Some(core) = self.core_runtime() {
+            if let Some(key_id) = binding.upstream_key_id.as_deref() {
+                let subject = binding
+                    .routing_subject_hash
+                    .as_deref()
+                    .unwrap_or(&binding.proxy_session_id);
+                core.observe_affinity(
+                    hikari_protocol::AffinityKind::McpSession,
+                    subject,
+                    key_id,
+                    Some(&binding.proxy_session_id),
+                );
+            }
+            core.put_mcp_session(binding);
+            return Ok(());
+        }
+        self.store()?.create_or_replace_mcp_session(&binding).await
     }
 
     pub async fn update_mcp_session_rebalance_metadata(
@@ -393,6 +424,16 @@ impl TavilyProxy {
         fallback_reason: Option<&str>,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
+        if let Some(core) = self.core_runtime() {
+            core.update_mcp_session_rebalance_metadata(
+                proxy_session_id,
+                routing_subject_hash,
+                fallback_reason,
+                now,
+                now + MCP_SESSION_RETENTION_SECS,
+            );
+            return Ok(());
+        }
         self.store()?
             .update_mcp_session_rebalance_metadata(
                 proxy_session_id,

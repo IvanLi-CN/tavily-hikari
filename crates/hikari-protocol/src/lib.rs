@@ -491,6 +491,9 @@ pub struct KeyHealthEvent {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct AffinityObserveEvent {
     pub event_id: String,
+    /// Serialized as `binding_kind`; a standalone observe payload may also spell it
+    /// `kind` as the contract table does.
+    #[serde(alias = "kind")]
     pub binding_kind: String,
     pub subject_hash: String,
     pub key_id: String,

@@ -1,6 +1,7 @@
 //! Bounded HTTP client for the control plane.
 
 use hikari_protocol::{
+    AffinityInvalidate, AffinityObserveEvent, AffinityResolveRequest, AffinityResolveResponse,
     ConfigSnapshot, DesiredState, Heartbeat, HeartbeatResponse, PROTOCOL_VERSION,
     QuotaLeaseRequest, QuotaLeaseResponse, RegisterRequest, UsageBatch,
 };
@@ -117,6 +118,28 @@ pub struct UsageAck {
     pub accepted_events: usize,
     #[serde(default)]
     pub duplicate_events: usize,
+}
+
+/// `POST /internal/v1/affinity/observe` acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AffinityObserveAck {
+    pub protocol_version: u32,
+    pub event_id: String,
+    #[serde(default)]
+    pub binding_revision: i64,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+/// `POST /internal/v1/affinity/invalidate` acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AffinityInvalidateAck {
+    pub protocol_version: u32,
+    pub revision: u64,
+    #[serde(default)]
+    pub applied: bool,
+    #[serde(default)]
+    pub invalidated: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +272,58 @@ impl ControlClient {
                 USAGE_TIMEOUT,
             )
             .json(batch)
+            .send()
+            .await
+            .map_err(transport)?;
+        self.json_response(response).await
+    }
+
+    /// Resolves a cross-instance affinity binding. The caller bounds the wait with the
+    /// snapshot lease policy so a slow control degrades to the local cache instead of
+    /// stalling a request.
+    pub async fn resolve_affinity(
+        &self,
+        request: &AffinityResolveRequest,
+        timeout: std::time::Duration,
+    ) -> Result<AffinityResolveResponse, ControlError> {
+        let response = self
+            .send(
+                self.request(reqwest::Method::POST, "internal/v1/affinity/resolve"),
+                timeout,
+            )
+            .json(request)
+            .send()
+            .await
+            .map_err(transport)?;
+        self.json_response(response).await
+    }
+
+    pub async fn observe_affinity(
+        &self,
+        event: &AffinityObserveEvent,
+    ) -> Result<AffinityObserveAck, ControlError> {
+        let response = self
+            .send(
+                self.request(reqwest::Method::POST, "internal/v1/affinity/observe"),
+                HEARTBEAT_TIMEOUT,
+            )
+            .json(event)
+            .send()
+            .await
+            .map_err(transport)?;
+        self.json_response(response).await
+    }
+
+    pub async fn invalidate_affinity(
+        &self,
+        request: &AffinityInvalidate,
+    ) -> Result<AffinityInvalidateAck, ControlError> {
+        let response = self
+            .send(
+                self.request(reqwest::Method::POST, "internal/v1/affinity/invalidate"),
+                HEARTBEAT_TIMEOUT,
+            )
+            .json(request)
             .send()
             .await
             .map_err(transport)?;
@@ -509,5 +584,133 @@ mod tests {
         };
         let ack = client.usage_batch(&batch).await.expect("usage ack");
         assert_eq!(ack.accepted_events, 1);
+    }
+
+    #[tokio::test]
+    async fn affinity_endpoints_carry_the_bearer_token_and_decode_acks() {
+        use hikari_protocol::{AffinityBinding, AffinityInvalidate, AffinityKind};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Seen(Arc<Mutex<Vec<String>>>);
+
+        async fn record(seen: &Seen, headers: &axum::http::HeaderMap) {
+            let value = headers
+                .get(AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            seen.0.lock().expect("seen lock").push(value);
+        }
+
+        async fn resolve(
+            axum::extract::State(seen): axum::extract::State<Seen>,
+            headers: axum::http::HeaderMap,
+        ) -> Json<serde_json::Value> {
+            record(&seen, &headers).await;
+            Json(serde_json::json!({
+                "protocol_version": 1,
+                "request_id": "r-1",
+                "found": true,
+                "key_id": "key-1",
+                "binding_revision": 3,
+                "expires_at": 1_769_904_600_i64
+            }))
+        }
+
+        async fn observe(
+            axum::extract::State(seen): axum::extract::State<Seen>,
+            headers: axum::http::HeaderMap,
+            Json(event): Json<AffinityObserveEvent>,
+        ) -> (StatusCode, Json<serde_json::Value>) {
+            record(&seen, &headers).await;
+            (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({
+                    "protocol_version": 1,
+                    "event_id": event.event_id,
+                    "binding_revision": 4,
+                    "expires_at": null
+                })),
+            )
+        }
+
+        async fn invalidate(
+            axum::extract::State(seen): axum::extract::State<Seen>,
+            headers: axum::http::HeaderMap,
+        ) -> Json<serde_json::Value> {
+            record(&seen, &headers).await;
+            Json(serde_json::json!({
+                "protocol_version": 1,
+                "revision": 7,
+                "applied": true,
+                "invalidated": 2
+            }))
+        }
+
+        let seen = Seen(Arc::new(Mutex::new(Vec::new())));
+        let app = Router::new()
+            .route("/internal/v1/affinity/resolve", post(resolve))
+            .route("/internal/v1/affinity/observe", post(observe))
+            .route("/internal/v1/affinity/invalidate", post(invalidate))
+            .with_state(seen.clone());
+        let base = serve(app).await;
+        let client = ControlClient::new(&base, Some("secret".to_string()), "i-1").expect("client");
+
+        let resolved = client
+            .resolve_affinity(
+                &AffinityResolveRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: "r-1".to_string(),
+                    instance_id: "i-1".to_string(),
+                    snapshot_revision: 9,
+                    token_id: "tok1".to_string(),
+                    account_id: None,
+                    binding: AffinityBinding {
+                        kind: AffinityKind::McpSession,
+                        subject_hash: "s-1".to_string(),
+                    },
+                },
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .expect("resolve");
+        assert!(resolved.found);
+        assert_eq!(resolved.key_id.as_deref(), Some("key-1"));
+
+        let ack = client
+            .observe_affinity(&AffinityObserveEvent {
+                event_id: "e-1".to_string(),
+                binding_kind: "mcp_session".to_string(),
+                subject_hash: "s-1".to_string(),
+                key_id: "key-1".to_string(),
+                observed_at: "2026-12-03T00:00:00Z".to_string(),
+                source_request_id: None,
+            })
+            .await
+            .expect("observe");
+        assert_eq!(ack.event_id, "e-1");
+        assert_eq!(ack.binding_revision, 4);
+
+        let invalidated = client
+            .invalidate_affinity(&AffinityInvalidate {
+                protocol_version: PROTOCOL_VERSION,
+                revision: 7,
+                bindings: vec![AffinityBinding {
+                    kind: AffinityKind::McpSession,
+                    subject_hash: "s-1".to_string(),
+                }],
+            })
+            .await
+            .expect("invalidate");
+        assert!(invalidated.applied);
+        assert_eq!(invalidated.invalidated, 2);
+
+        let seen = seen.0.lock().expect("seen lock").clone();
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen.iter().all(|value| value == "Bearer secret"),
+            "every affinity call carries the bearer token: {seen:?}"
+        );
     }
 }

@@ -88,7 +88,7 @@ async fn proxy_handler(
         if let Some(proxy_session_id) = incoming_proxy_session_id.as_deref()
             && let Some(session) = state
                 .proxy
-                .get_active_mcp_session(proxy_session_id)
+                .get_active_mcp_session(proxy_session_id, token_id.as_deref())
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         {
@@ -1567,6 +1567,21 @@ async fn proxy_handler(
                 }
             }
             let mut billing_error: Option<String> = None;
+            if is_mcp_request
+                && analysis.status == "success"
+                && let Some(proxy_session_id) = incoming_proxy_session_id
+                    .as_deref()
+                    .or(stateless_rebalance_proxy_session_id.as_deref())
+                && let Some(key_id) = resp.api_key_id.as_deref()
+            {
+                // The core role publishes the key this terminal request was served with
+                // so another instance can resolve the session after a restart.
+                state.proxy.observe_mcp_session_affinity(
+                    proxy_session_id,
+                    key_id,
+                    rebalance_routing_subject_hash.as_deref(),
+                );
+            }
             if let Some(tid) = token_id.as_deref() {
                 let api_key_id = resp.api_key_id.as_deref();
                 let tavily_code: Option<i64> = analysis.tavily_status_code;

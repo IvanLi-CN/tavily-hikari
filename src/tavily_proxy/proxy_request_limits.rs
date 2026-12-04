@@ -1753,25 +1753,42 @@ impl TavilyProxy {
         &self,
         token_id: &str,
     ) -> Result<Option<String>, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            return Ok(core.token_entry(token_id).and_then(|token| token.user_id));
+        }
         self.store()?.find_user_id_by_token(token_id).await
     }
 
     pub async fn get_active_mcp_session(
         &self,
         proxy_session_id: &str,
+        token_id: Option<&str>,
     ) -> Result<Option<McpSessionBinding>, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            let now = self.backend_time.now_ts();
+            if let Some(session) = core.mcp_session(proxy_session_id, now) {
+                return Ok(Some(session));
+            }
+            return Ok(core.recover_mcp_session(proxy_session_id, token_id).await);
+        }
         self.store()?
             .get_active_mcp_session(proxy_session_id, self.backend_time.now_ts())
             .await
     }
 
     pub async fn token_has_active_mcp_session(&self, token_id: &str) -> Result<bool, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            return Ok(core.token_has_mcp_session(token_id, self.backend_time.now_ts()));
+        }
         self.store()?
             .has_active_mcp_sessions_for_token(token_id, self.backend_time.now_ts())
             .await
     }
 
     pub async fn active_upstream_mcp_session_count(&self) -> Result<i64, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            return Ok(core.active_upstream_mcp_session_count(self.backend_time.now_ts()));
+        }
         self.store()?
             .count_active_upstream_mcp_sessions(self.backend_time.now_ts())
             .await
@@ -1781,6 +1798,12 @@ impl TavilyProxy {
         &self,
         token_id: &str,
     ) -> Result<bool, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            return Ok(core.token_has_non_rebalance_mcp_session(
+                token_id,
+                self.backend_time.now_ts(),
+            ));
+        }
         self.store()?
             .has_active_non_rebalance_mcp_session_for_token(token_id, self.backend_time.now_ts())
             .await
@@ -1790,6 +1813,9 @@ impl TavilyProxy {
         &self,
         token_id: &str,
     ) -> Result<Option<McpSessionBinding>, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            return Ok(core.latest_mcp_session_for_token(token_id, self.backend_time.now_ts()));
+        }
         self.store()?
             .get_latest_active_mcp_session_for_token(token_id, self.backend_time.now_ts())
             .await
@@ -1806,29 +1832,40 @@ impl TavilyProxy {
     ) -> Result<String, ProxyError> {
         let now = self.backend_time.now_ts();
         let proxy_session_id = nanoid!(24);
+        let binding = McpSessionBinding {
+            proxy_session_id: proxy_session_id.clone(),
+            upstream_session_id: Some(upstream_session_id.to_string()),
+            upstream_key_id: Some(upstream_key_id.to_string()),
+            auth_token_id: auth_token_id.map(str::to_string),
+            user_id: user_id.map(str::to_string),
+            protocol_version: protocol_version.map(str::to_string),
+            last_event_id: last_event_id.map(str::to_string),
+            gateway_mode: MCP_GATEWAY_MODE_UPSTREAM.to_string(),
+            experiment_variant: MCP_EXPERIMENT_VARIANT_CONTROL.to_string(),
+            ab_bucket: None,
+            routing_subject_hash: None,
+            fallback_reason: None,
+            rate_limited_until: None,
+            last_rate_limited_at: None,
+            last_rate_limit_reason: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: now + MCP_SESSION_RETENTION_SECS,
+            revoked_at: None,
+            revoke_reason: None,
+        };
+        if let Some(core) = self.core_runtime() {
+            core.observe_affinity(
+                hikari_protocol::AffinityKind::McpSession,
+                &proxy_session_id,
+                upstream_key_id,
+                Some(&proxy_session_id),
+            );
+            core.put_mcp_session(binding);
+            return Ok(proxy_session_id);
+        }
         self.store()?
-            .create_or_replace_mcp_session(&McpSessionBinding {
-                proxy_session_id: proxy_session_id.clone(),
-                upstream_session_id: Some(upstream_session_id.to_string()),
-                upstream_key_id: Some(upstream_key_id.to_string()),
-                auth_token_id: auth_token_id.map(str::to_string),
-                user_id: user_id.map(str::to_string),
-                protocol_version: protocol_version.map(str::to_string),
-                last_event_id: last_event_id.map(str::to_string),
-                gateway_mode: MCP_GATEWAY_MODE_UPSTREAM.to_string(),
-                experiment_variant: MCP_EXPERIMENT_VARIANT_CONTROL.to_string(),
-                ab_bucket: None,
-                routing_subject_hash: None,
-                fallback_reason: None,
-                rate_limited_until: None,
-                last_rate_limited_at: None,
-                last_rate_limit_reason: None,
-                created_at: now,
-                updated_at: now,
-                expires_at: now + MCP_SESSION_RETENTION_SECS,
-                revoked_at: None,
-                revoke_reason: None,
-            })
+            .create_or_replace_mcp_session(&binding)
             .await?;
         Ok(proxy_session_id)
     }
@@ -1840,6 +1877,16 @@ impl TavilyProxy {
         last_event_id: Option<&str>,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
+        if let Some(core) = self.core_runtime() {
+            core.touch_mcp_session(
+                proxy_session_id,
+                protocol_version,
+                last_event_id,
+                now,
+                now + MCP_SESSION_RETENTION_SECS,
+            );
+            return Ok(());
+        }
         self.store()?
             .touch_mcp_session(
                 proxy_session_id,
@@ -1858,6 +1905,16 @@ impl TavilyProxy {
         protocol_version: Option<&str>,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
+        if let Some(core) = self.core_runtime() {
+            core.update_mcp_session_upstream_identity(
+                proxy_session_id,
+                upstream_session_id,
+                protocol_version,
+                now,
+                now + MCP_SESSION_RETENTION_SECS,
+            );
+            return Ok(());
+        }
         self.store()?
             .update_mcp_session_upstream_identity(
                 proxy_session_id,
@@ -1876,6 +1933,16 @@ impl TavilyProxy {
         reason: Option<&str>,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
+        if let Some(core) = self.core_runtime() {
+            core.mark_mcp_session_rate_limited(
+                proxy_session_id,
+                rate_limited_until,
+                reason,
+                now,
+                now + MCP_SESSION_RETENTION_SECS,
+            );
+            return Ok(());
+        }
         self.store()?
             .mark_mcp_session_rate_limited(
                 proxy_session_id,
@@ -1892,6 +1959,14 @@ impl TavilyProxy {
         proxy_session_id: &str,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
+        if let Some(core) = self.core_runtime() {
+            core.clear_mcp_session_rate_limit(
+                proxy_session_id,
+                now,
+                now + MCP_SESSION_RETENTION_SECS,
+            );
+            return Ok(());
+        }
         self.store()?
             .clear_mcp_session_rate_limit(proxy_session_id, now, now + MCP_SESSION_RETENTION_SECS)
             .await
@@ -1913,9 +1988,35 @@ impl TavilyProxy {
         proxy_session_id: &str,
         reason: &str,
     ) -> Result<(), ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            core.revoke_mcp_session(proxy_session_id, reason, self.backend_time.now_ts());
+            return Ok(());
+        }
         self.store()?
             .revoke_mcp_session(proxy_session_id, reason)
             .await
+    }
+
+    /// Publishes the key a successful MCP request was served with.
+    ///
+    /// Only the dedicated core role has an affinity client; the storeful roles keep the
+    /// `core.mcp_sessions` row as the record and need no observation.
+    pub fn observe_mcp_session_affinity(
+        &self,
+        proxy_session_id: &str,
+        key_id: &str,
+        routing_subject_hash: Option<&str>,
+    ) {
+        let Some(core) = self.core_runtime() else {
+            return;
+        };
+        let subject = routing_subject_hash.unwrap_or(proxy_session_id);
+        core.observe_affinity(
+            hikari_protocol::AffinityKind::McpSession,
+            subject,
+            key_id,
+            Some(proxy_session_id),
+        );
     }
 
     pub async fn admin_mcp_session_bindings_page(

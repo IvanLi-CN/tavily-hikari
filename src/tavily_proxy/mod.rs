@@ -1048,24 +1048,32 @@ impl TokenBillingGuard {
 #[derive(Debug)]
 pub struct McpSessionInitGuard {
     _local: tokio::sync::OwnedMutexGuard<()>,
-    _subject_lock: QuotaSubjectLockGuard,
+    /// The dedicated core role has no store to hold a cross-process lease, so it
+    /// serializes only in this process.
+    _subject_lock: Option<QuotaSubjectLockGuard>,
 }
 
 impl McpSessionInitGuard {
     pub fn ensure_live(&self) -> Result<(), ProxyError> {
-        self._subject_lock.ensure_live()
+        match self._subject_lock.as_ref() {
+            Some(guard) => guard.ensure_live(),
+            None => Ok(()),
+        }
     }
 }
 
 #[derive(Debug)]
 pub struct McpSessionRequestGuard {
     _local: tokio::sync::OwnedMutexGuard<()>,
-    _subject_lock: QuotaSubjectLockGuard,
+    _subject_lock: Option<QuotaSubjectLockGuard>,
 }
 
 impl McpSessionRequestGuard {
     pub fn ensure_live(&self) -> Result<(), ProxyError> {
-        self._subject_lock.ensure_live()
+        match self._subject_lock.as_ref() {
+            Some(guard) => guard.ensure_live(),
+            None => Ok(()),
+        }
     }
 }
 
@@ -3307,5 +3315,228 @@ mod core_data_plane_tests {
             .await
             .expect("passthrough project id");
         assert_eq!(project_id.as_deref(), Some("caller-project"));
+    }
+
+    #[tokio::test]
+    async fn core_mcp_sessions_live_in_the_local_cache() {
+        let now = chrono::Utc::now().timestamp();
+        let (proxy, core, _dir) = core_proxy(core_snapshot(now)).await;
+        let session_id = "session-1";
+        proxy
+            .create_or_replace_mcp_session_record(
+                session_id,
+                Some("upstream-1"),
+                Some("key-1"),
+                Some(CORE_TOKEN_ID),
+                None,
+                Some("2025-06-18"),
+                None,
+                MCP_GATEWAY_MODE_UPSTREAM,
+                MCP_EXPERIMENT_VARIANT_CONTROL,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("session record");
+
+        let session = proxy
+            .get_active_mcp_session(session_id, Some(CORE_TOKEN_ID))
+            .await
+            .expect("lookup")
+            .expect("session");
+        assert_eq!(session.upstream_key_id.as_deref(), Some("key-1"));
+        assert_eq!(
+            proxy
+                .latest_active_mcp_session_for_token(CORE_TOKEN_ID)
+                .await
+                .expect("latest")
+                .expect("session")
+                .proxy_session_id,
+            session_id
+        );
+        assert!(
+            proxy
+                .token_has_active_non_rebalance_mcp_session(CORE_TOKEN_ID)
+                .await
+                .expect("non rebalance")
+        );
+        assert!(
+            proxy
+                .token_has_active_mcp_session(CORE_TOKEN_ID)
+                .await
+                .expect("has active")
+        );
+        assert_eq!(
+            proxy
+                .active_upstream_mcp_session_count()
+                .await
+                .expect("count"),
+            1
+        );
+
+        proxy
+            .touch_mcp_session(session_id, Some("2025-06-18"), Some("event-2"))
+            .await
+            .expect("touch");
+        proxy
+            .mark_mcp_session_rate_limited(session_id, now + 30, Some("rate_limited"))
+            .await
+            .expect("mark");
+        let limited = proxy
+            .get_active_mcp_session(session_id, None)
+            .await
+            .expect("lookup")
+            .expect("session");
+        assert_eq!(limited.rate_limited_until, Some(now + 30));
+        assert_eq!(limited.last_event_id.as_deref(), Some("event-2"));
+        proxy
+            .clear_mcp_session_rate_limit(session_id)
+            .await
+            .expect("clear");
+
+        proxy
+            .revoke_mcp_session(session_id, "pinned_key_unavailable")
+            .await
+            .expect("revoke");
+        assert!(
+            proxy
+                .get_active_mcp_session(session_id, Some(CORE_TOKEN_ID))
+                .await
+                .expect("lookup")
+                .is_none()
+        );
+        assert!(
+            !proxy
+                .token_has_active_mcp_session(CORE_TOKEN_ID)
+                .await
+                .expect("has active")
+        );
+        assert!(
+            core.knows_mcp_session(session_id),
+            "the tombstone blocks a later resolve from resurrecting the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_research_affinity_round_trips_without_a_store() {
+        let now = chrono::Utc::now().timestamp();
+        let (proxy, core, _dir) = core_proxy(core_snapshot(now)).await;
+        proxy
+            .record_research_request_affinity("research-1", "key-1", CORE_TOKEN_ID)
+            .await
+            .expect("record");
+
+        let (key_id, token_id, expires_at) = proxy
+            .get_research_request_affinity("research-1")
+            .await
+            .expect("get")
+            .expect("affinity");
+        assert_eq!(key_id, "key-1");
+        assert_eq!(token_id, CORE_TOKEN_ID);
+        assert!(expires_at > now);
+        assert!(
+            proxy
+                .is_research_request_owned_by("research-1", Some(CORE_TOKEN_ID))
+                .await
+                .expect("owner")
+        );
+        assert!(
+            !proxy
+                .is_research_request_owned_by("research-1", Some("other-token"))
+                .await
+                .expect("owner")
+        );
+
+        core.clear_affinity_cache();
+        assert!(
+            proxy
+                .get_research_request_affinity("research-1")
+                .await
+                .expect("get")
+                .is_none(),
+            "an epoch clear drops the local research binding"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_session_lookup_recovers_a_rebalance_binding_from_control() {
+        use axum::extract::State;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        #[derive(Clone)]
+        struct Mock(Arc<AtomicUsize>);
+
+        async fn resolve(State(mock): State<Mock>) -> axum::Json<serde_json::Value> {
+            mock.0.fetch_add(1, AtomicOrdering::SeqCst);
+            axum::Json(serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "request_id": "r-1",
+                "found": true,
+                "key_id": "key-9",
+                "binding_revision": 5,
+                "expires_at": chrono::Utc::now().timestamp() + 600
+            }))
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route(
+                "/internal/v1/affinity/resolve",
+                axum::routing::post(resolve),
+            )
+            .with_state(Mock(calls.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("mock control");
+        });
+
+        let now = chrono::Utc::now().timestamp();
+        let mut snapshot = core_snapshot(now);
+        snapshot.issued_at = rfc3339(now - 10);
+        snapshot.refresh_after = rfc3339(now + 300);
+        snapshot.expires_at = rfc3339(now + 1_800);
+        rehash(&mut snapshot);
+        let dir = tempfile::tempdir().expect("create core state dir");
+        let mut config = CoreRuntimeConfig::offline(dir.path().to_path_buf(), "core-recovery-test");
+        config.control_url = Some(format!("http://{address}"));
+        config.control_token = Some("secret".to_string());
+        let runtime = CoreRuntime::open(config).expect("open core runtime");
+        let raw = serde_json::to_vec(&snapshot).expect("snapshot json");
+        runtime
+            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
+            .expect("apply snapshot");
+        let proxy = TavilyProxy::for_core(
+            "https://api.tavily.com",
+            TavilyProxyOptions::from_database_path("unused.db"),
+            runtime,
+        )
+        .await
+        .expect("assemble the core shell");
+
+        let recovered = proxy
+            .get_active_mcp_session("session-x", Some(CORE_TOKEN_ID))
+            .await
+            .expect("lookup")
+            .expect("recovered session");
+        assert_eq!(recovered.gateway_mode, MCP_GATEWAY_MODE_REBALANCE);
+        assert_eq!(recovered.upstream_key_id.as_deref(), Some("key-9"));
+        assert_eq!(recovered.auth_token_id.as_deref(), Some(CORE_TOKEN_ID));
+        assert_eq!(recovered.upstream_session_id, None);
+
+        let cached = proxy
+            .get_active_mcp_session("session-x", Some(CORE_TOKEN_ID))
+            .await
+            .expect("lookup")
+            .expect("cached session");
+        assert_eq!(cached.proxy_session_id, "session-x");
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            1,
+            "the recovered record is cached locally"
+        );
     }
 }
