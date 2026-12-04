@@ -9,6 +9,122 @@ fn should_emit_reconciliation_summary(now: i64) -> bool {
 
 impl TavilyProxy {
     const RECONCILIATION_BACKOFF_SCOPE: &'static str = "period_reconciliation";
+
+    /// Builds the reconciliation-usage event for the core usage spool.
+    ///
+    /// `endpoint` carries the billing subject because the event is not a request log.
+    fn core_reconciliation_usage_event(
+        token_id: &str,
+        key_id: &str,
+        billing_subject: &str,
+        research_request_id: Option<&str>,
+    ) -> hikari_protocol::RequestEvent {
+        hikari_protocol::RequestEvent {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            request_id: research_request_id.map(str::to_string),
+            occurred_at: Some(
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ),
+            token_id: Some(token_id.to_string()),
+            account_id: None,
+            quota_leases: Vec::new(),
+            method: None,
+            path: None,
+            endpoint: Some(billing_subject.to_string()),
+            request_kind: None,
+            gateway_mode: None,
+            experiment_variant: None,
+            proxy_session_id: None,
+            routing_subject_hash: None,
+            outcome: OUTCOME_SUCCESS.to_string(),
+            http_status: None,
+            tavily_status: None,
+            failure_kind: None,
+            credits: None,
+            latency_ms: None,
+            ttfb_ms: None,
+            request_bytes: None,
+            response_bytes: None,
+            fallback_reason: None,
+            operational_class: Some(
+                crate::core::OPERATIONAL_CLASS_RECONCILIATION_USAGE.to_string(),
+            ),
+            remote_addr: None,
+            client_ip: None,
+            client_ip_source: None,
+            client_ip_trusted: None,
+            ip_headers: Vec::new(),
+            forwarded_headers: Vec::new(),
+            dropped_headers: Vec::new(),
+            request_body_sha256: None,
+            response_body_sha256: None,
+            request_body_bytes: None,
+            response_body_bytes: None,
+            body_state: None,
+            body_dropped_reason: None,
+            attempts: vec![hikari_protocol::RequestAttempt {
+                attempt_index: 0,
+                key_id: key_id.to_string(),
+                status: None,
+                tavily_status: None,
+                outcome: OUTCOME_SUCCESS.to_string(),
+                failure_kind: None,
+                latency_ms: None,
+            }],
+        }
+    }
+
+    /// Builds the research-terminal event for the core usage spool.
+    fn core_reconciliation_research_terminal_event(
+        request_id: &str,
+    ) -> hikari_protocol::RequestEvent {
+        hikari_protocol::RequestEvent {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            request_id: Some(request_id.to_string()),
+            occurred_at: Some(
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ),
+            token_id: None,
+            account_id: None,
+            quota_leases: Vec::new(),
+            method: None,
+            path: None,
+            endpoint: None,
+            request_kind: None,
+            gateway_mode: None,
+            experiment_variant: None,
+            proxy_session_id: None,
+            routing_subject_hash: None,
+            outcome: "terminal".to_string(),
+            http_status: None,
+            tavily_status: None,
+            failure_kind: None,
+            credits: None,
+            latency_ms: None,
+            ttfb_ms: None,
+            request_bytes: None,
+            response_bytes: None,
+            fallback_reason: None,
+            operational_class: Some(
+                crate::core::OPERATIONAL_CLASS_RECONCILIATION_RESEARCH_TERMINAL.to_string(),
+            ),
+            remote_addr: None,
+            client_ip: None,
+            client_ip_source: None,
+            client_ip_trusted: None,
+            ip_headers: Vec::new(),
+            forwarded_headers: Vec::new(),
+            dropped_headers: Vec::new(),
+            request_body_sha256: None,
+            response_body_sha256: None,
+            request_body_bytes: None,
+            response_body_bytes: None,
+            body_state: None,
+            body_dropped_reason: None,
+            attempts: Vec::new(),
+        }
+    }
+
     // Candidate hydration is deliberately bounded so the first main settlement
     // request cannot be displaced by the terminal-research sweep. When due
     // Research exists, its two-second request window is reserved before main
@@ -103,6 +219,17 @@ impl TavilyProxy {
         billing_subject: &str,
         research_request_id: Option<&str>,
     ) -> Result<Option<BusinessPeriod>, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            core.record_usage(hikari_protocol::UsageEvent::RequestEvent(
+                Self::core_reconciliation_usage_event(
+                    token_id,
+                    key_id,
+                    billing_subject,
+                    research_request_id,
+                ),
+            ));
+            return Ok(None);
+        }
         let result = self
             .store()?
             .record_upstream_reconciliation_usage(
@@ -122,6 +249,12 @@ impl TavilyProxy {
         &self,
         request_id: &str,
     ) -> Result<bool, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            core.record_usage(hikari_protocol::UsageEvent::RequestEvent(
+                Self::core_reconciliation_research_terminal_event(request_id),
+            ));
+            return Ok(false);
+        }
         let changed = self
             .store()?
             .mark_upstream_reconciliation_research_terminal(request_id)

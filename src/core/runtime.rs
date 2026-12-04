@@ -49,6 +49,19 @@ const DEFAULT_AFFINITY_TIMEOUT_MS: u64 = 150;
 const INSTANCE_FILE: &str = "instance.json";
 const CONFIG_DIR: &str = "config";
 const SPOOL_DIR: &str = "spool/usage";
+
+/// Key-health outcomes carried by `UsageEvent::KeyHealth`.
+pub const KEY_HEALTH_MARKED_EXHAUSTED: &str = "marked_exhausted";
+pub const KEY_HEALTH_RESTORED_ACTIVE: &str = "restored_active";
+pub const KEY_HEALTH_QUARANTINED: &str = "quarantined";
+pub const KEY_HEALTH_BACKOFF_SET: &str = "transient_backoff_set";
+pub const KEY_HEALTH_BACKOFF_CLEARED: &str = "transient_backoff_cleared";
+
+/// `RequestEvent.operational_class` values that are not terminal request logs.
+pub const OPERATIONAL_CLASS_RECONCILIATION_USAGE: &str = "reconciliation_usage";
+pub const OPERATIONAL_CLASS_RECONCILIATION_RESEARCH_TERMINAL: &str =
+    "reconciliation_research_terminal";
+pub const OPERATIONAL_CLASS_REBALANCE_AUDIT: &str = "rebalance_audit";
 const LEASE_DIR: &str = "leases";
 
 #[derive(Debug, Clone)]
@@ -1395,6 +1408,67 @@ impl CoreRuntime {
             return Some(key.clone());
         }
         None
+    }
+
+    /// Current snapshot status of one upstream key, if the key is still present.
+    pub fn key_status(&self, key_id: &str, now: i64) -> Option<String> {
+        let snapshot = self.snapshot_at(now)?;
+        snapshot
+            .snapshot
+            .keys
+            .iter()
+            .find(|key| key.id == key_id)
+            .map(|key| key.status.clone())
+    }
+
+    /// Whether the snapshot still carries an active transient backoff for the key.
+    pub fn key_transient_backoff_active(&self, key_id: &str, now: i64) -> bool {
+        let Some(snapshot) = self.snapshot_at(now) else {
+            return false;
+        };
+        let Some(key) = snapshot.snapshot.keys.iter().find(|key| key.id == key_id) else {
+            return false;
+        };
+        key.transient_backoff
+            .as_ref()
+            .and_then(|value| value.as_array())
+            .is_some_and(|backoffs| {
+                backoffs.iter().any(|backoff| {
+                    backoff
+                        .get("cooldown_until")
+                        .and_then(|value| value.as_i64())
+                        .is_some_and(|cooldown| cooldown > now)
+                })
+            })
+    }
+
+    /// Spools one key-health transition for control to project into the key tables.
+    pub fn report_key_health(
+        &self,
+        key_id: &str,
+        outcome: &str,
+        scope: Option<&str>,
+        cooldown_until: Option<i64>,
+        retry_after_secs: Option<u64>,
+        source_request_id: Option<&str>,
+    ) {
+        if key_id.trim().is_empty() {
+            return;
+        }
+        self.record_usage(UsageEvent::KeyHealth(hikari_protocol::KeyHealthEvent {
+            event_id: Uuid::new_v4().to_string(),
+            key_id: key_id.to_string(),
+            scope: scope.map(str::to_string),
+            outcome: outcome.to_string(),
+            cooldown_until,
+            retry_after_secs,
+            source_request_id: source_request_id.map(str::to_string),
+        }));
+    }
+
+    /// Spools a transient-backoff clear for the key.
+    pub fn report_core_key_clear(&self, key_id: &str, scope: Option<&str>) {
+        self.report_key_health(key_id, KEY_HEALTH_BACKOFF_CLEARED, scope, None, None, None);
     }
 
     /// The snapshot `lease_policy` may change with each revision.

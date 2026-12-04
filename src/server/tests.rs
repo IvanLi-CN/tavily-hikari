@@ -38,6 +38,7 @@ mod tests {
     mod core_billing_lease;
     mod core_control_contracts;
     mod core_support_and_parsing;
+    mod core_usage_materialization;
     mod dashboard_overview_snapshot;
     mod linuxdo_oauth_and_admin_keys;
     mod log_catalog_and_dashboard_sse;

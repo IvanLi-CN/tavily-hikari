@@ -1,35 +1,47 @@
-//! Idempotent usage-batch ingestion.
+//! Idempotent usage-batch ingestion and projection.
 //!
 //! `POST /internal/v1/usage/batch` commits the batch and every event to
 //! `control.core_usage_batches` / `control.core_usage_events` before answering `202`.
 //! The unique `batch_id` / `event_id` keys absorb duplicate and out-of-order delivery, so a
 //! retry can arrive with a subset of already-recorded events.
 //!
-//! Full materialization into `observability.request_logs` / token logs is owned by the
-//! data-plane cutover. This module exposes [`UsageMaterializer`] as the seam for that
-//! work; the default implementation is a documented no-op that reports `deferred`. Lease
-//! settlements are applied immediately because they are part of the authoritative ledger.
+//! After the durable commit [`PostgresMaterializer`] projects each event into the existing
+//! business/observability tables: request and token logs, the quota lease ledger, key
+//! health/backoff state, affinity bindings, reconciliation bookkeeping, and rebalance
+//! audits. Every projection claims a `control.core_usage_materializations` row, so a
+//! replay, an out-of-order delivery, or the bounded pending sweep applies it exactly once.
+//! A projection that cannot run yet (for example a settlement whose lease has not arrived)
+//! stays pending instead of being dropped.
 
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
+use axum::http::{Method, StatusCode};
 use hikari_protocol::{PROTOCOL_VERSION, UsageBatch, UsageBatchType, UsageEvent};
 use serde::Serialize;
 use serde_json::json;
-use sqlx::{Postgres, Transaction};
 use tracing::warn;
 
 use super::{ControlError, ControlPlane};
+use crate::store::{KeyStore, MaterializeOutcome};
 
 /// Maximum number of events accepted in one batch (contract: 1000).
 pub(crate) const MAX_BATCH_EVENTS: usize = 1000;
 
-/// Result of the optional materialization step after the durable commit.
+/// Maximum number of previously pending events retried after one accepted batch.
+const PENDING_RETRY_BATCH: usize = 16;
+
+/// Pending events older than this are retained but no longer retried.
+const PENDING_RETRY_WINDOW_SECS: i64 = 24 * 60 * 60;
+
+/// Result of the materialization step after the durable commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MaterializeReport {
     pub materialized: usize,
     pub deferred: usize,
+    pub failed: usize,
     pub state: &'static str,
 }
 
@@ -41,7 +53,7 @@ pub(crate) trait UsageMaterializer: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<MaterializeReport, ControlError>> + Send + 'a>>;
 }
 
-/// Default materializer: records durability only.
+/// Default materializer for a control plane without storage: records durability only.
 pub(crate) struct DeferredMaterializer;
 
 impl UsageMaterializer for DeferredMaterializer {
@@ -53,10 +65,393 @@ impl UsageMaterializer for DeferredMaterializer {
             Ok(MaterializeReport {
                 materialized: 0,
                 deferred: batch.payload.events.len(),
+                failed: 0,
                 state: "deferred",
             })
         })
     }
+}
+
+/// Projects usage events into the PostgreSQL business tables.
+pub(crate) struct PostgresMaterializer {
+    store: Arc<KeyStore>,
+}
+
+impl PostgresMaterializer {
+    pub(crate) fn new(store: Arc<KeyStore>) -> Self {
+        Self { store }
+    }
+
+    async fn materialize_event(
+        &self,
+        batch_id: &str,
+        event: &UsageEvent,
+    ) -> Result<MaterializeOutcome, ControlError> {
+        let event_id = event_id(event);
+        match event {
+            UsageEvent::RequestEvent(request) => match request.operational_class.as_deref() {
+                Some(crate::core::OPERATIONAL_CLASS_RECONCILIATION_USAGE) => {
+                    self.reconciliation_usage(batch_id, request).await
+                }
+                Some(crate::core::OPERATIONAL_CLASS_RECONCILIATION_RESEARCH_TERMINAL) => {
+                    self.reconciliation_research_terminal(batch_id, request)
+                        .await
+                }
+                Some(crate::core::OPERATIONAL_CLASS_REBALANCE_AUDIT) => {
+                    self.rebalance_audit(batch_id, request).await
+                }
+                _ if request.attempts.is_empty() => self
+                    .store
+                    .materialize_token_log(event_id, batch_id, request)
+                    .await
+                    .map_err(|error| store_error("materialize token log", error)),
+                _ => self.request_logs(batch_id, request).await,
+            },
+            UsageEvent::LeaseSettlement(settlement) => self
+                .store
+                .materialize_lease_settlement(
+                    event_id,
+                    batch_id,
+                    settlement,
+                    self.store.backend_time.now_ts(),
+                )
+                .await
+                .map_err(|error| store_error("materialize lease settlement", error)),
+            UsageEvent::KeyHealth(health) => self
+                .store
+                .materialize_key_health(event_id, batch_id, health)
+                .await
+                .map_err(|error| store_error("materialize key health", error)),
+            UsageEvent::AffinityObserve(observe) => {
+                let applied =
+                    super::affinity::materialize_observe(&self.store, observe, batch_id).await?;
+                Ok(if applied {
+                    MaterializeOutcome::Applied
+                } else {
+                    MaterializeOutcome::AlreadyApplied
+                })
+            }
+        }
+    }
+
+    /// Writes one request-log row per attempt, then claims the event marker.
+    async fn request_logs(
+        &self,
+        batch_id: &str,
+        event: &hikari_protocol::RequestEvent,
+    ) -> Result<MaterializeOutcome, ControlError> {
+        for (index, attempt) in event.attempts.iter().enumerate() {
+            let attempt_event_id = format!("{}#{index}", event.event_id);
+            self.store
+                .materialize_request_log(&attempt_event_id, batch_id, event, Some(attempt))
+                .await
+                .map_err(|error| store_error("materialize request log", error))?;
+        }
+        let inserted = self
+            .store
+            .record_usage_materialization(
+                &event.event_id,
+                "request_event",
+                batch_id,
+                json!({
+                    "projection": "request_log",
+                    "attempts": event.attempts.len(),
+                }),
+            )
+            .await
+            .map_err(|error| store_error("record request log materialization", error))?;
+        Ok(if inserted {
+            MaterializeOutcome::Applied
+        } else {
+            MaterializeOutcome::AlreadyApplied
+        })
+    }
+
+    async fn reconciliation_usage(
+        &self,
+        batch_id: &str,
+        event: &hikari_protocol::RequestEvent,
+    ) -> Result<MaterializeOutcome, ControlError> {
+        if self
+            .store
+            .usage_materialization_done(&event.event_id)
+            .await
+            .map_err(|error| store_error("read usage materialization", error))?
+        {
+            return Ok(MaterializeOutcome::AlreadyApplied);
+        }
+        let Some(token_id) = event.token_id.as_deref().filter(|value| !value.is_empty()) else {
+            return self
+                .record_skipped(batch_id, event, "reconciliation_usage", "missing_token_id")
+                .await;
+        };
+        let Some(key_id) = event
+            .attempts
+            .first()
+            .map(|attempt| attempt.key_id.as_str())
+            .filter(|value| !value.is_empty())
+        else {
+            return self
+                .record_skipped(batch_id, event, "reconciliation_usage", "missing_key_id")
+                .await;
+        };
+        // `endpoint` carries the billing subject for this operational class.
+        let billing_subject = event.endpoint.as_deref().unwrap_or_default();
+        if billing_subject.trim().is_empty() {
+            return self
+                .record_skipped(
+                    batch_id,
+                    event,
+                    "reconciliation_usage",
+                    "missing_billing_subject",
+                )
+                .await;
+        }
+        self.store
+            .record_upstream_reconciliation_usage(
+                token_id,
+                key_id,
+                billing_subject,
+                event.request_id.as_deref(),
+            )
+            .await
+            .map_err(|error| store_error("materialize reconciliation usage", error))?;
+        self.record_projection(batch_id, event, "reconciliation_usage")
+            .await
+    }
+
+    async fn reconciliation_research_terminal(
+        &self,
+        batch_id: &str,
+        event: &hikari_protocol::RequestEvent,
+    ) -> Result<MaterializeOutcome, ControlError> {
+        if self
+            .store
+            .usage_materialization_done(&event.event_id)
+            .await
+            .map_err(|error| store_error("read usage materialization", error))?
+        {
+            return Ok(MaterializeOutcome::AlreadyApplied);
+        }
+        let Some(request_id) = event
+            .request_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        else {
+            return self
+                .record_skipped(
+                    batch_id,
+                    event,
+                    "reconciliation_research_terminal",
+                    "missing_request_id",
+                )
+                .await;
+        };
+        self.store
+            .mark_upstream_reconciliation_research_terminal(request_id)
+            .await
+            .map_err(|error| store_error("materialize research terminal", error))?;
+        self.record_projection(batch_id, event, "reconciliation_research_terminal")
+            .await
+    }
+
+    async fn rebalance_audit(
+        &self,
+        batch_id: &str,
+        event: &hikari_protocol::RequestEvent,
+    ) -> Result<MaterializeOutcome, ControlError> {
+        if self
+            .store
+            .usage_materialization_done(&event.event_id)
+            .await
+            .map_err(|error| store_error("read usage materialization", error))?
+        {
+            return Ok(MaterializeOutcome::AlreadyApplied);
+        }
+        let method = event
+            .method
+            .as_deref()
+            .and_then(|method| Method::from_bytes(method.as_bytes()).ok())
+            .unwrap_or(Method::POST);
+        let status = event
+            .http_status
+            .and_then(|status| StatusCode::from_u16(status).ok())
+            .unwrap_or(StatusCode::OK);
+        self.store
+            .log_rebalance_audit_entries(vec![crate::RebalanceAuditEntry {
+                auth_token_id: event.token_id.clone(),
+                method,
+                path: event.path.clone().unwrap_or_default(),
+                request_body: Vec::new(),
+                response_status: status,
+                tavily_status_code: event.tavily_status.map(i64::from),
+                response_body: Vec::new(),
+                result_status: event.outcome.clone(),
+                failure_kind: event.failure_kind.clone(),
+                proxy_session_id: event.proxy_session_id.clone(),
+                routing_subject_hash: event.routing_subject_hash.clone(),
+                fallback_reason: event.fallback_reason.clone(),
+            }])
+            .await
+            .map_err(|error| store_error("materialize rebalance audit", error))?;
+        self.record_projection(batch_id, event, "rebalance_audit")
+            .await
+    }
+
+    async fn record_projection(
+        &self,
+        batch_id: &str,
+        event: &hikari_protocol::RequestEvent,
+        projection: &str,
+    ) -> Result<MaterializeOutcome, ControlError> {
+        let inserted = self
+            .store
+            .record_usage_materialization(
+                &event.event_id,
+                "request_event",
+                batch_id,
+                json!({ "projection": projection }),
+            )
+            .await
+            .map_err(|error| store_error("record usage materialization", error))?;
+        Ok(if inserted {
+            MaterializeOutcome::Applied
+        } else {
+            MaterializeOutcome::AlreadyApplied
+        })
+    }
+
+    async fn record_skipped(
+        &self,
+        batch_id: &str,
+        event: &hikari_protocol::RequestEvent,
+        projection: &str,
+        reason: &'static str,
+    ) -> Result<MaterializeOutcome, ControlError> {
+        let inserted = self
+            .store
+            .record_usage_materialization(
+                &event.event_id,
+                "request_event",
+                batch_id,
+                json!({ "projection": projection, "skipped": reason }),
+            )
+            .await
+            .map_err(|error| store_error("record skipped materialization", error))?;
+        Ok(if inserted {
+            MaterializeOutcome::Applied
+        } else {
+            MaterializeOutcome::AlreadyApplied
+        })
+    }
+
+    /// Retries a bounded slice of events that were durable but not projected yet.
+    async fn sweep_pending(&self, report: &mut MaterializeReport) {
+        let cutoff = self.store.backend_time.now_ts() - PENDING_RETRY_WINDOW_SECS;
+        let rows = match self
+            .store
+            .pending_usage_events(PENDING_RETRY_BATCH, cutoff)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn!(
+                    component = "control",
+                    event = "usage_pending_sweep_failed",
+                    err = %error,
+                    "could not read pending usage events"
+                );
+                return;
+            }
+        };
+        for (event_id, batch_id, kind, payload) in rows {
+            let event = match serde_json::from_value::<UsageEvent>(payload) {
+                Ok(event) => event,
+                Err(error) => {
+                    warn!(
+                        component = "control",
+                        event = "usage_pending_payload_invalid",
+                        event_id = %event_id,
+                        kind = %kind,
+                        err = %error,
+                        "pending usage event payload could not be decoded"
+                    );
+                    continue;
+                }
+            };
+            match self.materialize_event(&batch_id, &event).await {
+                Ok(MaterializeOutcome::Applied) => report.materialized += 1,
+                Ok(MaterializeOutcome::AlreadyApplied) => {}
+                Ok(MaterializeOutcome::Pending(_)) => report.deferred += 1,
+                Err(error) => {
+                    report.failed += 1;
+                    warn!(
+                        component = "control",
+                        event = "usage_pending_materialization_failed",
+                        event_id = %event_id,
+                        kind = %kind,
+                        err = %error.message(),
+                        "pending usage event will be retried"
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl UsageMaterializer for PostgresMaterializer {
+    fn materialize<'a>(
+        &'a self,
+        batch: &'a UsageBatch,
+    ) -> Pin<Box<dyn Future<Output = Result<MaterializeReport, ControlError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut report = MaterializeReport {
+                materialized: 0,
+                deferred: 0,
+                failed: 0,
+                state: "deferred",
+            };
+            for event in &batch.payload.events {
+                match self.materialize_event(&batch.payload.batch_id, event).await {
+                    Ok(MaterializeOutcome::Applied) => report.materialized += 1,
+                    Ok(MaterializeOutcome::AlreadyApplied) => {}
+                    Ok(MaterializeOutcome::Pending(reason)) => {
+                        report.deferred += 1;
+                        warn!(
+                            component = "control",
+                            event = "usage_materialization_pending",
+                            event_id = %event_id(event),
+                            reason,
+                            "usage event stays pending for the retry sweep"
+                        );
+                    }
+                    Err(error) => {
+                        report.failed += 1;
+                        warn!(
+                            component = "control",
+                            event = "usage_materialization_failed",
+                            event_id = %event_id(event),
+                            err = %error.message(),
+                            "usage event stays pending for the retry sweep"
+                        );
+                    }
+                }
+            }
+            self.sweep_pending(&mut report).await;
+            report.state = if report.failed > 0 {
+                "failed"
+            } else if report.deferred > 0 {
+                "partial"
+            } else {
+                "applied"
+            };
+            Ok(report)
+        })
+    }
+}
+
+fn store_error(context: &'static str, error: crate::ProxyError) -> ControlError {
+    ControlError::internal(context, error)
 }
 
 /// Response body for an accepted batch.
@@ -70,7 +465,7 @@ pub(crate) struct IngestAck {
     pub materialization: &'static str,
 }
 
-/// Records a batch and its events, then runs the optional materialization seam.
+/// Records a batch and its events, then runs the materialization step.
 pub(crate) async fn accept(
     plane: &ControlPlane,
     batch: UsageBatch,
@@ -155,13 +550,8 @@ pub(crate) async fn accept(
         .map_err(|error| ControlError::database("insert usage event", error))?
         .rows_affected()
             > 0;
-        if !inserted {
-            continue;
-        }
-        accepted_events += 1;
-
-        if let UsageEvent::LeaseSettlement(settlement) = event {
-            apply_settlement(&mut tx, settlement, now).await?;
+        if inserted {
+            accepted_events += 1;
         }
     }
 
@@ -257,55 +647,14 @@ fn event_kind(event: &UsageEvent) -> &'static str {
     }
 }
 
-async fn apply_settlement(
-    tx: &mut Transaction<'_, Postgres>,
-    settlement: &hikari_protocol::LeaseSettlement,
-    now: i64,
-) -> Result<(), ControlError> {
-    sqlx::query(
-        "UPDATE control.core_quota_leases SET \
-            consumed_credits = consumed_credits + $2, \
-            consumed_raw_requests = consumed_raw_requests + $3, \
-            consumed_business_calls = consumed_business_calls + $4, \
-            released_credits = released_credits + $5, \
-            released_raw_requests = released_raw_requests + $6, \
-            released_business_calls = released_business_calls + $7, \
-            settled_at = COALESCE(settled_at, $8), \
-            last_settlement_event_id = $9, \
-            updated_at = $8 \
-         WHERE lease_id = $1 AND scope = $10 AND subject_id = $11",
-    )
-    .bind(&settlement.lease_id)
-    .bind(settlement.consumed.credits)
-    .bind(settlement.consumed.raw_requests)
-    .bind(settlement.consumed.business_calls)
-    .bind(settlement.released.credits)
-    .bind(settlement.released.raw_requests)
-    .bind(settlement.released.business_calls)
-    .bind(now)
-    .bind(&settlement.event_id)
-    .bind(scope_label(settlement.scope))
-    .bind(&settlement.subject_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(|error| ControlError::database("apply lease settlement", error))?;
-    Ok(())
-}
-
-fn scope_label(scope: hikari_protocol::LeaseScope) -> &'static str {
-    match scope {
-        hikari_protocol::LeaseScope::User => "user",
-        hikari_protocol::LeaseScope::Token => "token",
-    }
-}
-
-/// Documents the materialization seam for operators and follow-up work.
+/// Documents the materialization contract for operators and follow-up work.
 pub(crate) fn materialization_contract() -> serde_json::Value {
     json!({
         "durable_records": ["control.core_usage_batches", "control.core_usage_events"],
-        "idempotency": ["batch_id", "event_id"],
+        "idempotency": ["batch_id", "event_id", "control.core_usage_materializations"],
         "materializer": "UsageMaterializer",
-        "default_materializer": "deferred",
+        "default_materializer": "postgres",
+        "pending_retry_secs": PENDING_RETRY_WINDOW_SECS,
     })
 }
 

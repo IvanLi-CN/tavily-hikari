@@ -2,12 +2,13 @@
 //!
 //! Metadata events are appended to JSONL segments as `{v, seq, kind, event_id,
 //! recorded_at, crc32, event}` records. `ack.json` tracks the confirmed position.
-//! Reopening the spool replays every event after `processed_seq`; a corrupt trailing
-//! record is truncated, and capacity pressure removes confirmed segments before it
-//! drops unconfirmed ones and increments `dropped_total`.
+//! Reopening the spool replays every event after `processed_seq`; a torn trailing
+//! record is truncated, an append to a segment without a final newline inserts the
+//! separator first, and capacity pressure removes confirmed segments before it drops
+//! unconfirmed ones and adds their record count to `dropped_total`.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -74,6 +75,13 @@ impl Default for AckState {
     }
 }
 
+/// Position of the first record that is still unacknowledged.
+#[derive(Debug, Clone, Copy)]
+struct AckCursor {
+    segment: u64,
+    offset: u64,
+}
+
 #[derive(Debug, Default)]
 struct SpoolInner {
     dir: PathBuf,
@@ -86,6 +94,11 @@ struct SpoolInner {
     current_segment: Option<u64>,
     current_bytes: u64,
     segments: Vec<Segment>,
+    /// Records currently present in `segments` whose sequence is above `processed_seq`.
+    unacked_events: u64,
+    oldest_unacked_at: Option<String>,
+    /// First unacknowledged record; `None` once every present record is acknowledged.
+    ack_cursor: Option<AckCursor>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,7 +106,9 @@ struct Segment {
     index: u64,
     path: PathBuf,
     bytes: u64,
+    first_seq: u64,
     max_seq: u64,
+    record_count: u64,
     modified: Option<SystemTime>,
 }
 
@@ -125,6 +140,19 @@ pub struct UsageSpool {
     inner: Mutex<SpoolInner>,
 }
 
+/// Result of scanning one segment while opening the spool.
+#[derive(Debug, Default)]
+struct SegmentScan {
+    first_seq: u64,
+    max_seq: u64,
+    record_count: u64,
+    unacked_count: u64,
+    /// First record above the acknowledged position.
+    first_unacked: Option<(u64, String)>,
+    /// Byte offset of `first_unacked`.
+    first_unacked_offset: u64,
+}
+
 impl UsageSpool {
     pub fn open(dir: &Path, limits: SpoolLimits) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
@@ -136,20 +164,36 @@ impl UsageSpool {
         };
         let mut segments = Vec::new();
         let mut next_seq = ack.processed_seq;
+        let mut unacked_events = 0_u64;
+        let mut oldest_unacked_at = None;
+        let mut ack_cursor = None;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
             let Some(index) = segment_index(&path) else {
                 continue;
             };
+            let scan = scan_and_repair_segment(&path, ack.processed_seq)?;
             let metadata = entry.metadata()?;
-            let (max_seq, _) = scan_segment(&path)?;
-            next_seq = next_seq.max(max_seq);
+            next_seq = next_seq.max(scan.max_seq);
+            unacked_events = unacked_events.saturating_add(scan.unacked_count);
+            if ack_cursor.is_none()
+                && let Some((seq, recorded_at)) = scan.first_unacked
+            {
+                debug_assert!(seq > ack.processed_seq);
+                ack_cursor = Some(AckCursor {
+                    segment: index,
+                    offset: scan.first_unacked_offset,
+                });
+                oldest_unacked_at = Some(recorded_at);
+            }
             segments.push(Segment {
                 index,
                 path,
                 bytes: metadata.len(),
-                max_seq,
+                first_seq: scan.first_seq,
+                max_seq: scan.max_seq,
+                record_count: scan.record_count,
                 modified: metadata.modified().ok(),
             });
         }
@@ -168,6 +212,9 @@ impl UsageSpool {
                 current_segment,
                 current_bytes,
                 segments,
+                unacked_events,
+                oldest_unacked_at,
+                ack_cursor,
             }),
         };
         spool
@@ -185,12 +232,13 @@ impl UsageSpool {
         inner.next_seq = inner.next_seq.saturating_add(1);
         let encoded_event = serde_json::to_vec(&event)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let recorded_at = rfc3339(now);
         let record = SpoolRecord {
             v: SPOOL_FORMAT_VERSION,
             seq,
             kind: event_kind(&event).to_string(),
             event_id: event_id(&event).to_string(),
-            recorded_at: rfc3339(now),
+            recorded_at: recorded_at.clone(),
             crc32: crc32(&encoded_event),
             event,
         };
@@ -203,10 +251,40 @@ impl UsageSpool {
         }
         let index = inner.current_segment.expect("segment exists");
         let path = inner.segment_path(index);
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        file.write_all(&line)?;
-        file.sync_data()?;
-        inner.current_bytes = inner.current_bytes.saturating_add(line.len() as u64);
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(&path)?;
+        // A segment can end without a newline after a partial write or external damage.
+        // Write the separator before the record so the two JSON objects never merge.
+        let existing = file.metadata()?.len();
+        let mut written = 0_u64;
+        if existing > 0 {
+            let mut last = [0_u8; 1];
+            file.seek(SeekFrom::Start(existing - 1))?;
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                file.write_all(b"\n")?;
+                written += 1;
+            }
+        }
+        let record_offset = existing + written;
+        if let Err(error) = file.write_all(&line).and_then(|()| file.sync_data()) {
+            // Keep the bookkeeping honest: the file may hold a torn line now.
+            inner.current_bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+            let torn_bytes = inner.current_bytes;
+            if let Some(segment) = inner
+                .segments
+                .iter_mut()
+                .find(|segment| segment.index == index)
+            {
+                segment.bytes = torn_bytes;
+            }
+            return Err(error);
+        }
+        drop(file);
+        inner.current_bytes = record_offset.saturating_add(line.len() as u64);
         let current_bytes = inner.current_bytes;
         if let Some(segment) = inner
             .segments
@@ -214,17 +292,32 @@ impl UsageSpool {
             .find(|segment| segment.index == index)
         {
             segment.bytes = current_bytes;
+            if segment.record_count == 0 {
+                segment.first_seq = seq;
+            }
             segment.max_seq = segment.max_seq.max(seq);
+            segment.record_count = segment.record_count.saturating_add(1);
         } else {
             inner.segments.push(Segment {
                 index,
                 path,
                 bytes: current_bytes,
+                first_seq: seq,
                 max_seq: seq,
+                record_count: 1,
                 modified: Some(SystemTime::now()),
             });
         }
-        drop(file);
+        inner.unacked_events = inner.unacked_events.saturating_add(1);
+        if inner.oldest_unacked_at.is_none() {
+            inner.oldest_unacked_at = Some(recorded_at);
+        }
+        if inner.ack_cursor.is_none() {
+            inner.ack_cursor = Some(AckCursor {
+                segment: index,
+                offset: record_offset,
+            });
+        }
         inner.enforce_capacity(SystemTime::now())?;
         Ok(seq)
     }
@@ -244,8 +337,20 @@ impl UsageSpool {
     pub fn ack(&self, through_seq: u64) -> io::Result<()> {
         let mut inner = self.inner.lock().expect("spool lock");
         let through = through_seq.max(inner.last_ack_seq);
+        if through > inner.processed_seq {
+            let (acked, next) = advance_ack_cursor(&inner, through)?;
+            inner.processed_seq = through;
+            inner.unacked_events = inner.unacked_events.saturating_sub(acked);
+            inner.ack_cursor = next;
+            inner.oldest_unacked_at = match next {
+                Some(cursor) => recorded_at_at_cursor(&inner, cursor)?,
+                None => {
+                    inner.unacked_events = 0;
+                    None
+                }
+            };
+        }
         inner.last_ack_seq = through;
-        inner.processed_seq = inner.processed_seq.max(through);
         write_json(
             &inner.dir.join(ACK_FILE),
             &AckState {
@@ -258,16 +363,15 @@ impl UsageSpool {
         )?;
         let processed = inner.processed_seq;
         let current = inner.current_segment.unwrap_or(u64::MAX);
-        for segment in inner
+        let removable = inner
             .segments
             .iter()
             .filter(|segment| segment.max_seq <= processed && segment.index != current)
-        {
-            let _ = fs::remove_file(&segment.path);
+            .map(|segment| segment.index)
+            .collect::<Vec<_>>();
+        for index in removable {
+            inner.remove_segment(index, true)?;
         }
-        inner
-            .segments
-            .retain(|segment| segment.max_seq > processed || segment.index == current);
         if inner.current_segment.is_some_and(|index| {
             inner
                 .segments
@@ -283,12 +387,11 @@ impl UsageSpool {
 
     pub fn status(&self) -> SpoolStatus {
         let inner = self.inner.lock().expect("spool lock");
-        let unacked = unacked_records(&inner).unwrap_or_default();
         SpoolStatus {
             attached: true,
             bytes: inner.segments.iter().map(|segment| segment.bytes).sum(),
-            unacked_events: unacked.len() as u64,
-            oldest_unacked_at: unacked.first().map(|record| record.recorded_at.clone()),
+            unacked_events: inner.unacked_events,
+            oldest_unacked_at: inner.oldest_unacked_at.clone(),
             last_ack_seq: inner.last_ack_seq,
             dropped_total: inner.dropped_total,
         }
@@ -323,7 +426,9 @@ impl SpoolInner {
             index: next,
             path,
             bytes: 0,
+            first_seq: 0,
             max_seq: 0,
+            record_count: 0,
             modified: Some(SystemTime::now()),
         });
         self.current_segment = Some(next);
@@ -343,10 +448,10 @@ impl SpoolInner {
                         .and_then(|modified| now.duration_since(modified).ok())
                         .is_some_and(|age| age > max_age)
             })
-            .map(|segment| segment.index)
+            .map(|segment| (segment.index, segment.max_seq <= self.processed_seq))
             .collect::<Vec<_>>();
-        for index in expired {
-            self.remove_segment(index, true)?;
+        for (index, acked) in expired {
+            self.remove_segment(index, acked)?;
         }
 
         let mut total: u64 = self.segments.iter().map(|segment| segment.bytes).sum();
@@ -381,13 +486,228 @@ impl SpoolInner {
             return Ok(());
         };
         let segment = self.segments.remove(position);
+        let unacked = if acked {
+            0
+        } else {
+            count_unacked_in_file(&segment.path, self.processed_seq)?
+        };
         let _ = fs::remove_file(&segment.path);
         if !acked {
-            self.dropped_total = self.dropped_total.saturating_add(segment.max_seq.max(1));
-            self.dropped_ranges.push([1, segment.max_seq]);
+            // Count records, not the global sequence number: a spool that started at a high
+            // sequence must not report an inflated drop total.
+            self.dropped_total = self.dropped_total.saturating_add(segment.record_count);
+            if segment.record_count > 0 {
+                self.dropped_ranges
+                    .push([segment.first_seq, segment.max_seq]);
+            }
+            self.unacked_events = self.unacked_events.saturating_sub(unacked);
+            if self
+                .ack_cursor
+                .is_some_and(|cursor| cursor.segment <= segment.index)
+            {
+                self.ack_cursor = None;
+                self.oldest_unacked_at = None;
+                self.refresh_cursor()?;
+            }
         }
         Ok(())
     }
+
+    /// Recomputes the cursor and the oldest unacked timestamp after a segment removal.
+    fn refresh_cursor(&mut self) -> io::Result<()> {
+        if self.unacked_events == 0 {
+            self.ack_cursor = None;
+            self.oldest_unacked_at = None;
+            return Ok(());
+        }
+        for segment in &self.segments {
+            if segment.max_seq <= self.processed_seq {
+                continue;
+            }
+            if let Some((offset, seq, recorded_at)) =
+                first_unacked_in_file(&segment.path, self.processed_seq)?
+            {
+                debug_assert!(seq > self.processed_seq);
+                self.ack_cursor = Some(AckCursor {
+                    segment: segment.index,
+                    offset,
+                });
+                self.oldest_unacked_at = Some(recorded_at);
+                return Ok(());
+            }
+        }
+        self.unacked_events = 0;
+        self.ack_cursor = None;
+        self.oldest_unacked_at = None;
+        Ok(())
+    }
+}
+
+/// Advances the ack cursor to the first record above `through` and returns how many records
+/// were confirmed.
+fn advance_ack_cursor(inner: &SpoolInner, through: u64) -> io::Result<(u64, Option<AckCursor>)> {
+    let Some(mut cursor) = inner.ack_cursor else {
+        return Ok((0, None));
+    };
+    let mut acked = 0_u64;
+    loop {
+        let Some(segment) = inner
+            .segments
+            .iter()
+            .find(|segment| segment.index == cursor.segment)
+        else {
+            let Some(next) = next_segment_after(inner, cursor.segment) else {
+                return Ok((acked, None));
+            };
+            cursor = AckCursor {
+                segment: next.index,
+                offset: 0,
+            };
+            continue;
+        };
+        let mut file = match File::open(&segment.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(next) = next_segment_after(inner, cursor.segment) else {
+                    return Ok((acked, None));
+                };
+                cursor = AckCursor {
+                    segment: next.index,
+                    offset: 0,
+                };
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let length = file.metadata()?.len();
+        file.seek(SeekFrom::Start(cursor.offset.min(length)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let mut base = cursor.offset.min(length);
+        let mut start = 0_usize;
+        while start < bytes.len() {
+            let line_end = bytes[start..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map(|position| start + position + 1)
+                .unwrap_or(bytes.len());
+            let line = &bytes[start..line_end];
+            if let Some(record) = parse_line(line) {
+                if record.seq > through {
+                    return Ok((
+                        acked,
+                        Some(AckCursor {
+                            segment: cursor.segment,
+                            offset: base + start as u64,
+                        }),
+                    ));
+                }
+                acked = acked.saturating_add(1);
+            }
+            base += line_end as u64 - start as u64;
+            start = line_end;
+        }
+        let Some(next) = next_segment_after(inner, cursor.segment) else {
+            return Ok((acked, None));
+        };
+        cursor = AckCursor {
+            segment: next.index,
+            offset: 0,
+        };
+    }
+}
+
+fn next_segment_after(inner: &SpoolInner, index: u64) -> Option<&Segment> {
+    inner
+        .segments
+        .iter()
+        .filter(|segment| segment.index > index)
+        .min_by_key(|segment| segment.index)
+}
+
+/// Reads the recorded timestamp of the record at the ack cursor.
+fn recorded_at_at_cursor(inner: &SpoolInner, cursor: AckCursor) -> io::Result<Option<String>> {
+    let Some(segment) = inner
+        .segments
+        .iter()
+        .find(|segment| segment.index == cursor.segment)
+    else {
+        return Ok(None);
+    };
+    let mut file = match File::open(&segment.path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let length = file.metadata()?.len();
+    if cursor.offset >= length {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(cursor.offset))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let line_end = bytes
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or(bytes.len());
+    Ok(parse_line(&bytes[..line_end]).map(|record| record.recorded_at))
+}
+
+fn first_unacked_in_file(
+    path: &Path,
+    processed_seq: u64,
+) -> io::Result<Option<(u64, u64, String)>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let mut offset = 0_u64;
+    let mut start = 0_usize;
+    while start < bytes.len() {
+        let line_end = bytes[start..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|position| start + position + 1)
+            .unwrap_or(bytes.len());
+        let line = &bytes[start..line_end];
+        if let Some(record) = parse_line(line)
+            && record.seq > processed_seq
+        {
+            return Ok(Some((offset, record.seq, record.recorded_at)));
+        }
+        offset += line_end as u64 - start as u64;
+        start = line_end;
+    }
+    Ok(None)
+}
+
+fn count_unacked_in_file(path: &Path, processed_seq: u64) -> io::Result<u64> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let mut count = 0_u64;
+    let mut start = 0_usize;
+    while start < bytes.len() {
+        let line_end = bytes[start..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|position| start + position + 1)
+            .unwrap_or(bytes.len());
+        if let Some(record) = parse_line(&bytes[start..line_end])
+            && record.seq > processed_seq
+        {
+            count = count.saturating_add(1);
+        }
+        start = line_end;
+    }
+    Ok(count)
 }
 
 fn read_after(
@@ -417,9 +737,7 @@ fn read_after(
             if record.seq <= after_seq || record.v != SPOOL_FORMAT_VERSION {
                 continue;
             }
-            let encoded = serde_json::to_vec(&record.event)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            if crc32(&encoded) != record.crc32 {
+            if !record_crc_matches(&record) {
                 continue;
             }
             bytes = bytes.saturating_add(line.len() as u64 + 1);
@@ -431,10 +749,6 @@ fn read_after(
     }
     records.sort_by_key(|record| record.seq);
     Ok(records)
-}
-
-fn unacked_records(inner: &SpoolInner) -> io::Result<Vec<SpoolRecord>> {
-    read_after(inner, inner.processed_seq, usize::MAX, u64::MAX)
 }
 
 fn read_lines(mut file: File) -> io::Result<Vec<Vec<u8>>> {
@@ -454,23 +768,71 @@ fn read_lines(mut file: File) -> io::Result<Vec<Vec<u8>>> {
     Ok(lines)
 }
 
-fn scan_segment(path: &Path) -> io::Result<(u64, u64)> {
-    let mut file = File::open(path)?;
-    let mut max_seq = 0;
-    let mut count = 0;
+/// Scans one segment, truncates a torn trailing record, and reports its identity.
+fn scan_and_repair_segment(path: &Path, processed_seq: u64) -> io::Result<SegmentScan> {
+    let mut file = OpenOptions::new().read(true).open(path)?;
+    let length = file.metadata()?.len();
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    for line in bytes.split(|byte| *byte == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(record) = serde_json::from_slice::<SpoolRecord>(line) else {
-            continue;
-        };
-        max_seq = max_seq.max(record.seq);
-        count += 1;
+    let mut usable = bytes.len();
+    if usable > 0 && bytes[usable - 1] != b'\n' {
+        usable = bytes[..usable]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|position| position + 1)
+            .unwrap_or(0);
     }
-    Ok((max_seq, count))
+    let mut scan = SegmentScan::default();
+    let mut offset = 0_u64;
+    let mut start = 0_usize;
+    while start < usable {
+        let line_end = bytes[start..usable]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|position| start + position + 1)
+            .unwrap_or(usable);
+        let line = &bytes[start..line_end];
+        if let Some(record) = parse_line(line) {
+            if scan.record_count == 0 {
+                scan.first_seq = record.seq;
+            }
+            scan.max_seq = scan.max_seq.max(record.seq);
+            scan.record_count = scan.record_count.saturating_add(1);
+            if record.seq > processed_seq {
+                scan.unacked_count = scan.unacked_count.saturating_add(1);
+                if scan.first_unacked.is_none() {
+                    scan.first_unacked = Some((record.seq, record.recorded_at.clone()));
+                    scan.first_unacked_offset = offset;
+                }
+            }
+        }
+        offset += line_end as u64 - start as u64;
+        start = line_end;
+    }
+    if usable < length as usize {
+        OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_len(usable as u64)?;
+    }
+    Ok(scan)
+}
+
+fn parse_line(line: &[u8]) -> Option<SpoolRecord> {
+    if line.iter().all(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let record = serde_json::from_slice::<SpoolRecord>(line).ok()?;
+    if record.v != SPOOL_FORMAT_VERSION || !record_crc_matches(&record) {
+        return None;
+    }
+    Some(record)
+}
+
+fn record_crc_matches(record: &SpoolRecord) -> bool {
+    serde_json::to_vec(&record.event)
+        .map(|encoded| crc32(&encoded) == record.crc32)
+        .unwrap_or(false)
 }
 
 fn segment_index(path: &Path) -> Option<u64> {
@@ -592,6 +954,9 @@ mod tests {
         assert_eq!(spool.append(request_event("e-1"), now).expect("append"), 1);
         assert_eq!(spool.append(settlement("e-2"), now).expect("append"), 2);
         spool.ack(1).expect("ack");
+        let status = spool.status();
+        assert_eq!(status.unacked_events, 1);
+        assert!(status.oldest_unacked_at.is_some());
         drop(spool);
 
         let reopened = UsageSpool::open(dir.path(), limits()).expect("reopen");
@@ -599,6 +964,7 @@ mod tests {
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].seq, 2);
         assert_eq!(batch[0].event_id, "e-2");
+        assert_eq!(reopened.status().unacked_events, 1);
         assert_eq!(
             reopened.append(request_event("e-3"), now).expect("append"),
             3
@@ -624,32 +990,75 @@ mod tests {
         }
         let status = spool.status();
         assert!(status.bytes > 0);
+        assert_eq!(status.unacked_events, 12);
         spool.ack(6).expect("ack");
+        assert_eq!(spool.status().unacked_events, 6);
         let batch = spool.next_batch(100, 1_000_000).expect("batch");
         assert!(batch.iter().all(|record| record.seq > 6));
-        assert!(!batch.is_empty());
+        assert_eq!(batch.len(), 6);
     }
 
     #[test]
-    fn corrupt_tail_is_ignored_on_replay() {
+    fn torn_trailing_line_is_truncated_on_open() {
         let dir = tempfile::tempdir().expect("temp dir");
         let now = 1_800_000_000;
         let spool = UsageSpool::open(dir.path(), limits()).expect("open");
         spool.append(request_event("e-1"), now).expect("append");
         let path = dir.path().join("segment-000001.jsonl");
         drop(spool);
-        let mut bytes = fs::read(&path).expect("read");
+        let committed = fs::read(&path).expect("read");
+        let mut bytes = committed.clone();
         bytes.extend_from_slice(b"{\"v\":1,\"seq\":2");
-        fs::write(&path, bytes).expect("write");
+        fs::write(&path, &bytes).expect("write");
 
         let reopened = UsageSpool::open(dir.path(), limits()).expect("reopen");
+        assert_eq!(fs::read(&path).expect("read"), committed);
         let batch = reopened.next_batch(10, 1_000_000).expect("batch");
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].event_id, "e-1");
+        assert_eq!(reopened.status().unacked_events, 1);
+        assert_eq!(
+            reopened.append(request_event("e-2"), now).expect("append"),
+            2
+        );
+        let batch = reopened.next_batch(10, 1_000_000).expect("batch");
+        assert_eq!(batch.len(), 2);
     }
 
     #[test]
-    fn capacity_pressure_drops_oldest_unacked_segment_and_counts_it() {
+    fn append_inserts_a_separator_when_the_segment_lacks_a_final_newline() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let now = 1_800_000_000;
+        let spool = UsageSpool::open(dir.path(), limits()).expect("open");
+        spool.append(request_event("e-1"), now).expect("append");
+        let path = dir.path().join("segment-000001.jsonl");
+        // Simulate an externally appended complete record without its newline.
+        let event = request_event("e-50");
+        let manual = SpoolRecord {
+            v: SPOOL_FORMAT_VERSION,
+            seq: 50,
+            kind: "request_event".to_string(),
+            event_id: "e-50".to_string(),
+            recorded_at: rfc3339(now),
+            crc32: crc32(&serde_json::to_vec(&event).expect("json")),
+            event,
+        };
+        let mut bytes = fs::read(&path).expect("read");
+        bytes.extend_from_slice(&serde_json::to_vec(&manual).expect("json"));
+        fs::write(&path, bytes).expect("write");
+
+        spool.append(request_event("e-2"), now).expect("append");
+        let ids = spool
+            .replay()
+            .expect("replay")
+            .into_iter()
+            .map(|record| record.event_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["e-1", "e-2", "e-50"]);
+    }
+
+    #[test]
+    fn capacity_pressure_counts_dropped_records_not_sequence_numbers() {
         let dir = tempfile::tempdir().expect("temp dir");
         let now = 1_800_000_000;
         let spool = UsageSpool::open(
@@ -668,6 +1077,77 @@ mod tests {
         }
         let status = spool.status();
         assert!(status.dropped_total > 0);
+        assert!(
+            status.dropped_total <= 10,
+            "dropped_total counts records, got {}",
+            status.dropped_total
+        );
+        assert_eq!(status.dropped_total + status.unacked_events, 10);
         assert!(status.bytes <= 1_000);
+    }
+
+    #[test]
+    fn expired_unacked_segments_are_counted_as_dropped() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let now = 1_800_000_000;
+        let spool = UsageSpool::open(
+            dir.path(),
+            SpoolLimits {
+                segment_bytes: 180,
+                max_bytes: 4 * 1024 * 1024,
+                max_age_secs: 3600,
+            },
+        )
+        .expect("open");
+        for index in 0..6 {
+            spool
+                .append(request_event(&format!("e-{index}")), now)
+                .expect("append");
+        }
+        drop(spool);
+        // Reopen with a zero age budget: every non-current segment is older than it.
+        let reopened = UsageSpool::open(
+            dir.path(),
+            SpoolLimits {
+                segment_bytes: 180,
+                max_bytes: 4 * 1024 * 1024,
+                max_age_secs: 0,
+            },
+        )
+        .expect("reopen");
+        let status = reopened.status();
+        assert!(status.dropped_total > 0, "{status:?}");
+        assert_eq!(status.dropped_total + status.unacked_events, 6);
+    }
+
+    #[test]
+    fn status_tracks_unacked_count_and_oldest_across_acks() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spool = UsageSpool::open(dir.path(), limits()).expect("open");
+        assert_eq!(spool.status().unacked_events, 0);
+        assert!(spool.status().oldest_unacked_at.is_none());
+        spool
+            .append(request_event("e-1"), 1_800_000_000)
+            .expect("append");
+        spool
+            .append(request_event("e-2"), 1_800_000_001)
+            .expect("append");
+        let status = spool.status();
+        assert_eq!(status.unacked_events, 2);
+        assert_eq!(
+            status.oldest_unacked_at.as_deref(),
+            Some(rfc3339(1_800_000_000).as_str())
+        );
+        spool.ack(1).expect("ack");
+        let status = spool.status();
+        assert_eq!(status.unacked_events, 1);
+        assert_eq!(
+            status.oldest_unacked_at.as_deref(),
+            Some(rfc3339(1_800_000_001).as_str())
+        );
+        spool.ack(2).expect("ack");
+        let status = spool.status();
+        assert_eq!(status.unacked_events, 0);
+        assert!(status.oldest_unacked_at.is_none());
     }
 }

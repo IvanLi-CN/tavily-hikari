@@ -170,6 +170,66 @@ pub(crate) async fn observe(
     })
 }
 
+/// Projects one affinity observation delivered through the usage spool.
+///
+/// The marker is claimed in the same transaction as the binding upsert, so a replayed
+/// event is a no-op. Returns `false` when the event was already projected.
+pub(crate) async fn materialize_observe(
+    store: &crate::store::KeyStore,
+    event: &AffinityObserveEvent,
+    batch_id: &str,
+) -> Result<bool, ControlError> {
+    if event.event_id.trim().is_empty() {
+        return Err(ControlError::invalid_payload("event_id must not be empty"));
+    }
+    if event.key_id.trim().is_empty() {
+        return Err(ControlError::invalid_payload("key_id must not be empty"));
+    }
+    let kind = parse_kind(&event.binding_kind)?;
+    let subject = validate_subject(&event.subject_hash)?;
+    let key_id = event.key_id.trim();
+
+    let now = store.backend_time.now_ts();
+    let pool = store
+        .pg()
+        .map_err(|error| ControlError::internal("affinity materialization", error))?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|error| ControlError::database("begin affinity materialization", error))?;
+    let inserted = sqlx::query(
+        "INSERT INTO control.core_usage_materializations \
+         (event_id, kind, batch_id, materialized_at) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT (event_id) DO NOTHING",
+    )
+    .bind(event.event_id.trim())
+    .bind("affinity_observe")
+    .bind(batch_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| ControlError::database("claim affinity materialization", error))?
+    .rows_affected()
+        > 0;
+    if !inserted {
+        tx.rollback().await.ok();
+        return Ok(false);
+    }
+    match kind {
+        AffinityKind::McpSession => observe_mcp_session(&mut tx, subject, key_id, now).await?,
+        AffinityKind::ResearchRequest => {
+            observe_research_request(&mut tx, subject, key_id, now).await?
+        }
+        AffinityKind::ApiRoute | AffinityKind::HttpProject => {
+            observe_project_binding(&mut tx, kind, subject, key_id, now).await?
+        }
+    };
+    tx.commit()
+        .await
+        .map_err(|error| ControlError::database("commit affinity materialization", error))?;
+    Ok(true)
+}
+
 pub(crate) async fn invalidate(
     plane: &ControlPlane,
     request: AffinityInvalidate,

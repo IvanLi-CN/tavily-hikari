@@ -68,6 +68,8 @@ impl ControlPlane {
     pub fn from_proxy(proxy: &TavilyProxy) -> Self {
         let store = proxy.key_store.clone();
         let pg = store.pg_pool.clone();
+        let materializer: Arc<dyn UsageMaterializer> =
+            Arc::new(ingest::PostgresMaterializer::new(store.clone()));
         Self {
             pg,
             store: Some(store),
@@ -88,7 +90,7 @@ impl ControlPlane {
             upstream_mcp_url: proxy.upstream.to_string(),
             upstream_http_base: env_non_empty("TAVILY_HTTP_BASE")
                 .unwrap_or_else(|| DEFAULT_UPSTREAM_HTTP_BASE.to_string()),
-            materializer: Arc::new(ingest::DeferredMaterializer),
+            materializer,
         }
     }
 

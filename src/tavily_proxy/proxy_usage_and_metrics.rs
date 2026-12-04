@@ -28,6 +28,118 @@ impl RebalanceAuditEntry {
 }
 
 impl TavilyProxy {
+    /// Builds the terminal token-attempt event for the core usage spool.
+    ///
+    /// The event has no `attempts`: request logs come from the proxy attempt events and
+    /// this one only materializes the token log on control.
+    #[allow(clippy::too_many_arguments)]
+    fn core_token_attempt_event(
+        core: &crate::core::CoreRuntime,
+        token_id: &str,
+        method: &Method,
+        path: &str,
+        http_status: Option<i64>,
+        mcp_status: Option<i64>,
+        result_status: &str,
+        failure_kind: Option<&str>,
+        request_kind: &TokenRequestKind,
+    ) -> hikari_protocol::RequestEvent {
+        hikari_protocol::RequestEvent {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            request_id: None,
+            occurred_at: Some(
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ),
+            token_id: Some(token_id.to_string()),
+            account_id: core.token_account_id(token_id),
+            quota_leases: Vec::new(),
+            method: Some(method.as_str().to_string()),
+            path: Some(path.to_string()),
+            endpoint: Some(path.to_string()),
+            request_kind: Some(request_kind.key.clone()),
+            gateway_mode: None,
+            experiment_variant: None,
+            proxy_session_id: None,
+            routing_subject_hash: None,
+            outcome: result_status.to_string(),
+            http_status: http_status.and_then(|status| u16::try_from(status).ok()),
+            tavily_status: mcp_status.and_then(|status| u16::try_from(status).ok()),
+            failure_kind: failure_kind.map(str::to_string),
+            credits: None,
+            latency_ms: None,
+            ttfb_ms: None,
+            request_bytes: None,
+            response_bytes: None,
+            fallback_reason: None,
+            operational_class: None,
+            remote_addr: None,
+            client_ip: None,
+            client_ip_source: None,
+            client_ip_trusted: None,
+            ip_headers: Vec::new(),
+            forwarded_headers: Vec::new(),
+            dropped_headers: Vec::new(),
+            request_body_sha256: None,
+            response_body_sha256: None,
+            request_body_bytes: None,
+            response_body_bytes: None,
+            body_state: None,
+            body_dropped_reason: None,
+            attempts: Vec::new(),
+        }
+    }
+
+    /// Builds the rebalance-audit event for the core usage spool.
+    fn core_rebalance_audit_event(entry: &RebalanceAuditEntry) -> hikari_protocol::RequestEvent {
+        hikari_protocol::RequestEvent {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            request_id: None,
+            occurred_at: Some(
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ),
+            token_id: entry.auth_token_id.clone(),
+            account_id: None,
+            quota_leases: Vec::new(),
+            method: Some(entry.method.as_str().to_string()),
+            path: Some(entry.path.clone()),
+            endpoint: Some(entry.path.clone()),
+            request_kind: None,
+            gateway_mode: None,
+            experiment_variant: None,
+            proxy_session_id: entry.proxy_session_id.clone(),
+            routing_subject_hash: entry.routing_subject_hash.clone(),
+            outcome: entry.result_status.clone(),
+            http_status: Some(entry.response_status.as_u16()),
+            tavily_status: entry
+                .tavily_status_code
+                .and_then(|status| u16::try_from(status).ok()),
+            failure_kind: entry.failure_kind.clone(),
+            credits: None,
+            latency_ms: None,
+            ttfb_ms: None,
+            request_bytes: None,
+            response_bytes: None,
+            fallback_reason: entry.fallback_reason.clone(),
+            operational_class: Some(
+                crate::core::OPERATIONAL_CLASS_REBALANCE_AUDIT.to_string(),
+            ),
+            remote_addr: None,
+            client_ip: None,
+            client_ip_source: None,
+            client_ip_trusted: None,
+            ip_headers: Vec::new(),
+            forwarded_headers: Vec::new(),
+            dropped_headers: Vec::new(),
+            request_body_sha256: None,
+            response_body_sha256: None,
+            request_body_bytes: Some(entry.request_body.len() as u64),
+            response_body_bytes: Some(entry.response_body.len() as u64),
+            body_state: None,
+            body_dropped_reason: None,
+            attempts: Vec::new(),
+        }
+    }
+
     #[doc(hidden)]
     pub async fn public_blog_runtime_data(
         &self,
@@ -48,6 +160,11 @@ impl TavilyProxy {
 
     #[doc(hidden)]
     pub async fn enqueue_rebalance_audit(&self, entry: RebalanceAuditEntry) -> bool {
+        if let Some(core) = self.core_runtime() {
+            let event = Self::core_rebalance_audit_event(&entry);
+            core.record_usage(hikari_protocol::UsageEvent::RequestEvent(event));
+            return true;
+        }
         const MAX_AUDITS: usize = 64;
         const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
         let entry_size = entry.payload_len();
@@ -293,6 +410,10 @@ impl TavilyProxy {
             })
             .await?;
 
+        if self.core_runtime().is_some() {
+            // The core spooled the terminal request event; control derives pressure buckets.
+            return Ok(request_log_id);
+        }
         if let Err(err) = self
             .record_local_request_log_pressure_event(request_log_id)
             .await
@@ -698,6 +819,23 @@ impl TavilyProxy {
         selection_effect_summary: Option<&str>,
         request_log_id: Option<i64>,
     ) -> Result<UserBusinessCallEventBridgeReceipt, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            // The core has no token-log table: the terminal attempt becomes one
+            // `RequestEvent` on the usage spool and control materializes the token log.
+            let event = Self::core_token_attempt_event(
+                &core,
+                token_id,
+                method,
+                path,
+                http_status,
+                mcp_status,
+                result_status,
+                failure_kind,
+                request_kind,
+            );
+            core.record_usage(hikari_protocol::UsageEvent::RequestEvent(event));
+            return Ok(UserBusinessCallEventBridgeReceipt::CoreSpooled { request_log_id });
+        }
         let decision = self
             .store()?
             .insert_token_log(
@@ -786,6 +924,7 @@ impl TavilyProxy {
             UserBusinessCallEventBridgeReceipt::Applied { .. } => {
                 diagnostics.applied = diagnostics.applied.saturating_add(1);
             }
+            UserBusinessCallEventBridgeReceipt::CoreSpooled { .. } => {}
             UserBusinessCallEventBridgeReceipt::Skipped { reason, .. } => match reason {
                 UserBusinessCallEventSkipReason::MissingUserId => {
                     diagnostics.missing_user_id = diagnostics.missing_user_id.saturating_add(1);

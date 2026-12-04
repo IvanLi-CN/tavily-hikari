@@ -25,6 +25,11 @@ pub use billing::{BillingSettleOutcome, PendingBilling};
 pub use cache::{CachedSnapshot, SnapshotCache, SnapshotMeta, SnapshotSource};
 pub use client::{ConfigFetch, ControlClient, ControlError, RegisterReply, UsageAck};
 pub use lease::{HeldLease, LeaseDenial, LeaseJournal, LeaseManager, LeaseReservation};
-pub use runtime::{CoreBillingHold, CoreRuntime, CoreRuntimeConfig, CoreStatus};
+pub use runtime::{
+    CoreBillingHold, CoreRuntime, CoreRuntimeConfig, CoreStatus, KEY_HEALTH_BACKOFF_CLEARED,
+    KEY_HEALTH_BACKOFF_SET, KEY_HEALTH_MARKED_EXHAUSTED, KEY_HEALTH_QUARANTINED,
+    KEY_HEALTH_RESTORED_ACTIVE, OPERATIONAL_CLASS_REBALANCE_AUDIT,
+    OPERATIONAL_CLASS_RECONCILIATION_RESEARCH_TERMINAL, OPERATIONAL_CLASS_RECONCILIATION_USAGE,
+};
 pub use sessions::McpSessionCache;
 pub use spool::{SpoolLimits, SpoolRecord, UsageSpool};

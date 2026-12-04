@@ -269,6 +269,32 @@ impl TavilyProxy {
         Ok(candidates)
     }
 
+    /// Spools a transient-backoff transition for control when the core owns key health.
+    fn report_core_key_backoff(
+        &self,
+        core: &crate::core::CoreRuntime,
+        key_id: &str,
+        scope: &str,
+        headers: &HeaderMap,
+        analysis: &AttemptAnalysis,
+    ) -> bool {
+        let Some(reason_code) = Self::transient_backoff_reason_code(analysis) else {
+            return false;
+        };
+        let now = self.backend_time.now_ts();
+        let retry_after_secs =
+            Self::transient_backoff_retry_after_secs(headers, now, reason_code);
+        core.report_key_health(
+            key_id,
+            crate::core::KEY_HEALTH_BACKOFF_SET,
+            Some(scope),
+            Some(now + retry_after_secs),
+            u64::try_from(retry_after_secs).ok(),
+            None,
+        );
+        true
+    }
+
     fn transient_backoff_reason_code(analysis: &AttemptAnalysis) -> Option<&'static str> {
         match analysis.failure_kind.as_deref() {
             Some(FAILURE_KIND_UPSTREAM_RATE_LIMITED_429) => {
@@ -301,8 +327,14 @@ impl TavilyProxy {
         headers: &HeaderMap,
         analysis: &AttemptAnalysis,
     ) -> Result<bool, ProxyError> {
-        if self.core_runtime().is_some() {
-            return Ok(false);
+        if let Some(core) = self.core_runtime() {
+            return Ok(self.report_core_key_backoff(
+                &core,
+                key_id,
+                MCP_SESSION_INIT_BACKOFF_SCOPE,
+                headers,
+                analysis,
+            ));
         }
         let Some(reason_code) = Self::transient_backoff_reason_code(analysis) else {
             return Ok(false);
@@ -588,6 +620,18 @@ impl TavilyProxy {
         analysis: &AttemptAnalysis,
         project_affinity: bool,
     ) -> Result<bool, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            if !project_affinity {
+                return Ok(false);
+            }
+            return Ok(self.report_core_key_backoff(
+                &core,
+                key_id,
+                HTTP_PROJECT_AFFINITY_BACKOFF_SCOPE,
+                headers,
+                analysis,
+            ));
+        }
         let Some(reason_code) = Self::transient_backoff_reason_code(analysis) else {
             return Ok(false);
         };
@@ -621,6 +665,15 @@ impl TavilyProxy {
         headers: &HeaderMap,
         analysis: &AttemptAnalysis,
     ) -> Result<bool, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            return Ok(self.report_core_key_backoff(
+                &core,
+                key_id,
+                HTTP_GLOBAL_BACKOFF_SCOPE,
+                headers,
+                analysis,
+            ));
+        }
         let Some(reason_code) = Self::transient_backoff_reason_code(analysis) else {
             return Ok(false);
         };
@@ -651,8 +704,14 @@ impl TavilyProxy {
         headers: &HeaderMap,
         analysis: &AttemptAnalysis,
     ) -> Result<bool, ProxyError> {
-        if self.core_runtime().is_some() {
-            return Ok(false);
+        if let Some(core) = self.core_runtime() {
+            return Ok(self.report_core_key_backoff(
+                &core,
+                key_id,
+                API_REBALANCE_HTTP_BACKOFF_SCOPE,
+                headers,
+                analysis,
+            ));
         }
         let Some(reason_code) = Self::transient_backoff_reason_code(analysis) else {
             return Ok(false);
@@ -1065,8 +1124,14 @@ impl TavilyProxy {
         headers: &HeaderMap,
         analysis: &AttemptAnalysis,
     ) -> Result<bool, ProxyError> {
-        if self.core_runtime().is_some() {
-            return Ok(false);
+        if let Some(core) = self.core_runtime() {
+            return Ok(self.report_core_key_backoff(
+                &core,
+                key_id,
+                REBALANCE_MCP_HTTP_BACKOFF_SCOPE,
+                headers,
+                analysis,
+            ));
         }
         let Some(reason_code) = Self::transient_backoff_reason_code(analysis) else {
             return Ok(false);
@@ -1409,10 +1474,59 @@ impl TavilyProxy {
         analysis: &AttemptAnalysis,
         auth_token_id: Option<&str>,
     ) -> Result<KeyEffect, ProxyError> {
-        if self.core_runtime().is_some() {
-            // Key health changes are control-plane facts. The core reports the terminal
-            // attempt through the usage spool and keeps its local snapshot unchanged.
-            return Ok(KeyEffect::none());
+        if let Some(core) = self.core_runtime() {
+            // Key health changes are control-plane facts. The core spools a `KeyHealth`
+            // event and keeps its local snapshot until control publishes the next one.
+            let now = self.backend_time.now_ts();
+            return match &analysis.key_health_action {
+                KeyHealthAction::None => {
+                    if analysis.status == OUTCOME_SUCCESS
+                        && core.key_status(&lease.id, now).as_deref() == Some("exhausted")
+                    {
+                        core.report_key_health(
+                            &lease.id,
+                            crate::core::KEY_HEALTH_RESTORED_ACTIVE,
+                            None,
+                            None,
+                            None,
+                            Some(source),
+                        );
+                        return Ok(KeyEffect::new(
+                            KEY_EFFECT_RESTORED_ACTIVE,
+                            "The system automatically restored this exhausted key to active",
+                        ));
+                    }
+                    Ok(KeyEffect::none())
+                }
+                KeyHealthAction::MarkExhausted => {
+                    core.report_key_health(
+                        &lease.id,
+                        crate::core::KEY_HEALTH_MARKED_EXHAUSTED,
+                        Some("quota"),
+                        None,
+                        None,
+                        Some(source),
+                    );
+                    Ok(KeyEffect::new(
+                        KEY_EFFECT_MARKED_EXHAUSTED,
+                        "The system automatically marked this key as exhausted",
+                    ))
+                }
+                KeyHealthAction::Quarantine(decision) => {
+                    core.report_key_health(
+                        &lease.id,
+                        crate::core::KEY_HEALTH_QUARANTINED,
+                        Some(&decision.reason_code),
+                        None,
+                        None,
+                        Some(source),
+                    );
+                    Ok(KeyEffect::new(
+                        KEY_EFFECT_QUARANTINED,
+                        "The system automatically quarantined this key",
+                    ))
+                }
+            };
         }
         match &analysis.key_health_action {
             KeyHealthAction::None => {
@@ -1554,8 +1668,13 @@ impl TavilyProxy {
         source: &str,
         auth_token_id: Option<&str>,
     ) -> Result<KeyEffect, ProxyError> {
-        if self.core_runtime().is_some() {
-            return Ok(KeyEffect::none());
+        if let Some(core) = self.core_runtime() {
+            let now = self.backend_time.now_ts();
+            if !core.key_transient_backoff_active(key_id, now) {
+                return Ok(KeyEffect::none());
+            }
+            core.report_core_key_clear(key_id, None);
+            return Ok(Self::transient_backoff_cleared_effect());
         }
         let now = self.backend_time.now_ts();
         let before = self.store()?.fetch_key_state_snapshot(key_id).await?;
@@ -1630,6 +1749,24 @@ impl TavilyProxy {
         source: &str,
         err: &ProxyError,
     ) -> Result<(), ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            if let ProxyError::UsageHttp { status, body } = err
+                && let Some(decision) = classify_quarantine_reason(
+                    Some(status.as_u16() as i64),
+                    body.as_bytes(),
+                )
+            {
+                core.report_key_health(
+                    key_id,
+                    crate::core::KEY_HEALTH_QUARANTINED,
+                    Some(&decision.reason_code),
+                    None,
+                    None,
+                    Some(source),
+                );
+            }
+            return Ok(());
+        }
         let ProxyError::UsageHttp { status, body } = err else {
             return Ok(());
         };

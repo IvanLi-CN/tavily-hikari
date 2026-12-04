@@ -1,0 +1,679 @@
+//! Usage-spool materialization contract tests.
+//!
+//! These tests need PostgreSQL and follow the repository convention of returning early
+//! when `TAVILY_TEST_PG_URL` is unset. They pin the projection contract from
+//! `docs/specs/core-control-plane-split/contracts/exchange-v1.md`: a `request_event`
+//! becomes a token log plus one request log per attempt, key-health and affinity events
+//! update the existing business tables, settlements hit the authoritative ledger, and a
+//! replayed `event_id` never writes twice.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use hikari_protocol::{
+    AffinityObserveEvent, KeyHealthEvent, LeaseScope, LeaseSettlement, PROTOCOL_VERSION,
+    QuotaAmounts, RequestAttempt, RequestEvent, UsageBatch, UsageBatchPayload, UsageBatchType,
+    UsageEvent,
+};
+use serde_json::Value;
+use sqlx::PgPool;
+use tavily_hikari::{DEFAULT_UPSTREAM, TavilyProxy};
+use tower::ServiceExt;
+
+
+const CONTROL_TOKEN: &str = "r2-t11f-materializer-token";
+
+fn pg_configured() -> bool {
+    std::env::var("TAVILY_TEST_PG_URL")
+        .ok()
+        .is_some_and(|url| !url.trim().is_empty())
+}
+
+async fn materializer_pool() -> PgPool {
+    let url = std::env::var("TAVILY_TEST_PG_URL").expect("TAVILY_TEST_PG_URL");
+    let url = tavily_hikari::with_test_search_path(
+        &tavily_hikari::test_database_url_with_isolation(&url),
+    );
+    PgPool::connect(&url)
+        .await
+        .expect("connect materializer test pool")
+}
+
+async fn materializer_proxy() -> (TavilyProxy, tempfile::TempDir) {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let db_path = temp_dir.path().join("materializer.db");
+    let db_str = db_path.to_string_lossy().to_string();
+    let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
+        .await
+        .expect("proxy created");
+    (proxy, temp_dir)
+}
+
+fn token_env<T>(action: impl FnOnce() -> T) -> T {
+    let previous = std::env::var_os("CORE_CONTROL_TOKEN");
+    // Rust 2024 marks environment mutation unsafe; the test process is a dedicated shard.
+    unsafe {
+        std::env::set_var("CORE_CONTROL_TOKEN", CONTROL_TOKEN);
+    }
+    let result = action();
+    match previous {
+        Some(value) => unsafe {
+            std::env::set_var("CORE_CONTROL_TOKEN", value);
+        },
+        None => unsafe {
+            std::env::remove_var("CORE_CONTROL_TOKEN");
+        },
+    }
+    result
+}
+
+async fn post_batch(app: &Router, batch: &Value) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/internal/v1/usage/batch")
+        .header("content-type", "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {CONTROL_TOKEN}"))
+        .body(Body::from(serde_json::to_vec(batch).expect("body")))
+        .expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body bytes");
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+fn envelope(batch_id: &str, events: Vec<UsageEvent>) -> Value {
+    serde_json::to_value(UsageBatch {
+        protocol_version: PROTOCOL_VERSION,
+        message_id: format!("msg-{batch_id}"),
+        sent_at: "2026-12-04T00:00:00Z".to_string(),
+        message_type: UsageBatchType::UsageBatch,
+        instance_id: "core-1".to_string(),
+        payload: UsageBatchPayload {
+            batch_id: batch_id.to_string(),
+            core_version: "0.3.0".to_string(),
+            events,
+        },
+    })
+    .expect("batch json")
+}
+
+fn attempt(key_id: &str) -> RequestAttempt {
+    RequestAttempt {
+        attempt_index: 0,
+        key_id: key_id.to_string(),
+        status: Some(200),
+        tavily_status: None,
+        outcome: "success".to_string(),
+        failure_kind: None,
+        latency_ms: Some(12),
+    }
+}
+
+fn request_event(id: &str, token_id: Option<&str>, attempts: Vec<RequestAttempt>) -> RequestEvent {
+    RequestEvent {
+        event_id: id.to_string(),
+        request_id: None,
+        occurred_at: Some("2026-12-04T00:00:00Z".to_string()),
+        token_id: token_id.map(str::to_string),
+        account_id: None,
+        quota_leases: Vec::new(),
+        method: Some("POST".to_string()),
+        path: Some("/api/tavily/search".to_string()),
+        endpoint: Some("search".to_string()),
+        request_kind: Some("api:search".to_string()),
+        gateway_mode: None,
+        experiment_variant: None,
+        proxy_session_id: None,
+        routing_subject_hash: None,
+        outcome: "success".to_string(),
+        http_status: Some(200),
+        tavily_status: None,
+        failure_kind: None,
+        credits: Some(1),
+        latency_ms: Some(12),
+        ttfb_ms: None,
+        request_bytes: Some(10),
+        response_bytes: Some(20),
+        fallback_reason: None,
+        operational_class: None,
+        remote_addr: None,
+        client_ip: None,
+        client_ip_source: None,
+        client_ip_trusted: None,
+        ip_headers: Vec::new(),
+        forwarded_headers: Vec::new(),
+        dropped_headers: Vec::new(),
+        request_body_sha256: None,
+        response_body_sha256: None,
+        request_body_bytes: None,
+        response_body_bytes: None,
+        body_state: None,
+        body_dropped_reason: None,
+        attempts,
+    }
+}
+
+fn token_event(id: &str, token_id: &str) -> RequestEvent {
+    RequestEvent {
+        attempts: Vec::new(),
+        request_kind: Some("mcp:tools-list".to_string()),
+        path: Some("/mcp".to_string()),
+        ..request_event(id, Some(token_id), Vec::new())
+    }
+}
+
+async fn seed_token(pool: &PgPool, token_id: &str) {
+    sqlx::query(
+        "INSERT INTO core.auth_tokens (id, secret, enabled, created_at) \
+         VALUES ($1, $2, 1, $3) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(token_id)
+    .bind(format!("secret-{token_id}"))
+    .bind(1_800_000_000_i64)
+    .execute(pool)
+    .await
+    .expect("seed token");
+}
+
+async fn seed_key(pool: &PgPool, key_id: &str) {
+    sqlx::query(
+        "INSERT INTO core.api_keys (id, api_key, status, created_at, last_used_at) \
+         VALUES ($1, $2, 'active', $3, $3) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(key_id)
+    .bind(format!("sk-{key_id}"))
+    .bind(1_800_000_000_i64)
+    .execute(pool)
+    .await
+    .expect("seed key");
+}
+
+async fn count(pool: &PgPool, sql: &str, bind: &str) -> i64 {
+    sqlx::query_scalar::<_, i64>(sql)
+        .bind(bind)
+        .fetch_one(pool)
+        .await
+        .expect("count rows")
+}
+
+#[tokio::test]
+async fn request_events_materialize_token_and_request_logs_idempotently() {
+    if !pg_configured() {
+        return;
+    }
+    let (proxy, _temp_dir) = materializer_proxy().await;
+    let pool = materializer_pool().await;
+    let token_id = format!("tok-mat-{}", uuid::Uuid::new_v4().simple());
+    seed_token(&pool, &token_id).await;
+    let plane = Arc::new(token_env(|| {
+        tavily_hikari::control::ControlPlane::from_proxy(&proxy)
+    }));
+    let app = tavily_hikari::control::internal_router(plane);
+
+    let batch = envelope(
+        &format!("batch-mat-{}", uuid::Uuid::new_v4().simple()),
+        vec![
+            UsageEvent::RequestEvent(request_event(
+                &format!("evt-attempt-{}", uuid::Uuid::new_v4().simple()),
+                Some(&token_id),
+                vec![attempt("key-mat-attempt")],
+            )),
+            UsageEvent::RequestEvent(token_event(
+                &format!("evt-token-{}", uuid::Uuid::new_v4().simple()),
+                &token_id,
+            )),
+        ],
+    );
+
+    let (status, body) = post_batch(&app, &batch).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["accepted_events"], 2, "{body}");
+    assert_eq!(body["materialization"], "applied", "{body}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM observability.request_logs WHERE auth_token_id = $1",
+            &token_id,
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM core.auth_token_logs WHERE token_id = $1",
+            &token_id,
+        )
+        .await,
+        1
+    );
+
+    let (status, body) = post_batch(&app, &batch).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["accepted_events"], 0, "{body}");
+    assert_eq!(body["duplicate_events"], 2, "{body}");
+    assert_eq!(body["materialization"], "applied", "{body}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM observability.request_logs WHERE auth_token_id = $1",
+            &token_id,
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM core.auth_token_logs WHERE token_id = $1",
+            &token_id,
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn core_spool_events_materialize_through_the_control_router() {
+    if !pg_configured() {
+        return;
+    }
+    let (control_proxy, _temp_dir) = materializer_proxy().await;
+    let pool = materializer_pool().await;
+    let token_id = format!("tok-core-{}", uuid::Uuid::new_v4().simple());
+    seed_token(&pool, &token_id).await;
+    let plane = Arc::new(token_env(|| {
+        tavily_hikari::control::ControlPlane::from_proxy(&control_proxy)
+    }));
+    let app = tavily_hikari::control::internal_router(plane);
+
+    // A core-role shell without a store: both terminal calls must spool.
+    let core_dir = tempfile::tempdir().expect("core state dir");
+    let runtime = tavily_hikari::core::CoreRuntime::open(
+        tavily_hikari::core::CoreRuntimeConfig::offline(
+            core_dir.path().to_path_buf(),
+            "core-materializer-test",
+        ),
+    )
+    .expect("open offline core runtime");
+    let core_proxy = TavilyProxy::for_core(
+        DEFAULT_UPSTREAM,
+        tavily_hikari::TavilyProxyOptions::from_database_path("unused.db"),
+        runtime.clone(),
+    )
+    .await
+    .expect("assemble the core shell");
+    core_proxy
+        .record_token_attempt(
+            &token_id,
+            &Method::POST,
+            "/api/tavily/search",
+            None,
+            Some(200),
+            None,
+            true,
+            "success",
+            None,
+        )
+        .await
+        .expect("core token attempt");
+    core_proxy
+        .record_local_request_log_without_key(
+            Some(&token_id),
+            &Method::POST,
+            "/mcp",
+            None,
+            StatusCode::OK,
+            None,
+            b"{}",
+            b"{}",
+            "success",
+            None,
+            &[],
+            &[],
+            None,
+        )
+        .await
+        .expect("core local request log");
+
+    let records = runtime.spool().next_batch(10, 1_000_000).expect("batch");
+    assert_eq!(records.len(), 2, "one attempt event and one token event");
+    let events = records.into_iter().map(|record| record.event).collect();
+    let (status, body) = post_batch(
+        &app,
+        &envelope(
+            &format!("batch-core-{}", uuid::Uuid::new_v4().simple()),
+            events,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["materialization"], "applied", "{body}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM observability.request_logs WHERE auth_token_id = $1",
+            &token_id,
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM core.auth_token_logs WHERE token_id = $1",
+            &token_id,
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn lease_settlement_applies_once_and_stays_pending_without_a_lease() {
+    if !pg_configured() {
+        return;
+    }
+    let (proxy, _temp_dir) = materializer_proxy().await;
+    let pool = materializer_pool().await;
+    let plane = Arc::new(token_env(|| {
+        tavily_hikari::control::ControlPlane::from_proxy(&proxy)
+    }));
+    let app = tavily_hikari::control::internal_router(plane);
+    let lease_id = format!("lease-mat-{}", uuid::Uuid::new_v4().simple());
+    let subject_id = format!("usr-mat-{}", uuid::Uuid::new_v4().simple());
+    let now = 1_800_000_000_i64;
+    sqlx::query(
+        "INSERT INTO control.core_quota_leases \
+         (lease_id, request_id, instance_id, scope, subject_id, snapshot_revision, \
+          window_start, window_end, granted_credits, granted_raw_requests, \
+          granted_business_calls, expires_at, created_at, updated_at) \
+         VALUES ($1, $2, 'core-1', 'user', $3, 1, $4, $5, 5, 5, 5, $6, $7, $7)",
+    )
+    .bind(&lease_id)
+    .bind(format!("req-{lease_id}"))
+    .bind(&subject_id)
+    .bind(now - 60)
+    .bind(now + 3600)
+    .bind(now + 3600)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("seed lease");
+
+    let settlement = |event_id: &str, lease: &str| {
+        UsageEvent::LeaseSettlement(LeaseSettlement {
+            event_id: event_id.to_string(),
+            lease_id: lease.to_string(),
+            scope: LeaseScope::User,
+            subject_id: subject_id.clone(),
+            consumed: QuotaAmounts {
+                credits: 2,
+                raw_requests: 1,
+                business_calls: 1,
+            },
+            released: QuotaAmounts {
+                credits: 1,
+                raw_requests: 0,
+                business_calls: 0,
+            },
+            reason: Some("success".to_string()),
+        })
+    };
+    let event_id = format!("evt-settle-{}", uuid::Uuid::new_v4().simple());
+    let batch = envelope(
+        &format!("batch-settle-{}", uuid::Uuid::new_v4().simple()),
+        vec![settlement(&event_id, &lease_id)],
+    );
+    let (status, body) = post_batch(&app, &batch).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["materialization"], "applied", "{body}");
+    let ledger = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT consumed_credits, released_credits FROM control.core_quota_leases \
+         WHERE lease_id = $1",
+    )
+    .bind(&lease_id)
+    .fetch_one(&pool)
+    .await
+    .expect("ledger row");
+    assert_eq!(ledger, (2, 1));
+
+    let (status, body) = post_batch(&app, &batch).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let ledger = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT consumed_credits, released_credits FROM control.core_quota_leases \
+         WHERE lease_id = $1",
+    )
+    .bind(&lease_id)
+    .fetch_one(&pool)
+    .await
+    .expect("ledger row");
+    assert_eq!(ledger, (2, 1));
+
+    // A settlement for an unknown lease stays pending instead of being dropped.
+    let missing = envelope(
+        &format!("batch-missing-{}", uuid::Uuid::new_v4().simple()),
+        vec![settlement(
+            &format!("evt-missing-{}", uuid::Uuid::new_v4().simple()),
+            "lease-not-yet-known",
+        )],
+    );
+    let (status, body) = post_batch(&app, &missing).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["materialization"], "partial", "{body}");
+}
+
+#[tokio::test]
+async fn key_health_events_update_status_backoff_and_quarantine() {
+    if !pg_configured() {
+        return;
+    }
+    let (proxy, _temp_dir) = materializer_proxy().await;
+    let pool = materializer_pool().await;
+    let key_id = format!("key-health-{}", uuid::Uuid::new_v4().simple());
+    seed_key(&pool, &key_id).await;
+    let plane = Arc::new(token_env(|| {
+        tavily_hikari::control::ControlPlane::from_proxy(&proxy)
+    }));
+    let app = tavily_hikari::control::internal_router(plane);
+    let now = 1_800_000_000_i64;
+
+    let health = |id: &str, outcome: &str, scope: Option<&str>| {
+        UsageEvent::KeyHealth(KeyHealthEvent {
+            event_id: id.to_string(),
+            key_id: key_id.clone(),
+            scope: scope.map(str::to_string),
+            outcome: outcome.to_string(),
+            cooldown_until: Some(now + 60),
+            retry_after_secs: Some(60),
+            source_request_id: None,
+        })
+    };
+
+    let exhausted = envelope(
+        &format!("batch-health-{}", uuid::Uuid::new_v4().simple()),
+        vec![health(
+            &format!("evt-exhausted-{}", uuid::Uuid::new_v4().simple()),
+            "marked_exhausted",
+            Some("quota"),
+        )],
+    );
+    let (status, body) = post_batch(&app, &exhausted).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let status_value: String = sqlx::query_scalar("SELECT status FROM core.api_keys WHERE id = $1")
+        .bind(&key_id)
+        .fetch_one(&pool)
+        .await
+        .expect("key status");
+    assert_eq!(status_value, "exhausted");
+
+    let restored = envelope(
+        &format!("batch-restore-{}", uuid::Uuid::new_v4().simple()),
+        vec![health(
+            &format!("evt-restore-{}", uuid::Uuid::new_v4().simple()),
+            "restored_active",
+            None,
+        )],
+    );
+    let (status, body) = post_batch(&app, &restored).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let status_value: String = sqlx::query_scalar("SELECT status FROM core.api_keys WHERE id = $1")
+        .bind(&key_id)
+        .fetch_one(&pool)
+        .await
+        .expect("key status");
+    assert_eq!(status_value, "active");
+
+    let backoff = envelope(
+        &format!("batch-backoff-{}", uuid::Uuid::new_v4().simple()),
+        vec![health(
+            &format!("evt-backoff-{}", uuid::Uuid::new_v4().simple()),
+            "transient_backoff_set",
+            Some("http_global"),
+        )],
+    );
+    let (status, body) = post_batch(&app, &backoff).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM core.api_key_transient_backoffs WHERE key_id = $1",
+            &key_id,
+        )
+        .await,
+        1
+    );
+
+    let clear = envelope(
+        &format!("batch-clear-{}", uuid::Uuid::new_v4().simple()),
+        vec![health(
+            &format!("evt-clear-{}", uuid::Uuid::new_v4().simple()),
+            "transient_backoff_cleared",
+            Some("http_global"),
+        )],
+    );
+    let (status, body) = post_batch(&app, &clear).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM core.api_key_transient_backoffs WHERE key_id = $1",
+            &key_id,
+        )
+        .await,
+        0
+    );
+
+    let quarantine = envelope(
+        &format!("batch-quarantine-{}", uuid::Uuid::new_v4().simple()),
+        vec![health(
+            &format!("evt-quarantine-{}", uuid::Uuid::new_v4().simple()),
+            "quarantined",
+            Some("invalid_api_key"),
+        )],
+    );
+    let (status, body) = post_batch(&app, &quarantine).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM core.api_key_quarantines WHERE key_id = $1 AND cleared_at IS NULL",
+            &key_id,
+        )
+        .await,
+        1
+    );
+
+    // Replaying the quarantine batch leaves the single quarantine row intact.
+    let (status, body) = post_batch(&app, &quarantine).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM core.api_key_quarantines WHERE key_id = $1 AND cleared_at IS NULL",
+            &key_id,
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn affinity_observe_and_rebalance_audit_events_materialize() {
+    if !pg_configured() {
+        return;
+    }
+    let (proxy, _temp_dir) = materializer_proxy().await;
+    let pool = materializer_pool().await;
+    let key_id = format!("key-aff-{}", uuid::Uuid::new_v4().simple());
+    seed_key(&pool, &key_id).await;
+    let plane = Arc::new(token_env(|| {
+        tavily_hikari::control::ControlPlane::from_proxy(&proxy)
+    }));
+    let app = tavily_hikari::control::internal_router(plane);
+    let subject = format!("sess-{}", uuid::Uuid::new_v4().simple());
+
+    let observe = envelope(
+        &format!("batch-aff-{}", uuid::Uuid::new_v4().simple()),
+        vec![UsageEvent::AffinityObserve(AffinityObserveEvent {
+            event_id: format!("evt-aff-{}", uuid::Uuid::new_v4().simple()),
+            binding_kind: "mcp_session".to_string(),
+            subject_hash: subject.clone(),
+            key_id: key_id.clone(),
+            observed_at: "2026-12-04T00:00:00Z".to_string(),
+            source_request_id: None,
+        })],
+    );
+    let (status, body) = post_batch(&app, &observe).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["materialization"], "applied", "{body}");
+    let bound: String = sqlx::query_scalar(
+        "SELECT upstream_key_id FROM core.mcp_sessions WHERE proxy_session_id = $1",
+    )
+    .bind(&subject)
+    .fetch_one(&pool)
+    .await
+    .expect("mcp session row");
+    assert_eq!(bound, key_id);
+
+    let audit_id = format!("evt-audit-{}", uuid::Uuid::new_v4().simple());
+    let mut audit = request_event(&audit_id, None, Vec::new());
+    audit.operational_class = Some("rebalance_audit".to_string());
+    audit.path = Some("/mcp".to_string());
+    audit.request_kind = None;
+    audit.outcome = "success".to_string();
+    let audit_batch = envelope(
+        &format!("batch-audit-{}", uuid::Uuid::new_v4().simple()),
+        vec![UsageEvent::RequestEvent(audit)],
+    );
+    let (status, body) = post_batch(&app, &audit_batch).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM observability.request_logs WHERE path = $1",
+            "/mcp",
+        )
+        .await
+            >= 1
+    );
+    let before = count(
+        &pool,
+        "SELECT COUNT(*) FROM observability.request_logs WHERE path = $1",
+        "/mcp",
+    )
+    .await;
+    let (status, body) = post_batch(&app, &audit_batch).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let after = count(
+        &pool,
+        "SELECT COUNT(*) FROM observability.request_logs WHERE path = $1",
+        "/mcp",
+    )
+    .await;
+    assert_eq!(before, after);
+}

@@ -283,6 +283,8 @@ pub(crate) enum UserBusinessCallEventBridgeReceipt {
         request_log_id: Option<i64>,
         reason: UserBusinessCallEventSkipReason,
     },
+    /// The dedicated core role appended the terminal attempt to its usage spool.
+    CoreSpooled { request_log_id: Option<i64> },
 }
 
 #[derive(Debug)]
@@ -3079,6 +3081,99 @@ mod core_data_plane_tests {
         .await
         .expect("assemble the core shell");
         (proxy, runtime, dir)
+    }
+
+    #[tokio::test]
+    async fn core_spools_terminal_attempts_and_key_health() {
+        use crate::models::{ApiKeyLease, AttemptAnalysis, KeyEffect, KeyHealthAction};
+        use axum::http::{Method, StatusCode};
+
+        let now = chrono::Utc::now().timestamp();
+        let (proxy, runtime, _dir) = core_proxy(core_snapshot(now)).await;
+
+        proxy
+            .record_token_attempt(
+                CORE_TOKEN_ID,
+                &Method::POST,
+                "/api/tavily/search",
+                None,
+                Some(200),
+                None,
+                true,
+                "success",
+                None,
+            )
+            .await
+            .expect("record token attempt");
+        proxy
+            .record_local_request_log_without_key(
+                None,
+                &Method::POST,
+                "/mcp",
+                None,
+                StatusCode::OK,
+                None,
+                b"{}",
+                b"{}",
+                "success",
+                None,
+                &[],
+                &[],
+                None,
+            )
+            .await
+            .expect("record local request log");
+        let lease = ApiKeyLease {
+            id: "key1".to_string(),
+            secret: "sk-secret".to_string(),
+        };
+        let analysis = AttemptAnalysis {
+            status: crate::OUTCOME_ERROR,
+            tavily_status_code: Some(432),
+            key_health_action: KeyHealthAction::MarkExhausted,
+            failure_kind: None,
+            key_effect: KeyEffect::none(),
+            api_key_id: Some("key1".to_string()),
+        };
+        proxy
+            .reconcile_key_health(&lease, "/api/tavily/search", &analysis, None)
+            .await
+            .expect("reconcile key health");
+
+        let records = runtime.spool().replay().expect("replay spool");
+        assert_eq!(records.len(), 3, "token, attempt, and key health events");
+        let token_event = records
+            .iter()
+            .find_map(|record| match &record.event {
+                hikari_protocol::UsageEvent::RequestEvent(event) if event.attempts.is_empty() => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .expect("token event");
+        assert_eq!(token_event.token_id.as_deref(), Some(CORE_TOKEN_ID));
+        assert_eq!(token_event.request_kind.as_deref(), Some("api:search"));
+        let attempt_event = records
+            .iter()
+            .find_map(|record| match &record.event {
+                hikari_protocol::UsageEvent::RequestEvent(event) if !event.attempts.is_empty() => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .expect("attempt event");
+        assert_eq!(attempt_event.attempts.len(), 1);
+        assert!(attempt_event.attempts[0].key_id.is_empty());
+        let health = records
+            .iter()
+            .find_map(|record| match &record.event {
+                hikari_protocol::UsageEvent::KeyHealth(event) => Some(event),
+                _ => None,
+            })
+            .expect("key health event");
+        assert_eq!(health.key_id, "key1");
+        assert_eq!(health.outcome, crate::core::KEY_HEALTH_MARKED_EXHAUSTED);
+        assert_eq!(health.scope.as_deref(), Some("quota"));
     }
 
     #[tokio::test]
