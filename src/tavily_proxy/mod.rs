@@ -1797,15 +1797,27 @@ impl TokenRequestLimit {
         let subject = self.resolve_subject_for_token(token_id).await?;
         let request_limit = self.current_request_limit();
         Ok(self
-            .backend
+            .check_for_subject(&subject, now_ts, request_limit)
+            .await)
+    }
+
+    /// Counts and checks one raw request against an explicit subject and limit.
+    /// Core resolves both from the snapshot instead of the store.
+    pub(crate) async fn check_for_subject(
+        &self,
+        subject: &RequestRateSubject,
+        now_ts: i64,
+        request_limit: i64,
+    ) -> TokenHourlyRequestVerdict {
+        self.backend
             .check(
-                &subject,
+                subject,
                 now_ts,
-                request_limit,
+                request_limit.max(REQUEST_RATE_LIMIT_MIN),
                 self.window_minutes,
                 self.window_secs,
             )
-            .await)
+            .await
     }
 
     /// Read-only snapshot of rolling request-rate usage for a set of tokens.
@@ -2361,13 +2373,7 @@ impl TavilyProxy {
         let QuotaSubject::Account(user_id) = subject else {
             return Ok(None);
         };
-        let limit = self
-            .store()?
-            .resolve_account_quota_resolution(user_id)
-            .await?
-            .effective
-            .business_calls_1h_limit
-            .max(0);
+        let limit = self.business_calls_1h_limit_for_account(user_id).await?;
         let summary = self
             .user_business_calls_1h_window
             .enforcement_summary_for_user(user_id, limit)
@@ -2375,11 +2381,50 @@ impl TavilyProxy {
         Ok(Some(BusinessCalls1hLimitVerdict::new(summary)))
     }
 
+    /// Effective 1h business-call limit for a billed account. Core reads the value the
+    /// control plane wrote into the snapshot; control/all keep resolving it from the store.
+    async fn business_calls_1h_limit_for_account(&self, user_id: &str) -> Result<i64, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            if core.account_entry(user_id).is_none() {
+                return Ok(0);
+            }
+            return Ok(core
+                .account_business_calls_1h_limit(user_id)
+                .unwrap_or_else(crate::effective_token_hourly_limit));
+        }
+        Ok(self
+            .store()?
+            .resolve_account_quota_resolution(user_id)
+            .await?
+            .effective
+            .business_calls_1h_limit
+            .max(0))
+    }
+
+    /// Resolves the quota subject for a token without touching the store in core.
+    async fn quota_subject_for_token(&self, token_id: &str) -> Result<QuotaSubject, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            if core.snapshot().is_none() {
+                return Err(ProxyError::StoreUnavailable);
+            }
+            if let Some(user_id) = core.token_account_id(token_id) {
+                return Ok(QuotaSubject::Account(user_id));
+            }
+            if core.token_entry(token_id).is_none() {
+                return Err(ProxyError::QuotaDataMissing {
+                    reason: format!("token {token_id} is missing from the snapshot"),
+                });
+            }
+            return Ok(QuotaSubject::Token(token_id.to_string()));
+        }
+        self.token_quota.resolve_subject(token_id).await
+    }
+
     pub async fn peek_token_business_calls_1h_limit(
         &self,
         token_id: &str,
     ) -> Result<Option<BusinessCalls1hLimitVerdict>, ProxyError> {
-        let subject = self.token_quota.resolve_subject(token_id).await?;
+        let subject = self.quota_subject_for_token(token_id).await?;
         self.business_calls_1h_limit_verdict_for_subject(&subject)
             .await
     }
@@ -2400,13 +2445,7 @@ impl TavilyProxy {
         let QuotaSubject::Account(user_id) = subject else {
             return Ok(BusinessCalls1hReservationOutcome::NotApplicable);
         };
-        let limit = self
-            .store()?
-            .resolve_account_quota_resolution(user_id)
-            .await?
-            .effective
-            .business_calls_1h_limit
-            .max(0);
+        let limit = self.business_calls_1h_limit_for_account(user_id).await?;
         Ok(self
             .user_business_calls_1h_window
             .reserve_for_user(user_id, limit)
@@ -2417,7 +2456,7 @@ impl TavilyProxy {
         &self,
         token_id: &str,
     ) -> Result<BusinessCalls1hReservationOutcome, ProxyError> {
-        let subject = self.token_quota.resolve_subject(token_id).await?;
+        let subject = self.quota_subject_for_token(token_id).await?;
         self.reserve_business_calls_1h_limit_for_subject(&subject)
             .await
     }
@@ -2933,5 +2972,335 @@ mod store_optional_shell_tests {
             matches!(verdict, Err(ProxyError::StoreUnavailable)),
             "control-only quota read must report StoreUnavailable: {verdict:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod core_data_plane_tests {
+    use super::*;
+    use crate::core::cache::{CONFIG_SCHEMA_VERSION, SnapshotSource, compute_config_hash, rfc3339};
+    use crate::core::{CoreRuntime, CoreRuntimeConfig};
+    use axum::http::{HeaderMap, HeaderValue};
+    use hikari_protocol::{
+        ConfigAccount, ConfigSnapshot, ConfigToken, PROTOCOL_VERSION, ScopeMode,
+    };
+
+    const CORE_TOKEN_ID: &str = "tok1";
+    const CORE_TOKEN_SECRET: &str = "th-tok1-secret";
+
+    fn core_snapshot(now: i64) -> ConfigSnapshot {
+        let mut snapshot = ConfigSnapshot {
+            protocol_version: PROTOCOL_VERSION,
+            config_schema_version: CONFIG_SCHEMA_VERSION,
+            revision: 1,
+            issued_at: rfc3339(now - 10),
+            refresh_after: rfc3339(now + 300),
+            expires_at: rfc3339(now + 1_800),
+            signature: None,
+            features: vec!["mcp".to_string(), "http_tavily".to_string()],
+            lease_policy: hikari_protocol::LeasePolicy {
+                grant_block_credits: 10,
+                grant_block_raw_requests: 10,
+                grant_block_business_calls: 10,
+                lease_ttl_secs: 600,
+                control_timeout_ms: 150,
+            },
+            tokens: vec![ConfigToken {
+                id: CORE_TOKEN_ID.to_string(),
+                secret_sha256: format!("sha256:{:x}", Sha256::digest(CORE_TOKEN_SECRET.as_bytes())),
+                enabled: true,
+                user_id: None,
+                scope_mode: ScopeMode::Limited,
+                limits: None,
+            }],
+            accounts: Vec::new(),
+            keys: Vec::new(),
+            settings: serde_json::json!({}),
+            routing: serde_json::json!({}),
+            upstream: serde_json::json!({}),
+            forward_proxy: None,
+            retention: serde_json::json!({}),
+            affinity_epoch: 1,
+            config_hash: String::new(),
+        };
+        snapshot.config_hash = compute_config_hash(&snapshot);
+        snapshot
+    }
+
+    fn rehash(snapshot: &mut ConfigSnapshot) {
+        snapshot.config_hash = compute_config_hash(snapshot);
+    }
+
+    fn bound_account(enabled: bool, business_calls_1h: i64) -> ConfigAccount {
+        ConfigAccount {
+            id: "usr1".to_string(),
+            enabled,
+            scope_mode: ScopeMode::Limited,
+            limits: Some(serde_json::json!({"business_calls_1h": business_calls_1h})),
+        }
+    }
+
+    async fn core_proxy(
+        mut snapshot: ConfigSnapshot,
+    ) -> (TavilyProxy, Arc<CoreRuntime>, tempfile::TempDir) {
+        let now = chrono::Utc::now().timestamp();
+        snapshot.issued_at = rfc3339(now - 10);
+        snapshot.refresh_after = rfc3339(now + 300);
+        snapshot.expires_at = rfc3339(now + 1_800);
+        rehash(&mut snapshot);
+        let dir = tempfile::tempdir().expect("create core state dir");
+        let runtime = CoreRuntime::open(CoreRuntimeConfig::offline(
+            dir.path().to_path_buf(),
+            "core-data-plane-test",
+        ))
+        .expect("open offline core runtime");
+        let raw = serde_json::to_vec(&snapshot).expect("snapshot json");
+        runtime
+            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
+            .expect("apply snapshot");
+        let proxy = TavilyProxy::for_core(
+            "https://api.tavily.com",
+            TavilyProxyOptions::from_database_path("unused.db"),
+            runtime.clone(),
+        )
+        .await
+        .expect("assemble the core shell");
+        (proxy, runtime, dir)
+    }
+
+    #[tokio::test]
+    async fn core_auth_follows_the_snapshot_account_state() {
+        let now = chrono::Utc::now().timestamp();
+
+        let mut enabled = core_snapshot(now);
+        enabled.tokens[0].user_id = Some("usr1".to_string());
+        enabled.accounts = vec![bound_account(true, 10)];
+        let (proxy, _, _dir) = core_proxy(enabled).await;
+        assert!(
+            proxy
+                .validate_access_token(CORE_TOKEN_SECRET)
+                .await
+                .expect("core auth"),
+            "an enabled bound account authenticates its token"
+        );
+
+        let mut disabled = core_snapshot(now);
+        disabled.tokens[0].user_id = Some("usr1".to_string());
+        disabled.accounts = vec![bound_account(false, 10)];
+        let (proxy, _, _dir) = core_proxy(disabled).await;
+        assert!(
+            !proxy
+                .validate_access_token(CORE_TOKEN_SECRET)
+                .await
+                .expect("core auth"),
+            "a disabled bound account rejects its token"
+        );
+
+        let mut missing = core_snapshot(now);
+        missing.tokens[0].user_id = Some("usr1".to_string());
+        let (proxy, _, _dir) = core_proxy(missing).await;
+        assert!(
+            !proxy
+                .validate_access_token(CORE_TOKEN_SECRET)
+                .await
+                .expect("core auth"),
+            "a bound token whose account is missing fails closed"
+        );
+
+        let (proxy, _, _dir) = core_proxy(core_snapshot(now)).await;
+        assert!(
+            proxy
+                .validate_access_token(CORE_TOKEN_SECRET)
+                .await
+                .expect("core auth"),
+            "an unbound token needs no account"
+        );
+        assert!(
+            !proxy
+                .validate_access_token("th-tok1-wrong-secret")
+                .await
+                .expect("core auth"),
+            "a wrong secret never authenticates"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_hourly_requests_use_the_snapshot_limit_and_local_window() {
+        let now = chrono::Utc::now().timestamp();
+        let mut snapshot = core_snapshot(now);
+        snapshot.tokens[0].limits = Some(serde_json::json!({"raw_requests_hour": 1}));
+        let (proxy, _, _dir) = core_proxy(snapshot).await;
+
+        let first = proxy
+            .check_token_hourly_requests(CORE_TOKEN_ID)
+            .await
+            .expect("first request");
+        assert!(first.allowed, "the first request fits the snapshot limit");
+        assert_eq!(first.hourly_limit, 1, "the snapshot limit wins over env");
+
+        let second = proxy
+            .check_token_hourly_requests(CORE_TOKEN_ID)
+            .await
+            .expect("second request");
+        assert!(
+            !second.allowed,
+            "the rolling local window rejects the second"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_business_calls_use_the_snapshot_limit_and_local_window() {
+        let now = chrono::Utc::now().timestamp();
+        let mut snapshot = core_snapshot(now);
+        snapshot.tokens[0].user_id = Some("usr1".to_string());
+        snapshot.tokens[0].scope_mode = ScopeMode::Unlimited;
+        snapshot.accounts = vec![bound_account(true, 1)];
+        let (proxy, _, _dir) = core_proxy(snapshot).await;
+
+        let peek = proxy
+            .peek_token_business_calls_1h_limit(CORE_TOKEN_ID)
+            .await
+            .expect("peek business calls")
+            .expect("a bound token has an account limit");
+        assert_eq!(peek.summary.limit, 1);
+
+        let first = proxy
+            .reserve_token_business_calls_1h_limit(CORE_TOKEN_ID)
+            .await
+            .expect("first reservation");
+        let BusinessCalls1hReservationOutcome::Reserved(first) = first else {
+            panic!("the first business call fits the limit");
+        };
+        let second = proxy
+            .reserve_token_business_calls_1h_limit(CORE_TOKEN_ID)
+            .await
+            .expect("second reservation");
+        assert!(
+            matches!(second, BusinessCalls1hReservationOutcome::Denied(_)),
+            "the live reservation counts against the 1h window"
+        );
+
+        proxy
+            .release_business_calls_1h_reservation(Some(first))
+            .await;
+        let third = proxy
+            .reserve_token_business_calls_1h_limit(CORE_TOKEN_ID)
+            .await
+            .expect("third reservation");
+        let BusinessCalls1hReservationOutcome::Reserved(third) = third else {
+            panic!("releasing the reservation frees the window");
+        };
+        proxy
+            .finalize_business_calls_1h_reservation_from_status(Some(third), "success", None)
+            .await;
+
+        let peek = proxy
+            .peek_token_business_calls_1h_limit(CORE_TOKEN_ID)
+            .await
+            .expect("peek after finalize")
+            .expect("a bound token has an account limit");
+        assert_eq!(peek.summary.total_count, 1);
+    }
+
+    #[tokio::test]
+    async fn core_quota_preflight_dispatches_billing_subject_prefixes() {
+        let now = chrono::Utc::now().timestamp();
+        let mut snapshot = core_snapshot(now);
+        snapshot.tokens[0].user_id = Some("usr1".to_string());
+        snapshot.tokens[0].scope_mode = ScopeMode::Unlimited;
+        snapshot.accounts = vec![bound_account(true, 10)];
+        let (proxy, _, _dir) = core_proxy(snapshot).await;
+
+        for subject in ["account:usr1", "token:tok1"] {
+            let verdict = proxy
+                .peek_token_quota_for_subject(subject)
+                .await
+                .unwrap_or_else(|error| panic!("{subject} must dispatch in core: {error}"));
+            assert!(
+                !verdict.allowed,
+                "the offline journal has no credits for {subject}"
+            );
+        }
+        let error = proxy
+            .peek_token_quota_for_subject("usr1")
+            .await
+            .expect_err("a billing subject needs its prefix");
+        assert!(
+            matches!(error, ProxyError::QuotaDataMissing { .. }),
+            "an unprefixed subject is rejected, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_project_id_header_derives_from_the_snapshot() {
+        let now = chrono::Utc::now().timestamp();
+        let mut fixed = core_snapshot(now);
+        fixed.settings = serde_json::json!({
+            "upstream_project_id_mode": "fixed",
+            "upstream_project_id_fixed_value": "proj-fixed",
+        });
+        let (proxy, _, _dir) = core_proxy(fixed).await;
+        let mut sanitized = crate::SanitizedHeaders {
+            headers: HeaderMap::new(),
+            forwarded: Vec::new(),
+            dropped: Vec::new(),
+        };
+        let project_id = proxy
+            .apply_upstream_project_id_header(
+                &mut sanitized,
+                &HeaderMap::new(),
+                Some(CORE_TOKEN_ID),
+            )
+            .await
+            .expect("fixed project id");
+        assert_eq!(project_id.as_deref(), Some("proj-fixed"));
+        assert_eq!(
+            sanitized
+                .headers
+                .get("x-project-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("proj-fixed")
+        );
+
+        let mut derived = core_snapshot(now);
+        derived.settings = serde_json::json!({"upstream_project_id_mode": "accessToken"});
+        let (mut proxy, runtime, _dir) = core_proxy(derived).await;
+        let (clock, _manual) = BackendTime::manual_from_ts(now);
+        proxy.backend_time = clock;
+        let period = crate::upstream_privacy::business_period_for_timestamp(now);
+        let expected = runtime
+            .derive_upstream_project_id(CORE_TOKEN_ID, &period.code)
+            .expect("snapshot derivation");
+        let mut sanitized = crate::SanitizedHeaders {
+            headers: HeaderMap::new(),
+            forwarded: Vec::new(),
+            dropped: Vec::new(),
+        };
+        let project_id = proxy
+            .apply_upstream_project_id_header(
+                &mut sanitized,
+                &HeaderMap::new(),
+                Some(CORE_TOKEN_ID),
+            )
+            .await
+            .expect("derived project id");
+        assert_eq!(project_id.as_deref(), Some(expected.as_str()));
+        assert!(!expected.is_empty(), "the derived id is a non-empty HMAC");
+
+        let mut passthrough = core_snapshot(now);
+        passthrough.settings = serde_json::json!({"upstream_project_id_mode": "passthrough"});
+        let (proxy, _, _dir) = core_proxy(passthrough).await;
+        let mut original = HeaderMap::new();
+        original.insert("x-project-id", HeaderValue::from_static("caller-project"));
+        let mut sanitized = crate::SanitizedHeaders {
+            headers: HeaderMap::new(),
+            forwarded: Vec::new(),
+            dropped: Vec::new(),
+        };
+        let project_id = proxy
+            .apply_upstream_project_id_header(&mut sanitized, &original, Some(CORE_TOKEN_ID))
+            .await
+            .expect("passthrough project id");
+        assert_eq!(project_id.as_deref(), Some("caller-project"));
     }
 }

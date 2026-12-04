@@ -1399,24 +1399,43 @@ impl TavilyProxy {
     ) -> Result<TokenQuotaVerdict, ProxyError> {
         if let Some(core) = self.core_runtime() {
             let now = self.backend_time.now_ts();
-            if !core.has_local_quota(billing_subject, now)
-                && let Err(error) = core
-                    .ensure_quota_block(billing_subject, "preflight")
-                    .await
-            {
-                tracing::warn!(
-                    component = "core",
-                    event = "lease_grant_failed",
-                    subject = %billing_subject,
-                    err = %error,
-                    "core lease grant failed; the local journal remains the only capacity"
-                );
-            }
-            if let Some(verdict) = core
-                .quota_verdict_for_token(billing_subject, now)
-                .or_else(|| core.quota_verdict_for_account(billing_subject, now))
-            {
-                return Ok(verdict);
+            let subject = QuotaSubject::from_billing_subject(billing_subject)?;
+            match &subject {
+                QuotaSubject::Token(token_id) => {
+                    if !core.has_local_quota(token_id, now)
+                        && let Err(error) =
+                            core.ensure_quota_block(token_id, "preflight").await
+                    {
+                        tracing::warn!(
+                            component = "core",
+                            event = "lease_grant_failed",
+                            token_id = %token_id,
+                            err = %error,
+                            "core lease grant failed; the local journal remains the only capacity"
+                        );
+                    }
+                    if let Some(verdict) = core.quota_verdict_for_token(token_id, now) {
+                        return Ok(verdict);
+                    }
+                }
+                QuotaSubject::Account(user_id) => {
+                    if !core.has_local_account_quota(user_id, now)
+                        && let Err(error) = core
+                            .ensure_quota_block_for_account(user_id, "preflight")
+                            .await
+                    {
+                        tracing::warn!(
+                            component = "core",
+                            event = "lease_grant_failed",
+                            account_id = %user_id,
+                            err = %error,
+                            "core lease grant failed; the local journal remains the only capacity"
+                        );
+                    }
+                    if let Some(verdict) = core.quota_verdict_for_account(user_id, now) {
+                        return Ok(verdict);
+                    }
+                }
             }
         }
         let now = self.backend_time.now_utc();

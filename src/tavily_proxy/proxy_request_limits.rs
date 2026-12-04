@@ -742,6 +742,22 @@ impl TavilyProxy {
         &self,
         token_id: &str,
     ) -> Result<TokenHourlyRequestVerdict, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            if core.snapshot().is_none() {
+                return Err(ProxyError::StoreUnavailable);
+            }
+            let subject = match core.token_account_id(token_id) {
+                Some(user_id) => RequestRateSubject::user(&user_id),
+                None => RequestRateSubject::token(token_id),
+            };
+            let request_limit = core
+                .token_hourly_request_limit(token_id)
+                .unwrap_or_else(|| self.token_request_limit.current_request_limit());
+            return Ok(self
+                .token_request_limit
+                .check_for_subject(&subject, self.backend_time.now_ts(), request_limit)
+                .await);
+        }
         self.token_request_limit.check(token_id).await
     }
 
@@ -1693,7 +1709,7 @@ impl TavilyProxy {
     ) -> Result<Option<String>, ProxyError> {
         sanitized.headers.remove("x-project-id");
         sanitized.forwarded.retain(|name| name != "x-project-id");
-        let settings = self.store()?.get_system_settings().await?;
+        let settings = self.get_system_settings().await?;
         let project_id = match settings.upstream_project_id_mode {
             UpstreamProjectIdMode::Passthrough => original_headers
                 .get("x-project-id")
@@ -1705,11 +1721,20 @@ impl TavilyProxy {
             UpstreamProjectIdMode::AccessToken => {
                 if let Some(token_id) = auth_token_id {
                     let period = business_period_for_timestamp(self.backend_time.now_ts());
-                    Some(
-                        self.store()?
-                            .derive_upstream_project_id(token_id, &period.code)
-                            .await?,
-                    )
+                    if let Some(core) = self.core_runtime() {
+                        Some(core.derive_upstream_project_id(token_id, &period.code).ok_or(
+                            ProxyError::QuotaDataMissing {
+                                reason: "core snapshot is unavailable for the project id"
+                                    .to_string(),
+                            },
+                        )?)
+                    } else {
+                        Some(
+                            self.store()?
+                                .derive_upstream_project_id(token_id, &period.code)
+                                .await?,
+                        )
+                    }
                 } else {
                     None
                 }

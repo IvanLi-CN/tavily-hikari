@@ -2046,12 +2046,10 @@ impl TavilyProxy {
         &self,
         token_id: &str,
     ) -> Result<String, ProxyError> {
-        Ok(
-            match self.store()?.find_user_id_by_token_fresh(token_id).await? {
-                Some(user_id) => QuotaSubject::Account(user_id).billing_subject(),
-                None => QuotaSubject::Token(token_id.to_string()).billing_subject(),
-            },
-        )
+        Ok(self
+            .quota_subject_for_token(token_id)
+            .await?
+            .billing_subject())
     }
 
     pub(crate) async fn reconcile_pending_billing_for_subject(

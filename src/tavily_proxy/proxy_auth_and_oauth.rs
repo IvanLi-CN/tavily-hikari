@@ -13,6 +13,11 @@ impl TavilyProxy {
     /// Validate an access token in format `th-<id>-<secret>` and record usage.
     /// Returns true if valid and enabled.
     pub async fn validate_access_token(&self, token: &str) -> Result<bool, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            return Ok(core
+                .authenticate_token(token, self.backend_time.now_ts())
+                .is_some());
+        }
         self.store()?.validate_access_token(token).await
     }
 

@@ -8,12 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use hikari_protocol::{
     BuildInfo, ConfigAccount, ConfigKey, ConfigSnapshot, ConfigToken, DesiredState, ErrorEnvelope,
     Heartbeat, HeartbeatPayload, HeartbeatResponse, HeartbeatType, LeasePolicy, LeaseScope,
-    LeaseSettlement, PROTOCOL_VERSION, QuotaAmounts, QuotaWindow, RegisterRequest, ScopeMode,
-    SpoolSummary, UsageBatch, UsageBatchPayload, UsageBatchType, UsageEvent,
+    LeaseSettlement, LeaseSubject, LeaseSubjects, PROTOCOL_VERSION, QuotaAmounts, QuotaWindow,
+    RegisterRequest, ScopeMode, SpoolSummary, UsageBatch, UsageBatchPayload, UsageBatchType,
+    UsageEvent,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -143,7 +145,6 @@ pub struct SnapshotToken {
     pub user_id: Option<String>,
     pub scope_mode: ScopeMode,
     pub account_scope_mode: ScopeMode,
-    pub account_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -419,12 +420,17 @@ impl CoreRuntime {
             .user_id
             .as_deref()
             .and_then(|user_id| snapshot.snapshot.accounts.iter().find(|a| a.id == user_id));
+        // A token bound to an account only authenticates while that account exists and is
+        // enabled. A bound token whose account is missing is an inconsistent snapshot and
+        // fails closed, exactly like a disabled account.
+        if entry.user_id.is_some() && !account.is_some_and(|account| account.enabled) {
+            return None;
+        }
         Some(SnapshotToken {
             token_id: entry.id.clone(),
             user_id: entry.user_id.clone(),
             scope_mode: entry.scope_mode,
             account_scope_mode: account.map(|a| a.scope_mode).unwrap_or(ScopeMode::Absent),
-            account_enabled: account.map(|a| a.enabled).unwrap_or(true),
         })
     }
 
@@ -444,6 +450,43 @@ impl CoreRuntime {
             .iter()
             .find(|token| token.id == token_id)
             .cloned()
+    }
+
+    /// Hourly raw-request limit the control plane wrote into the snapshot for this token.
+    pub fn token_hourly_request_limit(&self, token_id: &str) -> Option<i64> {
+        snapshot_limit(&self.token_entry(token_id)?.limits, "raw_requests_hour")
+    }
+
+    /// Hourly business-call limit for an unbound token.
+    pub fn token_business_calls_1h_limit(&self, token_id: &str) -> Option<i64> {
+        snapshot_limit(&self.token_entry(token_id)?.limits, "business_calls_1h")
+    }
+
+    /// Effective hourly business-call limit for a billed account.
+    pub fn account_business_calls_1h_limit(&self, account_id: &str) -> Option<i64> {
+        snapshot_limit(&self.account_entry(account_id)?.limits, "business_calls_1h")
+    }
+
+    /// Derives the upstream `x-project-id` from snapshot data only.
+    ///
+    /// The control plane may ship `upstream_project_id_hmac_secret_v1` (base64url, no pad)
+    /// in `settings`. Older snapshots do not carry it; the snapshot content hash then acts
+    /// as the deterministic per-revision secret so core never falls back to the database.
+    pub fn derive_upstream_project_id(&self, token_id: &str, period_code: &str) -> Option<String> {
+        let snapshot = self.snapshot()?;
+        let secret = snapshot
+            .snapshot
+            .settings
+            .get("upstream_project_id_hmac_secret_v1")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|encoded| URL_SAFE_NO_PAD.decode(encoded).ok())
+            .filter(|secret| secret.len() == 32)
+            .unwrap_or_else(|| Sha256::digest(snapshot.snapshot.config_hash.as_bytes()).to_vec());
+        Some(crate::upstream_privacy::derive_access_token_project_id(
+            &secret,
+            token_id,
+            period_code,
+        ))
     }
 
     /// Builds a quota verdict from the local lease journal. Limits are the locally
@@ -524,6 +567,55 @@ impl CoreRuntime {
             .is_some_and(|verdict| verdict.allowed && verdict.monthly_limit > 0)
     }
 
+    pub fn has_local_account_quota(&self, account_id: &str, now: i64) -> bool {
+        self.quota_verdict_for_account(account_id, now)
+            .is_some_and(|verdict| verdict.allowed && verdict.monthly_limit > 0)
+    }
+
+    /// Ensures at least one control lease block exists for a billed account.
+    pub async fn ensure_quota_block_for_account(
+        &self,
+        account_id: &str,
+        request_kind: &str,
+    ) -> Result<(), LeaseDenial> {
+        let Some(account) = self.account_entry(account_id) else {
+            return Ok(());
+        };
+        if account.scope_mode != ScopeMode::Limited || !account.enabled {
+            return Ok(());
+        }
+        let snapshot = self.snapshot().ok_or(LeaseDenial::StaleSnapshot)?;
+        let now = now_ts();
+        let subjects = LeaseSubjects {
+            user: Some(LeaseSubject {
+                id: Some(account.id),
+                mode: ScopeMode::Limited,
+                requested: Some(QuotaAmounts {
+                    credits: 1,
+                    raw_requests: 1,
+                    business_calls: 1,
+                }),
+            }),
+            token: Some(LeaseSubject {
+                id: None,
+                mode: ScopeMode::Absent,
+                requested: None,
+            }),
+        };
+        self.leases
+            .request_block(
+                &subjects,
+                snapshot.revision(),
+                QuotaWindow {
+                    month_start: month_start_utc(now),
+                    month_end: month_end_utc(now),
+                },
+                now,
+                request_kind,
+            )
+            .await
+    }
+
     fn quota_verdict_from_entries(
         &self,
         token: Option<&ConfigToken>,
@@ -532,7 +624,6 @@ impl CoreRuntime {
     ) -> crate::TokenQuotaVerdict {
         let window_start = month_start_utc(now);
         let mut credits = i64::MAX / 4;
-        let mut raw_requests = i64::MAX / 4;
         let mut business_calls = i64::MAX / 4;
         let mut limited = false;
         if let Some(token) = token
@@ -543,7 +634,6 @@ impl CoreRuntime {
                 .leases
                 .available(LeaseScope::Token, &token.id, window_start, now);
             credits = credits.min(available.credits);
-            raw_requests = raw_requests.min(available.raw_requests);
             business_calls = business_calls.min(available.business_calls);
         }
         if let Some(account) = account
@@ -567,8 +657,20 @@ impl CoreRuntime {
                 i64::MAX / 4,
             );
         }
-        let _ = business_calls;
-        crate::TokenQuotaVerdict::new(0, raw_requests, 0, credits, 0, credits)
+        // The verdict's hourly window is the 1h business-call window; raw requests are
+        // enforced by `check_token_hourly_requests` and have no slot here.
+        if token.is_some_and(|token| token.scope_mode == ScopeMode::Limited) {
+            crate::TokenQuotaVerdict::new(0, business_calls, 0, credits, 0, credits)
+        } else {
+            crate::TokenQuotaVerdict::new_without_hourly_enforcement(
+                0,
+                business_calls,
+                0,
+                credits,
+                0,
+                credits,
+            )
+        }
     }
 
     /// Consumes actual credits plus one raw/business call from every limited scope.
@@ -1069,6 +1171,14 @@ fn matches_hash(entry: &ConfigToken, digest: &str, token: &str) -> bool {
 
 fn sha256_hex(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+fn snapshot_limit(limits: &Option<serde_json::Value>, key: &str) -> Option<i64> {
+    limits
+        .as_ref()?
+        .get(key)
+        .and_then(serde_json::Value::as_i64)
+        .map(|limit| limit.max(0))
 }
 
 fn key_usable(key: &ConfigKey, now: i64) -> bool {
