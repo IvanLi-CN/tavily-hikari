@@ -7,6 +7,7 @@
 //! usage spool that is replayed after a crash.
 
 pub mod api;
+pub mod billing;
 pub mod cache;
 pub mod client;
 pub mod crypto;
@@ -17,8 +18,9 @@ pub mod spool;
 #[cfg(test)]
 mod contract_tests;
 
+pub use billing::{BillingSettleOutcome, PendingBilling};
 pub use cache::{CachedSnapshot, SnapshotCache, SnapshotMeta, SnapshotSource};
 pub use client::{ConfigFetch, ControlClient, ControlError, RegisterReply, UsageAck};
 pub use lease::{HeldLease, LeaseDenial, LeaseJournal, LeaseManager, LeaseReservation};
-pub use runtime::{CoreRuntime, CoreRuntimeConfig, CoreStatus};
+pub use runtime::{CoreBillingHold, CoreRuntime, CoreRuntimeConfig, CoreStatus};
 pub use spool::{SpoolLimits, SpoolRecord, UsageSpool};

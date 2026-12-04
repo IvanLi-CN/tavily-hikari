@@ -1027,7 +1027,9 @@ impl QuotaSubjectLockGuard {
 pub struct TokenBillingGuard {
     billing_subject: String,
     _local: tokio::sync::OwnedMutexGuard<()>,
-    _subject_lock: QuotaSubjectLockGuard,
+    /// Store-backed roles serialize the subject across processes with a database lease.
+    /// The dedicated core role has no store and relies on the in-process mutex alone.
+    _subject_lock: Option<QuotaSubjectLockGuard>,
 }
 
 impl TokenBillingGuard {
@@ -1036,7 +1038,10 @@ impl TokenBillingGuard {
     }
 
     pub fn ensure_live(&self) -> Result<(), ProxyError> {
-        self._subject_lock.ensure_live()
+        match self._subject_lock.as_ref() {
+            Some(guard) => guard.ensure_live(),
+            None => Ok(()),
+        }
     }
 }
 

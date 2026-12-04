@@ -46,6 +46,12 @@ impl ControlError {
         }
     }
 
+    /// Transport failures are safe to retry: the control lease endpoint replays the
+    /// previously committed decision for the same logical `request_id`.
+    pub fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+
     pub fn is_stale(&self) -> bool {
         matches!(
             self,

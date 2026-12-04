@@ -950,7 +950,10 @@ async fn proxy_tavily_http_endpoint(
                 if !using_dev_open_admin_fallback {
                     let blocked = quota_would_exceed(&verdict, reserved_credits);
 
-                    if blocked {
+                    // The core role reserves lease capacity below; its hold is the
+                    // authoritative verdict and may top up a nearly drained block from
+                    // control. Store-backed roles keep the local preflight rejection.
+                    if blocked && state.proxy.core_runtime().is_none() {
                         let _ = state
                             .proxy
                             .record_token_attempt(
@@ -1001,6 +1004,50 @@ async fn proxy_tavily_http_endpoint(
             }
         }
     }
+
+    // Core reserves the request's expected credits from the local lease journal before
+    // the upstream call. The hold is released on any early return and converted into the
+    // terminal charge during settlement. Store-backed roles keep their preflight path.
+    let _quota_hold = if let Some(tid) = auth_token_id.as_deref()
+        && !using_dev_open_admin_fallback
+    {
+        match state
+            .proxy
+            .hold_token_quota(tid, billing_subject.as_deref(), reserved_credits, &path)
+            .await
+        {
+            Ok(hold) => hold,
+            Err(err) => {
+                eprintln!("token quota lease hold failed for {path}: {err}");
+                let _ = state
+                    .proxy
+                    .record_token_attempt(
+                        tid,
+                        &method,
+                        &path,
+                        None,
+                        Some(StatusCode::TOO_MANY_REQUESTS.as_u16() as i64),
+                        None,
+                        true,
+                        "quota_exhausted",
+                        Some("quota exhausted for this token"),
+                    )
+                    .await;
+                let payload = json!({
+                    "error": "quota_exhausted",
+                    "message": "quota exhausted for this token",
+                });
+                let resp = Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(CONTENT_TYPE, "application/json; charset=utf-8")
+                    .body(Body::from(payload.to_string()))
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                return Ok(resp);
+            }
+        }
+    } else {
+        None
+    };
 
     let mut business_calls_reservation = None;
     if let Some(ref tid) = auth_token_id

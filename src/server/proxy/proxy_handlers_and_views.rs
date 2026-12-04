@@ -967,7 +967,13 @@ async fn proxy_handler(
                             quota_exhausted_now(&verdict)
                         };
 
-                        if blocked {
+                        // A core hold below is the authoritative verdict when the batch
+                        // has reserved credits: it may top up a nearly drained block
+                        // from control. Without a hold the local preflight still rejects.
+                        let core_hold_covers_preflight = state.proxy.core_runtime().is_some()
+                            && reserved_billable_credits.is_some()
+                            && token_id.is_some();
+                        if blocked && !core_hold_covers_preflight {
                             let message =
                                 build_quota_error_message(&verdict, reserved_billable_credits);
                             let _ = state
@@ -999,6 +1005,54 @@ async fn proxy_handler(
             }
         }
     }
+
+    // Core holds the batch's expected credits in the local lease journal for the whole
+    // upstream call. The hold is released on every early return and charged at settlement.
+    let _quota_hold = if billable_flag && !using_dev_open_admin_fallback {
+        match (token_id.as_deref(), reserved_billable_credits) {
+            (Some(tid), Some(reserved_credits)) => {
+                match state
+                    .proxy
+                    .hold_token_quota(
+                        tid,
+                        billing_subject.as_deref(),
+                        reserved_credits,
+                        &path,
+                    )
+                    .await
+                {
+                    Ok(hold) => hold,
+                    Err(err) => {
+                        eprintln!("mcp quota lease hold failed for {path}: {err}");
+                        let verdict = _quota_verdict.clone().unwrap_or_else(|| {
+                            TokenQuotaVerdict::new_without_hourly_enforcement(0, 0, 0, 0, 0, 0)
+                        });
+                        let message =
+                            build_quota_error_message(&verdict, Some(reserved_credits));
+                        let _ = state
+                            .proxy
+                            .record_token_attempt_with_kind(
+                                tid,
+                                &method,
+                                &path,
+                                query.as_deref(),
+                                Some(StatusCode::TOO_MANY_REQUESTS.as_u16() as i64),
+                                None,
+                                true,
+                                "quota_exhausted",
+                                Some(&message),
+                                &request_kind,
+                            )
+                            .await;
+                        return quota_exceeded_response(&verdict, Some(reserved_credits));
+                    }
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     let mut business_calls_reservation = None;
     if let Some(tid) = token_id.as_deref()

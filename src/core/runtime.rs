@@ -23,6 +23,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use super::billing::{BillingBook, BillingSettleOutcome, PendingBilling};
 use super::cache::{
     CONFIG_SCHEMA_VERSION, CachedSnapshot, SnapshotCache, SnapshotError, SnapshotSource, rfc3339,
 };
@@ -184,6 +185,7 @@ pub struct CoreRuntime {
     affinity_epoch: AtomicU64,
     key_rotation: AtomicU64,
     config_source: RwLock<String>,
+    billing: Mutex<BillingBook>,
     shutdown: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -277,6 +279,7 @@ impl CoreRuntime {
             affinity_epoch: AtomicU64::new(0),
             key_rotation: AtomicU64::new(0),
             config_source: RwLock::new(config_source.to_string()),
+            billing: Mutex::new(BillingBook::default()),
             shutdown,
             tasks: Mutex::new(Vec::new()),
         }))
@@ -361,24 +364,43 @@ impl CoreRuntime {
         reservation: &LeaseReservation,
         actual: QuotaAmounts,
         reason: Option<&str>,
-    ) -> Vec<LeaseSettlement> {
-        match self.leases.settle(reservation, actual, reason, now_ts()) {
-            Ok(settlements) => {
-                for settlement in settlements.clone() {
-                    self.record_usage(UsageEvent::LeaseSettlement(settlement));
-                }
-                settlements
-            }
-            Err(error) => {
-                tracing::warn!(
-                    component = "core",
-                    event = "lease_settlement_failed",
-                    err = %error,
-                    "lease settlement could not be journaled"
-                );
-                Vec::new()
-            }
+    ) -> io::Result<Vec<LeaseSettlement>> {
+        let settlements = self.leases.settle(reservation, actual, reason, now_ts())?;
+        for settlement in settlements.clone() {
+            self.record_usage(UsageEvent::LeaseSettlement(settlement));
         }
+        Ok(settlements)
+    }
+
+    /// Settles one preflight reservation with the request's actual usage and spools the
+    /// resulting lease settlement. Any usage above the reservation is charged from the
+    /// remaining local capacity so an underestimated request is still metered.
+    pub fn settle_quota_charge(
+        &self,
+        token_id: &str,
+        actual: QuotaAmounts,
+        reservation: &LeaseReservation,
+        now: i64,
+    ) -> io::Result<()> {
+        let settlements = self.settle_lease(reservation, actual, Some("request_charge"))?;
+        let applied = settlements
+            .iter()
+            .map(|settlement| settlement.consumed.credits)
+            .sum::<i64>();
+        let excess = (actual.credits - applied).max(0);
+        if excess > 0 {
+            self.consume_quota_amounts(
+                token_id,
+                QuotaAmounts {
+                    credits: excess,
+                    raw_requests: 0,
+                    business_calls: 0,
+                },
+                None,
+                now,
+            )?;
+        }
+        Ok(())
     }
 
     pub async fn reserve_lease(
@@ -405,6 +427,156 @@ impl CoreRuntime {
                 request_kind,
             )
             .await
+    }
+
+    /// Builds the authenticated token view from the current snapshot.
+    pub fn snapshot_token(&self, token_id: &str) -> Option<SnapshotToken> {
+        let snapshot = self.snapshot()?;
+        let entry = snapshot
+            .snapshot
+            .tokens
+            .iter()
+            .find(|entry| entry.id == token_id)?;
+        let account = entry.user_id.as_deref().and_then(|user_id| {
+            snapshot
+                .snapshot
+                .accounts
+                .iter()
+                .find(|account| account.id == user_id)
+        });
+        Some(SnapshotToken {
+            token_id: entry.id.clone(),
+            user_id: entry.user_id.clone(),
+            scope_mode: entry.scope_mode,
+            account_scope_mode: account
+                .map(|account| account.scope_mode)
+                .unwrap_or(ScopeMode::Absent),
+        })
+    }
+
+    /// Reserves lease capacity for one billable request and keeps it as a preflight
+    /// hold. The hold is journaled immediately, so concurrent requests cannot reuse the
+    /// same full block for the whole lease TTL. Dropping [`CoreBillingHold`] without a
+    /// terminal settlement returns the unused capacity to the local journal.
+    pub async fn hold_billing_lease(
+        self: &Arc<Self>,
+        token_id: &str,
+        billing_subject: &str,
+        requested: QuotaAmounts,
+        request_kind: &str,
+    ) -> Result<CoreBillingHold, LeaseDenial> {
+        let token = self
+            .snapshot_token(token_id)
+            .ok_or(LeaseDenial::StaleSnapshot)?;
+        let now = now_ts();
+        let window = QuotaWindow {
+            month_start: month_start_utc(now),
+            month_end: month_end_utc(now),
+        };
+        let reservation = self
+            .reserve_lease(&token, requested, window, request_kind)
+            .await?;
+        let hold_id = self.billing().put_hold(billing_subject, reservation);
+        Ok(CoreBillingHold {
+            runtime: self.clone(),
+            billing_subject: billing_subject.to_string(),
+            hold_id,
+        })
+    }
+
+    /// Records a billable attempt locally. The preflight hold for the subject moves into
+    /// the pending record; the terminal charge is applied by settlement.
+    pub fn record_pending_billing(
+        &self,
+        token_id: &str,
+        billing_subject: &str,
+        credits: i64,
+        business_calls: i64,
+        request_kind: &str,
+        result_status: &str,
+    ) -> i64 {
+        self.billing().record(
+            token_id,
+            billing_subject,
+            credits,
+            1,
+            business_calls,
+            request_kind,
+            result_status,
+            now_ts(),
+        )
+    }
+
+    pub fn take_pending_billing(&self, id: i64) -> Option<PendingBilling> {
+        self.billing().take(id)
+    }
+
+    pub fn restore_pending_billing(&self, pending: PendingBilling) {
+        self.billing().restore(pending);
+    }
+
+    pub fn complete_pending_billing(&self, id: i64) {
+        self.billing().complete(id);
+    }
+
+    pub fn pending_billing_outcome(&self, id: i64) -> BillingSettleOutcome {
+        self.billing().outcome(id)
+    }
+
+    pub fn annotate_pending_billing(&self, id: i64, message: &str) {
+        self.billing().annotate(id, message);
+    }
+
+    pub fn pending_billing_ids_for_subject(&self, billing_subject: &str) -> Vec<i64> {
+        self.billing().pending_ids_for_subject(billing_subject)
+    }
+
+    pub fn pending_billing_ids_for_token(&self, token_id: &str) -> Vec<i64> {
+        self.billing().pending_ids_for_token(token_id)
+    }
+
+    /// Returns an unused preflight hold to the journal. A stale guard for a subject that
+    /// was re-held by a later request does not release the newer reservation.
+    pub fn release_billing_hold(&self, billing_subject: &str, hold_id: u64) {
+        let reservation = self.billing().release_hold(billing_subject, hold_id);
+        if let Some(reservation) = reservation
+            && let Err(error) = self.settle_lease(
+                &reservation,
+                QuotaAmounts::default(),
+                Some("preflight_release"),
+            )
+        {
+            tracing::warn!(
+                component = "core",
+                event = "lease_settlement_failed",
+                err = %error,
+                "preflight hold could not be released in the lease journal"
+            );
+        }
+    }
+
+    /// Hands the terminal reservation of a pending charge to `charge_token_quota`.
+    pub fn hand_off_pending_charge(
+        &self,
+        token_id: &str,
+        reservation: LeaseReservation,
+        actual: QuotaAmounts,
+    ) {
+        self.billing()
+            .put_charge_hold(token_id, reservation, actual);
+    }
+
+    /// Takes the handoff for a token's terminal charge, if one is waiting.
+    pub fn take_pending_charge(&self, token_id: &str) -> Option<(LeaseReservation, QuotaAmounts)> {
+        self.billing().take_charge_hold(token_id)
+    }
+
+    pub fn clear_pending_charge(&self, token_id: &str) {
+        let _ = self.billing().take_charge_hold(token_id);
+    }
+
+    fn billing(&self) -> std::sync::MutexGuard<'_, BillingBook> {
+        self.billing.lock().expect("core billing lock")
     }
 
     /// Authenticates a `th-<id>-<secret>` token against the current snapshot.
@@ -684,6 +856,29 @@ impl CoreRuntime {
         if credits <= 0 {
             return Ok(0);
         }
+        self.consume_quota_amounts(
+            token_id,
+            QuotaAmounts {
+                credits,
+                raw_requests: 1,
+                business_calls: 1,
+            },
+            request_id,
+            now,
+        )
+    }
+
+    /// Consumes the given amounts from every limited scope of the token.
+    fn consume_quota_amounts(
+        &self,
+        token_id: &str,
+        requested: QuotaAmounts,
+        request_id: Option<&str>,
+        now: i64,
+    ) -> io::Result<u64> {
+        if requested.credits <= 0 && requested.raw_requests <= 0 && requested.business_calls <= 0 {
+            return Ok(0);
+        }
         let Some(token) = self.token_entry(token_id) else {
             return Ok(0);
         };
@@ -692,11 +887,6 @@ impl CoreRuntime {
             .as_deref()
             .and_then(|user_id| self.account_entry(user_id));
         let window_start = month_start_utc(now);
-        let requested = QuotaAmounts {
-            credits,
-            raw_requests: 1,
-            business_calls: 1,
-        };
         let mut consumed = 0_u64;
         if let Some(account) = account.as_ref()
             && account.scope_mode == ScopeMode::Limited
@@ -1157,6 +1347,31 @@ pub struct InflightGuard<'a> {
 impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
         self.runtime.inflight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Request-scoped lease hold taken by the core quota preflight.
+///
+/// The hold keeps reserved capacity out of the local journal for the whole request. A
+/// terminal settlement moves the reservation into its pending record; dropping the guard
+/// without one releases the unused capacity immediately.
+#[derive(Debug)]
+pub struct CoreBillingHold {
+    runtime: Arc<CoreRuntime>,
+    billing_subject: String,
+    hold_id: u64,
+}
+
+impl CoreBillingHold {
+    pub fn billing_subject(&self) -> &str {
+        &self.billing_subject
+    }
+}
+
+impl Drop for CoreBillingHold {
+    fn drop(&mut self) {
+        self.runtime
+            .release_billing_hold(&self.billing_subject, self.hold_id);
     }
 }
 

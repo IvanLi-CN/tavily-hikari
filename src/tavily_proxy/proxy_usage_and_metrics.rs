@@ -1241,6 +1241,19 @@ impl TavilyProxy {
         selection_effect_summary: Option<&str>,
         request_log_id: Option<i64>,
     ) -> Result<i64, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            // The core role has no request log table. Record the attempt in the local
+            // pending book (taking the preflight lease hold) and settle it against the
+            // lease journal; no request log id is read or written.
+            return Ok(core.record_pending_billing(
+                token_id,
+                billing_subject,
+                business_credits,
+                i64::from(counts_business_quota),
+                &request_kind.key,
+                result_status,
+            ));
+        }
         let (log_id, event) = self
             .store()?
             .insert_token_log_pending_billing(
@@ -1291,6 +1304,42 @@ impl TavilyProxy {
         &self,
         log_id: i64,
     ) -> Result<PendingBillingSettleOutcome, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            let Some(pending) = core.take_pending_billing(log_id) else {
+                return Ok(match core.pending_billing_outcome(log_id) {
+                    crate::core::BillingSettleOutcome::AlreadySettled => {
+                        PendingBillingSettleOutcome::AlreadySettled
+                    }
+                    crate::core::BillingSettleOutcome::RetryLater => {
+                        PendingBillingSettleOutcome::RetryLater
+                    }
+                });
+            };
+            // The terminal charge settles the preflight reservation with the actual
+            // usage, so the spool carries one lease settlement for the request. Without
+            // a reservation (no hold was taken) the charge consumes local leases directly.
+            if let Some(reservation) = pending.reservation.as_ref() {
+                core.hand_off_pending_charge(
+                    &pending.token_id,
+                    reservation.clone(),
+                    pending.actual(),
+                );
+            }
+            let charge = self
+                .charge_token_quota(&pending.token_id, pending.credits)
+                .await;
+            core.clear_pending_charge(&pending.token_id);
+            return match charge {
+                Ok(()) => {
+                    core.complete_pending_billing(log_id);
+                    Ok(PendingBillingSettleOutcome::Charged)
+                }
+                Err(error) => {
+                    core.restore_pending_billing(pending);
+                    Err(error)
+                }
+            };
+        }
         self.store()?.apply_pending_billing_log(log_id).await
     }
 
@@ -1299,6 +1348,10 @@ impl TavilyProxy {
         log_id: i64,
         message: &str,
     ) -> Result<(), ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            core.annotate_pending_billing(log_id, message);
+            return Ok(());
+        }
         self.store()?
             .annotate_pending_billing_log(log_id, message)
             .await
@@ -1444,11 +1497,51 @@ impl TavilyProxy {
             .await
     }
 
+    /// Reserves local lease capacity for one billable request in the dedicated core role.
+    ///
+    /// Store-backed roles keep their existing preflight path and return `None`. In core
+    /// the hold decrements the local lease journal immediately, so a block cannot be
+    /// reused in full for its whole TTL; dropping the guard without a terminal settlement
+    /// releases the unused capacity. When the remaining block does not cover the request,
+    /// the reservation asks control for a new block.
+    pub async fn hold_token_quota(
+        &self,
+        token_id: &str,
+        billing_subject: Option<&str>,
+        reserved_credits: i64,
+        request_kind: &str,
+    ) -> Result<Option<crate::core::CoreBillingHold>, ProxyError> {
+        let Some(core) = self.core_runtime() else {
+            return Ok(None);
+        };
+        let billing_subject = match billing_subject {
+            Some(subject) => subject.to_string(),
+            None => self.billing_subject_for_token(token_id).await?,
+        };
+        let requested = hikari_protocol::QuotaAmounts {
+            credits: reserved_credits.max(0),
+            raw_requests: 1,
+            business_calls: 1,
+        };
+        core.hold_billing_lease(token_id, &billing_subject, requested, request_kind)
+            .await
+            .map(Some)
+            .map_err(|denial| ProxyError::Other(format!("core lease hold denied: {denial}")))
+    }
+
     /// Charge business quota usage for a token by Tavily credits (1:1).
     /// `credits <= 0` is treated as a no-op.
     pub async fn charge_token_quota(&self, token_id: &str, credits: i64) -> Result<(), ProxyError> {
         if let Some(core) = self.core_runtime() {
-            core.consume_quota(token_id, credits, None, self.backend_time.now_ts())
+            let now = self.backend_time.now_ts();
+            if let Some((reservation, actual)) = core.take_pending_charge(token_id) {
+                return core
+                    .settle_quota_charge(token_id, actual, &reservation, now)
+                    .map_err(|error| {
+                        ProxyError::Other(format!("settle core lease: {error}"))
+                    });
+            }
+            core.consume_quota(token_id, credits, None, now)
                 .map_err(|error| ProxyError::Other(format!("consume core lease: {error}")))?;
             return Ok(());
         }

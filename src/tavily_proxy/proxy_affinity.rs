@@ -63,6 +63,25 @@ impl TavilyProxy {
         token_id: &str,
     ) -> Result<TokenBillingGuard, ProxyError> {
         let current_subject = self.billing_subject_for_token(token_id).await?;
+        if self.core_runtime().is_some() {
+            // The core role derives the subject from the snapshot and serializes only in
+            // this process: there is no store to list prior pending subjects or to take a
+            // cross-instance subject lease.
+            let core = self
+                .core_runtime()
+                .expect("core runtime checked above");
+            let guard = self.lock_billing_subject(&current_subject).await?;
+            self.reconcile_pending_billing_for_subject(guard.billing_subject())
+                .await?;
+            // A token rebound to a new subject leaves its earlier pending record under
+            // the old subject; replay it by token too so a rebinding cannot strand a
+            // charge.
+            let token_pending = core.pending_billing_ids_for_token(token_id);
+            if !token_pending.is_empty() {
+                self.settle_core_pending_billing(token_pending).await?;
+            }
+            return Ok(guard);
+        }
         let mut subjects = self
             .store()?
             .list_pending_billing_subjects_for_token(token_id)

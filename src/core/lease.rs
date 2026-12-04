@@ -666,9 +666,20 @@ impl LeaseManager {
         request_kind: &str,
     ) -> Result<LeaseReservation, LeaseDenial> {
         let required = limited_requirements(subjects)?;
+        // One logical reservation owns one request id. A transport retry inside
+        // `request_control` reuses it so control replays the committed grant instead of
+        // issuing a second block.
+        let request_id = Uuid::new_v4().to_string();
         if !self.can_cover(&required, window, now)
             && let Err(error) = self
-                .request_control(subjects, snapshot_revision, window, now, request_kind)
+                .request_control(
+                    subjects,
+                    snapshot_revision,
+                    window,
+                    now,
+                    request_kind,
+                    &request_id,
+                )
                 .await
         {
             if matches!(error, LeaseDenial::QuotaExhausted { .. }) {
@@ -771,8 +782,16 @@ impl LeaseManager {
         now: i64,
         request_kind: &str,
     ) -> Result<(), LeaseDenial> {
-        self.request_control(subjects, snapshot_revision, window, now, request_kind)
-            .await
+        let request_id = Uuid::new_v4().to_string();
+        self.request_control(
+            subjects,
+            snapshot_revision,
+            window,
+            now,
+            request_kind,
+            &request_id,
+        )
+        .await
     }
 
     /// Consumes up to `requested` from open leases without a prior reservation. Used by
@@ -875,6 +894,7 @@ impl LeaseManager {
         window: QuotaWindow,
         now: i64,
         request_kind: &str,
+        request_id: &str,
     ) -> Result<(), LeaseDenial> {
         let Some(client) = self.client.as_ref() else {
             return Err(LeaseDenial::Unavailable(
@@ -902,7 +922,7 @@ impl LeaseManager {
         }
         let request = QuotaLeaseRequest {
             protocol_version: PROTOCOL_VERSION,
-            request_id: Uuid::new_v4().to_string(),
+            request_id: request_id.to_string(),
             instance_id: self.instance_id.clone(),
             snapshot_revision,
             window,
@@ -910,10 +930,26 @@ impl LeaseManager {
             request_kind: request_kind.to_string(),
             reason: "preflight".to_string(),
         };
-        let response = client
-            .lease(&request, self.policy.control_timeout_ms)
-            .await
-            .map_err(map_control_denial)?;
+        // A timed-out request may already be committed on the control side. Retrying the
+        // same logical reservation with the same request id replays that decision; a new
+        // id would ask control to grant a second block.
+        let mut attempts = 0_u8;
+        let response = loop {
+            attempts = attempts.saturating_add(1);
+            match client.lease(&request, self.policy.control_timeout_ms).await {
+                Ok(response) => break response,
+                Err(error) if attempts < 2 && error.is_transport() => {
+                    tracing::warn!(
+                        component = "core",
+                        event = "lease_request_retry",
+                        request_id = request_id,
+                        err = %error,
+                        "lease request failed in transport; retrying with the same request id"
+                    );
+                }
+                Err(error) => return Err(map_control_denial(error)),
+            }
+        };
         match response.decision {
             LeaseDecision::Granted => {
                 let mut journal = self.journal();
@@ -1045,6 +1081,7 @@ pub fn subjects_for_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hikari_protocol::QuotaLeaseResponse;
 
     async fn mock_lease(status: u16, body: serde_json::Value) -> String {
         use axum::response::IntoResponse;
@@ -1420,5 +1457,211 @@ mod tests {
             .expect_err("control denies");
         assert!(matches!(error, LeaseDenial::QuotaExhausted { .. }));
         assert_eq!(manager.denied_total(), 1);
+    }
+
+    /// Control commits the grant but the response misses the client timeout. The retry
+    /// must replay the same logical reservation id instead of asking for a second block.
+    #[tokio::test]
+    async fn lease_retry_reuses_the_logical_request_id() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/internal/v1/quota/lease",
+            axum::routing::post({
+                let seen = seen.clone();
+                let calls = calls.clone();
+                move |axum::Json(request): axum::Json<QuotaLeaseRequest>| {
+                    let seen = seen.clone();
+                    let calls = calls.clone();
+                    async move {
+                        seen.lock()
+                            .expect("seen lock")
+                            .push(request.request_id.clone());
+                        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                            // Longer than the 150 ms control timeout: the first attempt
+                            // times out in transport after control already decided.
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                        }
+                        axum::Json(QuotaLeaseResponse {
+                            protocol_version: PROTOCOL_VERSION,
+                            request_id: request.request_id,
+                            decision: LeaseDecision::Granted,
+                            leases: vec![lease("l-1", LeaseScope::User, "u-1", window())],
+                            snapshot_revision: 9,
+                            denied_scope: None,
+                            reason: None,
+                            retry_after_secs: 0,
+                        })
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("mock control");
+        });
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let now = 1_800_000_000;
+        let client =
+            ControlClient::new(&format!("http://{address}"), None, "instance-1").expect("client");
+        let manager = LeaseManager::new(
+            dir.path(),
+            Some(client),
+            LeasePolicy {
+                grant_block_credits: 10,
+                grant_block_raw_requests: 10,
+                grant_block_business_calls: 10,
+                lease_ttl_secs: 60,
+                control_timeout_ms: 150,
+            },
+            "instance-1",
+            DEFAULT_LEASE_JOURNAL_BYTES,
+            now,
+        )
+        .expect("manager");
+        let subjects = LeaseSubjects {
+            user: Some(LeaseSubject {
+                id: Some("u-1".to_string()),
+                mode: ScopeMode::Limited,
+                requested: Some(QuotaAmounts {
+                    credits: 1,
+                    raw_requests: 1,
+                    business_calls: 1,
+                }),
+            }),
+            token: None,
+        };
+        let reservation = manager
+            .reserve(&subjects, 9, window(), now, "api:search")
+            .await
+            .expect("the retry grants the block");
+        assert_eq!(reservation.consumptions.len(), 1);
+
+        let seen = seen.lock().expect("seen lock");
+        assert_eq!(
+            seen.len(),
+            2,
+            "one logical reservation, two transport attempts"
+        );
+        assert_eq!(
+            seen[0], seen[1],
+            "a timeout retry must replay the same lease request id"
+        );
+    }
+
+    /// A request whose reserved credits exceed the remaining block asks control for a
+    /// new block instead of failing with the partially drained lease.
+    #[tokio::test]
+    async fn reserve_requests_a_new_block_when_the_remainder_is_too_small() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/internal/v1/quota/lease",
+            axum::routing::post({
+                let calls = calls.clone();
+                move |axum::Json(request): axum::Json<QuotaLeaseRequest>| {
+                    let calls = calls.clone();
+                    async move {
+                        let index = calls.fetch_add(1, Ordering::SeqCst);
+                        let lease_id = format!("l-{}", index + 1);
+                        axum::Json(QuotaLeaseResponse {
+                            protocol_version: PROTOCOL_VERSION,
+                            request_id: request.request_id,
+                            decision: LeaseDecision::Granted,
+                            leases: vec![QuotaLease {
+                                scope: LeaseScope::User,
+                                subject_id: "u-1".to_string(),
+                                lease_id,
+                                granted: QuotaAmounts {
+                                    credits: 10,
+                                    raw_requests: 10,
+                                    business_calls: 10,
+                                },
+                                expires_at: 1_800_000_600,
+                            }],
+                            snapshot_revision: 9,
+                            denied_scope: None,
+                            reason: None,
+                            retry_after_secs: 0,
+                        })
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("mock control");
+        });
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let now = 1_800_000_000;
+        let client =
+            ControlClient::new(&format!("http://{address}"), None, "instance-1").expect("client");
+        let manager = LeaseManager::new(
+            dir.path(),
+            Some(client),
+            LeasePolicy {
+                grant_block_credits: 10,
+                grant_block_raw_requests: 10,
+                grant_block_business_calls: 10,
+                lease_ttl_secs: 60,
+                control_timeout_ms: 150,
+            },
+            "instance-1",
+            DEFAULT_LEASE_JOURNAL_BYTES,
+            now,
+        )
+        .expect("manager");
+
+        // Drain the first block down to one credit.
+        let subjects_for = |credits: i64| LeaseSubjects {
+            user: Some(LeaseSubject {
+                id: Some("u-1".to_string()),
+                mode: ScopeMode::Limited,
+                requested: Some(QuotaAmounts {
+                    credits,
+                    raw_requests: 1,
+                    business_calls: 1,
+                }),
+            }),
+            token: None,
+        };
+        manager
+            .reserve(&subjects_for(9), 9, window(), now, "api:search")
+            .await
+            .expect("first block");
+        assert_eq!(
+            manager
+                .available(LeaseScope::User, "u-1", window().month_start, now)
+                .credits,
+            1
+        );
+        manager
+            .reserve(&subjects_for(2), 9, window(), now, "api:search")
+            .await
+            .expect("a new block covers the larger reservation");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the top-up asks control once"
+        );
+        assert_eq!(
+            manager
+                .available(LeaseScope::User, "u-1", window().month_start, now)
+                .credits,
+            9
+        );
     }
 }
