@@ -416,8 +416,9 @@ async fn role_surfaces_keep_data_and_control_routes_separated() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     for path in ["/mcp", "/api/tavily/search"] {
+        let (status, _) = post_json(&core, path, None, &serde_json::json!({})).await;
         assert_eq!(
-            status_for(&core, Method::POST, path).await,
+            status,
             StatusCode::UNAUTHORIZED,
             "{path} stays owned by the core data plane"
         );
