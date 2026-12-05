@@ -242,9 +242,7 @@ impl TavilyProxy {
                 }
                 let selection_effect = mcp_session_init_effect.clone();
 
-                let request_log_id = self
-                    .key_store
-                    .log_attempt(AttemptLog {
+                let request_log_id = self.log_attempt(AttemptLog {
                         key_id: Some(&lease.id),
                         auth_token_id: request.auth_token_id.as_deref(),
                         method: &request.method,
@@ -281,8 +279,7 @@ impl TavilyProxy {
                 )
                 .await?;
                 if armed_mcp_init_backoff {
-                    self.key_store
-                        .set_api_key_transient_backoff_request_log_id(
+                    self.set_api_key_transient_backoff_request_log_id(
                             &lease.id,
                             MCP_SESSION_INIT_BACKOFF_SCOPE,
                             request_log_id,
@@ -313,8 +310,7 @@ impl TavilyProxy {
                     request.query.as_deref(),
                     &err,
                 );
-                self.key_store
-                    .log_attempt(AttemptLog {
+                self.log_attempt(AttemptLog {
                         key_id: Some(&lease.id),
                         auth_token_id: request.auth_token_id.as_deref(),
                         method: &request.method,
@@ -544,9 +540,7 @@ impl TavilyProxy {
                     &api_route_selection_effect,
                 );
 
-                let request_log_id = self
-                    .key_store
-                    .log_attempt(AttemptLog {
+                let request_log_id = self.log_attempt(AttemptLog {
                         key_id: Some(&lease.id),
                         auth_token_id,
                         method,
@@ -583,8 +577,7 @@ impl TavilyProxy {
                 )
                 .await?;
                 if armed_api_rebalance_backoff {
-                    self.key_store
-                        .set_api_key_transient_backoff_request_log_id(
+                    self.set_api_key_transient_backoff_request_log_id(
                             &lease.id,
                             API_REBALANCE_HTTP_BACKOFF_SCOPE,
                             request_log_id,
@@ -592,8 +585,7 @@ impl TavilyProxy {
                         )
                         .await?;
                 } else if armed_http_project_affinity_backoff {
-                    self.key_store
-                        .set_api_key_transient_backoff_request_log_id(
+                    self.set_api_key_transient_backoff_request_log_id(
                             &lease.id,
                             HTTP_PROJECT_AFFINITY_BACKOFF_SCOPE,
                             request_log_id,
@@ -601,8 +593,7 @@ impl TavilyProxy {
                         )
                         .await?;
                 } else if armed_http_global_backoff {
-                    self.key_store
-                        .set_api_key_transient_backoff_request_log_id(
+                    self.set_api_key_transient_backoff_request_log_id(
                             &lease.id,
                             HTTP_GLOBAL_BACKOFF_SCOPE,
                             request_log_id,
@@ -632,8 +623,7 @@ impl TavilyProxy {
             Err(err) => {
                 log_proxy_error(&lease.secret, method, display_path, None, &err);
                 let redacted_empty: Vec<u8> = Vec::new();
-                self.key_store
-                    .log_attempt(AttemptLog {
+                self.log_attempt(AttemptLog {
                         key_id: Some(&lease.id),
                         auth_token_id,
                         method,
@@ -868,9 +858,7 @@ impl TavilyProxy {
                     None,
                 );
                 let mcp_analysis = analyze_mcp_attempt(StatusCode::OK, &response_body);
-                let request_log_id = self
-                    .key_store
-                    .log_attempt(AttemptLog {
+                let request_log_id = self.log_attempt(AttemptLog {
                         key_id: Some(&lease.id),
                         auth_token_id,
                         method,
@@ -907,8 +895,7 @@ impl TavilyProxy {
                 )
                 .await?;
                 if armed_backoff {
-                    self.key_store
-                        .set_api_key_transient_backoff_request_log_id(
+                    self.set_api_key_transient_backoff_request_log_id(
                             &lease.id,
                             REBALANCE_MCP_HTTP_BACKOFF_SCOPE,
                             request_log_id,
@@ -947,9 +934,7 @@ impl TavilyProxy {
                     None,
                 );
                 let mcp_analysis = analyze_mcp_attempt(StatusCode::OK, &response_body);
-                let request_log_id = self
-                    .key_store
-                    .log_attempt(AttemptLog {
+                let request_log_id = self.log_attempt(AttemptLog {
                         key_id: Some(&lease.id),
                         auth_token_id,
                         method,
@@ -1144,9 +1129,7 @@ impl TavilyProxy {
                     None,
                 );
                 let mcp_analysis = analyze_mcp_attempt(StatusCode::OK, &response_body);
-                let request_log_id = self
-                    .key_store
-                    .log_attempt(AttemptLog {
+                let request_log_id = self.log_attempt(AttemptLog {
                         key_id: Some(&lease.id),
                         auth_token_id,
                         method,
@@ -1183,8 +1166,7 @@ impl TavilyProxy {
                 )
                 .await?;
                 if armed_backoff {
-                    self.key_store
-                        .set_api_key_transient_backoff_request_log_id(
+                    self.set_api_key_transient_backoff_request_log_id(
                             &lease.id,
                             REBALANCE_MCP_HTTP_BACKOFF_SCOPE,
                             request_log_id,
@@ -1223,9 +1205,7 @@ impl TavilyProxy {
                     None,
                 );
                 let mcp_analysis = analyze_mcp_attempt(StatusCode::OK, &response_body);
-                let request_log_id = self
-                    .key_store
-                    .log_attempt(AttemptLog {
+                let request_log_id = self.log_attempt(AttemptLog {
                         key_id: Some(&lease.id),
                         auth_token_id,
                         method,
@@ -1461,9 +1441,7 @@ impl TavilyProxy {
                     &api_route_selection_effect,
                 );
 
-                let request_log_id = self
-                    .key_store
-                    .log_attempt(AttemptLog {
+                let request_log_id = self.log_attempt(AttemptLog {
                         key_id: Some(&lease.id),
                         auth_token_id,
                         method,
@@ -1500,8 +1478,7 @@ impl TavilyProxy {
                 )
                 .await?;
                 if armed_api_rebalance_backoff {
-                    self.key_store
-                        .set_api_key_transient_backoff_request_log_id(
+                    self.set_api_key_transient_backoff_request_log_id(
                             &lease.id,
                             API_REBALANCE_HTTP_BACKOFF_SCOPE,
                             request_log_id,
@@ -1509,8 +1486,7 @@ impl TavilyProxy {
                         )
                         .await?;
                 } else if armed_http_project_affinity_backoff {
-                    self.key_store
-                        .set_api_key_transient_backoff_request_log_id(
+                    self.set_api_key_transient_backoff_request_log_id(
                             &lease.id,
                             HTTP_PROJECT_AFFINITY_BACKOFF_SCOPE,
                             request_log_id,
@@ -1518,8 +1494,7 @@ impl TavilyProxy {
                         )
                         .await?;
                 } else if armed_http_global_backoff {
-                    self.key_store
-                        .set_api_key_transient_backoff_request_log_id(
+                    self.set_api_key_transient_backoff_request_log_id(
                             &lease.id,
                             HTTP_GLOBAL_BACKOFF_SCOPE,
                             request_log_id,
@@ -1550,8 +1525,7 @@ impl TavilyProxy {
             Err(err) => {
                 log_proxy_error(&lease.secret, method, display_path, None, &err);
                 let redacted_empty: Vec<u8> = Vec::new();
-                self.key_store
-                    .log_attempt(AttemptLog {
+                self.log_attempt(AttemptLog {
                         key_id: Some(&lease.id),
                         auth_token_id,
                         method,
@@ -1726,9 +1700,7 @@ impl TavilyProxy {
                     key_effect = Self::transient_backoff_set_effect();
                 }
 
-                let request_log_id = self
-                    .key_store
-                    .log_attempt(AttemptLog {
+                let request_log_id = self.log_attempt(AttemptLog {
                         key_id: Some(&lease.id),
                         auth_token_id,
                         method,
@@ -1765,8 +1737,7 @@ impl TavilyProxy {
                 )
                 .await?;
                 if armed_http_global_backoff {
-                    self.key_store
-                        .set_api_key_transient_backoff_request_log_id(
+                    self.set_api_key_transient_backoff_request_log_id(
                             &lease.id,
                             HTTP_GLOBAL_BACKOFF_SCOPE,
                             request_log_id,
@@ -1775,8 +1746,7 @@ impl TavilyProxy {
                         .await?;
                 }
                 if armed_api_rebalance_backoff {
-                    self.key_store
-                        .set_api_key_transient_backoff_request_log_id(
+                    self.set_api_key_transient_backoff_request_log_id(
                             &lease.id,
                             API_REBALANCE_HTTP_BACKOFF_SCOPE,
                             request_log_id,
@@ -1785,8 +1755,7 @@ impl TavilyProxy {
                         .await?;
                 }
                 if armed_mcp_init_backoff {
-                    self.key_store
-                        .set_api_key_transient_backoff_request_log_id(
+                    self.set_api_key_transient_backoff_request_log_id(
                             &lease.id,
                             MCP_SESSION_INIT_BACKOFF_SCOPE,
                             request_log_id,
@@ -1816,8 +1785,7 @@ impl TavilyProxy {
             Err(err) => {
                 log_proxy_error(&lease.secret, method, display_path, None, &err);
                 let redacted_empty: Vec<u8> = Vec::new();
-                self.key_store
-                    .log_attempt(AttemptLog {
+                self.log_attempt(AttemptLog {
                         key_id: Some(&lease.id),
                         auth_token_id,
                         method,

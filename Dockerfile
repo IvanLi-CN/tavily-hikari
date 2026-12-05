@@ -13,10 +13,13 @@ COPY Cargo.toml Cargo.lock build.rs ./
 # that require at least one target in the manifest resolution phase.
 # The workspace member manifest must exist too, or fetch cannot resolve it.
 COPY crates/s2pg/Cargo.toml ./crates/s2pg/Cargo.toml
+COPY crates/hikari-protocol/Cargo.toml ./crates/hikari-protocol/Cargo.toml
 RUN mkdir -p src \
     && printf 'fn main() {}\n' > src/main.rs \
     && mkdir -p crates/s2pg/src \
     && printf 'fn main() {}\n' > crates/s2pg/src/main.rs \
+    && mkdir -p crates/hikari-protocol/src \
+    && printf '' > crates/hikari-protocol/src/lib.rs \
     && cargo fetch
 
 COPY src ./src

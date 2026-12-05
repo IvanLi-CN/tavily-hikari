@@ -259,9 +259,7 @@ impl TavilyProxy {
         dropped_headers: &[String],
         client_ip: Option<&ClientIpInfo>,
     ) -> Result<i64, ProxyError> {
-        let request_log_id = self
-            .key_store
-            .log_attempt(AttemptLog {
+        let request_log_id = self.log_attempt(AttemptLog {
                 key_id: None,
                 auth_token_id,
                 method,
@@ -1368,6 +1366,23 @@ impl TavilyProxy {
     /// Read-only snapshot of the current business quota usage for a token (hour/day/month).
     /// This does NOT increment any counters.
     pub async fn peek_token_quota(&self, token_id: &str) -> Result<TokenQuotaVerdict, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            let now = self.backend_time.now_ts();
+            if !core.has_local_quota(token_id, now)
+                && let Err(error) = core.ensure_quota_block(token_id, "preflight").await
+            {
+                tracing::warn!(
+                    component = "core",
+                    event = "lease_grant_failed",
+                    token_id = %token_id,
+                    err = %error,
+                    "core lease grant failed; the local journal remains the only capacity"
+                );
+            }
+            if let Some(verdict) = core.quota_verdict_for_token(token_id, now) {
+                return Ok(verdict);
+            }
+        }
         let now = self.backend_time.now_utc();
         self.token_quota.snapshot_for_token(token_id, now).await
     }
@@ -1378,6 +1393,28 @@ impl TavilyProxy {
         &self,
         billing_subject: &str,
     ) -> Result<TokenQuotaVerdict, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            let now = self.backend_time.now_ts();
+            if !core.has_local_quota(billing_subject, now)
+                && let Err(error) = core
+                    .ensure_quota_block(billing_subject, "preflight")
+                    .await
+            {
+                tracing::warn!(
+                    component = "core",
+                    event = "lease_grant_failed",
+                    subject = %billing_subject,
+                    err = %error,
+                    "core lease grant failed; the local journal remains the only capacity"
+                );
+            }
+            if let Some(verdict) = core
+                .quota_verdict_for_token(billing_subject, now)
+                .or_else(|| core.quota_verdict_for_account(billing_subject, now))
+            {
+                return Ok(verdict);
+            }
+        }
         let now = self.backend_time.now_utc();
         self.token_quota
             .snapshot_for_billing_subject(billing_subject, now)
@@ -1387,6 +1424,11 @@ impl TavilyProxy {
     /// Charge business quota usage for a token by Tavily credits (1:1).
     /// `credits <= 0` is treated as a no-op.
     pub async fn charge_token_quota(&self, token_id: &str, credits: i64) -> Result<(), ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            core.consume_quota(token_id, credits, None, self.backend_time.now_ts())
+                .map_err(|error| ProxyError::Other(format!("consume core lease: {error}")))?;
+            return Ok(());
+        }
         self.token_quota.charge(token_id, credits).await
     }
 }

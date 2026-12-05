@@ -5,7 +5,7 @@ edition = "2024"
 build = "build.rs"
 
 [workspace]
-members = ["crates/s2pg"]
+members = ["crates/hikari-protocol", "crates/s2pg"]
 resolver = "2"
 
 [profile.ci-test]
@@ -24,6 +24,7 @@ chrono = { version = "0.4", features = ["clock"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 dotenvy = "0.15"
 iana-time-zone = "0.1"
+hikari-protocol = { path = "crates/hikari-protocol" }
 base64 = "0.22"
 sha2 = "0.10"
 sqlx = { version = "0.7", features = ["runtime-tokio", "postgres", "macros"] }

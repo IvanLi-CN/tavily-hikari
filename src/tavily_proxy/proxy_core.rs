@@ -599,6 +599,7 @@ impl TavilyProxy {
             reconciliation_controlled_retry: Arc::new(AtomicBool::new(false)),
             health_readiness_grace_until: backend_time
                 .deadline_after(options.health_readiness_grace_period),
+            core_runtime: Arc::new(std::sync::OnceLock::new()),
             backend_time,
         };
         proxy.user_business_calls_1h_window.backfill_recent().await?;
@@ -1930,8 +1931,165 @@ impl TavilyProxy {
         })
     }
 
+    /// Attaches the core runtime created by the dedicated core role.
+    pub fn attach_core_runtime(&self, runtime: Arc<crate::core::CoreRuntime>) {
+        let _ = self.core_runtime.set(runtime);
+    }
+
+    pub fn core_runtime(&self) -> Option<Arc<crate::core::CoreRuntime>> {
+        self.core_runtime.get().cloned()
+    }
+
+    fn core_key_lease(
+        &self,
+        excluded: Option<&str>,
+    ) -> Result<crate::models::ApiKeyLease, ProxyError> {
+        let core = self.core_runtime().ok_or(ProxyError::NoAvailableKeys)?;
+        let key = core
+            .select_key(excluded, self.backend_time.now_ts())
+            .ok_or(ProxyError::NoAvailableKeys)?;
+        Ok(crate::models::ApiKeyLease {
+            id: key.id,
+            secret: key.secret,
+        })
+    }
+
     pub async fn get_system_settings(&self) -> Result<SystemSettings, ProxyError> {
+        if let Some(core) = self.core_runtime()
+            && let Some(settings) = core.settings()
+        {
+            return Ok(settings);
+        }
         self.key_store.get_system_settings().await
+    }
+
+    /// Terminal attempt logging. In the dedicated core role the same fields are
+    /// converted into a `UsageEvent` and appended to the local spool instead of writing
+    /// to PostgreSQL; the combined `all` role keeps the database path.
+    pub(crate) async fn log_attempt(&self, entry: AttemptLog<'_>) -> Result<i64, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            let event = self.core_request_event(&core, &entry);
+            let event_id = match &event {
+                hikari_protocol::UsageEvent::RequestEvent(event) => event.event_id.clone(),
+                _ => String::new(),
+            };
+            core.record_usage(event);
+            return Ok(0).inspect(|_| {
+                tracing::debug!(
+                    component = "core",
+                    event = "request_event_spooled",
+                    event_id = %event_id,
+                    "terminal request event appended to the usage spool"
+                );
+            });
+        }
+        self.key_store.log_attempt(entry).await
+    }
+
+    fn core_request_event(
+        &self,
+        core: &crate::core::CoreRuntime,
+        entry: &AttemptLog<'_>,
+    ) -> hikari_protocol::UsageEvent {
+        let occurred_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let request_kind = classify_token_request_kind(entry.path, Some(entry.request_body));
+        let failure_kind = entry
+            .failure_kind
+            .map(str::to_string)
+            .or_else(|| entry.error.map(str::to_string));
+        let credits = extract_usage_credits_from_json_bytes(entry.response_body);
+        let account_id = entry
+            .auth_token_id
+            .and_then(|token_id| core.token_account_id(token_id));
+        let ip_headers = entry
+            .client_ip
+            .map(|client_ip| {
+                client_ip
+                    .ip_headers
+                    .iter()
+                    .map(|header| format!("{}={}", header.name, header.value))
+                    .collect()
+            })
+            .unwrap_or_default();
+        hikari_protocol::UsageEvent::RequestEvent(hikari_protocol::RequestEvent {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            request_id: None,
+            occurred_at: Some(occurred_at),
+            token_id: entry.auth_token_id.map(str::to_string),
+            account_id,
+            quota_leases: Vec::new(),
+            method: Some(entry.method.as_str().to_string()),
+            path: Some(entry.path.to_string()),
+            endpoint: Some(entry.path.to_string()),
+            request_kind: Some(request_kind.key),
+            gateway_mode: entry.gateway_mode.map(str::to_string),
+            experiment_variant: entry.experiment_variant.map(str::to_string),
+            proxy_session_id: entry.proxy_session_id.map(str::to_string),
+            routing_subject_hash: entry.routing_subject_hash.map(str::to_string),
+            outcome: entry.outcome.to_string(),
+            http_status: entry.status.map(|status| status.as_u16()),
+            tavily_status: entry
+                .tavily_status_code
+                .and_then(|status| u16::try_from(status).ok()),
+            failure_kind,
+            credits,
+            latency_ms: None,
+            ttfb_ms: None,
+            request_bytes: Some(entry.request_body.len() as u64),
+            response_bytes: Some(entry.response_body.len() as u64),
+            fallback_reason: entry.fallback_reason.map(str::to_string),
+            operational_class: None,
+            remote_addr: entry
+                .client_ip
+                .and_then(|client_ip| client_ip.remote_addr.clone()),
+            client_ip: entry
+                .client_ip
+                .and_then(|client_ip| client_ip.client_ip.clone()),
+            client_ip_source: entry
+                .client_ip
+                .and_then(|client_ip| client_ip.client_ip_source.clone()),
+            client_ip_trusted: entry.client_ip.map(|client_ip| client_ip.client_ip_trusted),
+            ip_headers,
+            forwarded_headers: entry.forwarded_headers.to_vec(),
+            dropped_headers: entry.dropped_headers.to_vec(),
+            request_body_sha256: None,
+            response_body_sha256: None,
+            request_body_bytes: Some(entry.request_body.len() as u64),
+            response_body_bytes: Some(entry.response_body.len() as u64),
+            body_state: None,
+            body_dropped_reason: None,
+            attempts: vec![hikari_protocol::RequestAttempt {
+                attempt_index: 0,
+                key_id: entry.key_id.unwrap_or_default().to_string(),
+                status: entry.status.map(|status| status.as_u16()),
+                tavily_status: entry
+                    .tavily_status_code
+                    .and_then(|status| u16::try_from(status).ok()),
+                outcome: entry.outcome.to_string(),
+                failure_kind: entry.failure_kind.map(str::to_string),
+                latency_ms: None,
+            }],
+        })
+    }
+
+    pub(crate) async fn set_api_key_transient_backoff_request_log_id(
+        &self,
+        key_id: &str,
+        scope: &str,
+        request_log_id: i64,
+        now: i64,
+    ) -> Result<(), ProxyError> {
+        if self.core_runtime().is_some() {
+            return Ok(());
+        }
+        self.key_store
+            .set_api_key_transient_backoff_request_log_id(
+                key_id,
+                scope,
+                request_log_id,
+                now,
+            )
+            .await
     }
 
     pub async fn set_user_debug_info_shared(

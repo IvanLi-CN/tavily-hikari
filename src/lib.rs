@@ -5,6 +5,8 @@ mod admin_mcp_session_bindings;
 mod admin_token_filters;
 mod analysis;
 mod backend_time;
+pub mod control;
+pub mod core;
 mod forward_proxy;
 mod ha;
 mod linuxdo_credit_recharge;

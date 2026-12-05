@@ -157,6 +157,23 @@ async fn serve_with_shutdown(
         proxy.ensure_admin_passkey_scope(scope).await?;
     }
     proxy.ensure_forward_proxy_runtime_started().await?;
+    if role == Role::Core {
+        let core_config = tavily_hikari::core::CoreRuntimeConfig::from_env(&node_id)
+            .map_err(|error| format!("core state configuration: {error}"))?;
+        let runtime = tavily_hikari::core::CoreRuntime::open(core_config)
+            .map_err(|error| format!("core state open failed: {error}"))?;
+        runtime.start().await;
+        tracing::info!(
+            component = "startup",
+            event = "core_runtime_attached",
+            instance_id = %runtime.instance_id(),
+            state_dir = %runtime.state_dir().display(),
+            control_configured = runtime.client().is_some(),
+            config_revision = runtime.status().config_revision,
+            "attached the core snapshot cache, lease journal, and usage spool"
+        );
+        proxy.attach_core_runtime(runtime);
+    }
     let state = Arc::new(AppState {
         proxy,
         static_dir: static_dir.clone(),
@@ -324,6 +341,17 @@ async fn serve_with_shutdown(
     )
     .with_graceful_shutdown(async move {
         shutdown.await;
+        if let Some(core) = shutdown_state.proxy.core_runtime() {
+            if let Err(error) = core.begin_drain() {
+                tracing::warn!(
+                    component = "shutdown",
+                    event = "core_drain_persist_failed",
+                    err = %error,
+                    "failed to persist the core draining state"
+                );
+            }
+            core.shutdown().await;
+        }
         if role.serves_control() {
             fence_admin_privacy_status_refresh(shutdown_state.as_ref()).await;
             fence_admin_alerts_workers(shutdown_state.as_ref()).await;
@@ -710,10 +738,45 @@ fn build_data_router() -> Router<Arc<AppState>> {
         )
 }
 
+/// Internal core/control endpoints belong to the dedicated control role only; the
+/// combined `all` role intentionally keeps them unmounted.
+fn mounts_internal_control_plane(role: Role) -> bool {
+    role == Role::Control
+}
+
+/// Core-owned runtime endpoints are exposed only by the dedicated core role.
+fn mounts_core_plane(role: Role) -> bool {
+    role == Role::Core
+}
+
 fn build_app_router(state: Arc<AppState>, role: Role, blog_runtime_cors: CorsLayer) -> Router {
     let mut router = Router::<Arc<AppState>>::new();
     if role.serves_control() {
         router = router.merge(build_control_router(blog_runtime_cors));
+    }
+    if mounts_internal_control_plane(role) {
+        let control_plane = Arc::new(
+            tavily_hikari::control::ControlPlane::from_proxy(&state.proxy),
+        );
+        tracing::info!(
+            component = "startup",
+            event = "control_internal_plane_mounted",
+            token_configured = control_plane.control_token_configured(),
+            postgresql_attached = control_plane.postgresql_attached(),
+            "mounted control internal protocol routes"
+        );
+        router = router.merge(tavily_hikari::control::internal_router(control_plane));
+    }
+    if mounts_core_plane(role) {
+        router = router
+            .route(
+                tavily_hikari::core::api::META_PATH,
+                get(core_meta_endpoint),
+            )
+            .route(
+                tavily_hikari::core::api::STATUS_PATH,
+                get(core_status_endpoint),
+            );
     }
     if role.serves_core() {
         router = router.merge(build_data_router());
@@ -746,11 +809,32 @@ async fn healthz_probe() -> impl IntoResponse {
 }
 
 async fn readyz_probe(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if state.proxy.is_forward_proxy_xray_ready_strict().await {
+    let core_ready = state
+        .proxy
+        .core_runtime()
+        .map(|core| core.is_ready())
+        .unwrap_or(true);
+    if core_ready && state.proxy.is_forward_proxy_xray_ready_strict().await {
         (StatusCode::OK, "ok")
+    } else if !core_ready {
+        (StatusCode::SERVICE_UNAVAILABLE, "core config not ready")
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "xray not ready")
     }
+}
+
+async fn core_meta_endpoint(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<tavily_hikari::core::client::MetaResponse>, StatusCode> {
+    let core = state.proxy.core_runtime().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(tavily_hikari::core::api::meta(&core)))
+}
+
+async fn core_status_endpoint(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<tavily_hikari::core::CoreStatus>, StatusCode> {
+    let core = state.proxy.core_runtime().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(tavily_hikari::core::api::status(&core)))
 }
 
 async fn supports_html(headers: &HeaderMap) -> bool {
@@ -1228,6 +1312,18 @@ mod serve_tests {
             StatusCode::NOT_FOUND
         );
         assert_eq!(
+            status_for(&app, Method::GET, "/internal/v1/meta").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            status_for(&app, Method::GET, "/internal/v1/status").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            status_for(&app, Method::GET, "/internal/v1/config").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
             status_for(&app, Method::GET, "/admin").await,
             StatusCode::NOT_FOUND
         );
@@ -1278,5 +1374,132 @@ mod serve_tests {
             status_for(&app, Method::GET, "/healthz").await,
             StatusCode::OK
         );
+    }
+
+    #[test]
+    fn internal_control_plane_is_mounted_only_for_control_role() {
+        assert!(mounts_internal_control_plane(Role::Control));
+        assert!(!mounts_internal_control_plane(Role::Core));
+        assert!(!mounts_internal_control_plane(Role::All));
+    }
+
+    #[test]
+    fn core_plane_is_mounted_only_for_core_role() {
+        assert!(mounts_core_plane(Role::Core));
+        assert!(!mounts_core_plane(Role::Control));
+        assert!(!mounts_core_plane(Role::All));
+    }
+
+    #[tokio::test]
+    async fn core_runtime_endpoints_and_readiness_follow_the_attached_runtime() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let state =
+            build_role_test_state(&temp_dir.path().join("core-runtime.db"), None, false).await;
+        let runtime = tavily_hikari::core::CoreRuntime::open(
+            tavily_hikari::core::CoreRuntimeConfig::offline(
+                temp_dir.path().join("core-state"),
+                "core-role-test",
+            ),
+        )
+        .expect("core runtime");
+        state.proxy.attach_core_runtime(runtime);
+        let app = build_app_router(
+            state,
+            Role::Core,
+            public_blog_runtime_cors_layer(Vec::new()),
+        );
+
+        let meta = Request::builder()
+            .method(Method::GET)
+            .uri("/internal/v1/meta")
+            .body(Body::empty())
+            .expect("meta request");
+        let response = app.clone().oneshot(meta).await.expect("meta response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let status = Request::builder()
+            .method(Method::GET)
+            .uri("/internal/v1/status")
+            .body(Body::empty())
+            .expect("status request");
+        let response = app.clone().oneshot(status).await.expect("status response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        assert_eq!(
+            status_for(&app, Method::GET, "/readyz").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn internal_control_routes_are_control_role_only_and_require_auth() {
+        // The remaining assertions need a PostgreSQL-backed proxy; CI provides it through
+        // TAVILY_TEST_PG_URL, while a bare local checkout cannot construct one.
+        let pg_configured = std::env::var("TAVILY_TEST_PG_URL")
+            .ok()
+            .is_some_and(|url| !url.trim().is_empty());
+        if !pg_configured {
+            return;
+        }
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let control_state = build_role_test_state(
+            &temp_dir.path().join("internal-control.db"),
+            None,
+            false,
+        )
+        .await;
+        let control_app = build_app_router(
+            control_state,
+            Role::Control,
+            public_blog_runtime_cors_layer(Vec::new()),
+        );
+        for (method, path) in [
+            (Method::GET, "/internal/v1/config"),
+            (Method::POST, "/internal/v1/register"),
+            (Method::POST, "/internal/v1/heartbeat"),
+            (Method::POST, "/internal/v1/quota/lease"),
+            (Method::POST, "/internal/v1/usage/batch"),
+        ] {
+            assert_eq!(
+                status_for(&control_app, method.clone(), path).await,
+                StatusCode::UNAUTHORIZED,
+                "control role must mount {method} {path} behind auth"
+            );
+        }
+
+        let core_state = build_role_test_state(
+            &temp_dir.path().join("internal-core.db"),
+            None,
+            false,
+        )
+        .await;
+        let core_app = build_app_router(
+            core_state,
+            Role::Core,
+            public_blog_runtime_cors_layer(Vec::new()),
+        );
+        let all_state = build_role_test_state(
+            &temp_dir.path().join("internal-all.db"),
+            None,
+            false,
+        )
+        .await;
+        let all_app = build_app_router(
+            all_state,
+            Role::All,
+            public_blog_runtime_cors_layer(Vec::new()),
+        );
+        for app in [&core_app, &all_app] {
+            for (method, path) in [
+                (Method::GET, "/internal/v1/config"),
+                (Method::POST, "/internal/v1/usage/batch"),
+            ] {
+                assert_eq!(
+                    status_for(app, method.clone(), path).await,
+                    StatusCode::NOT_FOUND,
+                    "{method} {path} must not be exposed outside the control role"
+                );
+            }
+        }
     }
 }

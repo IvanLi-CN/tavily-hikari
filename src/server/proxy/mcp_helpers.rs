@@ -372,16 +372,24 @@ async fn authenticate_request_token(
     let valid = if token_resolution.using_dev_open_admin_fallback {
         true
     } else {
-        state
-            .proxy
-            .validate_access_token(&token_resolution.token)
-            .await
-            .map_err(|_| {
-                Response::builder()
-                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(Body::empty())
-                    .unwrap()
-            })?
+        match state.proxy.core_runtime() {
+            Some(core) => core
+                .authenticate_token(
+                    &token_resolution.token,
+                    chrono::Utc::now().timestamp(),
+                )
+                .is_some(),
+            None => state
+                .proxy
+                .validate_access_token(&token_resolution.token)
+                .await
+                .map_err(|_| {
+                    Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(Body::empty())
+                        .unwrap()
+                })?,
+        }
     };
 
     if !valid {
@@ -393,8 +401,20 @@ async fn authenticate_request_token(
         }));
     }
 
+    let snapshot_token_id = if token_resolution.using_dev_open_admin_fallback {
+        None
+    } else {
+        state.proxy.core_runtime().and_then(|core| {
+            core.authenticate_token(
+                &token_resolution.token,
+                chrono::Utc::now().timestamp(),
+            )
+            .map(|token| token.token_id)
+        })
+    };
+
     Ok(AuthenticatedRequestToken {
-        token_id: token_resolution.auth_token_id,
+        token_id: snapshot_token_id.or(token_resolution.auth_token_id),
         using_dev_open_admin_fallback: token_resolution.using_dev_open_admin_fallback,
     })
 }

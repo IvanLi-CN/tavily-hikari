@@ -1283,6 +1283,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hikari-protocol"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hkdf"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3355,6 +3363,7 @@ dependencies = [
  "data-encoding",
  "dotenvy",
  "futures-util",
+ "hikari-protocol",
  "html-escape",
  "httpdate",
  "iana-time-zone",

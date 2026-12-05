@@ -110,6 +110,20 @@
       ]
     },
     {
+      "id": "lib-core-plane",
+      "kind": "lib",
+      "name": "Lib Core Plane",
+      "estimated_seconds": 10,
+      "coverage_target": "lib",
+      "run_args": [
+        "--lib"
+      ],
+      "include_prefixes": [
+        "control::",
+        "core::"
+      ]
+    },
+    {
       "id": "lib-forward-proxy",
       "kind": "lib",
       "name": "Lib Forward Proxy",
@@ -625,6 +639,21 @@
         "tests::upstream_reconciliation_fencing::",
         "tests::upstream_reconciliation_continuation::reconciliation_usage_publishes_hint_before_owner_enqueues_representative",
         "tests::upstream_reconciliation::reconciliation_controlled_retry_advances_the_claim_attempt_before_success"
+      ]
+    },
+    {
+      "id": "bin-core-control-contracts",
+      "kind": "bin",
+      "name": "Bin Core Control Contracts",
+      "estimated_seconds": 40,
+      "coverage_target": "bin-main",
+      "run_args": [
+        "--bin",
+        "tavily-hikari"
+      ],
+      "filtered_test_threads": 2,
+      "include_prefixes": [
+        "server::tests::core_control_contracts::"
       ]
     },
     {
