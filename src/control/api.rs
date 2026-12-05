@@ -64,6 +64,7 @@ where
         .route("/internal/v1/fleet/deploy", post(fleet_deploy))
         .route("/internal/v1/fleet/weights", post(fleet_weights))
         .route("/internal/v1/fleet/drain", post(fleet_drain))
+        .route("/internal/v1/fleet/retire", post(fleet_retire))
         .route("/internal/v1/fleet/rollback", post(fleet_rollback))
         .route("/internal/v1/fleet/prune", post(fleet_prune))
         .route("/internal/v1/fleet/reconcile", post(fleet_reconcile))
@@ -305,6 +306,14 @@ async fn fleet_drain(
 ) -> Result<Json<fleet::DrainOutcome>, ControlError> {
     let outcome = plane.fleet()?.drain(parse_json(payload)?).await?;
     Ok(Json(outcome))
+}
+
+async fn fleet_retire(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+    payload: Result<Json<fleet::RetireRequest>, JsonRejection>,
+) -> Result<Json<fleet::InstanceRow>, ControlError> {
+    let instance = plane.fleet()?.retire(parse_json(payload)?).await?;
+    Ok(Json(instance))
 }
 
 async fn fleet_rollback(

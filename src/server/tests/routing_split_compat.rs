@@ -86,7 +86,8 @@
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
-            .header("accept", "application/json");
+            .header("accept", "application/json")
+            .header("authorization", "Bearer test-core-control-token");
         if body.is_some() {
             builder = builder.header("content-type", "application/json");
         }

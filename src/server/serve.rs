@@ -828,7 +828,7 @@ fn build_app_router(
         router = router.merge(tavily_hikari::control::internal_router(control_plane));
     }
     if mounts_core_plane(role) {
-        router = router
+        let core_internal = Router::new()
             .route(
                 tavily_hikari::core::api::META_PATH,
                 get(core_meta_endpoint),
@@ -839,9 +839,10 @@ fn build_app_router(
             )
             .route(
                 tavily_hikari::core::api::DRAIN_PATH,
-                post(core_drain_endpoint)
-                    .layer(axum::middleware::from_fn(require_core_drain_token)),
-            );
+                post(core_drain_endpoint),
+            )
+            .layer(axum::middleware::from_fn(require_core_drain_token));
+        router = router.merge(core_internal);
     }
     if role.serves_core() {
         router = router.merge(build_data_router());
@@ -909,7 +910,7 @@ async fn require_core_drain_token(
     request: axum::http::Request<Body>,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if tavily_hikari::core::api::drain_authorized(request.headers()) {
+    if tavily_hikari::core::api::internal_authorized(request.headers()) {
         return next.run(request).await;
     }
     let mut response = (
@@ -917,7 +918,7 @@ async fn require_core_drain_token(
         Json(hikari_protocol::ErrorEnvelope {
             protocol_version: hikari_protocol::PROTOCOL_VERSION,
             code: "unauthorized".to_string(),
-            message: "missing or invalid core drain bearer token".to_string(),
+            message: "missing or invalid core internal bearer token".to_string(),
             retryable: false,
             details: serde_json::Value::Null,
         }),
@@ -1330,10 +1331,24 @@ mod serve_tests {
         })
     }
 
+    async fn status_without_auth(app: &Router, method: Method, path: &str) -> StatusCode {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .expect("test request");
+        app.clone()
+            .oneshot(request)
+            .await
+            .expect("router response")
+            .status()
+    }
+
     async fn status_for(app: &Router, method: Method, path: &str) -> StatusCode {
         let request = Request::builder()
             .method(method)
             .uri(path)
+            .header("authorization", "Bearer test-core-control-token")
             .body(Body::empty())
             .expect("test request");
         app.clone()
@@ -1575,6 +1590,7 @@ mod serve_tests {
         let meta = Request::builder()
             .method(Method::GET)
             .uri("/internal/v1/meta")
+            .header("authorization", "Bearer test-core-control-token")
             .body(Body::empty())
             .expect("meta request");
         let response = app.clone().oneshot(meta).await.expect("meta response");
@@ -1583,6 +1599,7 @@ mod serve_tests {
         let status = Request::builder()
             .method(Method::GET)
             .uri("/internal/v1/status")
+            .header("authorization", "Bearer test-core-control-token")
             .body(Body::empty())
             .expect("status request");
         let response = app.clone().oneshot(status).await.expect("status response");
@@ -1768,7 +1785,7 @@ mod serve_tests {
         }
 
         assert_eq!(
-            status_for(&core_app, Method::POST, "/internal/v1/drain").await,
+            status_without_auth(&core_app, Method::POST, "/internal/v1/drain").await,
             StatusCode::UNAUTHORIZED,
             "core drain must stay behind the control bearer token"
         );

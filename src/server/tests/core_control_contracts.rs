@@ -78,6 +78,7 @@ async fn status_for(app: &Router, method: Method, path: &str) -> StatusCode {
         .method(method)
         .uri(path)
         .header("accept", "application/json")
+        .header("authorization", "Bearer test-core-control-token")
         .body(Body::empty())
         .expect("test request");
     app.clone()

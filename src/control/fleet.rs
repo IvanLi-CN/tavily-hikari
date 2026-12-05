@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use super::caddy::{CaddyClient, Upstream};
 use super::docker::{CoreContainerSpec, DockerClient};
-use super::transport::{Endpoint, request_with_headers};
+use super::transport::{Endpoint, request, request_with_headers};
 use super::{ControlError, env_non_empty};
 
 const DEFAULT_STATE_ROOT: &str = "/var/lib/hikari/core";
@@ -217,6 +217,17 @@ pub(crate) struct RollbackRequest {
     pub version: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RetireRequest {
+    pub instance_id: String,
+    #[serde(default = "default_retire_grace_secs")]
+    pub grace_secs: u64,
+}
+
+fn default_retire_grace_secs() -> u64 {
+    30
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct DrainOutcome {
     pub instance: InstanceRow,
@@ -396,6 +407,11 @@ impl Fleet {
 
     async fn deploy_inner(&self, request: DeployRequest) -> Result<Vec<InstanceRow>, ControlError> {
         validate_release(&request.version, &request.image)?;
+        if request.weight != 0 {
+            return Err(ControlError::invalid_payload(
+                "new core instances must join at weight 0; use /fleet/weights after readiness",
+            ));
+        }
         if request.replicas == 0 || request.replicas > self.config.max_replicas {
             return Err(ControlError::invalid_payload(format!(
                 "replicas must be between 1 and {}",
@@ -534,6 +550,16 @@ impl Fleet {
                 inactive.join(", ")
             )));
         }
+        for (instance_id, weight) in &request.weights {
+            if *weight > 0 {
+                let instance = self.load_instance(instance_id).await?;
+                if !self.instance_ready(&instance).await {
+                    return Err(ControlError::conflict(format!(
+                        "instance {instance_id} is not ready; refusing a non-zero weight"
+                    )));
+                }
+            }
+        }
         self.update_weights(&request.weights).await?;
         if let Err(error) = self.apply_caddy().await {
             self.update_weights(&previous).await?;
@@ -590,6 +616,72 @@ impl Fleet {
             instance,
             drain_delivered,
         })
+    }
+
+    pub(crate) async fn retire(&self, request: RetireRequest) -> Result<InstanceRow, ControlError> {
+        let _gate = self.gate.lock().await;
+        let row = self.load_instance(&request.instance_id).await?;
+        if row.state == "stopped" {
+            sqlx::query(
+                "UPDATE control.core_instances SET desired_state = 'retired', weight = 0, \
+                 updated_at = $2 WHERE instance_id = $1",
+            )
+            .bind(&row.instance_id)
+            .bind(now_ts())
+            .execute(&self.pg)
+            .await
+            .map_err(|error| ControlError::database("fleet_retire_stopped", error))?;
+            return self.load_instance(&request.instance_id).await;
+        }
+
+        sqlx::query(
+            "UPDATE control.core_instances SET weight = 0, desired_state = 'draining', \
+             updated_at = $2 WHERE instance_id = $1",
+        )
+        .bind(&row.instance_id)
+        .bind(now_ts())
+        .execute(&self.pg)
+        .await
+        .map_err(|error| ControlError::database("fleet_retire_drain", error))?;
+        if let Err(error) = self.apply_caddy().await {
+            self.restore_instance_state(&row).await?;
+            let _ = self.apply_caddy().await;
+            return Err(error);
+        }
+        if !self.deliver_drain(&row, Some("retire"), None).await {
+            return Err(ControlError::conflict(
+                "core did not accept the drain fast path; weight is zero and the instance is retained",
+            ));
+        }
+
+        let grace_secs = request.grace_secs.clamp(0, 300);
+        for _ in 0..120 {
+            let current = self.load_instance(&request.instance_id).await?;
+            if current.inflight == 0 && current.spool_unacked == 0 {
+                if let Some(runtime_ref) = current.runtime_ref.as_deref()
+                    && let Err(error) = self.docker.stop(runtime_ref, grace_secs).await
+                {
+                    return Err(ControlError::unavailable(format!(
+                        "docker stop failed: {error}"
+                    )));
+                }
+                sqlx::query(
+                    "UPDATE control.core_instances SET state = 'stopped', \
+                     desired_state = 'retired', weight = 0, updated_at = $2 \
+                     WHERE instance_id = $1",
+                )
+                .bind(&current.instance_id)
+                .bind(now_ts())
+                .execute(&self.pg)
+                .await
+                .map_err(|error| ControlError::database("fleet_retire_stop", error))?;
+                return self.load_instance(&request.instance_id).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Err(ControlError::conflict(
+            "instance still has in-flight requests or unacked spool events",
+        ))
     }
 
     pub(crate) async fn rollback(
@@ -846,6 +938,13 @@ impl Fleet {
             .await
             .map_err(|error| ControlError::database("fleet_startup_running", error))?;
             if running == 0 {
+                let active_instances: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM control.core_instances \
+                     WHERE state = 'running' AND desired_state = 'active'",
+                )
+                .fetch_one(&self.pg)
+                .await
+                .map_err(|error| ControlError::database("fleet_startup_active", error))?;
                 let rows = self
                     .deploy_inner(DeployRequest {
                         version: version.clone(),
@@ -855,6 +954,24 @@ impl Fleet {
                     })
                     .await?;
                 deployed = rows.into_iter().map(|row| row.instance_id).collect();
+                if active_instances == 0
+                    && let Some(instance_id) = deployed.first()
+                {
+                    // First boot has no old pool to protect. Wait briefly for the new core's
+                    // snapshot readiness, then give it the whole pool; otherwise leave it at
+                    // zero so an operator can inspect the failed startup.
+                    for _ in 0..60 {
+                        let row = self.load_instance(instance_id).await?;
+                        if self.instance_ready(&row).await {
+                            let mut weights = BTreeMap::new();
+                            weights.insert(instance_id.clone(), 100);
+                            self.update_weights(&weights).await?;
+                            self.apply_caddy().await?;
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
             }
         }
         self.apply_caddy().await?;
@@ -895,6 +1012,23 @@ impl Fleet {
         .await
         .map_err(|error| ControlError::database("fleet_heartbeat", error))?;
         Ok(())
+    }
+
+    async fn instance_ready(&self, instance: &InstanceRow) -> bool {
+        let Some(dial) = instance.data_endpoint.as_deref() else {
+            return false;
+        };
+        matches!(
+            request(
+                &Endpoint::Tcp(dial.to_string()),
+                "GET",
+                "/readyz",
+                None,
+                Duration::from_secs(2),
+            )
+            .await,
+            Ok(response) if response.status == 200
+        )
     }
 
     async fn active_upstreams(&self) -> Result<Vec<Upstream>, ControlError> {

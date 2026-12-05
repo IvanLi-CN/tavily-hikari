@@ -101,12 +101,19 @@ pub fn status_for(runtime: &Arc<CoreRuntime>) -> CoreStatus {
 ///
 /// A missing token configuration rejects every request, matching the control plane's
 /// internal routes. The comparison is constant-time and lives in `control::auth`.
-pub fn drain_authorized(headers: &HeaderMap) -> bool {
+pub fn internal_authorized(headers: &HeaderMap) -> bool {
+    #[cfg(test)]
+    let token = Some("test-core-control-token".to_string());
+    #[cfg(not(test))]
     let token = std::env::var(DRAIN_TOKEN_ENV)
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
     crate::control::is_authorized(token.as_deref(), headers)
+}
+
+pub fn drain_authorized(headers: &HeaderMap) -> bool {
+    internal_authorized(headers)
 }
 
 /// Applies a drain request and reports the resulting lifecycle state.
@@ -199,6 +206,22 @@ mod tests {
         assert!(!status.ready);
         assert_eq!(status.state, "starting");
         assert_eq!(status.config_revision, 0);
+    }
+
+    #[test]
+    fn internal_auth_requires_the_bearer_token() {
+        let mut headers = HeaderMap::new();
+        assert!(!internal_authorized(&headers));
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer test-core-control-token"),
+        );
+        assert!(internal_authorized(&headers));
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer wrong"),
+        );
+        assert!(!internal_authorized(&headers));
     }
 
     #[test]

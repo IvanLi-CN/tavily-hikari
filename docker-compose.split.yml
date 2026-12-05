@@ -45,6 +45,7 @@ services:
       CONTAINERS: 1
       NETWORKS: 1
       POST: 1
+      DELETE: 1
       LOG_LEVEL: warning
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -60,7 +61,7 @@ services:
       # Placement provider. The socket proxy is the only Docker endpoint in this stack.
       HIKARI_DOCKER_HOST: tcp://socket-proxy:2375
       # Image used for the control-owned core instances; pin a tag or digest in production.
-      HIKARI_CORE_IMAGE: ${TAVILY_HIKARI_IMAGE:-ghcr.io/ivanli-cn/tavily-hikari:latest}
+      HIKARI_CORE_IMAGE: ${TAVILY_HIKARI_IMAGE:?set TAVILY_HIKARI_IMAGE to a pinned core tag or digest}
       # Absolute host path bind-mounted into every core instance state directory.
       HIKARI_CORE_STATE_ROOT: ${HIKARI_CORE_STATE_ROOT:?set HIKARI_CORE_STATE_ROOT to an absolute host path}
       HIKARI_CORE_EDGE_NETWORK: hikari-edge
@@ -82,6 +83,7 @@ services:
       - ./ops/caddy/bootstrap.json:/etc/caddy/bootstrap.json:ro
     networks:
       - hikari-edge
+      - hikari-core-control
       - hikari-data
     depends_on:
       - socket-proxy
