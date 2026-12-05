@@ -735,6 +735,7 @@ impl KeyStoreSlot {
     }
 }
 
+#[cfg(test)]
 impl std::ops::Deref for KeyStoreSlot {
     type Target = Arc<KeyStore>;
 
