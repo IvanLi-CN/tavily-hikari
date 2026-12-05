@@ -1860,6 +1860,8 @@ impl TavilyProxy {
                 &proxy_session_id,
                 upstream_key_id,
                 Some(&proxy_session_id),
+                auth_token_id,
+                user_id,
             );
             core.put_mcp_session(binding);
             return Ok(proxy_session_id);
@@ -2006,6 +2008,8 @@ impl TavilyProxy {
         proxy_session_id: &str,
         key_id: &str,
         routing_subject_hash: Option<&str>,
+        owner_token_id: Option<&str>,
+        owner_account_id: Option<&str>,
     ) {
         let Some(core) = self.core_runtime() else {
             return;
@@ -2016,6 +2020,8 @@ impl TavilyProxy {
             subject,
             key_id,
             Some(proxy_session_id),
+            owner_token_id,
+            owner_account_id,
         );
     }
 

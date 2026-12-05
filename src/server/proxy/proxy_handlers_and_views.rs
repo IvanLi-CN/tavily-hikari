@@ -224,10 +224,14 @@ async fn proxy_handler(
                 let proxy_session_id = incoming_proxy_session_id
                     .as_deref()
                     .expect("response-only branch requires session id");
-                if lookup_active_mcp_session_local_or_peer(&state, proxy_session_id)
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                    .is_none()
+                if lookup_active_mcp_session_local_or_peer(
+                    &state,
+                    proxy_session_id,
+                    token_id.as_deref(),
+                )
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .is_none()
                 {
                     let response_body = mcp_session_body(
                         "session_unavailable",
@@ -364,9 +368,13 @@ async fn proxy_handler(
         None
     };
     if let Some(proxy_session_id) = incoming_proxy_session_id.as_deref() {
-        let session = lookup_active_mcp_session_local_or_peer(&state, proxy_session_id)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let session = lookup_active_mcp_session_local_or_peer(
+            &state,
+            proxy_session_id,
+            token_id.as_deref(),
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
         let Some(session) = session else {
             return mcp_session_response(
@@ -1246,7 +1254,13 @@ async fn proxy_handler(
             }
         }
     } else if let Some(proxy_session_id) = incoming_proxy_session_id.as_deref() {
-        proxy_mcp_follow_up_with_retry(&state, proxy_session_id, proxy_request).await
+        proxy_mcp_follow_up_with_retry(
+            &state,
+            proxy_session_id,
+            token_id.as_deref(),
+            proxy_request,
+        )
+        .await
     } else {
         state.proxy.proxy_request(proxy_request).await
     };
@@ -1580,6 +1594,8 @@ async fn proxy_handler(
                     proxy_session_id,
                     key_id,
                     rebalance_routing_subject_hash.as_deref(),
+                    token_id.as_deref(),
+                    token_user_id.as_deref(),
                 );
             }
             if let Some(tid) = token_id.as_deref() {

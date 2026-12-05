@@ -329,6 +329,18 @@ impl KeyStore {
             tx.rollback().await?;
             return Ok(MaterializeOutcome::Pending("lease_not_found"));
         }
+        // The settlement is the core's business-quota charge: mirror
+        // `TavilyProxy::charge_token_quota` so the consumed credits affect the same
+        // minute/day/month usage rows that lease availability reads. The marker above
+        // makes this exactly once even when the batch is replayed.
+        add_consumed_credits_to_usage(
+            &mut tx,
+            settlement.scope,
+            &settlement.subject_id,
+            settlement.consumed.credits,
+            now,
+        )
+        .await?;
         tx.commit().await?;
         Ok(MaterializeOutcome::Applied)
     }
@@ -545,4 +557,102 @@ fn lease_scope_label(scope: hikari_protocol::LeaseScope) -> &'static str {
         hikari_protocol::LeaseScope::User => "user",
         hikari_protocol::LeaseScope::Token => "token",
     }
+}
+
+/// Applies one settlement's consumed credits to the same business-quota counters that
+/// `TavilyProxy::charge_token_quota` updates in the coupled data plane.
+async fn add_consumed_credits_to_usage(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope: hikari_protocol::LeaseScope,
+    subject_id: &str,
+    credits: i64,
+    now: i64,
+) -> Result<(), ProxyError> {
+    if credits <= 0 {
+        return Ok(());
+    }
+    let now_utc = chrono::DateTime::<chrono::Utc>::from_timestamp(now, 0).unwrap_or_else(|| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("unix epoch is representable")
+    });
+    let minute_bucket = now - now.rem_euclid(60);
+    let day_bucket =
+        crate::models::start_of_local_day_utc_ts(now_utc.with_timezone(&chrono::Local));
+    let month_start = crate::models::start_of_month(now_utc).timestamp();
+    match scope {
+        hikari_protocol::LeaseScope::User => {
+            for (bucket_start, granularity) in [
+                (minute_bucket, crate::GRANULARITY_MINUTE),
+                (day_bucket, crate::GRANULARITY_DAY),
+            ] {
+                sqlx::query(
+                    "INSERT INTO core.account_usage_buckets \
+                     (user_id, bucket_start, granularity, count) VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT(user_id, bucket_start, granularity) \
+                     DO UPDATE SET count = account_usage_buckets.count + excluded.count",
+                )
+                .bind(subject_id)
+                .bind(bucket_start)
+                .bind(granularity)
+                .bind(credits)
+                .execute(&mut **tx)
+                .await?;
+            }
+            sqlx::query(
+                "INSERT INTO core.account_monthly_quota (user_id, month_start, month_count) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT(user_id) DO UPDATE SET \
+                    month_start = CASE WHEN excluded.month_start > account_monthly_quota.month_start \
+                        THEN excluded.month_start ELSE account_monthly_quota.month_start END, \
+                    month_count = CASE \
+                        WHEN excluded.month_start > account_monthly_quota.month_start \
+                            THEN excluded.month_count \
+                        WHEN excluded.month_start < account_monthly_quota.month_start \
+                            THEN account_monthly_quota.month_count \
+                        ELSE account_monthly_quota.month_count + excluded.month_count END",
+            )
+            .bind(subject_id)
+            .bind(month_start)
+            .bind(credits)
+            .execute(&mut **tx)
+            .await?;
+        }
+        hikari_protocol::LeaseScope::Token => {
+            for (bucket_start, granularity) in [
+                (minute_bucket, crate::GRANULARITY_MINUTE),
+                (day_bucket, crate::GRANULARITY_DAY),
+            ] {
+                sqlx::query(
+                    "INSERT INTO core.token_usage_buckets \
+                     (token_id, bucket_start, granularity, count) VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT(token_id, bucket_start, granularity) \
+                     DO UPDATE SET count = token_usage_buckets.count + excluded.count",
+                )
+                .bind(subject_id)
+                .bind(bucket_start)
+                .bind(granularity)
+                .bind(credits)
+                .execute(&mut **tx)
+                .await?;
+            }
+            sqlx::query(
+                "INSERT INTO core.auth_token_quota (token_id, month_start, month_count) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT(token_id) DO UPDATE SET \
+                    month_start = CASE WHEN excluded.month_start > auth_token_quota.month_start \
+                        THEN excluded.month_start ELSE auth_token_quota.month_start END, \
+                    month_count = CASE \
+                        WHEN excluded.month_start > auth_token_quota.month_start \
+                            THEN excluded.month_count \
+                        WHEN excluded.month_start < auth_token_quota.month_start \
+                            THEN auth_token_quota.month_count \
+                        ELSE auth_token_quota.month_count + excluded.month_count END",
+            )
+            .bind(subject_id)
+            .bind(month_start)
+            .bind(credits)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(())
 }

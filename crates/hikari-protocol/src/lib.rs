@@ -498,6 +498,13 @@ pub struct AffinityObserveEvent {
     pub subject_hash: String,
     pub key_id: String,
     pub observed_at: Timestamp,
+    /// Downstream token that owns the binding. Control refuses to resolve the binding
+    /// for a different token, so an observed session cannot be re-attributed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token_id: Option<String>,
+    /// Account backing `owner_token_id`, when the observation knew it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_account_id: Option<String>,
     #[serde(default)]
     pub source_request_id: Option<String>,
 }

@@ -67,6 +67,7 @@ enum Lookup {
         revision: i64,
         expires_at: Option<i64>,
     },
+    Forbidden,
     Expired,
     Revoked,
     Missing,
@@ -98,7 +99,16 @@ pub(crate) async fn resolve(
     let pool = plane.pg()?;
     let kind = request.binding.kind;
     let lookup = match kind {
-        AffinityKind::McpSession => resolve_mcp_session(pool, subject, now).await?,
+        AffinityKind::McpSession => {
+            resolve_mcp_session(
+                pool,
+                subject,
+                request.token_id.trim(),
+                request.account_id.as_deref(),
+                now,
+            )
+            .await?
+        }
         AffinityKind::ResearchRequest => resolve_research_request(pool, subject, now).await?,
         AffinityKind::ApiRoute | AffinityKind::HttpProject => {
             resolve_project_binding(pool, kind, subject, legacy_owner(&request), now).await?
@@ -113,6 +123,7 @@ pub(crate) async fn resolve(
         } => (true, Some(key_id), Some(revision), expires_at, None),
         Lookup::Expired => (false, None, None, None, Some("expired".to_string())),
         Lookup::Revoked => (false, None, None, None, Some("revoked".to_string())),
+        Lookup::Forbidden => (false, None, None, None, Some("forbidden".to_string())),
         Lookup::Missing => (false, None, None, None, Some("not_found".to_string())),
     };
 
@@ -149,7 +160,17 @@ pub(crate) async fn observe(
         .map_err(|error| ControlError::database("begin affinity observe", error))?;
 
     let (binding_revision, expires_at) = match kind {
-        AffinityKind::McpSession => observe_mcp_session(&mut tx, subject, key_id, now).await?,
+        AffinityKind::McpSession => {
+            observe_mcp_session(
+                &mut tx,
+                subject,
+                key_id,
+                event.owner_token_id.as_deref(),
+                event.owner_account_id.as_deref(),
+                now,
+            )
+            .await?
+        }
         AffinityKind::ResearchRequest => {
             observe_research_request(&mut tx, subject, key_id, now).await?
         }
@@ -216,7 +237,17 @@ pub(crate) async fn materialize_observe(
         return Ok(false);
     }
     match kind {
-        AffinityKind::McpSession => observe_mcp_session(&mut tx, subject, key_id, now).await?,
+        AffinityKind::McpSession => {
+            observe_mcp_session(
+                &mut tx,
+                subject,
+                key_id,
+                event.owner_token_id.as_deref(),
+                event.owner_account_id.as_deref(),
+                now,
+            )
+            .await?
+        }
         AffinityKind::ResearchRequest => {
             observe_research_request(&mut tx, subject, key_id, now).await?
         }
@@ -352,10 +383,22 @@ pub(crate) async fn invalidate(
 async fn resolve_mcp_session(
     pool: &PgPool,
     subject: &str,
+    caller_token: &str,
+    caller_account: Option<&str>,
     now: i64,
 ) -> Result<Lookup, ControlError> {
-    let row = sqlx::query_as::<_, (Option<String>, i64, i64, Option<i64>)>(
-        "SELECT upstream_key_id, updated_at, expires_at, revoked_at \
+    let row = sqlx::query_as::<
+        _,
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            Option<i64>,
+        ),
+    >(
+        "SELECT upstream_key_id, auth_token_id, user_id, updated_at, expires_at, revoked_at \
          FROM core.mcp_sessions \
          WHERE proxy_session_id = $1 OR routing_subject_hash = $1 \
          ORDER BY (proxy_session_id = $1) DESC, updated_at DESC \
@@ -368,12 +411,19 @@ async fn resolve_mcp_session(
 
     Ok(match row {
         None => Lookup::Missing,
-        Some((None, _, _, _)) => Lookup::Missing,
-        Some((Some(key_id), revision, expires_at, revoked_at)) => {
+        Some((None, _, _, _, _, _)) => Lookup::Missing,
+        Some((Some(key_id), owner_token, owner_account, revision, expires_at, revoked_at)) => {
             if revoked_at.is_some() {
                 Lookup::Revoked
             } else if expires_at <= now {
                 Lookup::Expired
+            } else if !binding_owner_matches(
+                owner_token.as_deref(),
+                owner_account.as_deref(),
+                caller_token,
+                caller_account,
+            ) {
+                Lookup::Forbidden
             } else {
                 Lookup::Found {
                     key_id,
@@ -383,6 +433,24 @@ async fn resolve_mcp_session(
             }
         }
     })
+}
+
+/// A stored binding may only be resolved by the token that observed it. Legacy rows with
+/// no recorded owner cannot prove an owner and are allowed so a freshly split core can
+/// still recover sessions persisted before observations carried owner fields.
+fn binding_owner_matches(
+    stored_token: Option<&str>,
+    stored_account: Option<&str>,
+    caller_token: &str,
+    caller_account: Option<&str>,
+) -> bool {
+    if let Some(owner) = stored_token {
+        return owner == caller_token.trim();
+    }
+    if let Some(owner) = stored_account {
+        return caller_account.is_some_and(|account| account.trim() == owner);
+    }
+    true
 }
 
 async fn resolve_research_request(
@@ -460,10 +528,22 @@ async fn observe_mcp_session(
     tx: &mut Transaction<'_, Postgres>,
     subject: &str,
     key_id: &str,
+    owner_token: Option<&str>,
+    owner_account: Option<&str>,
     now: i64,
 ) -> Result<(i64, Option<i64>), ControlError> {
-    let existing = sqlx::query_as::<_, (Option<String>, i64, i64, Option<i64>)>(
-        "SELECT upstream_key_id, updated_at, expires_at, revoked_at \
+    let existing = sqlx::query_as::<
+        _,
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            Option<i64>,
+        ),
+    >(
+        "SELECT upstream_key_id, auth_token_id, user_id, updated_at, expires_at, revoked_at \
          FROM core.mcp_sessions WHERE proxy_session_id = $1 FOR UPDATE",
     )
     .bind(subject)
@@ -471,10 +551,25 @@ async fn observe_mcp_session(
     .await
     .map_err(|error| ControlError::database("load mcp session binding", error))?;
 
+    if let Some((_, stored_token, stored_account, _, _, _)) = existing.as_ref()
+        && observed_owner_conflicts(
+            stored_token.as_deref(),
+            stored_account.as_deref(),
+            owner_token,
+            owner_account,
+        )
+    {
+        let (_, _, _, revision, expires_at, _) = existing.as_ref().expect("checked above");
+        return Ok((*revision, Some(*expires_at)));
+    }
+
     let renewal_floor = now + BINDING_TTL_SECS / RENEWAL_WINDOW_DIVISOR;
-    if let Some((Some(existing_key), revision, expires_at, None)) = existing
+    let observes_owner = owner_token.is_some() || owner_account.is_some();
+    if let Some((Some(existing_key), stored_token, stored_account, revision, expires_at, None)) =
+        existing
         && existing_key == key_id
         && expires_at > renewal_floor
+        && (!observes_owner || stored_token.is_some() || stored_account.is_some())
     {
         return Ok((revision, Some(expires_at)));
     }
@@ -482,11 +577,13 @@ async fn observe_mcp_session(
     let expires_at = now + BINDING_TTL_SECS;
     sqlx::query(
         "INSERT INTO core.mcp_sessions \
-         (proxy_session_id, upstream_key_id, gateway_mode, experiment_variant, \
-          routing_subject_hash, created_at, updated_at, expires_at) \
-         VALUES ($1, $2, 'upstream_mcp', 'control', $1, $3, $3, $4) \
+         (proxy_session_id, upstream_key_id, auth_token_id, user_id, gateway_mode, \
+          experiment_variant, routing_subject_hash, created_at, updated_at, expires_at) \
+         VALUES ($1, $2, $3, $4, 'upstream_mcp', 'control', $1, $5, $5, $6) \
          ON CONFLICT (proxy_session_id) DO UPDATE SET \
             upstream_key_id = excluded.upstream_key_id, \
+            auth_token_id = COALESCE(core.mcp_sessions.auth_token_id, excluded.auth_token_id), \
+            user_id = COALESCE(core.mcp_sessions.user_id, excluded.user_id), \
             routing_subject_hash = \
                 COALESCE(core.mcp_sessions.routing_subject_hash, excluded.routing_subject_hash), \
             updated_at = excluded.updated_at, \
@@ -496,6 +593,12 @@ async fn observe_mcp_session(
     )
     .bind(subject)
     .bind(key_id)
+    .bind(owner_token.map(str::trim).filter(|owner| !owner.is_empty()))
+    .bind(
+        owner_account
+            .map(str::trim)
+            .filter(|owner| !owner.is_empty()),
+    )
     .bind(now)
     .bind(expires_at)
     .execute(&mut **tx)
@@ -503,6 +606,25 @@ async fn observe_mcp_session(
     .map_err(|error| ControlError::database("upsert mcp session affinity", error))?;
 
     Ok((now, Some(expires_at)))
+}
+
+fn observed_owner_conflicts(
+    stored_token: Option<&str>,
+    stored_account: Option<&str>,
+    observed_token: Option<&str>,
+    observed_account: Option<&str>,
+) -> bool {
+    if let Some(stored) = stored_token
+        && let Some(observed) = observed_token
+    {
+        return stored != observed.trim();
+    }
+    if let Some(stored) = stored_account
+        && let Some(observed) = observed_account
+    {
+        return stored != observed.trim();
+    }
+    false
 }
 
 async fn observe_research_request(
@@ -728,6 +850,8 @@ mod tests {
             subject_hash: subject.to_string(),
             key_id: key_id.to_string(),
             observed_at: "2026-12-04T00:00:00Z".to_string(),
+            owner_token_id: None,
+            owner_account_id: None,
             source_request_id: None,
         }
     }
@@ -1008,6 +1132,77 @@ mod tests {
         .expect("resolve expired session");
         assert!(!response.found);
         assert_eq!(response.reason.as_deref(), Some("expired"));
+    }
+
+    #[tokio::test]
+    async fn mcp_session_resolution_requires_the_observing_owner() {
+        let Some(fixture) = pg_fixture().await else {
+            return;
+        };
+        let plane = &fixture.plane;
+        let subject = unique_subject();
+        seed_key(&fixture.pool, "key-owner").await;
+        seed_key(&fixture.pool, "key-other").await;
+        let mut event = observe_event("mcp_session", &subject, "key-owner");
+        event.owner_token_id = Some("tok-1".to_string());
+        event.owner_account_id = Some("usr-1".to_string());
+        observe(plane, event).await.expect("observe owned session");
+        let stored_owner: Option<String> = sqlx::query_scalar(
+            "SELECT auth_token_id FROM core.mcp_sessions WHERE proxy_session_id = $1",
+        )
+        .bind(&subject)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("stored owner");
+        assert_eq!(stored_owner.as_deref(), Some("tok-1"));
+
+        // The same subject with the same owner resolves.
+        assert_found(plane, AffinityKind::McpSession, &subject, "key-owner").await;
+
+        // A different token presenting the same proxy session id is rejected.
+        let mut foreign = resolve_request(AffinityKind::McpSession, &subject);
+        foreign.token_id = "tok-2".to_string();
+        foreign.account_id = Some("usr-2".to_string());
+        let response = resolve(plane, foreign.clone())
+            .await
+            .expect("foreign resolve");
+        assert!(!response.found);
+        assert_eq!(response.reason.as_deref(), Some("forbidden"));
+
+        // A foreign observation cannot take over the stored key or owner.
+        let mut foreign_event = observe_event("mcp_session", &subject, "key-other");
+        foreign_event.owner_token_id = Some("tok-2".to_string());
+        foreign_event.owner_account_id = Some("usr-2".to_string());
+        observe(plane, foreign_event)
+            .await
+            .expect("foreign observe is a no-op");
+        assert_found(plane, AffinityKind::McpSession, &subject, "key-owner").await;
+
+        // The same proxy session is also rejected when it is looked up by routing hash.
+        let routing_hash = unique_subject();
+        sqlx::query(
+            "UPDATE core.mcp_sessions SET routing_subject_hash = $1 \
+             WHERE proxy_session_id = $2",
+        )
+        .bind(&routing_hash)
+        .bind(&subject)
+        .execute(&fixture.pool)
+        .await
+        .expect("set routing hash");
+        let mut routed = foreign;
+        routed.binding.subject_hash = routing_hash.clone();
+        let response = resolve(plane, routed)
+            .await
+            .expect("foreign routing resolve");
+        assert!(!response.found);
+        assert_eq!(response.reason.as_deref(), Some("forbidden"));
+
+        let mut owner = resolve_request(AffinityKind::McpSession, &routing_hash);
+        owner.token_id = "tok-1".to_string();
+        owner.account_id = Some("usr-1".to_string());
+        let response = resolve(plane, owner).await.expect("owner routing resolve");
+        assert!(response.found);
+        assert_eq!(response.key_id.as_deref(), Some("key-owner"));
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@
 //! `config_hash` covers the canonical JSON of the snapshot (with `config_hash` and
 //! `signature` cleared), which makes idempotent pushes and `If-None-Match` checks stable.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use hikari_protocol::{
@@ -318,6 +318,31 @@ async fn build_snapshot(
     .await
     .map_err(|error| ControlError::database("load key backoffs", error))?;
 
+    // A quarantined or low-quota-depleted key is not selectable by a split core. The
+    // coupled data plane filters those keys in SQL; the snapshot carries the same fact as
+    // a status so rotation and pinned lookups both reject it without a database.
+    let quarantined: HashSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT key_id FROM core.api_key_quarantines WHERE cleared_at IS NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| ControlError::database("load key quarantines", error))?
+    .into_iter()
+    .collect();
+    let local_now = DateTime::<Utc>::from_timestamp(now, 0)
+        .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"))
+        .with_timezone(&chrono::Local);
+    let month_start = crate::models::start_of_local_month_utc_ts(local_now);
+    let depleted: HashSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT key_id FROM core.api_key_low_quota_depletions WHERE month_start = $1",
+    )
+    .bind(month_start)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| ControlError::database("load key depletions", error))?
+    .into_iter()
+    .collect();
+
     let settings = store
         .get_system_settings()
         .await
@@ -379,9 +404,15 @@ async fn build_snapshot(
         .map(
             |(id, secret, status, quota_limit, quota_remaining, quota_synced_at)| ConfigKey {
                 transient_backoff: backoffs.remove(&id).map(Value::Array),
+                status: if quarantined.contains(&id) {
+                    crate::core::KEY_HEALTH_QUARANTINED.to_string()
+                } else if depleted.contains(&id) {
+                    crate::core::KEY_HEALTH_LOW_QUOTA_DEPLETED.to_string()
+                } else {
+                    status
+                },
                 id,
                 secret,
-                status,
                 quota_limit,
                 quota_remaining,
                 quota_synced_at: quota_synced_at.map(rfc3339),

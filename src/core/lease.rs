@@ -373,9 +373,9 @@ impl LeaseJournal {
             remaining.raw_requests = (remaining.raw_requests - consumed.raw_requests).max(0);
             remaining.business_calls = (remaining.business_calls - consumed.business_calls).max(0);
 
-            // The reservation pre-consumed its full requested block. Return the unused
-            // part by lowering the recorded consumption; the settlement event still
-            // reports the released amounts so control can relax the ledger.
+            // The reservation pre-consumed its full requested block. The unused part
+            // leaves this instance's capacity for good and is reported as released, so
+            // control returns it to the global pool without any core still holding it.
             let released = QuotaAmounts {
                 credits: (consumption.consumed.credits - consumed.credits).max(0),
                 raw_requests: (consumption.consumed.raw_requests - consumed.raw_requests).max(0),
@@ -391,6 +391,15 @@ impl LeaseJournal {
                 .consumed
                 .business_calls
                 .saturating_sub(released.business_calls);
+            lease.released.credits = lease.released.credits.saturating_add(released.credits);
+            lease.released.raw_requests = lease
+                .released
+                .raw_requests
+                .saturating_add(released.raw_requests);
+            lease.released.business_calls = lease
+                .released
+                .business_calls
+                .saturating_add(released.business_calls);
             let scope = lease.scope;
             let subject_id = lease.subject_id.clone();
             self.append(JournalEntry {
@@ -569,6 +578,15 @@ fn apply_entry(leases: &mut HashMap<String, HeldLease>, entry: &JournalEntry, _n
                     .consumed
                     .business_calls
                     .saturating_sub(released.business_calls);
+                lease.released.credits = lease.released.credits.saturating_add(released.credits);
+                lease.released.raw_requests = lease
+                    .released
+                    .raw_requests
+                    .saturating_add(released.raw_requests);
+                lease.released.business_calls = lease
+                    .released
+                    .business_calls
+                    .saturating_add(released.business_calls);
             }
         }
         "expire" => {
@@ -1338,8 +1356,80 @@ mod tests {
             .expect("settle");
         assert_eq!(settlements.len(), 1);
         let available = manager.available(LeaseScope::Token, "tok-1", window().month_start, now);
-        assert_eq!(available.credits, 99);
+        // The unused reservation leaves local capacity and is reported as released; the
+        // remaining 98 credits are the part of the grant that was never reserved.
+        assert_eq!(available.credits, 98);
         assert_eq!(settlements[0].released.credits, 1);
+    }
+
+    /// A released reservation may be granted to another core, but never to both: the
+    /// first core can only spend the part of its grant that was never reserved.
+    #[test]
+    fn settle_moves_the_unused_reservation_out_of_local_capacity() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let now = 1_800_000_000;
+        let window = window();
+        let mut journal =
+            LeaseJournal::open(dir.path(), DEFAULT_LEASE_JOURNAL_BYTES, now).expect("open");
+        journal
+            .grant(&lease("l-1", LeaseScope::User, "u-1", window), window, now)
+            .expect("grant 100");
+        let mut reservation = LeaseReservation::default();
+        reservation.consumptions.push(LeaseConsumption {
+            lease_id: "l-1".to_string(),
+            scope: LeaseScope::User,
+            subject_id: "u-1".to_string(),
+            consumed: QuotaAmounts {
+                credits: 50,
+                raw_requests: 0,
+                business_calls: 0,
+            },
+        });
+        journal
+            .consume(
+                "l-1",
+                QuotaAmounts {
+                    credits: 50,
+                    raw_requests: 0,
+                    business_calls: 0,
+                },
+                None,
+                now,
+            )
+            .expect("reserve 50");
+
+        let settlements = journal
+            .settle(
+                &reservation,
+                QuotaAmounts {
+                    credits: 10,
+                    raw_requests: 0,
+                    business_calls: 0,
+                },
+                Some("success"),
+                now,
+            )
+            .expect("settle actual 10");
+        assert_eq!(settlements[0].consumed.credits, 10);
+        assert_eq!(settlements[0].released.credits, 40);
+        assert_eq!(
+            journal
+                .available(LeaseScope::User, "u-1", window.month_start, now)
+                .credits,
+            50,
+            "the released 40 is no longer spendable on this core"
+        );
+        drop(journal);
+
+        let reopened =
+            LeaseJournal::open(dir.path(), DEFAULT_LEASE_JOURNAL_BYTES, now).expect("reopen");
+        assert_eq!(
+            reopened
+                .available(LeaseScope::User, "u-1", window.month_start, now)
+                .credits,
+            50,
+            "replay keeps the released reservation out of local capacity"
+        );
     }
 
     #[tokio::test]

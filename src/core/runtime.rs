@@ -53,6 +53,7 @@ const SPOOL_DIR: &str = "spool/usage";
 /// Key-health outcomes carried by `UsageEvent::KeyHealth`.
 pub const KEY_HEALTH_MARKED_EXHAUSTED: &str = "marked_exhausted";
 pub const KEY_HEALTH_RESTORED_ACTIVE: &str = "restored_active";
+pub const KEY_HEALTH_LOW_QUOTA_DEPLETED: &str = "low_quota_depleted";
 pub const KEY_HEALTH_QUARANTINED: &str = "quarantined";
 pub const KEY_HEALTH_BACKOFF_SET: &str = "transient_backoff_set";
 pub const KEY_HEALTH_BACKOFF_CLEARED: &str = "transient_backoff_cleared";
@@ -842,8 +843,16 @@ impl CoreRuntime {
         if self.knows_mcp_session(proxy_session_id) {
             return None;
         }
+        let account_id = token_id
+            .and_then(|token_id| self.token_entry(token_id))
+            .and_then(|token| token.user_id);
         let resolved = self
-            .resolve_affinity(AffinityKind::McpSession, proxy_session_id, token_id, None)
+            .resolve_affinity(
+                AffinityKind::McpSession,
+                proxy_session_id,
+                token_id,
+                account_id.as_deref(),
+            )
             .await?;
         let key_id = resolved.key_id?;
         let now = now_ts();
@@ -852,7 +861,7 @@ impl CoreRuntime {
             upstream_session_id: None,
             upstream_key_id: Some(key_id),
             auth_token_id: token_id.map(str::to_string),
-            user_id: None,
+            user_id: account_id,
             protocol_version: None,
             last_event_id: None,
             gateway_mode: MCP_GATEWAY_MODE_REBALANCE.to_string(),
@@ -894,12 +903,22 @@ impl CoreRuntime {
         account_id: Option<&str>,
     ) -> Option<AffinityEntry> {
         let now = now_ts();
-        if let Some(entry) =
+        let cached =
             self.affinity
                 .lock()
                 .expect("affinity cache lock")
-                .get(kind, subject_hash, now)
-        {
+                .get(kind, subject_hash, now);
+        if let Some(entry) = cached {
+            // A binding resolved for one token is never served to another token. Returning
+            // a miss (instead of falling through to control) keeps a foreign session id
+            // from being rebound to the caller before control's ownership check runs.
+            if entry
+                .owner_token_id
+                .as_deref()
+                .is_some_and(|owner| token_id != Some(owner))
+            {
+                return None;
+            }
             return Some(entry);
         }
         let client = self.client.as_ref()?;
@@ -927,10 +946,11 @@ impl CoreRuntime {
                 let mut cache = self.affinity.lock().expect("affinity cache lock");
                 match response.key_id.as_deref().filter(|_| response.found) {
                     Some(key_id) => {
-                        cache.put_positive(
+                        cache.put_positive_with_owner(
                             kind,
                             subject_hash,
                             key_id,
+                            Some(token_id),
                             response.binding_revision,
                             response.expires_at,
                             now,
@@ -964,11 +984,20 @@ impl CoreRuntime {
         subject_hash: &str,
         key_id: &str,
         source_request_id: Option<&str>,
+        owner_token_id: Option<&str>,
+        owner_account_id: Option<&str>,
     ) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let event = affinity_observe_event(kind, subject_hash, key_id, source_request_id);
+        let event = affinity_observe_event(
+            kind,
+            subject_hash,
+            key_id,
+            source_request_id,
+            owner_token_id,
+            owner_account_id,
+        );
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -991,11 +1020,20 @@ impl CoreRuntime {
         subject_hash: &str,
         key_id: &str,
         source_request_id: Option<&str>,
+        owner_token_id: Option<&str>,
+        owner_account_id: Option<&str>,
     ) -> Result<(), ControlError> {
         let Some(client) = self.client.as_ref() else {
             return Err(ControlError::NotConfigured);
         };
-        let event = affinity_observe_event(kind, subject_hash, key_id, source_request_id);
+        let event = affinity_observe_event(
+            kind,
+            subject_hash,
+            key_id,
+            source_request_id,
+            owner_token_id,
+            owner_account_id,
+        );
         client.observe_affinity(&event).await.map(|_| ())
     }
 
@@ -1417,7 +1455,7 @@ impl CoreRuntime {
             .snapshot
             .keys
             .iter()
-            .find(|key| key.id == key_id && !key.secret.trim().is_empty() && key_usable(key, now))
+            .find(|key| key.id == key_id && !key.secret.trim().is_empty() && key_status_usable(key))
             .cloned()
     }
 
@@ -1925,10 +1963,7 @@ fn snapshot_limit(limits: &Option<serde_json::Value>, key: &str) -> Option<i64> 
 }
 
 fn key_usable(key: &ConfigKey, now: i64) -> bool {
-    if key.status == "disabled" || key.status == "deleted" {
-        return false;
-    }
-    if key.quota_remaining.is_some_and(|remaining| remaining <= 0) {
+    if !key_status_usable(key) {
         return false;
     }
     if let Some(backoffs) = key
@@ -1947,6 +1982,18 @@ fn key_usable(key: &ConfigKey, now: i64) -> bool {
         }
     }
     true
+}
+
+/// Status and quota checks shared by rotation and pinned lookups. A pinned key bypasses
+/// only the rotation transient-backoff filter, never quarantine, depletion, or disablement.
+fn key_status_usable(key: &ConfigKey) -> bool {
+    if matches!(
+        key.status.as_str(),
+        "disabled" | "deleted" | KEY_HEALTH_QUARANTINED | KEY_HEALTH_LOW_QUOTA_DEPLETED
+    ) {
+        return false;
+    }
+    key.quota_remaining.is_none_or(|remaining| remaining > 0)
 }
 
 fn settings_from_snapshot(snapshot: &ConfigSnapshot) -> crate::SystemSettings {
@@ -2062,6 +2109,8 @@ fn affinity_observe_event(
     subject_hash: &str,
     key_id: &str,
     source_request_id: Option<&str>,
+    owner_token_id: Option<&str>,
+    owner_account_id: Option<&str>,
 ) -> AffinityObserveEvent {
     AffinityObserveEvent {
         event_id: Uuid::new_v4().to_string(),
@@ -2069,6 +2118,8 @@ fn affinity_observe_event(
         subject_hash: subject_hash.to_string(),
         key_id: key_id.to_string(),
         observed_at: rfc3339(now_ts()),
+        owner_token_id: owner_token_id.map(str::to_string),
+        owner_account_id: owner_account_id.map(str::to_string),
         source_request_id: source_request_id.map(str::to_string),
     }
 }
@@ -2247,6 +2298,55 @@ mod tests {
         let key = runtime.select_key(None, now).expect("key");
         assert_eq!(key.id, "key1");
         assert!(runtime.select_key(Some("key1"), now).is_none());
+    }
+
+    #[test]
+    fn rotation_and_pinned_lookup_reject_quarantined_and_depleted_keys() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let runtime = runtime(dir.path());
+        let now = now_ts();
+        let mut snapshot = snapshot(1, now, false);
+        let key = |id: &str, status: &str| ConfigKey {
+            id: id.to_string(),
+            secret: format!("tvly-{id}"),
+            status: status.to_string(),
+            quota_limit: None,
+            quota_remaining: Some(10),
+            quota_synced_at: None,
+            transient_backoff: None,
+        };
+        let mut backed_off = key("key-backoff", "active");
+        backed_off.transient_backoff = Some(serde_json::json!([{
+            "scope": "key",
+            "cooldown_until": now + 600,
+            "retry_after_secs": 600
+        }]));
+        snapshot.keys = vec![
+            key("key-active", "active"),
+            key("key-quarantined", KEY_HEALTH_QUARANTINED),
+            key("key-depleted", KEY_HEALTH_LOW_QUOTA_DEPLETED),
+            backed_off,
+        ];
+        snapshot.config_hash = compute_config_hash(&snapshot);
+        let raw = serde_json::to_vec(&snapshot).expect("json");
+        runtime
+            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
+            .expect("apply");
+
+        assert_eq!(
+            runtime.select_key(None, now).expect("active key").id,
+            "key-active"
+        );
+        assert!(runtime.key_by_id("key-quarantined", now).is_none());
+        assert!(runtime.key_by_id("key-depleted", now).is_none());
+        assert!(
+            runtime.key_by_id("key-backoff", now).is_some(),
+            "a pinned lookup bypasses rotation transient backoff"
+        );
+        assert!(
+            runtime.select_key(None, now).map(|key| key.id) != Some("key-backoff".to_string()),
+            "rotation still skips a backed-off key"
+        );
     }
 
     #[test]
@@ -2483,6 +2583,48 @@ mod affinity_tests {
     }
 
     #[tokio::test]
+    async fn a_cached_binding_is_never_served_to_a_different_token() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (base, resolve_calls, _observe_calls) =
+            affinity_control(Duration::from_millis(0)).await;
+        let runtime = control_runtime(dir.path(), &base);
+
+        let owner = runtime
+            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
+            .await
+            .expect("owner resolves");
+        assert_eq!(owner.key_id.as_deref(), Some("key-1"));
+
+        let foreign = runtime
+            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok2"), None)
+            .await;
+        assert!(
+            foreign.is_none(),
+            "another token must not reuse the binding"
+        );
+        assert_eq!(
+            resolve_calls.load(AtomicOrdering::SeqCst),
+            1,
+            "the foreign lookup must not query control through the cached binding"
+        );
+
+        assert!(
+            runtime
+                .recover_mcp_session("s-1", Some("tok2"))
+                .await
+                .is_none(),
+            "recovery must not re-attribute the session to a different token"
+        );
+        assert!(!runtime.knows_mcp_session("s-1"));
+
+        let recovered = runtime
+            .recover_mcp_session("s-1", Some("tok1"))
+            .await
+            .expect("the owner recovers the session");
+        assert_eq!(recovered.auth_token_id.as_deref(), Some("tok1"));
+    }
+
+    #[tokio::test]
     async fn a_slow_control_degrades_to_the_local_cache_without_panicking() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (base, resolve_calls, _observe_calls) = affinity_control(Duration::from_secs(5)).await;
@@ -2541,7 +2683,14 @@ mod affinity_tests {
             .expect("resolve");
 
         runtime
-            .send_affinity_observe(AffinityKind::McpSession, "s-1", "key-1", Some("req-1"))
+            .send_affinity_observe(
+                AffinityKind::McpSession,
+                "s-1",
+                "key-1",
+                Some("req-1"),
+                Some("tok1"),
+                None,
+            )
             .await
             .expect("observe");
         assert_eq!(observe_calls.load(AtomicOrdering::SeqCst), 1);

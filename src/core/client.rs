@@ -685,6 +685,8 @@ mod tests {
                 subject_hash: "s-1".to_string(),
                 key_id: "key-1".to_string(),
                 observed_at: "2026-12-03T00:00:00Z".to_string(),
+                owner_token_id: None,
+                owner_account_id: None,
                 source_request_id: None,
             })
             .await

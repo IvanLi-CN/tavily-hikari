@@ -85,6 +85,180 @@ async fn post_batch(app: &Router, batch: &Value) -> (StatusCode, Value) {
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
+async fn control_request(
+    app: &Router,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {CONTROL_TOKEN}"));
+    let body = match body {
+        Some(body) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(body).expect("control body"))
+        }
+        None => Body::empty(),
+    };
+    let response = app
+        .clone()
+        .oneshot(builder.body(body).expect("request"))
+        .await
+        .expect("response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body bytes");
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn seed_account_user(pool: &PgPool, user_id: &str, now: i64, daily: i64, monthly: i64) {
+    sqlx::query(
+        "INSERT INTO core.users (id, active, created_at, updated_at) \
+         VALUES ($1, 1, $2, $2)",
+    )
+    .bind(user_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("seed user");
+    sqlx::query(
+        "INSERT INTO core.account_quota_limits \
+         (user_id, business_calls_1h_limit, daily_credits_limit, monthly_credits_limit, \
+          inherits_defaults, created_at, updated_at) \
+         VALUES ($1, 1000000, $2, $3, 0, $4, $4)",
+    )
+    .bind(user_id)
+    .bind(daily)
+    .bind(monthly)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("seed account quota limits");
+}
+
+async fn seed_granted_lease(
+    pool: &PgPool,
+    lease_id: &str,
+    user_id: &str,
+    month_start: i64,
+    now: i64,
+    credits: i64,
+) {
+    sqlx::query(
+        "INSERT INTO control.core_quota_leases \
+         (lease_id, request_id, instance_id, scope, subject_id, snapshot_revision, \
+          window_start, window_end, granted_credits, granted_raw_requests, \
+          granted_business_calls, expires_at, created_at, updated_at) \
+         VALUES ($1, $2, 'core-1', 'user', $3, 1, $4, $5, $6, 0, 0, $7, $8, $8)",
+    )
+    .bind(lease_id)
+    .bind(format!("req-{lease_id}"))
+    .bind(user_id)
+    .bind(month_start)
+    .bind(month_start + 32 * 24 * 60 * 60)
+    .bind(credits)
+    .bind(now + 600)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("seed granted lease");
+}
+
+fn settlement_event(
+    event_id: &str,
+    lease_id: &str,
+    user_id: &str,
+    consumed_credits: i64,
+    released_credits: i64,
+) -> UsageEvent {
+    UsageEvent::LeaseSettlement(LeaseSettlement {
+        event_id: event_id.to_string(),
+        lease_id: lease_id.to_string(),
+        scope: LeaseScope::User,
+        subject_id: user_id.to_string(),
+        consumed: QuotaAmounts {
+            credits: consumed_credits,
+            raw_requests: 0,
+            business_calls: 0,
+        },
+        released: QuotaAmounts {
+            credits: released_credits,
+            raw_requests: 0,
+            business_calls: 0,
+        },
+        reason: Some("request_charge".to_string()),
+    })
+}
+
+fn lease_request(
+    request_id: &str,
+    user_id: &str,
+    snapshot_revision: u64,
+    month_start: i64,
+    credits: i64,
+) -> Value {
+    serde_json::json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "request_id": request_id,
+        "instance_id": "core-2",
+        "snapshot_revision": snapshot_revision,
+        "window": {
+            "month_start": month_start,
+            "month_end": month_start + 32 * 24 * 60 * 60,
+        },
+        "subjects": {
+            "user": {
+                "id": user_id,
+                "mode": "limited",
+                "requested": {
+                    "credits": credits,
+                    "raw_requests": 0,
+                    "business_calls": 0,
+                }
+            }
+        },
+        "request_kind": "api:search",
+        "reason": "preflight",
+    })
+}
+
+async fn assert_account_usage(pool: &PgPool, user_id: &str, expected: i64) {
+    let day: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(count), 0)::bigint FROM core.account_usage_buckets \
+         WHERE user_id = $1 AND granularity = 'day'",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .expect("day usage");
+    let month: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(month_count, 0)::bigint FROM core.account_monthly_quota \
+         WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .expect("month usage");
+    assert_eq!(day, expected, "day usage for {user_id}");
+    assert_eq!(month, expected, "month usage for {user_id}");
+}
+
+fn local_month_start_utc_ts(now: chrono::DateTime<chrono::Local>) -> i64 {
+    use chrono::{Datelike, TimeZone};
+    let first = chrono::NaiveDate::from_ymd_opt(now.year(), now.month(), 1)
+        .expect("valid month")
+        .and_hms_opt(0, 0, 0)
+        .expect("valid midnight");
+    match chrono::Local.from_local_datetime(&first) {
+        chrono::LocalResult::Single(value) => value.with_timezone(&chrono::Utc).timestamp(),
+        chrono::LocalResult::Ambiguous(value, _) => value.with_timezone(&chrono::Utc).timestamp(),
+        chrono::LocalResult::None => now.timestamp(),
+    }
+}
+
 fn envelope(batch_id: &str, events: Vec<UsageEvent>) -> Value {
     serde_json::to_value(UsageBatch {
         protocol_version: PROTOCOL_VERSION,
@@ -387,6 +561,7 @@ async fn lease_settlement_applies_once_and_stays_pending_without_a_lease() {
     let lease_id = format!("lease-mat-{}", uuid::Uuid::new_v4().simple());
     let subject_id = format!("usr-mat-{}", uuid::Uuid::new_v4().simple());
     let now = 1_800_000_000_i64;
+    seed_account_user(&pool, &subject_id, now, 100, 100).await;
     sqlx::query(
         "INSERT INTO control.core_quota_leases \
          (lease_id, request_id, instance_id, scope, subject_id, snapshot_revision, \
@@ -442,6 +617,16 @@ async fn lease_settlement_applies_once_and_stays_pending_without_a_lease() {
     .expect("ledger row");
     assert_eq!(ledger, (2, 1));
 
+    let usage: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(count), 0)::bigint FROM core.account_usage_buckets \
+         WHERE user_id = $1 AND granularity = 'day'",
+    )
+    .bind(&subject_id)
+    .fetch_one(&pool)
+    .await
+    .expect("day usage");
+    assert_eq!(usage, 2, "the settlement credits reach quota usage once");
+
     let (status, body) = post_batch(&app, &batch).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let ledger = sqlx::query_as::<_, (i64, i64)>(
@@ -453,6 +638,15 @@ async fn lease_settlement_applies_once_and_stays_pending_without_a_lease() {
     .await
     .expect("ledger row");
     assert_eq!(ledger, (2, 1));
+    let replayed_usage: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(count), 0)::bigint FROM core.account_usage_buckets \
+         WHERE user_id = $1 AND granularity = 'day'",
+    )
+    .bind(&subject_id)
+    .fetch_one(&pool)
+    .await
+    .expect("replayed day usage");
+    assert_eq!(replayed_usage, 2, "a replayed settlement must not double-charge");
 
     // A settlement for an unknown lease stays pending instead of being dropped.
     let missing = envelope(
@@ -465,6 +659,131 @@ async fn lease_settlement_applies_once_and_stays_pending_without_a_lease() {
     let (status, body) = post_batch(&app, &missing).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["materialization"], "partial", "{body}");
+}
+
+#[tokio::test]
+async fn lease_settlement_credits_and_released_capacity_reach_availability() {
+    if !pg_configured() {
+        return;
+    }
+    let (proxy, _temp_dir) = materializer_proxy().await;
+    let pool = materializer_pool().await;
+    let plane = Arc::new(token_env(|| {
+        tavily_hikari::control::ControlPlane::from_proxy(&proxy)
+    }));
+    let app = tavily_hikari::control::internal_router(plane);
+    let now = chrono::Utc::now().timestamp();
+    let month_start = local_month_start_utc_ts(chrono::Local::now());
+    let (status, snapshot) = control_request(&app, Method::GET, "/internal/v1/config", None).await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    let revision = snapshot["revision"].as_u64().expect("snapshot revision");
+
+    // 100 granted, 50 reserved, 10 actual: the unused 40 leaves this core's local
+    // capacity and is grantable exactly once to another core.
+    let partial_user = format!("usr-part-{}", uuid::Uuid::new_v4().simple());
+    seed_account_user(&pool, &partial_user, now, 100, 100).await;
+    let partial_lease = format!("lease-part-{}", uuid::Uuid::new_v4().simple());
+    seed_granted_lease(&pool, &partial_lease, &partial_user, month_start, now, 100).await;
+    let partial_batch = envelope(
+        &format!("batch-part-{}", uuid::Uuid::new_v4().simple()),
+        vec![settlement_event(
+            &format!("evt-part-{}", uuid::Uuid::new_v4().simple()),
+            &partial_lease,
+            &partial_user,
+            10,
+            40,
+        )],
+    );
+    let (status, body) = post_batch(&app, &partial_batch).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["materialization"], "applied", "{body}");
+    assert_account_usage(&pool, &partial_user, 10).await;
+
+    let (status, body) = control_request(
+        &app,
+        Method::POST,
+        "/internal/v1/quota/lease",
+        Some(&lease_request(
+            &format!("req-part-denied-{}", uuid::Uuid::new_v4().simple()),
+            &partial_user,
+            revision,
+            month_start,
+            41,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["code"], "quota_exhausted", "{body}");
+    let (status, body) = control_request(
+        &app,
+        Method::POST,
+        "/internal/v1/quota/lease",
+        Some(&lease_request(
+            &format!("req-part-granted-{}", uuid::Uuid::new_v4().simple()),
+            &partial_user,
+            revision,
+            month_start,
+            40,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["decision"], "granted", "{body}");
+
+    // 100 granted, 40 consumed, 60 released: availability is the unconsumed 60.
+    let full_user = format!("usr-full-{}", uuid::Uuid::new_v4().simple());
+    seed_account_user(&pool, &full_user, now, 100, 100).await;
+    let full_lease = format!("lease-full-{}", uuid::Uuid::new_v4().simple());
+    seed_granted_lease(&pool, &full_lease, &full_user, month_start, now, 100).await;
+    let full_batch = envelope(
+        &format!("batch-full-{}", uuid::Uuid::new_v4().simple()),
+        vec![settlement_event(
+            &format!("evt-full-{}", uuid::Uuid::new_v4().simple()),
+            &full_lease,
+            &full_user,
+            40,
+            60,
+        )],
+    );
+    let (status, body) = post_batch(&app, &full_batch).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["materialization"], "applied", "{body}");
+    assert_account_usage(&pool, &full_user, 40).await;
+
+    let (status, body) = control_request(
+        &app,
+        Method::POST,
+        "/internal/v1/quota/lease",
+        Some(&lease_request(
+            &format!("req-full-denied-{}", uuid::Uuid::new_v4().simple()),
+            &full_user,
+            revision,
+            month_start,
+            61,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let (status, body) = control_request(
+        &app,
+        Method::POST,
+        "/internal/v1/quota/lease",
+        Some(&lease_request(
+            &format!("req-full-granted-{}", uuid::Uuid::new_v4().simple()),
+            &full_user,
+            revision,
+            month_start,
+            60,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["decision"], "granted", "{body}");
+
+    // Replaying the settlement must not apply its credits twice.
+    let (status, body) = post_batch(&app, &full_batch).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_account_usage(&pool, &full_user, 40).await;
 }
 
 #[tokio::test]
@@ -625,6 +944,8 @@ async fn affinity_observe_and_rebalance_audit_events_materialize() {
             subject_hash: subject.clone(),
             key_id: key_id.clone(),
             observed_at: "2026-12-04T00:00:00Z".to_string(),
+            owner_token_id: None,
+            owner_account_id: None,
             source_request_id: None,
         })],
     );
@@ -676,4 +997,93 @@ async fn affinity_observe_and_rebalance_audit_events_materialize() {
     )
     .await;
     assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn config_snapshot_projects_key_quarantine_and_depletion() {
+    if !pg_configured() {
+        return;
+    }
+    let (proxy, _temp_dir) = materializer_proxy().await;
+    let pool = materializer_pool().await;
+    let plane = Arc::new(token_env(|| {
+        tavily_hikari::control::ControlPlane::from_proxy(&proxy)
+    }));
+    let app = tavily_hikari::control::internal_router(plane);
+    let now = chrono::Utc::now().timestamp();
+    let month_start = local_month_start_utc_ts(chrono::Local::now());
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let active = format!("key-active-{suffix}");
+    let quarantined = format!("key-quarantined-{suffix}");
+    let depleted = format!("key-depleted-{suffix}");
+    for key_id in [&active, &quarantined, &depleted] {
+        sqlx::query(
+            "INSERT INTO core.api_keys (id, api_key, status, created_at, last_used_at) \
+             VALUES ($1, $2, 'active', $3, $3)",
+        )
+        .bind(key_id)
+        .bind(format!("secret-{key_id}"))
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("seed api key");
+    }
+    sqlx::query(
+        "INSERT INTO core.api_key_quarantines \
+         (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at) \
+         VALUES ($1, $2, 'core', 'upstream_failure', 'quarantined', 'test', $3, NULL)",
+    )
+    .bind(format!("quarantine-{suffix}"))
+    .bind(&quarantined)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("seed quarantine");
+    sqlx::query(
+        "INSERT INTO core.api_key_quarantines \
+         (id, key_id, source, reason_code, reason_summary, reason_detail, created_at, cleared_at) \
+         VALUES ($1, $2, 'core', 'upstream_failure', 'cleared', 'test', $3, $3)",
+    )
+    .bind(format!("quarantine-cleared-{suffix}"))
+    .bind(&active)
+    .bind(now - 1)
+    .execute(&pool)
+    .await
+    .expect("seed cleared quarantine");
+    sqlx::query(
+        "INSERT INTO core.api_key_low_quota_depletions \
+         (key_id, month_start, threshold, quota_remaining, created_at) \
+         VALUES ($1, $2, 10, 0, $3)",
+    )
+    .bind(&depleted)
+    .bind(month_start)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("seed depletion");
+    sqlx::query(
+        "INSERT INTO core.api_key_low_quota_depletions \
+         (key_id, month_start, threshold, quota_remaining, created_at) \
+         VALUES ($1, $2, 10, 0, $3)",
+    )
+    .bind(&active)
+    .bind(month_start - 32 * 24 * 60 * 60)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("seed stale depletion");
+
+    let (status, snapshot) = control_request(&app, Method::GET, "/internal/v1/config", None).await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    let keys = snapshot["keys"].as_array().expect("snapshot keys");
+    let status_of = |key_id: &str| {
+        keys.iter()
+            .find(|key| key["id"] == key_id)
+            .and_then(|key| key["status"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!(status_of(&active), "active");
+    assert_eq!(status_of(&quarantined), "quarantined");
+    assert_eq!(status_of(&depleted), "low_quota_depleted");
 }

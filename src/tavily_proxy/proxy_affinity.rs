@@ -1358,6 +1358,8 @@ impl TavilyProxy {
                 request_id,
                 key_id,
                 Some(request_id),
+                Some(token_id),
+                None,
             );
             return Ok(());
         }

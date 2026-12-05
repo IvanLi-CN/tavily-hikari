@@ -472,6 +472,8 @@ impl TavilyProxy {
                     subject,
                     key_id,
                     Some(&binding.proxy_session_id),
+                    binding.auth_token_id.as_deref(),
+                    binding.user_id.as_deref(),
                 );
             }
             core.put_mcp_session(binding.clone());
@@ -530,9 +532,11 @@ impl TavilyProxy {
                     subject,
                     key_id,
                     Some(&binding.proxy_session_id),
+                    binding.auth_token_id.as_deref(),
+                    binding.user_id.as_deref(),
                 );
             }
-            core.put_mcp_session(binding);
+            core.put_mcp_session(binding.clone());
             return Ok(());
         }
         self.store()?.create_or_replace_mcp_session(&binding).await
