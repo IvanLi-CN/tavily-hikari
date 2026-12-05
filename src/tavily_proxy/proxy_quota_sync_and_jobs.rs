@@ -166,18 +166,6 @@ impl TavilyProxy {
         Ok(Self::with_research_drain_runtime_diagnostics(status))
     }
 
-    fn with_research_drain_runtime_diagnostics(mut status: UpstreamPrivacyStatus) -> UpstreamPrivacyStatus {
-        let diagnostics = Self::research_drain_runtime_diagnostics();
-        let poll = &mut status.reconciliation_research_poll_diagnostics;
-        poll.foreground_pressure_defers = diagnostics.foreground_pressure_defers;
-        poll.remote_lease_defers = diagnostics.remote_lease_defers;
-        poll.read_budget_defers = diagnostics.read_budget_defers;
-        poll.control_defers = diagnostics.control_defers;
-        poll.remote_lease_waits = diagnostics.remote_lease_defers;
-        poll.remote_lease_wait_ms = 0;
-        status
-    }
-
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub async fn install_admin_privacy_read_pause_for_test(
@@ -3263,15 +3251,5 @@ impl TavilyProxy {
         self.store()?
             .list_recent_jobs_paginated(group, page, per_page)
             .await
-    }
-}
-
-fn normalize_quota_sync_fetch_error(err: ProxyError) -> ProxyError {
-    match err {
-        ProxyError::Http(http_err) if http_err.is_timeout() => ProxyError::Other(format!(
-            "quota_sync fetch timed out after {}s",
-            QUOTA_SYNC_FETCH_TIMEOUT_SECS
-        )),
-        other => other,
     }
 }
