@@ -1786,12 +1786,6 @@ impl CoreRuntime {
                 return Ok(true);
             }
         }
-        {
-            let mut current = self.desired.lock().expect("desired state lock");
-            *current = desired;
-        }
-        *self.drain_deadline.lock().expect("drain deadline lock") = deadline;
-        *self.last_drain_request.lock().expect("drain request lock") = Some(request_id.to_string());
         write_json(
             &self.config.state_dir.join(INSTANCE_FILE),
             &InstanceFile {
@@ -1804,6 +1798,12 @@ impl CoreRuntime {
                 generated_at: now_rfc3339(),
             },
         )?;
+        {
+            let mut current = self.desired.lock().expect("desired state lock");
+            *current = desired;
+        }
+        *self.drain_deadline.lock().expect("drain deadline lock") = deadline;
+        *self.last_drain_request.lock().expect("drain request lock") = Some(request_id.to_string());
         Ok(false)
     }
 

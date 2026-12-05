@@ -24,11 +24,12 @@ pub(crate) struct Upstream {
     pub weight: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct CaddyClient {
     endpoint: Endpoint,
     base_config: PathBuf,
     timeout: Duration,
+    last_loaded: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
 impl CaddyClient {
@@ -37,6 +38,7 @@ impl CaddyClient {
             endpoint: Endpoint::Unix(socket),
             base_config,
             timeout: LOAD_TIMEOUT,
+            last_loaded: std::sync::Mutex::new(None),
         }
     }
 
@@ -49,6 +51,14 @@ impl CaddyClient {
         let config = self.render(upstreams)?;
         let body = serde_json::to_vec(&config)
             .map_err(|error| format!("serialize caddy config: {error}"))?;
+        if self
+            .last_loaded
+            .lock()
+            .map(|last| last.as_deref() == Some(body.as_slice()))
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         let response = request(&self.endpoint, "POST", "/load", Some(&body), self.timeout).await?;
         if response.status != 200 {
             return Err(format!(
@@ -56,6 +66,9 @@ impl CaddyClient {
                 response.status,
                 response.body_text()
             ));
+        }
+        if let Ok(mut last) = self.last_loaded.lock() {
+            *last = Some(body);
         }
         Ok(())
     }
@@ -88,12 +101,25 @@ pub(crate) fn render_config(base: &Value, upstreams: &[Upstream]) -> Result<Valu
         .iter()
         .filter(|upstream| upstream.weight > 0 && !upstream.dial.trim().is_empty())
         .collect();
+    let headers = route
+        .get("handle")
+        .and_then(Value::as_array)
+        .and_then(|handlers| {
+            handlers
+                .iter()
+                .find(|handler| handler.get("handler").and_then(Value::as_str) == Some("headers"))
+                .cloned()
+        })
+        .unwrap_or_else(sanitizing_headers);
     if active.is_empty() {
-        route["handle"] = json!([{
-            "handler": "static_response",
-            "status_code": 503,
-            "body": UNAVAILABLE_BODY,
-        }]);
+        route["handle"] = json!([
+            headers,
+            {
+                "handler": "static_response",
+                "status_code": 503,
+                "body": UNAVAILABLE_BODY,
+            }
+        ]);
         route["terminal"] = Value::Bool(true);
         return Ok(config);
     }
@@ -110,22 +136,26 @@ pub(crate) fn render_config(base: &Value, upstreams: &[Upstream]) -> Result<Valu
         "lb_policy": "round_robin",
         "upstreams": weighted,
         "flush_interval": -1,
+        "health_checks": {
+            "active": {
+                "uri": "/readyz",
+                "interval": "5s",
+                "timeout": "2s",
+            }
+        },
     });
-    let mut handlers: Vec<Value> = route
-        .get("handle")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    match handlers
-        .iter()
-        .position(|handler| handler.get("handler").and_then(Value::as_str) == Some("reverse_proxy"))
-    {
-        Some(index) => handlers[index] = reverse_proxy,
-        None => handlers.push(reverse_proxy),
-    }
-    route["handle"] = Value::Array(handlers);
+    route["handle"] = json!([headers, reverse_proxy]);
     route["terminal"] = Value::Bool(true);
     Ok(config)
+}
+
+fn sanitizing_headers() -> Value {
+    json!({
+        "handler": "headers",
+        "request": {
+            "delete": ["CF-Connecting-IP", "True-Client-IP", "X-Real-IP", "Forwarded"]
+        }
+    })
 }
 
 fn find_route<'a>(config: &'a mut Value, id: &str) -> Option<&'a mut Value> {
@@ -251,10 +281,11 @@ mod tests {
         let config = render_config(&base_config(), &upstreams).expect("render");
         let route = core_route(&config);
         let handlers = route["handle"].as_array().expect("handlers");
-        assert_eq!(handlers.len(), 1);
-        assert_eq!(handlers[0]["handler"], "static_response");
-        assert_eq!(handlers[0]["status_code"], 503);
-        assert_eq!(handlers[0]["body"], UNAVAILABLE_BODY);
+        assert_eq!(handlers.len(), 2);
+        assert_eq!(handlers[0]["handler"], "headers");
+        assert_eq!(handlers[1]["handler"], "static_response");
+        assert_eq!(handlers[1]["status_code"], 503);
+        assert_eq!(handlers[1]["body"], UNAVAILABLE_BODY);
         assert_eq!(route["terminal"], true);
     }
 

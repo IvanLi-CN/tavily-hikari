@@ -60,6 +60,8 @@ services:
       <<: *hikari-env
       # Placement provider. The socket proxy is the only Docker endpoint in this stack.
       HIKARI_DOCKER_HOST: tcp://socket-proxy:2375
+      # Admin-only fleet token. It is intentionally absent from every core container.
+      HIKARI_FLEET_TOKEN: ${HIKARI_FLEET_TOKEN:?set HIKARI_FLEET_TOKEN to a control-only admin token}
       # Image used for the control-owned core instances; pin a tag or digest in production.
       HIKARI_CORE_IMAGE: ${TAVILY_HIKARI_IMAGE:?set TAVILY_HIKARI_IMAGE to a pinned core tag or digest}
       # Absolute host path bind-mounted into every core instance state directory.

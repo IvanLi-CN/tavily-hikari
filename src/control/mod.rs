@@ -39,6 +39,7 @@ use crate::store::KeyStore;
 
 /// Environment variable carrying the bearer token accepted by the internal endpoints.
 pub(crate) const CONTROL_TOKEN_ENV: &str = "CORE_CONTROL_TOKEN";
+pub(crate) const FLEET_TOKEN_ENV: &str = "HIKARI_FLEET_TOKEN";
 
 const DEFAULT_GRANT_BLOCK_CREDITS: i64 = 100;
 const DEFAULT_GRANT_BLOCK_RAW_REQUESTS: i64 = 50;
@@ -59,6 +60,7 @@ pub struct ControlPlane {
     pg: Option<PgPool>,
     store: Option<Arc<KeyStore>>,
     token: Option<String>,
+    fleet_token: Option<String>,
     policy: LeasePolicy,
     config_ttl_secs: i64,
     upstream_mcp_url: String,
@@ -97,6 +99,7 @@ impl ControlPlane {
             pg,
             store: Some(store),
             token: env_non_empty(CONTROL_TOKEN_ENV),
+            fleet_token: env_non_empty(FLEET_TOKEN_ENV),
             policy: LeasePolicy {
                 grant_block_credits: DEFAULT_GRANT_BLOCK_CREDITS,
                 grant_block_raw_requests: DEFAULT_GRANT_BLOCK_RAW_REQUESTS,
@@ -142,6 +145,10 @@ impl ControlPlane {
 
     pub(crate) fn token(&self) -> Option<&str> {
         self.token.as_deref()
+    }
+
+    pub(crate) fn fleet_token(&self) -> Option<&str> {
+        self.fleet_token.as_deref()
     }
 
     pub(crate) fn policy(&self) -> &LeasePolicy {
@@ -205,6 +212,22 @@ impl ControlPlane {
                             unknown = report.reconcile.unknown.len(),
                             "reconciled the core fleet"
                         );
+                        let reconcile_plane = plane.clone();
+                        tokio::spawn(async move {
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                                if let Ok(fleet) = reconcile_plane.fleet()
+                                    && let Err(error) = fleet.reconcile().await
+                                {
+                                    tracing::warn!(
+                                        component = "fleet",
+                                        event = "fleet_reconcile_failed",
+                                        err = ?error,
+                                        "periodic core fleet reconciliation failed"
+                                    );
+                                }
+                            }
+                        });
                         return;
                     }
                     Ok(None) => {
@@ -248,6 +271,7 @@ impl ControlPlane {
             pg: None,
             store: None,
             token: token.map(str::to_owned),
+            fleet_token: token.map(str::to_owned),
             policy: LeasePolicy {
                 grant_block_credits: DEFAULT_GRANT_BLOCK_CREDITS,
                 grant_block_raw_requests: DEFAULT_GRANT_BLOCK_RAW_REQUESTS,

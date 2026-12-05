@@ -4,7 +4,7 @@
   },
   "apps": {
     "http": {
-      "grace_period": "10s",
+      "grace_period": "300s",
       "servers": {
         "edge": {
           "listen": [":8080"],

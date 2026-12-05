@@ -42,6 +42,9 @@ pub struct DrainResponse {
     pub instance_id: String,
     pub desired_state: DesiredState,
     pub drain_deadline: Option<i64>,
+    pub inflight: u64,
+    pub spool_unacked: u64,
+    pub state: String,
     pub ready: bool,
     pub duplicate: bool,
 }
@@ -145,6 +148,9 @@ pub fn drain(runtime: &CoreRuntime, request: DrainRequest) -> Result<DrainRespon
         instance_id: status.instance_id,
         desired_state: status.desired_state,
         drain_deadline: status.drain_deadline,
+        inflight: status.inflight,
+        spool_unacked: status.spool.unacked_events,
+        state: status.state,
         ready: status.ready,
         duplicate,
     })

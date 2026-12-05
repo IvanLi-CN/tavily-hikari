@@ -70,18 +70,27 @@ impl CoreContainer {
 pub(crate) struct DockerClient {
     endpoint: Endpoint,
     timeout: Duration,
+    edge_network: String,
 }
 
 impl DockerClient {
-    pub(crate) fn new(endpoint: Endpoint) -> Self {
+    pub(crate) fn new(endpoint: Endpoint, edge_network: impl Into<String>) -> Self {
         Self {
             endpoint,
             timeout: DEFAULT_TIMEOUT,
+            edge_network: edge_network.into(),
         }
     }
 
     pub(crate) fn from_host(raw: &str) -> Result<Self, String> {
-        Ok(Self::new(Endpoint::parse(raw)?))
+        Self::from_host_with_edge(raw, "hikari-edge")
+    }
+
+    pub(crate) fn from_host_with_edge(
+        raw: &str,
+        edge_network: impl Into<String>,
+    ) -> Result<Self, String> {
+        Ok(Self::new(Endpoint::parse(raw)?, edge_network))
     }
 
     /// All containers labeled `hikari.core=1`, running or stopped.
@@ -99,7 +108,10 @@ impl DockerClient {
         }
         let items: Vec<Value> = serde_json::from_slice(&response.body)
             .map_err(|error| format!("docker list response is invalid JSON: {error}"))?;
-        Ok(items.iter().filter_map(parse_list_item).collect())
+        Ok(items
+            .iter()
+            .filter_map(|item| parse_list_item(item, &self.edge_network))
+            .collect())
     }
 
     /// Inspects one container; `None` when Docker no longer knows it.
@@ -119,7 +131,7 @@ impl DockerClient {
         }
         let value: Value = serde_json::from_slice(&response.body)
             .map_err(|error| format!("docker inspect response is invalid JSON: {error}"))?;
-        Ok(parse_inspect(&value))
+        Ok(parse_inspect(&value, &self.edge_network))
     }
 
     /// Creates, connects, and starts a core container. Returns the container id.
@@ -186,7 +198,7 @@ impl DockerClient {
         let response = self
             .request(
                 "DELETE",
-                &format!("/containers/{}?force=0&v=0", encode(id)),
+                &format!("/containers/{}?force=1&v=0", encode(id)),
                 None,
                 self.timeout,
             )
@@ -269,7 +281,7 @@ fn create_body(spec: &CoreContainerSpec) -> String {
     .to_string()
 }
 
-fn parse_list_item(value: &Value) -> Option<CoreContainer> {
+fn parse_list_item(value: &Value, edge_network: &str) -> Option<CoreContainer> {
     let id = value.get("Id")?.as_str()?.to_string();
     let labels = value.get("Labels").and_then(Value::as_object);
     if labels
@@ -296,11 +308,8 @@ fn parse_list_item(value: &Value) -> Option<CoreContainer> {
         .pointer("/NetworkSettings/Networks")
         .and_then(Value::as_object);
     let edge_ipv4 = networks
-        .and_then(|networks| {
-            networks
-                .values()
-                .find_map(|network| network.get("IPAddress").and_then(Value::as_str))
-        })
+        .and_then(|networks| networks.get(edge_network))
+        .and_then(|network| network.get("IPAddress").and_then(Value::as_str))
         .filter(|ipv4| !ipv4.is_empty())
         .map(str::to_string);
     Some(CoreContainer {
@@ -316,7 +325,7 @@ fn parse_list_item(value: &Value) -> Option<CoreContainer> {
     })
 }
 
-fn parse_inspect(value: &Value) -> Option<CoreContainer> {
+fn parse_inspect(value: &Value, edge_network: &str) -> Option<CoreContainer> {
     let id = value.get("Id")?.as_str()?.to_string();
     let labels = value.pointer("/Config/Labels").and_then(Value::as_object);
     if labels
@@ -341,11 +350,8 @@ fn parse_inspect(value: &Value) -> Option<CoreContainer> {
         .pointer("/NetworkSettings/Networks")
         .and_then(Value::as_object);
     let edge_ipv4 = networks
-        .and_then(|networks| {
-            networks
-                .values()
-                .find_map(|network| network.get("IPAddress").and_then(Value::as_str))
-        })
+        .and_then(|networks| networks.get(edge_network))
+        .and_then(|network| network.get("IPAddress").and_then(Value::as_str))
         .filter(|ipv4| !ipv4.is_empty())
         .map(str::to_string);
     Some(CoreContainer {
@@ -530,23 +536,31 @@ mod tests {
                 "Names": ["/hikari-core-0.2.0-ab12"],
                 "State": "running",
                 "Labels": {"hikari.core": "1", "hikari.instance": "0.2.0-ab12", "hikari.version": "0.2.0"},
-                "NetworkSettings": {"Networks": {"hikari-edge": {"IPAddress": "172.31.240.10"}}}
+                "NetworkSettings": {"Networks": {
+                    "hikari-core-control": {"IPAddress": "172.31.241.2"},
+                    "hikari-edge": {"IPAddress": "172.31.240.10"}
+                }}
             }"#,
         )
         .expect("json");
-        let container = parse_list_item(&value).expect("core container");
+        let container = parse_list_item(&value, "hikari-edge").expect("core container");
         assert_eq!(container.instance_id.as_deref(), Some("0.2.0-ab12"));
         assert_eq!(
             container.data_endpoint().as_deref(),
             Some("172.31.240.10:8787")
         );
-        assert_eq!(container.networks, vec!["hikari-edge".to_string()]);
+        let mut networks = container.networks.clone();
+        networks.sort();
+        assert_eq!(
+            networks,
+            vec!["hikari-core-control".to_string(), "hikari-edge".to_string()]
+        );
 
         let other: Value = serde_json::from_str(
             r#"{"Id":"def","Names":["/postgres"],"State":"running","Labels":{}}"#,
         )
         .expect("json");
-        assert!(parse_list_item(&other).is_none());
+        assert!(parse_list_item(&other, "hikari-edge").is_none());
     }
 
     #[test]

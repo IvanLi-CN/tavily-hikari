@@ -394,14 +394,9 @@ async fn serve_with_shutdown(
     .with_graceful_shutdown(async move {
         shutdown.await;
         if let Some(core) = shutdown_state.proxy.core_runtime() {
-            if let Err(error) = core.begin_drain() {
-                tracing::warn!(
-                    component = "shutdown",
-                    event = "core_drain_persist_failed",
-                    err = %error,
-                    "failed to persist the core draining state"
-                );
-            }
+            // A graceful process stop is not an authoritative control drain. Persisting
+            // `draining` here would make a Docker/host restart fail closed forever; the
+            // control drain endpoint writes the durable desired state instead.
             core.shutdown().await;
         }
         if role.serves_control() {
@@ -775,7 +770,7 @@ fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
         .route("/assets/*path", get(serve_asset))
 }
 
-fn build_data_router() -> Router<Arc<AppState>> {
+fn build_data_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/mcp", any(proxy_handler))
         .route("/mcp/*path", any(mcp_subpath_reject_handler))
@@ -788,6 +783,28 @@ fn build_data_router() -> Router<Arc<AppState>> {
             "/api/tavily/research/:request_id",
             get(tavily_http_research_result),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            core_admission_gate,
+        ))
+}
+
+async fn core_admission_gate(
+    State(state): State<Arc<AppState>>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if let Some(core) = state.proxy.core_runtime()
+        && core.desired_state() != hikari_protocol::DesiredState::Active
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "core is draining
+",
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 /// Internal core/control endpoints belong to the dedicated control role only; the
@@ -845,7 +862,7 @@ fn build_app_router(
         router = router.merge(core_internal);
     }
     if role.serves_core() {
-        router = router.merge(build_data_router());
+        router = router.merge(build_data_router(state.clone()));
     }
     router = router
         .route("/healthz", get(healthz_probe))

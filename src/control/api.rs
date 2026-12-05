@@ -68,7 +68,8 @@ where
         .route("/internal/v1/fleet/rollback", post(fleet_rollback))
         .route("/internal/v1/fleet/prune", post(fleet_prune))
         .route("/internal/v1/fleet/reconcile", post(fleet_reconcile))
-        .layer(DefaultBodyLimit::max(FLEET_BODY_LIMIT_BYTES));
+        .layer(DefaultBodyLimit::max(FLEET_BODY_LIMIT_BYTES))
+        .layer(middleware::from_fn(require_fleet_token));
 
     Router::new()
         .route("/internal/v1/register", post(register))
@@ -81,6 +82,41 @@ where
         .merge(fleet_router)
         .layer(middleware::from_fn(require_control_token))
         .layer(Extension(plane))
+}
+
+async fn effective_instance_state(
+    plane: &ControlPlane,
+    instance_id: &str,
+    fallback: hikari_protocol::DesiredState,
+    fallback_deadline: Option<i64>,
+) -> Result<(hikari_protocol::DesiredState, Option<i64>), ControlError> {
+    let Ok(fleet) = plane.fleet() else {
+        return Ok((fallback, fallback_deadline));
+    };
+    match fleet.instance_state(instance_id).await? {
+        Some(state) => Ok(state),
+        None => Ok((fallback, fallback_deadline)),
+    }
+}
+
+async fn require_fleet_token(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let mut headers = HeaderMap::new();
+    if let Some(value) = request
+        .headers()
+        .get("x-hikari-fleet-token")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| header::HeaderValue::from_str(&format!("Bearer {value}")).ok())
+    {
+        headers.insert(header::AUTHORIZATION, value);
+    }
+    if !is_authorized(plane.fleet_token(), &headers) {
+        return ControlError::unauthorized().into_response();
+    }
+    next.run(request).await
 }
 
 async fn require_control_token(
@@ -129,10 +165,17 @@ async fn register(
     }
 
     let status = config::status(&plane).await?;
+    let (desired_state, _) = effective_instance_state(
+        &plane,
+        &request.instance_id,
+        status.desired_state,
+        status.drain_deadline,
+    )
+    .await?;
     Ok(Json(RegisterResponse {
         protocol_version: PROTOCOL_VERSION,
         instance_id: request.instance_id,
-        desired_state: status.desired_state,
+        desired_state,
         config_revision: status.config_revision,
         affinity_epoch: status.affinity_epoch,
         retry_after_secs: RETRY_AFTER_SECS,
@@ -387,7 +430,9 @@ mod tests {
     ) -> StatusCode {
         let mut builder = Request::builder().method(method).uri(path);
         if let Some(token) = auth {
-            builder = builder.header("authorization", format!("Bearer {token}"));
+            builder = builder
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-hikari-fleet-token", token);
         }
         let request = builder.body(Body::empty()).expect("test request");
         app.clone()

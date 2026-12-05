@@ -36,7 +36,7 @@ const DEFAULT_PLACEMENT_ID: &str = "docker-local";
 const DEFAULT_PRUNE_GRACE_SECS: i64 = 3600;
 const DEFAULT_MAX_REPLICAS: usize = 8;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_INSTANCE_ID_LEN: usize = 96;
+const MAX_INSTANCE_ID_LEN: usize = 128;
 /// A heartbeat older than this cannot keep a drained instance from being stopped.
 const HEARTBEAT_STALE_SECS: i64 = 300;
 
@@ -273,7 +273,7 @@ impl Fleet {
             "HIKARI_DOCKER_HOST is set but the control plane has no PostgreSQL pool".to_string()
         })?;
         let config = FleetConfig::from_env()?;
-        let docker = DockerClient::from_host(&docker_host)?;
+        let docker = DockerClient::from_host_with_edge(&docker_host, &config.edge_network)?;
         let caddy = CaddyClient::new(
             FleetConfig::caddy_socket(),
             FleetConfig::caddy_base_config(),
@@ -331,6 +331,23 @@ impl Fleet {
             request.build.unwrap_or_else(|| json!({})),
         )
         .await
+    }
+
+    async fn load_release(&self, version: &str) -> Result<ReleaseRow, ControlError> {
+        sqlx::query_as::<_, ReleaseRow>(
+            "SELECT version, image, protocol_min, protocol_max, config_schema_min, \
+             config_schema_max, features, build, registered_at \
+             FROM control.core_releases WHERE version = $1",
+        )
+        .bind(version)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|error| ControlError::database("fleet_load_release", error))?
+        .ok_or_else(|| {
+            ControlError::invalid_payload(format!(
+                "core version {version} is not registered; call /internal/v1/fleet/releases first"
+            ))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -419,17 +436,13 @@ impl Fleet {
             )));
         }
         validate_weight(request.weight)?;
-        self.ensure_release(
-            &request.version,
-            &request.image,
-            default_protocol(),
-            default_protocol(),
-            default_schema(),
-            default_schema(),
-            &[],
-            json!({}),
-        )
-        .await?;
+        let release = self.load_release(&request.version).await?;
+        if release.image != request.image {
+            return Err(ControlError::conflict(format!(
+                "core version {} is registered with image {}, not {}",
+                request.version, release.image, request.image
+            )));
+        }
 
         let mut used = self.used_edge_addresses().await?;
         let mut created: Vec<(InstanceRow, String)> = Vec::new();
@@ -553,9 +566,9 @@ impl Fleet {
         for (instance_id, weight) in &request.weights {
             if *weight > 0 {
                 let instance = self.load_instance(instance_id).await?;
-                if !self.instance_ready(&instance).await {
+                if instance.state != "running" || !self.instance_ready(&instance).await {
                     return Err(ControlError::conflict(format!(
-                        "instance {instance_id} is not ready; refusing a non-zero weight"
+                        "instance {instance_id} is not running and ready; refusing a non-zero weight"
                     )));
                 }
             }
@@ -702,6 +715,14 @@ impl Fleet {
                 "no active instances run version {}",
                 request.version
             )));
+        }
+        for instance_id in &target {
+            let instance = self.load_instance(instance_id).await?;
+            if instance.state != "running" || !self.instance_ready(&instance).await {
+                return Err(ControlError::conflict(format!(
+                    "rollback target {instance_id} is not running and ready"
+                )));
+            }
         }
         let ids = self.all_instance_ids().await?;
         let previous = self.load_weights(ids.iter()).await?;
@@ -991,6 +1012,31 @@ impl Fleet {
         })
     }
 
+    /// Per-instance lifecycle state for the baseline register/heartbeat channel.
+    pub(crate) async fn instance_state(
+        &self,
+        instance_id: &str,
+    ) -> Result<Option<(hikari_protocol::DesiredState, Option<i64>)>, ControlError> {
+        let row: Option<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT desired_state, drain_deadline FROM control.core_instances \
+             WHERE instance_id = $1",
+        )
+        .bind(instance_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|error| ControlError::database("fleet_instance_state", error))?;
+        let Some((desired, deadline)) = row else {
+            return Ok(None);
+        };
+        let desired = match desired.as_str() {
+            "active" => hikari_protocol::DesiredState::Active,
+            "draining" => hikari_protocol::DesiredState::Draining,
+            "retired" => hikari_protocol::DesiredState::Retired,
+            _ => return Ok(None),
+        };
+        Ok(Some((desired, deadline)))
+    }
+
     /// Records the latest heartbeat counters for the fleet registry view.
     pub(crate) async fn observe_heartbeat(
         &self,
@@ -1035,8 +1081,10 @@ impl Fleet {
         let rows: Vec<(String, i32)> = sqlx::query_as(
             "SELECT data_endpoint, weight FROM control.core_instances \
              WHERE weight > 0 AND desired_state = 'active' AND state = 'running' \
-               AND data_endpoint IS NOT NULL ORDER BY instance_id",
+               AND data_endpoint IS NOT NULL \
+               AND (last_heartbeat IS NULL OR last_heartbeat >= $1) ORDER BY instance_id",
         )
+        .bind(now_ts() - HEARTBEAT_STALE_SECS)
         .fetch_all(&self.pg)
         .await
         .map_err(|error| ControlError::database("fleet_active_upstreams", error))?;
@@ -1276,7 +1324,7 @@ impl Fleet {
         if instance_id.is_empty()
             || instance_id.len() > MAX_INSTANCE_ID_LEN
             || !instance_id.chars().all(|character| {
-                character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '+')
             })
         {
             warn!(
@@ -1407,8 +1455,25 @@ fn validate_release(version: &str, image: &str) -> Result<(), ControlError> {
             "version must be a tag-safe release identifier",
         ));
     }
-    if image.trim().is_empty() {
+    let image = image.trim();
+    if image.is_empty() {
         return Err(ControlError::invalid_payload("image must not be empty"));
+    }
+    if image.ends_with(":latest") || image.ends_with(":LATEST") {
+        return Err(ControlError::invalid_payload(
+            "image must be pinned to the release tag or a digest, not :latest",
+        ));
+    }
+    let pinned = image
+        .rsplit_once('@')
+        .is_some_and(|(_, digest)| !digest.trim().is_empty())
+        || image
+            .rsplit_once(':')
+            .is_some_and(|(_, tag)| tag == version);
+    if !pinned {
+        return Err(ControlError::invalid_payload(format!(
+            "image must carry tag {version} or a digest"
+        )));
     }
     Ok(())
 }
@@ -1862,6 +1927,19 @@ mod tests {
             CaddyClient::new(caddy.socket.clone(), base_config),
         );
 
+        fleet
+            .register_release(ReleaseRequest {
+                version: "0.2.0".to_string(),
+                image: "hikari:0.2.0".to_string(),
+                protocol_min: 1,
+                protocol_max: 1,
+                config_schema_min: 1,
+                config_schema_max: 1,
+                features: Vec::new(),
+                build: None,
+            })
+            .await
+            .expect("register release");
         let deployed = fleet
             .deploy(DeployRequest {
                 version: "0.2.0".to_string(),
@@ -1889,7 +1967,7 @@ mod tests {
             .last()
             .cloned()
             .expect("load");
-        assert_eq!(core_route(&empty)["handle"][0]["status_code"], 503);
+        assert_eq!(core_route(&empty)["handle"][1]["status_code"], 503);
 
         let first = deployed[0].instance_id.clone();
         let weighted = fleet
