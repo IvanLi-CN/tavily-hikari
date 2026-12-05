@@ -120,7 +120,9 @@
       ],
       "include_prefixes": [
         "control::",
-        "core::"
+        "core::",
+        "tavily_proxy::core_data_plane_tests::",
+        "tavily_proxy::store_optional_shell_tests::"
       ]
     },
     {
