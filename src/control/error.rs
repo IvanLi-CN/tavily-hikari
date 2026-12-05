@@ -64,6 +64,14 @@ impl ControlError {
         Self::new(StatusCode::CONFLICT, "stale_revision", message, Value::Null)
     }
 
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", message, Value::Null)
+    }
+
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "conflict", message, Value::Null)
+    }
+
     pub(crate) fn revision_conflict(revision: u64) -> Self {
         Self::new(
             StatusCode::CONFLICT,

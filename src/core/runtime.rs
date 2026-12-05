@@ -158,6 +158,10 @@ struct InstanceFile {
     version: String,
     desired_state: DesiredState,
     #[serde(default)]
+    drain_deadline: Option<i64>,
+    #[serde(default)]
+    last_drain_request_id: Option<String>,
+    #[serde(default)]
     generated_at: String,
 }
 
@@ -199,6 +203,7 @@ pub struct CoreRuntime {
     leases: LeaseManager,
     desired: Mutex<DesiredState>,
     drain_deadline: Mutex<Option<i64>>,
+    last_drain_request: Mutex<Option<String>>,
     last_error: RwLock<Option<ErrorEnvelope>>,
     started_at: i64,
     inflight: AtomicU64,
@@ -234,6 +239,12 @@ impl CoreRuntime {
             .as_ref()
             .map(|instance| instance.desired_state)
             .unwrap_or(DesiredState::Active);
+        let drain_deadline = existing
+            .as_ref()
+            .and_then(|instance| instance.drain_deadline);
+        let last_drain_request = existing
+            .as_ref()
+            .and_then(|instance| instance.last_drain_request_id.clone());
         write_json(
             &instance_path,
             &InstanceFile {
@@ -241,6 +252,8 @@ impl CoreRuntime {
                 instance_id: config.instance_id.clone(),
                 version: config.version.clone(),
                 desired_state: desired,
+                drain_deadline,
+                last_drain_request_id: last_drain_request.clone(),
                 generated_at: existing
                     .as_ref()
                     .map(|instance| instance.generated_at.clone())
@@ -294,7 +307,8 @@ impl CoreRuntime {
             spool,
             leases,
             desired: Mutex::new(desired),
-            drain_deadline: Mutex::new(None),
+            drain_deadline: Mutex::new(drain_deadline),
+            last_drain_request: Mutex::new(last_drain_request),
             last_error: RwLock::new(None),
             started_at: now,
             inflight: AtomicU64::new(0),
@@ -1693,17 +1707,36 @@ impl CoreRuntime {
         config_revision: u64,
         affinity_epoch: u64,
     ) -> bool {
+        // Per-instance drain is monotonic: a heartbeat whose desired state is the global
+        // `active` must not resurrect an instance that control already drained or retired.
+        let (effective, effective_deadline) = {
+            let current = *self.desired.lock().expect("desired state lock");
+            if desired == DesiredState::Active && current != DesiredState::Active {
+                (
+                    current,
+                    *self.drain_deadline.lock().expect("drain deadline lock"),
+                )
+            } else {
+                (desired, drain_deadline)
+            }
+        };
         let changed = {
             let mut current = self.desired.lock().expect("desired state lock");
-            if *current != desired {
-                *current = desired;
+            if *current != effective {
+                *current = effective;
                 let _ = write_json(
                     &self.config.state_dir.join(INSTANCE_FILE),
                     &InstanceFile {
                         format_version: 1,
                         instance_id: self.config.instance_id.clone(),
                         version: self.config.version.clone(),
-                        desired_state: desired,
+                        desired_state: effective,
+                        drain_deadline: effective_deadline,
+                        last_drain_request_id: self
+                            .last_drain_request
+                            .lock()
+                            .expect("drain request lock")
+                            .clone(),
                         generated_at: now_rfc3339(),
                     },
                 );
@@ -1712,7 +1745,7 @@ impl CoreRuntime {
                 false
             }
         };
-        *self.drain_deadline.lock().expect("drain deadline lock") = drain_deadline;
+        *self.drain_deadline.lock().expect("drain deadline lock") = effective_deadline;
         self.apply_affinity_epoch(affinity_epoch);
         let current_revision = self.cache.current_revision().unwrap_or(0);
         changed || config_revision > current_revision
@@ -1720,20 +1753,58 @@ impl CoreRuntime {
 
     /// Marks the instance draining and flushes the spool to disk (already fsynced).
     pub fn begin_drain(&self) -> io::Result<()> {
-        {
-            let mut desired = self.desired.lock().expect("desired state lock");
-            *desired = DesiredState::Draining;
+        self.apply_drain(DesiredState::Draining, None, "local-begin-drain")
+            .map(|_| ())
+    }
+
+    /// Applies a drain request from control and persists it before acknowledging.
+    ///
+    /// A repeated `request_id` is a no-op so control can retry the fast path safely.
+    /// `active` is never accepted here: control reactivates instances through the
+    /// heartbeat `desired_state`, not through the drain endpoint.
+    pub fn apply_drain(
+        &self,
+        desired: DesiredState,
+        deadline: Option<i64>,
+        request_id: &str,
+    ) -> io::Result<bool> {
+        if desired == DesiredState::Active {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "drain must target draining or retired",
+            ));
         }
+        if request_id.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "drain request_id must not be empty",
+            ));
+        }
+        {
+            let last = self.last_drain_request.lock().expect("drain request lock");
+            if last.as_deref() == Some(request_id) {
+                return Ok(true);
+            }
+        }
+        {
+            let mut current = self.desired.lock().expect("desired state lock");
+            *current = desired;
+        }
+        *self.drain_deadline.lock().expect("drain deadline lock") = deadline;
+        *self.last_drain_request.lock().expect("drain request lock") = Some(request_id.to_string());
         write_json(
             &self.config.state_dir.join(INSTANCE_FILE),
             &InstanceFile {
                 format_version: 1,
                 instance_id: self.config.instance_id.clone(),
                 version: self.config.version.clone(),
-                desired_state: DesiredState::Draining,
+                desired_state: desired,
+                drain_deadline: deadline,
+                last_drain_request_id: Some(request_id.to_string()),
                 generated_at: now_rfc3339(),
             },
-        )
+        )?;
+        Ok(false)
     }
 
     pub async fn start(self: &Arc<Self>) {
@@ -2371,6 +2442,68 @@ mod tests {
         .expect("reopen");
         assert_eq!(reopened.desired_state(), DesiredState::Draining);
         assert!(!reopened.is_ready());
+    }
+
+    #[test]
+    fn retired_drain_persists_deadline_and_never_becomes_ready_after_restart() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let runtime = runtime(dir.path());
+        let now = now_ts();
+        let mut snapshot = snapshot(1, now, true);
+        snapshot.config_hash = compute_config_hash(&snapshot);
+        let raw = serde_json::to_vec(&snapshot).expect("json");
+        runtime
+            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
+            .expect("apply");
+        assert!(runtime.is_ready());
+
+        let duplicate = runtime
+            .apply_drain(DesiredState::Retired, Some(now + 60), "req-retire")
+            .expect("retire");
+        assert!(!duplicate);
+        assert!(!runtime.is_ready());
+        assert_eq!(runtime.status().drain_deadline, Some(now + 60));
+
+        // Replaying the same request id is idempotent and keeps the original deadline.
+        assert!(
+            runtime
+                .apply_drain(DesiredState::Retired, None, "req-retire")
+                .expect("repeat")
+        );
+        assert_eq!(runtime.status().drain_deadline, Some(now + 60));
+
+        let reopened = CoreRuntime::open(CoreRuntimeConfig::offline(
+            dir.path().to_path_buf(),
+            "instance-1",
+        ))
+        .expect("reopen");
+        assert_eq!(reopened.desired_state(), DesiredState::Retired);
+        assert_eq!(reopened.status().drain_deadline, Some(now + 60));
+        assert!(!reopened.is_ready());
+        assert_eq!(reopened.state_name(now), "retired");
+    }
+
+    #[test]
+    fn heartbeat_active_does_not_resurrect_a_drained_instance() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let runtime = runtime(dir.path());
+        let now = now_ts();
+        let mut snapshot = snapshot(1, now, true);
+        snapshot.config_hash = compute_config_hash(&snapshot);
+        let raw = serde_json::to_vec(&snapshot).expect("json");
+        runtime
+            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
+            .expect("apply");
+        runtime
+            .apply_drain(DesiredState::Retired, Some(now + 60), "req-retire")
+            .expect("retire");
+
+        // The global control state is still `active`; the heartbeat response must not
+        // overwrite the per-instance retired state or its drain deadline.
+        assert!(!runtime.apply_heartbeat_fields(DesiredState::Active, None, 0, 0));
+        assert_eq!(runtime.desired_state(), DesiredState::Retired);
+        assert_eq!(runtime.status().drain_deadline, Some(now + 60));
+        assert!(!runtime.is_ready());
     }
 
     #[test]

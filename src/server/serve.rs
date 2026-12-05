@@ -323,7 +323,16 @@ async fn serve_with_shutdown(
             "linuxdo credit configuration loaded"
         );
     }
-    let router = build_app_router(state.clone(), role, blog_runtime_cors);
+    let control_plane = if mounts_internal_control_plane(role) {
+        let control_plane = Arc::new(
+            tavily_hikari::control::ControlPlane::from_proxy(&state.proxy),
+        );
+        control_plane.spawn_fleet_startup();
+        Some(control_plane)
+    } else {
+        None
+    };
+    let router = build_app_router(state.clone(), role, blog_runtime_cors, control_plane);
 
     // Reuse the same bounded singleflight that serves cold dashboard reads so
     // the first external clients after a rolling restart inherit its head
@@ -792,15 +801,23 @@ fn mounts_core_plane(role: Role) -> bool {
     role == Role::Core
 }
 
-fn build_app_router(state: Arc<AppState>, role: Role, blog_runtime_cors: CorsLayer) -> Router {
+fn build_app_router(
+    state: Arc<AppState>,
+    role: Role,
+    blog_runtime_cors: CorsLayer,
+    control_plane: Option<Arc<tavily_hikari::control::ControlPlane>>,
+) -> Router {
     let mut router = Router::<Arc<AppState>>::new();
     if role.serves_control() {
         router = router.merge(build_control_router(blog_runtime_cors));
     }
     if mounts_internal_control_plane(role) {
-        let control_plane = Arc::new(
-            tavily_hikari::control::ControlPlane::from_proxy(&state.proxy),
-        );
+        let control_plane = control_plane
+            .unwrap_or_else(|| {
+                Arc::new(tavily_hikari::control::ControlPlane::from_proxy(
+                    &state.proxy,
+                ))
+            });
         tracing::info!(
             component = "startup",
             event = "control_internal_plane_mounted",
@@ -819,6 +836,11 @@ fn build_app_router(state: Arc<AppState>, role: Role, blog_runtime_cors: CorsLay
             .route(
                 tavily_hikari::core::api::STATUS_PATH,
                 get(core_status_endpoint),
+            )
+            .route(
+                tavily_hikari::core::api::DRAIN_PATH,
+                post(core_drain_endpoint)
+                    .layer(axum::middleware::from_fn(require_core_drain_token)),
             );
     }
     if role.serves_core() {
@@ -881,6 +903,63 @@ async fn core_status_endpoint(
 ) -> Result<Json<tavily_hikari::core::CoreStatus>, StatusCode> {
     let core = state.proxy.core_runtime().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(tavily_hikari::core::api::status(&core)))
+}
+
+async fn require_core_drain_token(
+    request: axum::http::Request<Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if tavily_hikari::core::api::drain_authorized(request.headers()) {
+        return next.run(request).await;
+    }
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        Json(hikari_protocol::ErrorEnvelope {
+            protocol_version: hikari_protocol::PROTOCOL_VERSION,
+            code: "unauthorized".to_string(),
+            message: "missing or invalid core drain bearer token".to_string(),
+            retryable: false,
+            details: serde_json::Value::Null,
+        }),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::WWW_AUTHENTICATE,
+        axum::http::HeaderValue::from_static("Bearer"),
+    );
+    response
+}
+
+async fn core_drain_endpoint(
+    State(state): State<Arc<AppState>>,
+    payload: Result<
+        Json<tavily_hikari::core::api::DrainRequest>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> axum::response::Response {
+    let Some(core) = state.proxy.core_runtime() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let request = match payload {
+        Ok(Json(request)) => request,
+        Err(rejection) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(hikari_protocol::ErrorEnvelope {
+                    protocol_version: hikari_protocol::PROTOCOL_VERSION,
+                    code: "invalid_payload".to_string(),
+                    message: rejection.body_text(),
+                    retryable: false,
+                    details: serde_json::Value::Null,
+                }),
+            )
+                .into_response();
+        }
+    };
+    match tavily_hikari::core::api::drain(&core, request) {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => (error.status(), Json(error.envelope())).into_response(),
+    }
 }
 
 async fn supports_html(headers: &HeaderMap) -> bool {
@@ -1319,6 +1398,7 @@ mod serve_tests {
             state,
             Role::Control,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
 
         assert_eq!(
@@ -1355,6 +1435,7 @@ mod serve_tests {
             state,
             Role::Core,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
 
         assert_eq!(
@@ -1422,7 +1503,12 @@ mod serve_tests {
     async fn all_role_serves_both_planes_without_route_conflicts() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let state = build_role_test_state(&temp_dir.path().join("all-role.db"), None, false).await;
-        let app = build_app_router(state, Role::All, public_blog_runtime_cors_layer(Vec::new()));
+        let app = build_app_router(
+            state,
+            Role::All,
+            public_blog_runtime_cors_layer(Vec::new()),
+            None,
+        );
 
         assert_eq!(
             status_for(&app, Method::GET, "/api/version").await,
@@ -1483,6 +1569,7 @@ mod serve_tests {
             state,
             Role::Core,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
 
         let meta = Request::builder()
@@ -1528,6 +1615,7 @@ mod serve_tests {
             state,
             Role::Core,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
 
         assert_eq!(
@@ -1618,6 +1706,7 @@ mod serve_tests {
             control_state,
             Role::Control,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
         for (method, path) in [
             (Method::GET, "/internal/v1/config"),
@@ -1625,6 +1714,14 @@ mod serve_tests {
             (Method::POST, "/internal/v1/heartbeat"),
             (Method::POST, "/internal/v1/quota/lease"),
             (Method::POST, "/internal/v1/usage/batch"),
+            (Method::GET, "/internal/v1/fleet/instances"),
+            (Method::POST, "/internal/v1/fleet/releases"),
+            (Method::POST, "/internal/v1/fleet/deploy"),
+            (Method::POST, "/internal/v1/fleet/weights"),
+            (Method::POST, "/internal/v1/fleet/drain"),
+            (Method::POST, "/internal/v1/fleet/rollback"),
+            (Method::POST, "/internal/v1/fleet/prune"),
+            (Method::POST, "/internal/v1/fleet/reconcile"),
         ] {
             assert_eq!(
                 status_for(&control_app, method.clone(), path).await,
@@ -1643,6 +1740,7 @@ mod serve_tests {
             core_state,
             Role::Core,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
         let all_state = build_role_test_state(
             &temp_dir.path().join("internal-all.db"),
@@ -1654,6 +1752,7 @@ mod serve_tests {
             all_state,
             Role::All,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
         for app in [&core_app, &all_app] {
             for (method, path) in [
@@ -1667,5 +1766,16 @@ mod serve_tests {
                 );
             }
         }
+
+        assert_eq!(
+            status_for(&core_app, Method::POST, "/internal/v1/drain").await,
+            StatusCode::UNAUTHORIZED,
+            "core drain must stay behind the control bearer token"
+        );
+        assert_eq!(
+            status_for(&all_app, Method::POST, "/internal/v1/drain").await,
+            StatusCode::NOT_FOUND,
+            "the combined role keeps the rollback data plane and mounts no drain route"
+        );
     }
 }

@@ -48,7 +48,12 @@
     }
 
     fn build_split_router(state: Arc<AppState>, role: Role) -> Router {
-        build_app_router(state, role, public_blog_runtime_cors_layer(Vec::new()))
+        build_app_router(
+            state,
+            role,
+            public_blog_runtime_cors_layer(Vec::new()),
+            None,
+        )
     }
 
     fn split_static_dir(temp_dir: &tempfile::TempDir) -> PathBuf {

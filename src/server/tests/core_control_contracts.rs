@@ -324,6 +324,7 @@ async fn role_surfaces_keep_data_and_control_routes_separated() {
         control_state,
         Role::Control,
         public_blog_runtime_cors_layer(Vec::new()),
+        None,
     );
 
     // Control never serves the data plane.
@@ -370,6 +371,7 @@ async fn role_surfaces_keep_data_and_control_routes_separated() {
         core_state,
         Role::Core,
         public_blog_runtime_cors_layer(Vec::new()),
+        None,
     );
 
     // Core never serves admin, SPA, scheduler, or control-internal routes.

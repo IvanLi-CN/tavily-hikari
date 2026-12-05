@@ -1,0 +1,556 @@
+//! Docker Engine placement for control-managed core instances.
+//!
+//! The control role is the only process that talks to Docker. Core containers get no
+//! Docker socket, no database network, and no Caddy admin directory; their only inputs are
+//! the image, the per-instance state bind mount, and the core/control environment.
+//!
+//! The provider speaks the Docker Engine HTTP API directly so the same code works against
+//! `unix:///var/run/docker.sock` and a `tcp://` socket-proxy.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::transport::{Endpoint, HttpResponse, request};
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
+const CORE_LABEL: &str = "hikari.core";
+const CORE_ROLE_LABEL_VALUE: &str = "1";
+const CONTAINER_DATA_DIR: &str = "/srv/app/data";
+const CORE_PORT: u16 = 8787;
+
+/// Everything needed to place one core container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CoreContainerSpec {
+    pub instance_id: String,
+    pub version: String,
+    pub image: String,
+    pub state_dir: PathBuf,
+    pub edge_network: String,
+    pub control_network: String,
+    pub edge_ipv4: String,
+    pub control_url: String,
+    pub control_token: Option<String>,
+}
+
+impl CoreContainerSpec {
+    pub(crate) fn container_name(&self) -> String {
+        container_name(&self.instance_id)
+    }
+
+    pub(crate) fn data_endpoint(&self) -> String {
+        format!("{}:{CORE_PORT}", self.edge_ipv4)
+    }
+}
+
+/// A labeled core container as reported by Docker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CoreContainer {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub instance_id: Option<String>,
+    pub version: Option<String>,
+    pub edge_ipv4: Option<String>,
+    pub networks: Vec<String>,
+}
+
+impl CoreContainer {
+    pub(crate) fn data_endpoint(&self) -> Option<String> {
+        self.edge_ipv4
+            .as_ref()
+            .map(|ipv4| format!("{ipv4}:{CORE_PORT}"))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DockerClient {
+    endpoint: Endpoint,
+    timeout: Duration,
+}
+
+impl DockerClient {
+    pub(crate) fn new(endpoint: Endpoint) -> Self {
+        Self {
+            endpoint,
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+
+    pub(crate) fn from_host(raw: &str) -> Result<Self, String> {
+        Ok(Self::new(Endpoint::parse(raw)?))
+    }
+
+    /// All containers labeled `hikari.core=1`, running or stopped.
+    pub(crate) async fn list_core_containers(&self) -> Result<Vec<CoreContainer>, String> {
+        let filters = urlencoding::encode(r#"{"label":["hikari.core=1"]}"#);
+        let response = self
+            .get(&format!("/containers/json?all=1&filters={filters}"))
+            .await?;
+        if response.status != 200 {
+            return Err(format!(
+                "docker list failed with status {}: {}",
+                response.status,
+                response.body_text()
+            ));
+        }
+        let items: Vec<Value> = serde_json::from_slice(&response.body)
+            .map_err(|error| format!("docker list response is invalid JSON: {error}"))?;
+        Ok(items.iter().filter_map(parse_list_item).collect())
+    }
+
+    /// Inspects one container; `None` when Docker no longer knows it.
+    pub(crate) async fn inspect(&self, id: &str) -> Result<Option<CoreContainer>, String> {
+        let response = self
+            .get(&format!("/containers/{}/json", encode(id)))
+            .await?;
+        if response.status == 404 {
+            return Ok(None);
+        }
+        if response.status != 200 {
+            return Err(format!(
+                "docker inspect failed with status {}: {}",
+                response.status,
+                response.body_text()
+            ));
+        }
+        let value: Value = serde_json::from_slice(&response.body)
+            .map_err(|error| format!("docker inspect response is invalid JSON: {error}"))?;
+        Ok(parse_inspect(&value))
+    }
+
+    /// Creates, connects, and starts a core container. Returns the container id.
+    pub(crate) async fn create_core(&self, spec: &CoreContainerSpec) -> Result<String, String> {
+        let body = create_body(spec);
+        let path = format!(
+            "/containers/create?name={}",
+            urlencoding::encode(&spec.container_name())
+        );
+        let response = self
+            .request("POST", &path, Some(body.as_bytes()), CREATE_TIMEOUT)
+            .await?;
+        if response.status != 201 {
+            return Err(format!(
+                "docker create failed with status {}: {}",
+                response.status,
+                response.body_text()
+            ));
+        }
+        let value: Value = serde_json::from_slice(&response.body)
+            .map_err(|error| format!("docker create response is invalid JSON: {error}"))?;
+        let id = value
+            .get("Id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "docker create response has no Id".to_string())?
+            .to_string();
+
+        if let Err(error) = self.connect_network(&id, &spec.control_network).await {
+            let _ = self.remove(&id).await;
+            return Err(error);
+        }
+        if let Err(error) = self.start(&id).await {
+            let _ = self.remove(&id).await;
+            return Err(error);
+        }
+        Ok(id)
+    }
+
+    pub(crate) async fn start(&self, id: &str) -> Result<(), String> {
+        let response = self
+            .request(
+                "POST",
+                &format!("/containers/{}/start", encode(id)),
+                None,
+                self.timeout,
+            )
+            .await?;
+        expect_status(response, &[204, 304], "docker start")
+    }
+
+    pub(crate) async fn stop(&self, id: &str, grace_secs: u64) -> Result<(), String> {
+        let response = self
+            .request(
+                "POST",
+                &format!("/containers/{}/stop?t={grace_secs}", encode(id)),
+                None,
+                self.timeout,
+            )
+            .await?;
+        expect_status(response, &[204, 304, 404], "docker stop")
+    }
+
+    pub(crate) async fn remove(&self, id: &str) -> Result<(), String> {
+        let response = self
+            .request(
+                "DELETE",
+                &format!("/containers/{}?force=0&v=0", encode(id)),
+                None,
+                self.timeout,
+            )
+            .await?;
+        expect_status(response, &[204, 404], "docker remove")
+    }
+
+    async fn connect_network(&self, id: &str, network: &str) -> Result<(), String> {
+        let body = json!({ "Container": id }).to_string();
+        let response = self
+            .request(
+                "POST",
+                &format!("/networks/{}/connect", encode(network)),
+                Some(body.as_bytes()),
+                self.timeout,
+            )
+            .await?;
+        expect_status(response, &[200, 201], "docker network connect")
+    }
+
+    async fn get(&self, path: &str) -> Result<HttpResponse, String> {
+        self.request("GET", path, None, self.timeout).await
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<HttpResponse, String> {
+        request(&self.endpoint, method, path, body, timeout).await
+    }
+}
+
+fn expect_status(response: HttpResponse, expected: &[u16], context: &str) -> Result<(), String> {
+    if expected.contains(&response.status) {
+        return Ok(());
+    }
+    Err(format!(
+        "{context} failed with status {}: {}",
+        response.status,
+        response.body_text()
+    ))
+}
+
+fn create_body(spec: &CoreContainerSpec) -> String {
+    let mut environment = vec![
+        format!("CORE_INSTANCE_ID={}", spec.instance_id),
+        format!("CORE_STATE_DIR={CONTAINER_DATA_DIR}"),
+        format!("CORE_CONTROL_URL={}", spec.control_url),
+        format!("PROXY_BIND=0.0.0.0"),
+        format!("PROXY_PORT={CORE_PORT}"),
+        "HIKARI_ROLE=core".to_string(),
+    ];
+    if let Some(token) = spec.control_token.as_deref() {
+        environment.push(format!("CORE_CONTROL_TOKEN={token}"));
+    }
+    let mut endpoints = BTreeMap::new();
+    endpoints.insert(
+        spec.edge_network.clone(),
+        json!({ "IPAMConfig": { "IPv4Address": spec.edge_ipv4 } }),
+    );
+    json!({
+        "Image": spec.image,
+        "Cmd": ["--role", "core"],
+        "Labels": {
+            CORE_LABEL: CORE_ROLE_LABEL_VALUE,
+            "hikari.instance": spec.instance_id,
+            "hikari.version": spec.version,
+        },
+        "Env": environment,
+        "HostConfig": {
+            "Binds": [format!("{}:{CONTAINER_DATA_DIR}", spec.state_dir.display())],
+            "RestartPolicy": { "Name": "unless-stopped" },
+            "NetworkMode": spec.edge_network,
+        },
+        "NetworkingConfig": { "EndpointsConfig": endpoints },
+    })
+    .to_string()
+}
+
+fn parse_list_item(value: &Value) -> Option<CoreContainer> {
+    let id = value.get("Id")?.as_str()?.to_string();
+    let labels = value.get("Labels").and_then(Value::as_object);
+    if labels
+        .and_then(|labels| labels.get(CORE_LABEL))
+        .and_then(Value::as_str)
+        != Some(CORE_ROLE_LABEL_VALUE)
+    {
+        return None;
+    }
+    let name = value
+        .get("Names")
+        .and_then(Value::as_array)
+        .and_then(|names| names.first())
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim_start_matches('/')
+        .to_string();
+    let state = value
+        .get("State")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let networks = value
+        .pointer("/NetworkSettings/Networks")
+        .and_then(Value::as_object);
+    let edge_ipv4 = networks
+        .and_then(|networks| {
+            networks
+                .values()
+                .find_map(|network| network.get("IPAddress").and_then(Value::as_str))
+        })
+        .filter(|ipv4| !ipv4.is_empty())
+        .map(str::to_string);
+    Some(CoreContainer {
+        id,
+        name,
+        state,
+        instance_id: label(labels, "hikari.instance"),
+        version: label(labels, "hikari.version"),
+        edge_ipv4,
+        networks: networks
+            .map(|networks| networks.keys().cloned().collect())
+            .unwrap_or_default(),
+    })
+}
+
+fn parse_inspect(value: &Value) -> Option<CoreContainer> {
+    let id = value.get("Id")?.as_str()?.to_string();
+    let labels = value.pointer("/Config/Labels").and_then(Value::as_object);
+    if labels
+        .and_then(|labels| labels.get(CORE_LABEL))
+        .and_then(Value::as_str)
+        != Some(CORE_ROLE_LABEL_VALUE)
+    {
+        return None;
+    }
+    let state = value
+        .pointer("/State/Status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let name = value
+        .get("Name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim_start_matches('/')
+        .to_string();
+    let networks = value
+        .pointer("/NetworkSettings/Networks")
+        .and_then(Value::as_object);
+    let edge_ipv4 = networks
+        .and_then(|networks| {
+            networks
+                .values()
+                .find_map(|network| network.get("IPAddress").and_then(Value::as_str))
+        })
+        .filter(|ipv4| !ipv4.is_empty())
+        .map(str::to_string);
+    Some(CoreContainer {
+        id,
+        name,
+        state,
+        instance_id: label(labels, "hikari.instance"),
+        version: label(labels, "hikari.version"),
+        edge_ipv4,
+        networks: networks
+            .map(|networks| networks.keys().cloned().collect())
+            .unwrap_or_default(),
+    })
+}
+
+fn label(labels: Option<&serde_json::Map<String, Value>>, key: &str) -> Option<String> {
+    labels
+        .and_then(|labels| labels.get(key))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn container_name(instance_id: &str) -> String {
+    let sanitized: String = instance_id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("hikari-core-{sanitized}")
+}
+
+fn encode(segment: &str) -> String {
+    urlencoding::encode(segment).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn spec() -> CoreContainerSpec {
+        CoreContainerSpec {
+            instance_id: "0.2.0-ab12".to_string(),
+            version: "0.2.0".to_string(),
+            image: "ghcr.io/ivanli-cn/tavily-hikari:0.2.0".to_string(),
+            state_dir: PathBuf::from("/var/lib/hikari/core/0.2.0-ab12"),
+            edge_network: "hikari-edge".to_string(),
+            control_network: "hikari-core-control".to_string(),
+            edge_ipv4: "172.31.240.10".to_string(),
+            control_url: "http://control:8787".to_string(),
+            control_token: Some("s3cret".to_string()),
+        }
+    }
+
+    struct FakeDocker {
+        address: String,
+        handle: tokio::task::JoinHandle<Vec<String>>,
+    }
+
+    async fn fake_docker(responses: Vec<&'static str>) -> FakeDocker {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address").to_string();
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response in responses {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut raw = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let mut content_length = 0_usize;
+                loop {
+                    let read = socket.read(&mut buffer).await.expect("read");
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        if content_length == 0 {
+                            content_length = text[..head_end]
+                                .lines()
+                                .find_map(|line| {
+                                    line.strip_prefix("Content-Length:")
+                                        .and_then(|value| value.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                        }
+                        if raw.len() >= head_end + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                requests.push(String::from_utf8(raw).expect("utf8 request"));
+                socket.write_all(response.as_bytes()).await.expect("write");
+                socket.shutdown().await.expect("shutdown");
+            }
+            requests
+        });
+        FakeDocker { address, handle }
+    }
+
+    #[tokio::test]
+    async fn create_core_sends_labels_restart_network_and_bind() {
+        let fake = fake_docker(vec![
+            "HTTP/1.1 201 Created\r\nContent-Length: 12\r\n\r\n{\"Id\":\"abc\"}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+        ])
+        .await;
+        let client = DockerClient::from_host(&format!("tcp://{}", fake.address)).expect("client");
+        let id = client.create_core(&spec()).await.expect("create");
+        assert_eq!(id, "abc");
+
+        let requests = fake.handle.await.expect("join");
+        assert_eq!(requests.len(), 3);
+        let create = &requests[0];
+        assert!(create.starts_with("POST /containers/create?name=hikari-core-0.2.0-ab12 "));
+        let body = create.split("\r\n\r\n").nth(1).expect("body");
+        let value: Value = serde_json::from_str(body).expect("json body");
+        assert_eq!(value["Image"], "ghcr.io/ivanli-cn/tavily-hikari:0.2.0");
+        assert_eq!(value["Cmd"], json!(["--role", "core"]));
+        assert_eq!(value["Labels"]["hikari.core"], "1");
+        assert_eq!(value["Labels"]["hikari.instance"], "0.2.0-ab12");
+        assert_eq!(value["Labels"]["hikari.version"], "0.2.0");
+        assert_eq!(
+            value["HostConfig"]["RestartPolicy"]["Name"],
+            "unless-stopped"
+        );
+        assert_eq!(value["HostConfig"]["NetworkMode"], "hikari-edge");
+        assert_eq!(
+            value["HostConfig"]["Binds"],
+            json!(["/var/lib/hikari/core/0.2.0-ab12:/srv/app/data"])
+        );
+        assert_eq!(
+            value["NetworkingConfig"]["EndpointsConfig"]["hikari-edge"]["IPAMConfig"]["IPv4Address"],
+            "172.31.240.10"
+        );
+        let environment = value["Env"].as_array().expect("env");
+        assert!(
+            environment
+                .iter()
+                .any(|value| value == "CORE_INSTANCE_ID=0.2.0-ab12")
+        );
+        assert!(
+            environment
+                .iter()
+                .any(|value| value == "CORE_STATE_DIR=/srv/app/data")
+        );
+        assert!(
+            environment
+                .iter()
+                .any(|value| value == "CORE_CONTROL_TOKEN=s3cret")
+        );
+
+        assert!(requests[1].starts_with("POST /networks/hikari-core-control/connect "));
+        assert!(requests[1].contains("\"Container\":\"abc\""));
+        assert!(requests[2].starts_with("POST /containers/abc/start "));
+    }
+
+    #[tokio::test]
+    async fn create_failure_does_not_start_the_container() {
+        let fake = fake_docker(vec![
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 19\r\n\r\n{\"message\":\"no image\"}",
+        ])
+        .await;
+        let client = DockerClient::from_host(&format!("tcp://{}", fake.address)).expect("client");
+        let error = client.create_core(&spec()).await.expect_err("create fails");
+        assert!(error.contains("404"), "{error}");
+        assert_eq!(fake.handle.await.expect("join").len(), 1);
+    }
+
+    #[test]
+    fn list_items_only_keep_labeled_core_containers() {
+        let value: Value = serde_json::from_str(
+            r#"{
+                "Id": "abc",
+                "Names": ["/hikari-core-0.2.0-ab12"],
+                "State": "running",
+                "Labels": {"hikari.core": "1", "hikari.instance": "0.2.0-ab12", "hikari.version": "0.2.0"},
+                "NetworkSettings": {"Networks": {"hikari-edge": {"IPAddress": "172.31.240.10"}}}
+            }"#,
+        )
+        .expect("json");
+        let container = parse_list_item(&value).expect("core container");
+        assert_eq!(container.instance_id.as_deref(), Some("0.2.0-ab12"));
+        assert_eq!(
+            container.data_endpoint().as_deref(),
+            Some("172.31.240.10:8787")
+        );
+        assert_eq!(container.networks, vec!["hikari-edge".to_string()]);
+
+        let other: Value = serde_json::from_str(
+            r#"{"Id":"def","Names":["/postgres"],"State":"running","Labels":{}}"#,
+        )
+        .expect("json");
+        assert!(parse_list_item(&other).is_none());
+    }
+
+    #[test]
+    fn container_names_are_docker_safe() {
+        assert_eq!(container_name("0.2.0/abc def"), "hikari-core-0.2.0-abc-def");
+    }
+}
