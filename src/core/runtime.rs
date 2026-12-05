@@ -1410,6 +1410,17 @@ impl CoreRuntime {
         None
     }
 
+    /// Returns one specific enabled upstream key from the snapshot.
+    pub fn key_by_id(&self, key_id: &str, now: i64) -> Option<ConfigKey> {
+        let snapshot = self.snapshot_at(now)?;
+        snapshot
+            .snapshot
+            .keys
+            .iter()
+            .find(|key| key.id == key_id && !key.secret.trim().is_empty() && key_usable(key, now))
+            .cloned()
+    }
+
     /// Current snapshot status of one upstream key, if the key is still present.
     pub fn key_status(&self, key_id: &str, now: i64) -> Option<String> {
         let snapshot = self.snapshot_at(now)?;

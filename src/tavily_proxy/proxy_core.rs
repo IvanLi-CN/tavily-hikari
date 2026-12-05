@@ -2106,6 +2106,18 @@ impl TavilyProxy {
         })
     }
 
+    fn core_key_lease_for(
+        &self,
+        key_id: &str,
+    ) -> Option<crate::models::ApiKeyLease> {
+        let core = self.core_runtime()?;
+        let key = core.key_by_id(key_id, self.backend_time.now_ts())?;
+        Some(crate::models::ApiKeyLease {
+            id: key.id,
+            secret: key.secret,
+        })
+    }
+
     pub async fn get_system_settings(&self) -> Result<SystemSettings, ProxyError> {
         if let Some(core) = self.core_runtime()
             && let Some(settings) = core.settings()

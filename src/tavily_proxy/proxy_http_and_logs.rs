@@ -106,10 +106,15 @@ impl TavilyProxy {
         let lease = {
             let _phase = crate::observability::begin_request_phase("key_selection");
             if let Some(key_id) = request.pinned_api_key_id.as_deref() {
-                let Some(lease) = self.store()?.try_acquire_specific_key(key_id).await? else {
-                    return Err(ProxyError::PinnedMcpSessionUnavailable);
-                };
-                lease
+                if self.core_runtime().is_some() {
+                    self.core_key_lease_for(key_id)
+                        .ok_or(ProxyError::PinnedMcpSessionUnavailable)?
+                } else {
+                    let Some(lease) = self.store()?.try_acquire_specific_key(key_id).await? else {
+                        return Err(ProxyError::PinnedMcpSessionUnavailable);
+                    };
+                    lease
+                }
             } else if request.prefer_mcp_session_affinity {
                 let selection = self
                     .acquire_key_for_mcp_session_init(request.auth_token_id.as_deref())
@@ -143,7 +148,7 @@ impl TavilyProxy {
 
         drop(url.query_pairs_mut());
 
-        let settings = self.store()?.get_system_settings().await?;
+        let settings = self.get_system_settings().await?;
         let sanitized_headers = self.sanitize_headers(
             &request.headers,
             &request.path,
@@ -1580,10 +1585,15 @@ impl TavilyProxy {
         let lease = {
             let _phase = crate::observability::begin_request_phase("key_selection");
             if let Some(fixed_key_id) = fixed_research_request_key_id {
-                self.store()?
-                    .try_acquire_specific_key(fixed_key_id)
-                    .await?
-                    .ok_or(ProxyError::NoAvailableKeys)?
+                if self.core_runtime().is_some() {
+                    self.core_key_lease_for(fixed_key_id)
+                        .ok_or(ProxyError::NoAvailableKeys)?
+                } else {
+                    self.store()?
+                        .try_acquire_specific_key(fixed_key_id)
+                        .await?
+                        .ok_or(ProxyError::NoAvailableKeys)?
+                }
             } else {
                 self.acquire_key_for_research_request(auth_token_id, research_request_id.as_deref())
                     .await?
