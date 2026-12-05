@@ -38,10 +38,34 @@ impl Role {
     }
 }
 
+/// Startup source for the process proxy.
+///
+/// `control` and `all` arrive already assembled from PostgreSQL. The dedicated `core` role
+/// builds its store-less shell here instead, because [`TavilyProxy::for_core`] reads its
+/// offline forward-proxy defaults from the `CoreRuntime` snapshot and the runtime must
+/// therefore be opened before the proxy exists.
+pub enum ProxyStartup {
+    Ready(Box<TavilyProxy>),
+    Core {
+        upstream: String,
+        options: tavily_hikari::TavilyProxyOptions,
+    },
+}
+
+impl ProxyStartup {
+    /// The assembled proxy when the role opened its store during startup.
+    pub fn ready(&self) -> Option<&TavilyProxy> {
+        match self {
+            Self::Ready(proxy) => Some(proxy.as_ref()),
+            Self::Core { .. } => None,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(
     addr: SocketAddr,
-    proxy: TavilyProxy,
+    proxy: ProxyStartup,
     static_dir: Option<PathBuf>,
     forward_auth: ForwardAuthConfig,
     admin_auth: AdminAuthOptions,
@@ -77,7 +101,7 @@ pub async fn serve(
 #[allow(clippy::too_many_arguments)]
 async fn serve_with_shutdown(
     addr: SocketAddr,
-    proxy: TavilyProxy,
+    proxy: ProxyStartup,
     static_dir: Option<PathBuf>,
     forward_auth: ForwardAuthConfig,
     admin_auth: AdminAuthOptions,
@@ -95,6 +119,38 @@ async fn serve_with_shutdown(
         tokio::sync::oneshot::Receiver<()>,
     )>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let proxy = match proxy {
+        ProxyStartup::Ready(proxy) => *proxy,
+        ProxyStartup::Core { upstream, options } => {
+            let core_config = tavily_hikari::core::CoreRuntimeConfig::from_env(&node_id)
+                .map_err(|error| format!("core state configuration: {error}"))?;
+            let runtime = tavily_hikari::core::CoreRuntime::open(core_config)
+                .map_err(|error| format!("core state open failed: {error}"))?;
+            let runtime_snapshot_revision = runtime.status().config_revision;
+            let proxy = TavilyProxy::for_core(&upstream, options, runtime.clone())
+                .await
+                .map_err(|error| format!("core proxy shell unavailable: {error}"))?;
+            tracing::info!(
+                component = "startup",
+                event = "core_runtime_attached",
+                instance_id = %runtime.instance_id(),
+                state_dir = %runtime.state_dir().display(),
+                control_configured = runtime.client().is_some(),
+                config_revision = runtime_snapshot_revision,
+                "attached the core snapshot cache, lease journal, and usage spool"
+            );
+            // The runtime is attached before its pull/heartbeat/upload loops start, so the
+            // loops only ever observe an already wired proxy shell.
+            runtime.start().await;
+            tracing::info!(
+                component = "startup",
+                event = "core_runtime_started",
+                instance_id = %runtime.instance_id(),
+                "started the core background loops"
+            );
+            proxy
+        }
+    };
     let blog_runtime_cors = if role.serves_control() {
         public_blog_runtime_cors_layer_from_env()
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?
@@ -156,23 +212,10 @@ async fn serve_with_shutdown(
     {
         proxy.ensure_admin_passkey_scope(scope).await?;
     }
-    proxy.ensure_forward_proxy_runtime_started().await?;
-    if role == Role::Core {
-        let core_config = tavily_hikari::core::CoreRuntimeConfig::from_env(&node_id)
-            .map_err(|error| format!("core state configuration: {error}"))?;
-        let runtime = tavily_hikari::core::CoreRuntime::open(core_config)
-            .map_err(|error| format!("core state open failed: {error}"))?;
-        runtime.start().await;
-        tracing::info!(
-            component = "startup",
-            event = "core_runtime_attached",
-            instance_id = %runtime.instance_id(),
-            state_dir = %runtime.state_dir().display(),
-            control_configured = runtime.client().is_some(),
-            config_revision = runtime.status().config_revision,
-            "attached the core snapshot cache, lease journal, and usage spool"
-        );
-        proxy.attach_core_runtime(runtime);
+    if role.serves_control() {
+        // The forward-proxy runtime persists xray and endpoint state through the key store;
+        // the store-less core shell has none, so it leaves that startup to the control plane.
+        proxy.ensure_forward_proxy_runtime_started().await?;
     }
     let state = Arc::new(AppState {
         proxy,
@@ -809,15 +852,18 @@ async fn healthz_probe() -> impl IntoResponse {
 }
 
 async fn readyz_probe(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let core_ready = state
-        .proxy
-        .core_runtime()
-        .map(|core| core.is_ready())
-        .unwrap_or(true);
-    if core_ready && state.proxy.is_forward_proxy_xray_ready_strict().await {
+    if let Some(core) = state.proxy.core_runtime() {
+        // The core role owns no local xray runtime and serves from its snapshot cache, so a
+        // valid, unexpired snapshot is the whole readiness contract. Without one the probe
+        // fails closed instead of reporting ready on an empty key set.
+        return if core.is_ready() {
+            (StatusCode::OK, "ok")
+        } else {
+            (StatusCode::SERVICE_UNAVAILABLE, "core config not ready")
+        };
+    }
+    if state.proxy.is_forward_proxy_xray_ready_strict().await {
         (StatusCode::OK, "ok")
-    } else if !core_ready {
-        (StatusCode::SERVICE_UNAVAILABLE, "core config not ready")
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "xray not ready")
     }
@@ -1218,6 +1264,36 @@ mod serve_tests {
             .status()
     }
 
+    async fn build_core_shell_test_state(
+        state_dir: &std::path::Path,
+        runtime: Arc<tavily_hikari::core::CoreRuntime>,
+    ) -> Arc<AppState> {
+        let database_path = state_dir.join("unused.db").to_string_lossy().to_string();
+        let proxy = TavilyProxy::for_core(
+            DEFAULT_UPSTREAM,
+            tavily_hikari::TavilyProxyOptions::from_database_path(&database_path),
+            runtime,
+        )
+        .await
+        .expect("core shell assembles without a key store");
+        Arc::new(AppState {
+            proxy,
+            static_dir: None,
+            forward_auth: ForwardAuthConfig::new(None, None, None, None),
+            forward_auth_enabled: false,
+            builtin_admin: BuiltinAdminAuth::new(false, None, None),
+            admin_passkey: AdminPasskeyOptions::disabled(),
+            linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
+            linuxdo_credit: LinuxDoCreditOptions::disabled(),
+            node_id: "core-no-db-test".to_string(),
+            dev_open_admin: false,
+            usage_base: "http://127.0.0.1:58088".to_string(),
+            api_key_ip_geo_origin: "https://api.country.is".to_string(),
+            dashboard_overview_cache: new_dashboard_overview_cache(),
+            remote_attempt_admission: new_remote_attempt_admission(),
+        })
+    }
+
     #[test]
     fn role_parser_accepts_supported_roles() {
         assert_eq!(Role::parse("core").expect("core role"), Role::Core);
@@ -1428,6 +1504,96 @@ mod serve_tests {
         assert_eq!(
             status_for(&app, Method::GET, "/readyz").await,
             StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn core_shell_starts_without_a_database_and_readyz_tracks_the_snapshot() {
+        use hikari_protocol::{ConfigSnapshot, LeasePolicy, PROTOCOL_VERSION};
+        use tavily_hikari::core::cache::{
+            CONFIG_SCHEMA_VERSION, compute_config_hash, rfc3339,
+        };
+
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let runtime = tavily_hikari::core::CoreRuntime::open(
+            tavily_hikari::core::CoreRuntimeConfig::offline(
+                temp_dir.path().join("core-state"),
+                "core-no-db-test",
+            ),
+        )
+        .expect("core runtime");
+        let state = build_core_shell_test_state(temp_dir.path(), runtime.clone()).await;
+        assert!(state.proxy.core_runtime().is_some());
+        let app = build_app_router(
+            state,
+            Role::Core,
+            public_blog_runtime_cors_layer(Vec::new()),
+        );
+
+        assert_eq!(
+            status_for(&app, Method::GET, "/healthz").await,
+            StatusCode::OK
+        );
+        // Fail closed: no snapshot yet, so the data plane is not ready.
+        assert_eq!(
+            status_for(&app, Method::GET, "/readyz").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // The data plane stays reachable without storage; control and SPA routes do not mount.
+        assert_eq!(
+            status_for(&app, Method::POST, "/mcp").await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status_for(&app, Method::GET, "/api/version").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_for(&app, Method::GET, "/admin").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_for(&app, Method::GET, "/internal/v1/status").await,
+            StatusCode::OK
+        );
+
+        let now = chrono::Utc::now().timestamp();
+        let mut snapshot = ConfigSnapshot {
+            protocol_version: PROTOCOL_VERSION,
+            config_schema_version: CONFIG_SCHEMA_VERSION,
+            revision: 1,
+            issued_at: rfc3339(now),
+            refresh_after: rfc3339(now + 900),
+            expires_at: rfc3339(now + 1800),
+            signature: None,
+            features: vec!["mcp".to_string()],
+            lease_policy: LeasePolicy {
+                grant_block_credits: 100,
+                grant_block_raw_requests: 50,
+                grant_block_business_calls: 50,
+                lease_ttl_secs: 600,
+                control_timeout_ms: 150,
+            },
+            tokens: Vec::new(),
+            accounts: Vec::new(),
+            keys: Vec::new(),
+            settings: serde_json::json!({}),
+            routing: serde_json::json!({}),
+            upstream: serde_json::json!({}),
+            forward_proxy: None,
+            retention: serde_json::json!({}),
+            affinity_epoch: 1,
+            config_hash: String::new(),
+        };
+        snapshot.config_hash = compute_config_hash(&snapshot);
+        let raw = serde_json::to_vec(&snapshot).expect("snapshot json");
+        runtime
+            .apply_snapshot(snapshot, &raw, tavily_hikari::core::SnapshotSource::Test)
+            .expect("apply snapshot");
+
+        assert_eq!(
+            status_for(&app, Method::GET, "/readyz").await,
+            StatusCode::OK
         );
     }
 

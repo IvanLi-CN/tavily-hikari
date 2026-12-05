@@ -759,3 +759,110 @@ fn expired_lease_returns_no_capacity_and_emits_no_settlement() {
             .is_empty()
     );
 }
+
+#[test]
+fn authenticate_token_rejects_a_bound_token_whose_account_is_disabled() {
+    let now = now_ts();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let runtime = runtime(dir.path());
+    let mut snap = snapshot(
+        now,
+        now + 1_800,
+        Some("usr1"),
+        ScopeMode::Unlimited,
+        Some(ScopeMode::Limited),
+    );
+    snap.accounts[0].enabled = false;
+    snap.config_hash = compute_config_hash(&snap);
+    apply(&runtime, snap);
+
+    assert!(
+        runtime.authenticate_token(TOKEN_SECRET, now).is_none(),
+        "a disabled account must reject its bound tokens"
+    );
+}
+
+#[test]
+fn authenticate_token_rejects_a_bound_token_whose_account_is_missing() {
+    let now = now_ts();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let runtime = runtime(dir.path());
+    apply(
+        &runtime,
+        snapshot(now, now + 1_800, Some("usr1"), ScopeMode::Unlimited, None),
+    );
+
+    assert!(
+        runtime.authenticate_token(TOKEN_SECRET, now).is_none(),
+        "a bound token without its account fails closed as a disabled account"
+    );
+}
+
+#[test]
+fn authenticate_token_accepts_an_unbound_token_without_an_account() {
+    let now = now_ts();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let runtime = runtime(dir.path());
+    apply(
+        &runtime,
+        snapshot(now, now + 1_800, None, ScopeMode::Limited, None),
+    );
+
+    assert!(
+        runtime.authenticate_token(TOKEN_SECRET, now).is_some(),
+        "an unbound token needs no account"
+    );
+}
+
+#[test]
+fn snapshot_limits_are_read_for_the_token_and_account() {
+    let now = now_ts();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let runtime = runtime(dir.path());
+    let mut snap = snapshot(
+        now,
+        now + 1_800,
+        Some("usr1"),
+        ScopeMode::Unlimited,
+        Some(ScopeMode::Limited),
+    );
+    snap.tokens[0].limits = Some(serde_json::json!({
+        "raw_requests_hour": 5,
+        "business_calls_1h": 9,
+    }));
+    snap.accounts[0].limits = Some(serde_json::json!({"business_calls_1h": 11}));
+    snap.config_hash = compute_config_hash(&snap);
+    apply(&runtime, snap);
+
+    assert_eq!(runtime.token_hourly_request_limit("tok1"), Some(5));
+    assert_eq!(runtime.token_business_calls_1h_limit("tok1"), Some(9));
+    assert_eq!(runtime.account_business_calls_1h_limit("usr1"), Some(11));
+    assert_eq!(runtime.token_hourly_request_limit("missing"), None);
+}
+
+#[tokio::test]
+async fn local_quota_verdict_maps_the_business_calls_dimension() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let now = now_ts();
+    let granted = lease_with("l-token", LeaseScope::Token, "tok1", now, amounts(0, 0, 7));
+    let base = grant_then_unavailable(vec![granted]).await;
+    let mut config = CoreRuntimeConfig::offline(dir.path().to_path_buf(), INSTANCE);
+    config.control_url = Some(base);
+    let runtime = CoreRuntime::open(config).expect("runtime");
+    apply(
+        &runtime,
+        snapshot(now, now + 1_800, None, ScopeMode::Limited, None),
+    );
+    runtime
+        .ensure_quota_block("tok1", "preflight")
+        .await
+        .expect("control grants the token block");
+
+    let verdict = runtime
+        .quota_verdict_for_token("tok1", now)
+        .expect("token is in the snapshot");
+    assert_eq!(
+        verdict.hourly_limit, 7,
+        "the hourly window carries the business-call lease, not raw requests"
+    );
+}

@@ -399,20 +399,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // PostgreSQL is the only storage backend, so the handle for this probe stays alive for
-    // the process lifetime and the pool it opened serves the request path.
-    let _postgres_store = match start_postgres_gate_if_configured(&cli).await {
-        Ok(store) => store,
-        Err(err) => {
-            // Print the `Display` message (missing relations, connection cause) instead of
-            // the derived `Debug` that `main` would emit for a boxed error.
-            error!(
-                component = "startup",
-                event = "pg_startup_gate_failed",
-                err = %err,
-                "postgresql startup gate failed; refusing to start"
-            );
-            std::process::exit(1);
+    // the process lifetime and the pool it opened serves the request path. The dedicated
+    // core role owns no database: it serves from its CoreRuntime snapshot and never opens
+    // a pool, so the gate is skipped entirely.
+    let _postgres_store = if role_requires_postgres_gate(role) {
+        match start_postgres_gate_if_configured(&cli).await {
+            Ok(store) => store,
+            Err(err) => {
+                // Print the `Display` message (missing relations, connection cause) instead of
+                // the derived `Debug` that `main` would emit for a boxed error.
+                error!(
+                    component = "startup",
+                    event = "pg_startup_gate_failed",
+                    err = %err,
+                    "postgresql startup gate failed; refusing to start"
+                );
+                std::process::exit(1);
+            }
         }
+    } else {
+        info!(
+            component = "startup",
+            event = "pg_startup_gate_skipped",
+            role = role.as_str(),
+            "core role skips the postgresql startup gate"
+        );
+        None
     };
 
     let admin_passkey_rp_id = trim_optional(cli.admin_passkey_rp_id.clone());
@@ -430,10 +442,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "LOW_QUOTA_DEPLETION_THRESHOLD",
         ),
         health_readiness_grace_period: std::time::Duration::from_secs(90),
-        database_url: cli.database_url.clone(),
+        database_url: if role.serves_control() {
+            cli.database_url.clone()
+        } else {
+            None
+        },
     };
-    let proxy =
-        TavilyProxy::with_options(cli.keys, &cli.upstream, &cli.db_path, proxy_options).await?;
+    let proxy_startup = if role.serves_control() {
+        server::ProxyStartup::Ready(Box::new(
+            TavilyProxy::with_options(cli.keys, &cli.upstream, &cli.db_path, proxy_options).await?,
+        ))
+    } else {
+        // The core shell is assembled inside `serve`, after the CoreRuntime it takes its
+        // offline snapshot defaults from has been opened.
+        server::ProxyStartup::Core {
+            upstream: cli.upstream.clone(),
+            options: proxy_options,
+        }
+    };
     let addr: SocketAddr = format!("{}:{}", cli.bind, cli.port).parse()?;
 
     let forward_auth_header = parse_header_name(cli.forward_auth_header, "FORWARD_AUTH_HEADER")?;
@@ -481,28 +507,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|_| "ADMIN_AUTH_BUILTIN_PASSWORD_HASH must be a valid PHC string")?;
     }
 
-    let persisted_admin_password_available = if cli.admin_auth_builtin_enabled
-        && builtin_password.is_none()
-        && builtin_password_hash.is_none()
-    {
-        proxy
-            .get_admin_password_settings()
-            .await?
-            .is_some_and(admin_password_settings_has_enabled_hash)
-    } else {
-        false
-    };
+    // Admin authentication is control-plane configuration; the core role serves no admin
+    // surface and has no store to read persisted password settings from.
+    if role.serves_control() {
+        let persisted_admin_password_available = if cli.admin_auth_builtin_enabled
+            && builtin_password.is_none()
+            && builtin_password_hash.is_none()
+        {
+            proxy_startup
+                .ready()
+                .ok_or("control role must own a store-backed proxy")?
+                .get_admin_password_settings()
+                .await?
+                .is_some_and(admin_password_settings_has_enabled_hash)
+        } else {
+            false
+        };
 
-    if builtin_admin_requires_startup_secret(
-        cli.admin_auth_builtin_enabled,
-        builtin_password.is_some(),
-        builtin_password_hash.is_some(),
-        persisted_admin_password_available,
-    ) {
-        return Err(
-            "ADMIN_AUTH_BUILTIN_PASSWORD (or ADMIN_AUTH_BUILTIN_PASSWORD_HASH) must be set when ADMIN_AUTH_BUILTIN_ENABLED=true"
-                .into(),
-        );
+        if builtin_admin_requires_startup_secret(
+            cli.admin_auth_builtin_enabled,
+            builtin_password.is_some(),
+            builtin_password_hash.is_some(),
+            persisted_admin_password_available,
+        ) {
+            return Err(
+                "ADMIN_AUTH_BUILTIN_PASSWORD (or ADMIN_AUTH_BUILTIN_PASSWORD_HASH) must be set when ADMIN_AUTH_BUILTIN_ENABLED=true"
+                    .into(),
+            );
+        }
     }
 
     if cli.admin_auth_builtin_enabled {
@@ -638,7 +670,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     server::serve(
         addr,
-        proxy,
+        proxy_startup,
         static_dir,
         forward_auth,
         admin_auth,
@@ -660,6 +692,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// `--no-auto-migrate` only inverts the migration step; it never selects PostgreSQL.
 fn resolve_storage_plan(cli: &Cli) -> Result<PgStartupPlan, PgConfigError> {
     PgStartupPlan::resolve(cli.database_url.as_deref(), !cli.no_auto_migrate)
+}
+
+/// Only the roles that own the control plane open PostgreSQL.
+fn role_requires_postgres_gate(role: server::Role) -> bool {
+    role.serves_control()
 }
 
 /// Connects to PostgreSQL, applies migrations unless disabled, and asserts the baseline
@@ -809,6 +846,17 @@ mod main_tests {
     fn startup_plan_without_database_url_is_rejected() {
         let cli = Cli::parse_from(["tavily-hikari"]);
         assert!(super::resolve_storage_plan(&cli).is_err());
+    }
+
+    #[test]
+    fn only_control_plane_roles_open_the_postgresql_gate() {
+        assert!(!super::role_requires_postgres_gate(
+            super::server::Role::Core
+        ));
+        assert!(super::role_requires_postgres_gate(
+            super::server::Role::Control
+        ));
+        assert!(super::role_requires_postgres_gate(super::server::Role::All));
     }
 
     #[test]

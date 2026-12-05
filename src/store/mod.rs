@@ -1441,6 +1441,7 @@ include!("key_store_users_and_oauth_pg.rs");
 include!("key_store_linuxdo_credit_recharge.rs");
 include!("key_store_linuxdo_credit_recharge_pg.rs");
 include!("key_store_request_log_body_retention.rs");
+include!("key_store_usage_materialization.rs");
 include!("key_store_token_logs.rs");
 include!("key_store_token_logs_pg.rs");
 include!("key_store_alert_models.rs");

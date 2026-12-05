@@ -8,12 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use hikari_protocol::{
-    BuildInfo, ConfigAccount, ConfigKey, ConfigSnapshot, ConfigToken, DesiredState, ErrorEnvelope,
-    Heartbeat, HeartbeatPayload, HeartbeatResponse, HeartbeatType, LeasePolicy, LeaseScope,
-    LeaseSettlement, PROTOCOL_VERSION, QuotaAmounts, QuotaWindow, RegisterRequest, ScopeMode,
-    SpoolSummary, UsageBatch, UsageBatchPayload, UsageBatchType, UsageEvent,
+    AffinityBinding, AffinityKind, AffinityObserveEvent, AffinityResolveRequest, BuildInfo,
+    ConfigAccount, ConfigKey, ConfigSnapshot, ConfigToken, DesiredState, ErrorEnvelope, Heartbeat,
+    HeartbeatPayload, HeartbeatResponse, HeartbeatType, LeasePolicy, LeaseScope, LeaseSettlement,
+    LeaseSubject, LeaseSubjects, PROTOCOL_VERSION, QuotaAmounts, QuotaWindow, RegisterRequest,
+    ScopeMode, SpoolSummary, UsageBatch, UsageBatchPayload, UsageBatchType, UsageEvent,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,6 +23,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use super::affinity::{AffinityCache, AffinityEntry, kind_label};
+use super::billing::{BillingBook, BillingSettleOutcome, PendingBilling};
 use super::cache::{
     CONFIG_SCHEMA_VERSION, CachedSnapshot, SnapshotCache, SnapshotError, SnapshotSource, rfc3339,
 };
@@ -29,16 +33,36 @@ use super::crypto::{InstanceKey, read_json, write_json};
 use super::lease::{
     DEFAULT_LEASE_JOURNAL_BYTES, LeaseDenial, LeaseManager, LeaseReservation, subjects_for_token,
 };
+use super::sessions::McpSessionCache;
 use super::spool::{SpoolLimits, UsageSpool};
+use crate::{
+    MCP_EXPERIMENT_VARIANT_CONTROL, MCP_GATEWAY_MODE_REBALANCE, MCP_SESSION_RETENTION_SECS,
+    McpSessionBinding,
+};
 
 const DEFAULT_HEARTBEAT_SECS: u64 = 15;
 const DEFAULT_CONFIG_REFRESH_SECS: u64 = 30;
 const DEFAULT_SPOOL_UPLOAD_SECS: u64 = 2;
 const DEFAULT_SPOOL_MAX_EVENTS: usize = 1_000;
 const DEFAULT_SPOOL_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const DEFAULT_AFFINITY_TIMEOUT_MS: u64 = 150;
 const INSTANCE_FILE: &str = "instance.json";
 const CONFIG_DIR: &str = "config";
 const SPOOL_DIR: &str = "spool/usage";
+
+/// Key-health outcomes carried by `UsageEvent::KeyHealth`.
+pub const KEY_HEALTH_MARKED_EXHAUSTED: &str = "marked_exhausted";
+pub const KEY_HEALTH_RESTORED_ACTIVE: &str = "restored_active";
+pub const KEY_HEALTH_LOW_QUOTA_DEPLETED: &str = "low_quota_depleted";
+pub const KEY_HEALTH_QUARANTINED: &str = "quarantined";
+pub const KEY_HEALTH_BACKOFF_SET: &str = "transient_backoff_set";
+pub const KEY_HEALTH_BACKOFF_CLEARED: &str = "transient_backoff_cleared";
+
+/// `RequestEvent.operational_class` values that are not terminal request logs.
+pub const OPERATIONAL_CLASS_RECONCILIATION_USAGE: &str = "reconciliation_usage";
+pub const OPERATIONAL_CLASS_RECONCILIATION_RESEARCH_TERMINAL: &str =
+    "reconciliation_research_terminal";
+pub const OPERATIONAL_CLASS_REBALANCE_AUDIT: &str = "rebalance_audit";
 const LEASE_DIR: &str = "leases";
 
 #[derive(Debug, Clone)]
@@ -143,7 +167,6 @@ pub struct SnapshotToken {
     pub user_id: Option<String>,
     pub scope_mode: ScopeMode,
     pub account_scope_mode: ScopeMode,
-    pub account_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,6 +206,9 @@ pub struct CoreRuntime {
     affinity_epoch: AtomicU64,
     key_rotation: AtomicU64,
     config_source: RwLock<String>,
+    billing: Mutex<BillingBook>,
+    affinity: Mutex<AffinityCache>,
+    sessions: Mutex<McpSessionCache>,
     shutdown: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -276,6 +302,9 @@ impl CoreRuntime {
             affinity_epoch: AtomicU64::new(0),
             key_rotation: AtomicU64::new(0),
             config_source: RwLock::new(config_source.to_string()),
+            billing: Mutex::new(BillingBook::default()),
+            affinity: Mutex::new(AffinityCache::new(super::affinity::AFFINITY_MAX_ENTRIES)),
+            sessions: Mutex::new(McpSessionCache::default()),
             shutdown,
             tasks: Mutex::new(Vec::new()),
         }))
@@ -360,24 +389,43 @@ impl CoreRuntime {
         reservation: &LeaseReservation,
         actual: QuotaAmounts,
         reason: Option<&str>,
-    ) -> Vec<LeaseSettlement> {
-        match self.leases.settle(reservation, actual, reason, now_ts()) {
-            Ok(settlements) => {
-                for settlement in settlements.clone() {
-                    self.record_usage(UsageEvent::LeaseSettlement(settlement));
-                }
-                settlements
-            }
-            Err(error) => {
-                tracing::warn!(
-                    component = "core",
-                    event = "lease_settlement_failed",
-                    err = %error,
-                    "lease settlement could not be journaled"
-                );
-                Vec::new()
-            }
+    ) -> io::Result<Vec<LeaseSettlement>> {
+        let settlements = self.leases.settle(reservation, actual, reason, now_ts())?;
+        for settlement in settlements.clone() {
+            self.record_usage(UsageEvent::LeaseSettlement(settlement));
         }
+        Ok(settlements)
+    }
+
+    /// Settles one preflight reservation with the request's actual usage and spools the
+    /// resulting lease settlement. Any usage above the reservation is charged from the
+    /// remaining local capacity so an underestimated request is still metered.
+    pub fn settle_quota_charge(
+        &self,
+        token_id: &str,
+        actual: QuotaAmounts,
+        reservation: &LeaseReservation,
+        now: i64,
+    ) -> io::Result<()> {
+        let settlements = self.settle_lease(reservation, actual, Some("request_charge"))?;
+        let applied = settlements
+            .iter()
+            .map(|settlement| settlement.consumed.credits)
+            .sum::<i64>();
+        let excess = (actual.credits - applied).max(0);
+        if excess > 0 {
+            self.consume_quota_amounts(
+                token_id,
+                QuotaAmounts {
+                    credits: excess,
+                    raw_requests: 0,
+                    business_calls: 0,
+                },
+                None,
+                now,
+            )?;
+        }
+        Ok(())
     }
 
     pub async fn reserve_lease(
@@ -406,6 +454,156 @@ impl CoreRuntime {
             .await
     }
 
+    /// Builds the authenticated token view from the current snapshot.
+    pub fn snapshot_token(&self, token_id: &str) -> Option<SnapshotToken> {
+        let snapshot = self.snapshot()?;
+        let entry = snapshot
+            .snapshot
+            .tokens
+            .iter()
+            .find(|entry| entry.id == token_id)?;
+        let account = entry.user_id.as_deref().and_then(|user_id| {
+            snapshot
+                .snapshot
+                .accounts
+                .iter()
+                .find(|account| account.id == user_id)
+        });
+        Some(SnapshotToken {
+            token_id: entry.id.clone(),
+            user_id: entry.user_id.clone(),
+            scope_mode: entry.scope_mode,
+            account_scope_mode: account
+                .map(|account| account.scope_mode)
+                .unwrap_or(ScopeMode::Absent),
+        })
+    }
+
+    /// Reserves lease capacity for one billable request and keeps it as a preflight
+    /// hold. The hold is journaled immediately, so concurrent requests cannot reuse the
+    /// same full block for the whole lease TTL. Dropping [`CoreBillingHold`] without a
+    /// terminal settlement returns the unused capacity to the local journal.
+    pub async fn hold_billing_lease(
+        self: &Arc<Self>,
+        token_id: &str,
+        billing_subject: &str,
+        requested: QuotaAmounts,
+        request_kind: &str,
+    ) -> Result<CoreBillingHold, LeaseDenial> {
+        let token = self
+            .snapshot_token(token_id)
+            .ok_or(LeaseDenial::StaleSnapshot)?;
+        let now = now_ts();
+        let window = QuotaWindow {
+            month_start: month_start_utc(now),
+            month_end: month_end_utc(now),
+        };
+        let reservation = self
+            .reserve_lease(&token, requested, window, request_kind)
+            .await?;
+        let hold_id = self.billing().put_hold(billing_subject, reservation);
+        Ok(CoreBillingHold {
+            runtime: self.clone(),
+            billing_subject: billing_subject.to_string(),
+            hold_id,
+        })
+    }
+
+    /// Records a billable attempt locally. The preflight hold for the subject moves into
+    /// the pending record; the terminal charge is applied by settlement.
+    pub fn record_pending_billing(
+        &self,
+        token_id: &str,
+        billing_subject: &str,
+        credits: i64,
+        business_calls: i64,
+        request_kind: &str,
+        result_status: &str,
+    ) -> i64 {
+        self.billing().record(
+            token_id,
+            billing_subject,
+            credits,
+            1,
+            business_calls,
+            request_kind,
+            result_status,
+            now_ts(),
+        )
+    }
+
+    pub fn take_pending_billing(&self, id: i64) -> Option<PendingBilling> {
+        self.billing().take(id)
+    }
+
+    pub fn restore_pending_billing(&self, pending: PendingBilling) {
+        self.billing().restore(pending);
+    }
+
+    pub fn complete_pending_billing(&self, id: i64) {
+        self.billing().complete(id);
+    }
+
+    pub fn pending_billing_outcome(&self, id: i64) -> BillingSettleOutcome {
+        self.billing().outcome(id)
+    }
+
+    pub fn annotate_pending_billing(&self, id: i64, message: &str) {
+        self.billing().annotate(id, message);
+    }
+
+    pub fn pending_billing_ids_for_subject(&self, billing_subject: &str) -> Vec<i64> {
+        self.billing().pending_ids_for_subject(billing_subject)
+    }
+
+    pub fn pending_billing_ids_for_token(&self, token_id: &str) -> Vec<i64> {
+        self.billing().pending_ids_for_token(token_id)
+    }
+
+    /// Returns an unused preflight hold to the journal. A stale guard for a subject that
+    /// was re-held by a later request does not release the newer reservation.
+    pub fn release_billing_hold(&self, billing_subject: &str, hold_id: u64) {
+        let reservation = self.billing().release_hold(billing_subject, hold_id);
+        if let Some(reservation) = reservation
+            && let Err(error) = self.settle_lease(
+                &reservation,
+                QuotaAmounts::default(),
+                Some("preflight_release"),
+            )
+        {
+            tracing::warn!(
+                component = "core",
+                event = "lease_settlement_failed",
+                err = %error,
+                "preflight hold could not be released in the lease journal"
+            );
+        }
+    }
+
+    /// Hands the terminal reservation of a pending charge to `charge_token_quota`.
+    pub fn hand_off_pending_charge(
+        &self,
+        token_id: &str,
+        reservation: LeaseReservation,
+        actual: QuotaAmounts,
+    ) {
+        self.billing()
+            .put_charge_hold(token_id, reservation, actual);
+    }
+
+    /// Takes the handoff for a token's terminal charge, if one is waiting.
+    pub fn take_pending_charge(&self, token_id: &str) -> Option<(LeaseReservation, QuotaAmounts)> {
+        self.billing().take_charge_hold(token_id)
+    }
+
+    pub fn clear_pending_charge(&self, token_id: &str) {
+        let _ = self.billing().take_charge_hold(token_id);
+    }
+
+    fn billing(&self) -> std::sync::MutexGuard<'_, BillingBook> {
+        self.billing.lock().expect("core billing lock")
+    }
+
     /// Authenticates a `th-<id>-<secret>` token against the current snapshot.
     pub fn authenticate_token(&self, token: &str, now: i64) -> Option<SnapshotToken> {
         let snapshot = self.snapshot_at(now)?;
@@ -419,12 +617,17 @@ impl CoreRuntime {
             .user_id
             .as_deref()
             .and_then(|user_id| snapshot.snapshot.accounts.iter().find(|a| a.id == user_id));
+        // A token bound to an account only authenticates while that account exists and is
+        // enabled. A bound token whose account is missing is an inconsistent snapshot and
+        // fails closed, exactly like a disabled account.
+        if entry.user_id.is_some() && !account.is_some_and(|account| account.enabled) {
+            return None;
+        }
         Some(SnapshotToken {
             token_id: entry.id.clone(),
             user_id: entry.user_id.clone(),
             scope_mode: entry.scope_mode,
             account_scope_mode: account.map(|a| a.scope_mode).unwrap_or(ScopeMode::Absent),
-            account_enabled: account.map(|a| a.enabled).unwrap_or(true),
         })
     }
 
@@ -444,6 +647,513 @@ impl CoreRuntime {
             .iter()
             .find(|token| token.id == token_id)
             .cloned()
+    }
+
+    // ----- MCP sessions (core role) -------------------------------------
+
+    /// Local session record; `None` when absent, revoked, or expired.
+    pub fn mcp_session(&self, proxy_session_id: &str, now: i64) -> Option<McpSessionBinding> {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .get_active(proxy_session_id, now)
+    }
+
+    /// Whether any record, including a revoked tombstone, is held for the session.
+    pub fn knows_mcp_session(&self, proxy_session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .contains(proxy_session_id)
+    }
+
+    pub fn put_mcp_session(&self, binding: McpSessionBinding) {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .insert(binding);
+    }
+
+    pub fn touch_mcp_session(
+        &self,
+        proxy_session_id: &str,
+        protocol_version: Option<&str>,
+        last_event_id: Option<&str>,
+        now: i64,
+        expires_at: i64,
+    ) -> bool {
+        self.sessions.lock().expect("session cache lock").touch(
+            proxy_session_id,
+            protocol_version,
+            last_event_id,
+            now,
+            expires_at,
+        )
+    }
+
+    pub fn update_mcp_session_upstream_identity(
+        &self,
+        proxy_session_id: &str,
+        upstream_session_id: &str,
+        protocol_version: Option<&str>,
+        now: i64,
+        expires_at: i64,
+    ) -> bool {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .update_upstream_identity(
+                proxy_session_id,
+                upstream_session_id,
+                protocol_version,
+                now,
+                expires_at,
+            )
+    }
+
+    pub fn update_mcp_session_rebalance_metadata(
+        &self,
+        proxy_session_id: &str,
+        routing_subject_hash: Option<&str>,
+        fallback_reason: Option<&str>,
+        now: i64,
+        expires_at: i64,
+    ) -> bool {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .update_rebalance_metadata(
+                proxy_session_id,
+                routing_subject_hash,
+                fallback_reason,
+                now,
+                expires_at,
+            )
+    }
+
+    pub fn mark_mcp_session_rate_limited(
+        &self,
+        proxy_session_id: &str,
+        rate_limited_until: i64,
+        reason: Option<&str>,
+        now: i64,
+        expires_at: i64,
+    ) -> bool {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .mark_rate_limited(
+                proxy_session_id,
+                rate_limited_until,
+                reason,
+                now,
+                expires_at,
+            )
+    }
+
+    pub fn clear_mcp_session_rate_limit(
+        &self,
+        proxy_session_id: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> bool {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .clear_rate_limit(proxy_session_id, now, expires_at)
+    }
+
+    pub fn revoke_mcp_session(&self, proxy_session_id: &str, reason: &str, now: i64) -> bool {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .revoke(proxy_session_id, reason, now)
+    }
+
+    pub fn revoke_mcp_sessions_for_token_key(
+        &self,
+        token_id: &str,
+        upstream_key_id: &str,
+        reason: &str,
+        now: i64,
+    ) -> usize {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .revoke_for_token_key(token_id, upstream_key_id, reason, now)
+    }
+
+    pub fn revoke_mcp_sessions_for_user_key(
+        &self,
+        user_id: &str,
+        upstream_key_id: &str,
+        reason: &str,
+        now: i64,
+    ) -> usize {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .revoke_for_user_key(user_id, upstream_key_id, reason, now)
+    }
+
+    pub fn latest_mcp_session_for_token(
+        &self,
+        token_id: &str,
+        now: i64,
+    ) -> Option<McpSessionBinding> {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .latest_for_token(token_id, now)
+    }
+
+    pub fn token_has_mcp_session(&self, token_id: &str, now: i64) -> bool {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .has_active_for_token(token_id, now)
+    }
+
+    pub fn token_has_non_rebalance_mcp_session(&self, token_id: &str, now: i64) -> bool {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .has_non_rebalance_for_token(token_id, now)
+    }
+
+    pub fn active_upstream_mcp_session_count(&self, now: i64) -> i64 {
+        self.sessions
+            .lock()
+            .expect("session cache lock")
+            .count_active_upstream(now)
+    }
+
+    /// Rebuilds a rebalance binding for a session this instance no longer holds.
+    ///
+    /// The record itself is instance-local, so a miss after a restart is answered by
+    /// `affinity/resolve`: control still knows the key the session is pinned to. The
+    /// recovered record never carries an upstream session id, so it can only serve the
+    /// rebalance gateway, and it is attributed to the caller token that presented the
+    /// session id. A locally known record, revoked included, is never overwritten.
+    pub async fn recover_mcp_session(
+        &self,
+        proxy_session_id: &str,
+        token_id: Option<&str>,
+    ) -> Option<McpSessionBinding> {
+        if self.knows_mcp_session(proxy_session_id) {
+            return None;
+        }
+        let account_id = token_id
+            .and_then(|token_id| self.token_entry(token_id))
+            .and_then(|token| token.user_id);
+        let resolved = self
+            .resolve_affinity(
+                AffinityKind::McpSession,
+                proxy_session_id,
+                token_id,
+                account_id.as_deref(),
+            )
+            .await?;
+        let key_id = resolved.key_id?;
+        let now = now_ts();
+        let binding = McpSessionBinding {
+            proxy_session_id: proxy_session_id.to_string(),
+            upstream_session_id: None,
+            upstream_key_id: Some(key_id),
+            auth_token_id: token_id.map(str::to_string),
+            user_id: account_id,
+            protocol_version: None,
+            last_event_id: None,
+            gateway_mode: MCP_GATEWAY_MODE_REBALANCE.to_string(),
+            experiment_variant: MCP_EXPERIMENT_VARIANT_CONTROL.to_string(),
+            ab_bucket: None,
+            routing_subject_hash: None,
+            fallback_reason: Some("affinity_recovered".to_string()),
+            rate_limited_until: None,
+            last_rate_limited_at: None,
+            last_rate_limit_reason: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: resolved
+                .expires_at
+                .unwrap_or(now.saturating_add(MCP_SESSION_RETENTION_SECS)),
+            revoked_at: None,
+            revoke_reason: None,
+        };
+        self.put_mcp_session(binding.clone());
+        Some(binding)
+    }
+
+    // ----- Affinity cache ------------------------------------------------
+
+    pub fn affinity_epoch(&self) -> u64 {
+        self.affinity_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Resolves a binding from the local cache first, then from control. A control
+    /// timeout or transport failure degrades to `None` so the caller keeps serving.
+    ///
+    /// Control requires the caller token, so a token-less lookup is local-only; the
+    /// cache is then the only authority for this instance.
+    pub async fn resolve_affinity(
+        &self,
+        kind: AffinityKind,
+        subject_hash: &str,
+        token_id: Option<&str>,
+        account_id: Option<&str>,
+    ) -> Option<AffinityEntry> {
+        let now = now_ts();
+        let cached =
+            self.affinity
+                .lock()
+                .expect("affinity cache lock")
+                .get(kind, subject_hash, now);
+        if let Some(entry) = cached {
+            // A binding resolved for one token is never served to another token. Returning
+            // a miss (instead of falling through to control) keeps a foreign session id
+            // from being rebound to the caller before control's ownership check runs.
+            if entry
+                .owner_token_id
+                .as_deref()
+                .is_some_and(|owner| token_id != Some(owner))
+            {
+                return None;
+            }
+            return Some(entry);
+        }
+        let client = self.client.as_ref()?;
+        let token_id = token_id.map(str::trim).filter(|token| !token.is_empty())?;
+        let request = AffinityResolveRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Uuid::new_v4().to_string(),
+            instance_id: self.config.instance_id.clone(),
+            snapshot_revision: self
+                .snapshot_at(now)
+                .map(|snapshot| snapshot.revision())
+                .unwrap_or(0),
+            token_id: token_id.to_string(),
+            account_id: account_id.map(str::to_string),
+            binding: AffinityBinding {
+                kind,
+                subject_hash: subject_hash.to_string(),
+            },
+        };
+        match client
+            .resolve_affinity(&request, self.affinity_timeout())
+            .await
+        {
+            Ok(response) => {
+                let mut cache = self.affinity.lock().expect("affinity cache lock");
+                match response.key_id.as_deref().filter(|_| response.found) {
+                    Some(key_id) => {
+                        cache.put_positive_with_owner(
+                            kind,
+                            subject_hash,
+                            key_id,
+                            Some(token_id),
+                            response.binding_revision,
+                            response.expires_at,
+                            now,
+                        );
+                        cache.get(kind, subject_hash, now)
+                    }
+                    None => {
+                        cache.put_negative(kind, subject_hash, now);
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(
+                    component = "core",
+                    event = "affinity_resolve_degraded",
+                    kind = kind_label(kind),
+                    error = %error,
+                    "affinity resolve failed; serving from the local cache"
+                );
+                None
+            }
+        }
+    }
+
+    /// Publishes an affinity observation on a background task; a failure never blocks
+    /// the request that produced it.
+    pub fn observe_affinity(
+        &self,
+        kind: AffinityKind,
+        subject_hash: &str,
+        key_id: &str,
+        source_request_id: Option<&str>,
+        owner_token_id: Option<&str>,
+        owner_account_id: Option<&str>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let event = affinity_observe_event(
+            kind,
+            subject_hash,
+            key_id,
+            source_request_id,
+            owner_token_id,
+            owner_account_id,
+        );
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            if let Err(error) = client.observe_affinity(&event).await {
+                tracing::debug!(
+                    component = "core",
+                    event = "affinity_observe_dropped",
+                    error = %error,
+                    "affinity observation was not accepted by control"
+                );
+            }
+        });
+    }
+
+    /// Awaits one affinity observation; used where the caller wants the outcome.
+    pub async fn send_affinity_observe(
+        &self,
+        kind: AffinityKind,
+        subject_hash: &str,
+        key_id: &str,
+        source_request_id: Option<&str>,
+        owner_token_id: Option<&str>,
+        owner_account_id: Option<&str>,
+    ) -> Result<(), ControlError> {
+        let Some(client) = self.client.as_ref() else {
+            return Err(ControlError::NotConfigured);
+        };
+        let event = affinity_observe_event(
+            kind,
+            subject_hash,
+            key_id,
+            source_request_id,
+            owner_token_id,
+            owner_account_id,
+        );
+        client.observe_affinity(&event).await.map(|_| ())
+    }
+
+    /// Drops the bindings named by a control invalidation command.
+    ///
+    /// Returns the number of cached bindings and local session records removed.
+    pub fn invalidate_affinity(&self, bindings: &[AffinityBinding]) -> usize {
+        let cached = self
+            .affinity
+            .lock()
+            .expect("affinity cache lock")
+            .invalidate(bindings);
+        let sessions = self
+            .sessions
+            .lock()
+            .expect("session cache lock")
+            .apply_invalidate(bindings);
+        cached + sessions
+    }
+
+    pub fn clear_affinity_cache(&self) -> usize {
+        self.affinity.lock().expect("affinity cache lock").clear()
+    }
+
+    /// Local research-request affinity as `(key_id, owner_token_id, expires_at)`.
+    pub fn research_affinity(&self, request_id: &str, now: i64) -> Option<(String, String, i64)> {
+        let entry = self.affinity.lock().expect("affinity cache lock").get(
+            AffinityKind::ResearchRequest,
+            request_id,
+            now,
+        )?;
+        Some((
+            entry.key_id?,
+            entry.owner_token_id?,
+            entry.expires_at.unwrap_or(entry.cached_until),
+        ))
+    }
+
+    /// Records a research-request binding locally so the next lookup needs no control call.
+    pub fn record_research_affinity(
+        &self,
+        request_id: &str,
+        key_id: &str,
+        token_id: &str,
+        expires_at: i64,
+        now: i64,
+    ) {
+        self.affinity
+            .lock()
+            .expect("affinity cache lock")
+            .put_owned(
+                AffinityKind::ResearchRequest,
+                request_id,
+                key_id,
+                token_id,
+                Some(expires_at),
+                now,
+            );
+    }
+
+    fn affinity_timeout(&self) -> Duration {
+        let millis = self
+            .snapshot()
+            .map(|snapshot| snapshot.snapshot.lease_policy.control_timeout_ms)
+            .unwrap_or(DEFAULT_AFFINITY_TIMEOUT_MS);
+        Duration::from_millis(millis.clamp(50, 2_000))
+    }
+
+    /// Applies a new `affinity_epoch`; a strictly newer epoch drops every cached binding.
+    fn apply_affinity_epoch(&self, epoch: u64) {
+        let previous = self.affinity_epoch.swap(epoch, Ordering::Relaxed);
+        if epoch > previous {
+            let removed = self.clear_affinity_cache();
+            if removed > 0 {
+                tracing::debug!(
+                    component = "core",
+                    event = "affinity_cache_cleared",
+                    epoch,
+                    removed,
+                    "affinity epoch advanced"
+                );
+            }
+        }
+    }
+
+    /// Hourly raw-request limit the control plane wrote into the snapshot for this token.
+    pub fn token_hourly_request_limit(&self, token_id: &str) -> Option<i64> {
+        snapshot_limit(&self.token_entry(token_id)?.limits, "raw_requests_hour")
+    }
+
+    /// Hourly business-call limit for an unbound token.
+    pub fn token_business_calls_1h_limit(&self, token_id: &str) -> Option<i64> {
+        snapshot_limit(&self.token_entry(token_id)?.limits, "business_calls_1h")
+    }
+
+    /// Effective hourly business-call limit for a billed account.
+    pub fn account_business_calls_1h_limit(&self, account_id: &str) -> Option<i64> {
+        snapshot_limit(&self.account_entry(account_id)?.limits, "business_calls_1h")
+    }
+
+    /// Derives the upstream `x-project-id` from snapshot data only.
+    ///
+    /// The control plane may ship `upstream_project_id_hmac_secret_v1` (base64url, no pad)
+    /// in `settings`. Older snapshots do not carry it; the snapshot content hash then acts
+    /// as the deterministic per-revision secret so core never falls back to the database.
+    pub fn derive_upstream_project_id(&self, token_id: &str, period_code: &str) -> Option<String> {
+        let snapshot = self.snapshot()?;
+        let secret = snapshot
+            .snapshot
+            .settings
+            .get("upstream_project_id_hmac_secret_v1")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|encoded| URL_SAFE_NO_PAD.decode(encoded).ok())
+            .filter(|secret| secret.len() == 32)
+            .unwrap_or_else(|| Sha256::digest(snapshot.snapshot.config_hash.as_bytes()).to_vec());
+        Some(crate::upstream_privacy::derive_access_token_project_id(
+            &secret,
+            token_id,
+            period_code,
+        ))
     }
 
     /// Builds a quota verdict from the local lease journal. Limits are the locally
@@ -524,6 +1234,55 @@ impl CoreRuntime {
             .is_some_and(|verdict| verdict.allowed && verdict.monthly_limit > 0)
     }
 
+    pub fn has_local_account_quota(&self, account_id: &str, now: i64) -> bool {
+        self.quota_verdict_for_account(account_id, now)
+            .is_some_and(|verdict| verdict.allowed && verdict.monthly_limit > 0)
+    }
+
+    /// Ensures at least one control lease block exists for a billed account.
+    pub async fn ensure_quota_block_for_account(
+        &self,
+        account_id: &str,
+        request_kind: &str,
+    ) -> Result<(), LeaseDenial> {
+        let Some(account) = self.account_entry(account_id) else {
+            return Ok(());
+        };
+        if account.scope_mode != ScopeMode::Limited || !account.enabled {
+            return Ok(());
+        }
+        let snapshot = self.snapshot().ok_or(LeaseDenial::StaleSnapshot)?;
+        let now = now_ts();
+        let subjects = LeaseSubjects {
+            user: Some(LeaseSubject {
+                id: Some(account.id),
+                mode: ScopeMode::Limited,
+                requested: Some(QuotaAmounts {
+                    credits: 1,
+                    raw_requests: 1,
+                    business_calls: 1,
+                }),
+            }),
+            token: Some(LeaseSubject {
+                id: None,
+                mode: ScopeMode::Absent,
+                requested: None,
+            }),
+        };
+        self.leases
+            .request_block(
+                &subjects,
+                snapshot.revision(),
+                QuotaWindow {
+                    month_start: month_start_utc(now),
+                    month_end: month_end_utc(now),
+                },
+                now,
+                request_kind,
+            )
+            .await
+    }
+
     fn quota_verdict_from_entries(
         &self,
         token: Option<&ConfigToken>,
@@ -532,7 +1291,6 @@ impl CoreRuntime {
     ) -> crate::TokenQuotaVerdict {
         let window_start = month_start_utc(now);
         let mut credits = i64::MAX / 4;
-        let mut raw_requests = i64::MAX / 4;
         let mut business_calls = i64::MAX / 4;
         let mut limited = false;
         if let Some(token) = token
@@ -543,7 +1301,6 @@ impl CoreRuntime {
                 .leases
                 .available(LeaseScope::Token, &token.id, window_start, now);
             credits = credits.min(available.credits);
-            raw_requests = raw_requests.min(available.raw_requests);
             business_calls = business_calls.min(available.business_calls);
         }
         if let Some(account) = account
@@ -567,8 +1324,20 @@ impl CoreRuntime {
                 i64::MAX / 4,
             );
         }
-        let _ = business_calls;
-        crate::TokenQuotaVerdict::new(0, raw_requests, 0, credits, 0, credits)
+        // The verdict's hourly window is the 1h business-call window; raw requests are
+        // enforced by `check_token_hourly_requests` and have no slot here.
+        if token.is_some_and(|token| token.scope_mode == ScopeMode::Limited) {
+            crate::TokenQuotaVerdict::new(0, business_calls, 0, credits, 0, credits)
+        } else {
+            crate::TokenQuotaVerdict::new_without_hourly_enforcement(
+                0,
+                business_calls,
+                0,
+                credits,
+                0,
+                credits,
+            )
+        }
     }
 
     /// Consumes actual credits plus one raw/business call from every limited scope.
@@ -582,6 +1351,29 @@ impl CoreRuntime {
         if credits <= 0 {
             return Ok(0);
         }
+        self.consume_quota_amounts(
+            token_id,
+            QuotaAmounts {
+                credits,
+                raw_requests: 1,
+                business_calls: 1,
+            },
+            request_id,
+            now,
+        )
+    }
+
+    /// Consumes the given amounts from every limited scope of the token.
+    fn consume_quota_amounts(
+        &self,
+        token_id: &str,
+        requested: QuotaAmounts,
+        request_id: Option<&str>,
+        now: i64,
+    ) -> io::Result<u64> {
+        if requested.credits <= 0 && requested.raw_requests <= 0 && requested.business_calls <= 0 {
+            return Ok(0);
+        }
         let Some(token) = self.token_entry(token_id) else {
             return Ok(0);
         };
@@ -590,11 +1382,6 @@ impl CoreRuntime {
             .as_deref()
             .and_then(|user_id| self.account_entry(user_id));
         let window_start = month_start_utc(now);
-        let requested = QuotaAmounts {
-            credits,
-            raw_requests: 1,
-            business_calls: 1,
-        };
         let mut consumed = 0_u64;
         if let Some(account) = account.as_ref()
             && account.scope_mode == ScopeMode::Limited
@@ -659,6 +1446,78 @@ impl CoreRuntime {
             return Some(key.clone());
         }
         None
+    }
+
+    /// Returns one specific enabled upstream key from the snapshot.
+    pub fn key_by_id(&self, key_id: &str, now: i64) -> Option<ConfigKey> {
+        let snapshot = self.snapshot_at(now)?;
+        snapshot
+            .snapshot
+            .keys
+            .iter()
+            .find(|key| key.id == key_id && !key.secret.trim().is_empty() && key_status_usable(key))
+            .cloned()
+    }
+
+    /// Current snapshot status of one upstream key, if the key is still present.
+    pub fn key_status(&self, key_id: &str, now: i64) -> Option<String> {
+        let snapshot = self.snapshot_at(now)?;
+        snapshot
+            .snapshot
+            .keys
+            .iter()
+            .find(|key| key.id == key_id)
+            .map(|key| key.status.clone())
+    }
+
+    /// Whether the snapshot still carries an active transient backoff for the key.
+    pub fn key_transient_backoff_active(&self, key_id: &str, now: i64) -> bool {
+        let Some(snapshot) = self.snapshot_at(now) else {
+            return false;
+        };
+        let Some(key) = snapshot.snapshot.keys.iter().find(|key| key.id == key_id) else {
+            return false;
+        };
+        key.transient_backoff
+            .as_ref()
+            .and_then(|value| value.as_array())
+            .is_some_and(|backoffs| {
+                backoffs.iter().any(|backoff| {
+                    backoff
+                        .get("cooldown_until")
+                        .and_then(|value| value.as_i64())
+                        .is_some_and(|cooldown| cooldown > now)
+                })
+            })
+    }
+
+    /// Spools one key-health transition for control to project into the key tables.
+    pub fn report_key_health(
+        &self,
+        key_id: &str,
+        outcome: &str,
+        scope: Option<&str>,
+        cooldown_until: Option<i64>,
+        retry_after_secs: Option<u64>,
+        source_request_id: Option<&str>,
+    ) {
+        if key_id.trim().is_empty() {
+            return;
+        }
+        self.record_usage(UsageEvent::KeyHealth(hikari_protocol::KeyHealthEvent {
+            event_id: Uuid::new_v4().to_string(),
+            key_id: key_id.to_string(),
+            scope: scope.map(str::to_string),
+            outcome: outcome.to_string(),
+            cooldown_until,
+            retry_after_secs,
+            source_request_id: source_request_id.map(str::to_string),
+        }));
+    }
+
+    /// Spools a transient-backoff clear for the key.
+    pub fn report_core_key_clear(&self, key_id: &str, scope: Option<&str>) {
+        self.report_key_health(key_id, KEY_HEALTH_BACKOFF_CLEARED, scope, None, None, None);
     }
 
     /// The snapshot `lease_policy` may change with each revision.
@@ -756,8 +1615,7 @@ impl CoreRuntime {
                 SnapshotSource::Test => "test",
             }
             .to_string();
-            self.affinity_epoch
-                .store(snapshot.snapshot.affinity_epoch, Ordering::Relaxed);
+            self.apply_affinity_epoch(snapshot.snapshot.affinity_epoch);
             self.last_error.write().expect("last error lock").take();
         }
         Ok(applied)
@@ -855,7 +1713,7 @@ impl CoreRuntime {
             }
         };
         *self.drain_deadline.lock().expect("drain deadline lock") = drain_deadline;
-        self.affinity_epoch.store(affinity_epoch, Ordering::Relaxed);
+        self.apply_affinity_epoch(affinity_epoch);
         let current_revision = self.cache.current_revision().unwrap_or(0);
         changed || config_revision > current_revision
     }
@@ -1058,6 +1916,31 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// Request-scoped lease hold taken by the core quota preflight.
+///
+/// The hold keeps reserved capacity out of the local journal for the whole request. A
+/// terminal settlement moves the reservation into its pending record; dropping the guard
+/// without one releases the unused capacity immediately.
+#[derive(Debug)]
+pub struct CoreBillingHold {
+    runtime: Arc<CoreRuntime>,
+    billing_subject: String,
+    hold_id: u64,
+}
+
+impl CoreBillingHold {
+    pub fn billing_subject(&self) -> &str {
+        &self.billing_subject
+    }
+}
+
+impl Drop for CoreBillingHold {
+    fn drop(&mut self) {
+        self.runtime
+            .release_billing_hold(&self.billing_subject, self.hold_id);
+    }
+}
+
 fn matches_hash(entry: &ConfigToken, digest: &str, token: &str) -> bool {
     let stored = entry.secret_sha256.trim();
     stored == digest
@@ -1071,11 +1954,16 @@ fn sha256_hex(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
 }
 
+fn snapshot_limit(limits: &Option<serde_json::Value>, key: &str) -> Option<i64> {
+    limits
+        .as_ref()?
+        .get(key)
+        .and_then(serde_json::Value::as_i64)
+        .map(|limit| limit.max(0))
+}
+
 fn key_usable(key: &ConfigKey, now: i64) -> bool {
-    if key.status == "disabled" || key.status == "deleted" {
-        return false;
-    }
-    if key.quota_remaining.is_some_and(|remaining| remaining <= 0) {
+    if !key_status_usable(key) {
         return false;
     }
     if let Some(backoffs) = key
@@ -1094,6 +1982,18 @@ fn key_usable(key: &ConfigKey, now: i64) -> bool {
         }
     }
     true
+}
+
+/// Status and quota checks shared by rotation and pinned lookups. A pinned key bypasses
+/// only the rotation transient-backoff filter, never quarantine, depletion, or disablement.
+fn key_status_usable(key: &ConfigKey) -> bool {
+    if matches!(
+        key.status.as_str(),
+        "disabled" | "deleted" | KEY_HEALTH_QUARANTINED | KEY_HEALTH_LOW_QUOTA_DEPLETED
+    ) {
+        return false;
+    }
+    key.quota_remaining.is_none_or(|remaining| remaining > 0)
 }
 
 fn settings_from_snapshot(snapshot: &ConfigSnapshot) -> crate::SystemSettings {
@@ -1202,6 +2102,26 @@ fn event_id(event: &UsageEvent) -> &str {
 
 fn now_ts() -> i64 {
     Utc::now().timestamp()
+}
+
+fn affinity_observe_event(
+    kind: AffinityKind,
+    subject_hash: &str,
+    key_id: &str,
+    source_request_id: Option<&str>,
+    owner_token_id: Option<&str>,
+    owner_account_id: Option<&str>,
+) -> AffinityObserveEvent {
+    AffinityObserveEvent {
+        event_id: Uuid::new_v4().to_string(),
+        binding_kind: kind_label(kind).to_string(),
+        subject_hash: subject_hash.to_string(),
+        key_id: key_id.to_string(),
+        observed_at: rfc3339(now_ts()),
+        owner_token_id: owner_token_id.map(str::to_string),
+        owner_account_id: owner_account_id.map(str::to_string),
+        source_request_id: source_request_id.map(str::to_string),
+    }
 }
 
 fn month_start_utc(now: i64) -> i64 {
@@ -1381,6 +2301,55 @@ mod tests {
     }
 
     #[test]
+    fn rotation_and_pinned_lookup_reject_quarantined_and_depleted_keys() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let runtime = runtime(dir.path());
+        let now = now_ts();
+        let mut snapshot = snapshot(1, now, false);
+        let key = |id: &str, status: &str| ConfigKey {
+            id: id.to_string(),
+            secret: format!("tvly-{id}"),
+            status: status.to_string(),
+            quota_limit: None,
+            quota_remaining: Some(10),
+            quota_synced_at: None,
+            transient_backoff: None,
+        };
+        let mut backed_off = key("key-backoff", "active");
+        backed_off.transient_backoff = Some(serde_json::json!([{
+            "scope": "key",
+            "cooldown_until": now + 600,
+            "retry_after_secs": 600
+        }]));
+        snapshot.keys = vec![
+            key("key-active", "active"),
+            key("key-quarantined", KEY_HEALTH_QUARANTINED),
+            key("key-depleted", KEY_HEALTH_LOW_QUOTA_DEPLETED),
+            backed_off,
+        ];
+        snapshot.config_hash = compute_config_hash(&snapshot);
+        let raw = serde_json::to_vec(&snapshot).expect("json");
+        runtime
+            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
+            .expect("apply");
+
+        assert_eq!(
+            runtime.select_key(None, now).expect("active key").id,
+            "key-active"
+        );
+        assert!(runtime.key_by_id("key-quarantined", now).is_none());
+        assert!(runtime.key_by_id("key-depleted", now).is_none());
+        assert!(
+            runtime.key_by_id("key-backoff", now).is_some(),
+            "a pinned lookup bypasses rotation transient backoff"
+        );
+        assert!(
+            runtime.select_key(None, now).map(|key| key.id) != Some("key-backoff".to_string()),
+            "rotation still skips a backed-off key"
+        );
+    }
+
+    #[test]
     fn draining_desired_state_fails_readiness_after_restart() {
         let dir = tempfile::tempdir().expect("temp dir");
         let runtime = runtime(dir.path());
@@ -1502,5 +2471,239 @@ mod tests {
         assert!(error.is_unavailable());
         assert!(runtime.is_ready());
         assert!(runtime.authenticate_token("th-tok1-secret", now).is_some());
+    }
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone)]
+    struct AffinityMock {
+        resolve_calls: Arc<AtomicUsize>,
+        observe_calls: Arc<AtomicUsize>,
+        delay: Duration,
+    }
+
+    async fn resolve(
+        axum::extract::State(mock): axum::extract::State<AffinityMock>,
+    ) -> axum::Json<serde_json::Value> {
+        mock.resolve_calls.fetch_add(1, AtomicOrdering::SeqCst);
+        tokio::time::sleep(mock.delay).await;
+        axum::Json(serde_json::json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "r-1",
+            "found": true,
+            "key_id": "key-1",
+            "binding_revision": 3,
+            "expires_at": now_ts() + 600
+        }))
+    }
+
+    async fn observe(
+        axum::extract::State(mock): axum::extract::State<AffinityMock>,
+    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+        mock.observe_calls.fetch_add(1, AtomicOrdering::SeqCst);
+        (
+            axum::http::StatusCode::ACCEPTED,
+            axum::Json(serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "event_id": "e-1",
+                "binding_revision": 4,
+                "expires_at": null
+            })),
+        )
+    }
+
+    async fn affinity_control(delay: Duration) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let observe_calls = Arc::new(AtomicUsize::new(0));
+        let mock = AffinityMock {
+            resolve_calls: resolve_calls.clone(),
+            observe_calls: observe_calls.clone(),
+            delay,
+        };
+        let app = axum::Router::new()
+            .route(
+                "/internal/v1/affinity/resolve",
+                axum::routing::post(resolve),
+            )
+            .route(
+                "/internal/v1/affinity/observe",
+                axum::routing::post(observe),
+            )
+            .with_state(mock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("mock affinity control");
+        });
+        (format!("http://{address}"), resolve_calls, observe_calls)
+    }
+
+    fn control_runtime(dir: &Path, base: &str) -> Arc<CoreRuntime> {
+        let mut config = CoreRuntimeConfig::offline(dir.to_path_buf(), "instance-1");
+        config.control_url = Some(base.to_string());
+        config.control_token = Some("secret".to_string());
+        CoreRuntime::open(config).expect("runtime")
+    }
+
+    #[tokio::test]
+    async fn resolve_hits_the_cache_before_control() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (base, resolve_calls, _observe_calls) =
+            affinity_control(Duration::from_millis(0)).await;
+        let runtime = control_runtime(dir.path(), &base);
+
+        let first = runtime
+            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
+            .await
+            .expect("resolved binding");
+        assert_eq!(first.key_id.as_deref(), Some("key-1"));
+        assert_eq!(first.binding_revision, Some(3));
+        assert_eq!(resolve_calls.load(AtomicOrdering::SeqCst), 1);
+
+        let second = runtime
+            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
+            .await
+            .expect("cached binding");
+        assert_eq!(second.key_id.as_deref(), Some("key-1"));
+        assert_eq!(
+            resolve_calls.load(AtomicOrdering::SeqCst),
+            1,
+            "a cache hit must not reach control"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cached_binding_is_never_served_to_a_different_token() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (base, resolve_calls, _observe_calls) =
+            affinity_control(Duration::from_millis(0)).await;
+        let runtime = control_runtime(dir.path(), &base);
+
+        let owner = runtime
+            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
+            .await
+            .expect("owner resolves");
+        assert_eq!(owner.key_id.as_deref(), Some("key-1"));
+
+        let foreign = runtime
+            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok2"), None)
+            .await;
+        assert!(
+            foreign.is_none(),
+            "another token must not reuse the binding"
+        );
+        assert_eq!(
+            resolve_calls.load(AtomicOrdering::SeqCst),
+            1,
+            "the foreign lookup must not query control through the cached binding"
+        );
+
+        assert!(
+            runtime
+                .recover_mcp_session("s-1", Some("tok2"))
+                .await
+                .is_none(),
+            "recovery must not re-attribute the session to a different token"
+        );
+        assert!(!runtime.knows_mcp_session("s-1"));
+
+        let recovered = runtime
+            .recover_mcp_session("s-1", Some("tok1"))
+            .await
+            .expect("the owner recovers the session");
+        assert_eq!(recovered.auth_token_id.as_deref(), Some("tok1"));
+    }
+
+    #[tokio::test]
+    async fn a_slow_control_degrades_to_the_local_cache_without_panicking() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (base, resolve_calls, _observe_calls) = affinity_control(Duration::from_secs(5)).await;
+        let runtime = control_runtime(dir.path(), &base);
+
+        let started = Instant::now();
+        let resolved = runtime
+            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
+            .await;
+        assert!(resolved.is_none(), "a timeout is a miss, not a panic");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the request waits for the bounded lease timeout, not for control"
+        );
+        assert_eq!(resolve_calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_affinity_epoch_drops_the_cached_bindings() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (base, resolve_calls, _observe_calls) =
+            affinity_control(Duration::from_millis(0)).await;
+        let runtime = control_runtime(dir.path(), &base);
+        runtime
+            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
+            .await
+            .expect("first resolve");
+        assert_eq!(resolve_calls.load(AtomicOrdering::SeqCst), 1);
+
+        runtime.apply_heartbeat_fields(DesiredState::Active, None, 0, runtime.affinity_epoch() + 1);
+        assert_eq!(
+            runtime.clear_affinity_cache(),
+            0,
+            "the epoch already cleared it"
+        );
+
+        runtime
+            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
+            .await
+            .expect("second resolve");
+        assert_eq!(
+            resolve_calls.load(AtomicOrdering::SeqCst),
+            2,
+            "the advanced epoch forces a fresh resolve"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidation_drops_only_the_named_binding_and_observe_reaches_control() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (base, resolve_calls, observe_calls) = affinity_control(Duration::from_millis(0)).await;
+        let runtime = control_runtime(dir.path(), &base);
+        runtime
+            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
+            .await
+            .expect("resolve");
+
+        runtime
+            .send_affinity_observe(
+                AffinityKind::McpSession,
+                "s-1",
+                "key-1",
+                Some("req-1"),
+                Some("tok1"),
+                None,
+            )
+            .await
+            .expect("observe");
+        assert_eq!(observe_calls.load(AtomicOrdering::SeqCst), 1);
+
+        let removed = runtime.invalidate_affinity(&[AffinityBinding {
+            kind: AffinityKind::McpSession,
+            subject_hash: "s-1".to_string(),
+        }]);
+        assert_eq!(removed, 1);
+        runtime
+            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
+            .await
+            .expect("re-resolved");
+        assert_eq!(resolve_calls.load(AtomicOrdering::SeqCst), 2);
     }
 }

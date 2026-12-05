@@ -16,8 +16,12 @@ struct HaResearchRequestLookup {
 async fn lookup_active_mcp_session_local_or_peer(
     state: &Arc<AppState>,
     proxy_session_id: &str,
+    token_id: Option<&str>,
 ) -> Result<Option<McpSessionBinding>, ProxyError> {
-    state.proxy.get_active_mcp_session(proxy_session_id).await
+    state
+        .proxy
+        .get_active_mcp_session(proxy_session_id, token_id)
+        .await
 }
 
 /// Resolve the research-request affinity record owned by this node.

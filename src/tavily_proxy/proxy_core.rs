@@ -1,3 +1,49 @@
+/// Store-backed or store-less pieces a proxy shell is assembled from.
+struct ProxyShellParts {
+    key_store: KeyStoreSlot,
+    token_quota: TokenQuota,
+    token_request_limit: TokenRequestLimit,
+    user_business_calls_1h_window: UserBusinessCalls1hWindow,
+    forward_proxy_clients: forward_proxy::ForwardProxyClientPool,
+    forward_proxy: Arc<Mutex<forward_proxy::ForwardProxyManager>>,
+    maintenance_runtime: MaintenanceRuntime,
+}
+
+/// Storage-less pause handle for the debug hooks that pause request-stats flushes.
+///
+/// A proxy without a store has no coalescer to pause, so the handle reports arrival
+/// immediately and its release is a no-op.
+#[cfg(any(test, debug_assertions))]
+fn detached_request_stats_pause() -> crate::store::RequestStatsPostFlushPause {
+    let pause = crate::store::RequestStatsPostFlushPause {
+        arrived: Arc::new(tokio::sync::Notify::new()),
+        arrival_observed: Arc::new(AtomicBool::new(true)),
+        release: Arc::new(tokio::sync::Notify::new()),
+        released: Arc::new(AtomicBool::new(true)),
+    };
+    pause.arrived.notify_one();
+    pause
+}
+
+#[cfg(debug_assertions)]
+impl TavilyProxy {
+    /// Debug hook that reports how many meta rows one system-settings read touched.
+    pub async fn get_system_settings_with_meta_select_count_for_test(
+        &self,
+    ) -> Result<(SystemSettings, usize), ProxyError> {
+        let select_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let settings = crate::store::with_meta_select_count(
+            select_count.clone(),
+            self.store()?.get_system_settings(),
+        )
+        .await?;
+        Ok((
+            settings,
+            select_count.load(std::sync::atomic::Ordering::Relaxed),
+        ))
+    }
+}
+
 impl TavilyProxy {
     const SERVER_PRESSURE_REBUILD_INACTIVE: u8 = 0;
     const SERVER_PRESSURE_REBUILD_BUFFERING: u8 = 1;
@@ -437,6 +483,99 @@ impl TavilyProxy {
         .await
     }
 
+    /// Assembles the proxy shell from already resolved, process-local pieces.
+    ///
+    /// `with_options_and_time` supplies a store-backed `parts`; [`Self::for_core`] supplies a
+    /// detached slot and offline defaults. Neither the store nor the role is decided here.
+    fn assemble(
+        options: TavilyProxyOptions,
+        upstream: Url,
+        upstream_origin: String,
+        parts: ProxyShellParts,
+        backend_time: BackendTime,
+    ) -> Self {
+        let ProxyShellParts {
+            key_store,
+            token_quota,
+            token_request_limit,
+            user_business_calls_1h_window,
+            forward_proxy_clients,
+            forward_proxy,
+            maintenance_runtime,
+        } = parts;
+        Self {
+            client: forward_proxy_clients.direct_client(),
+            forward_proxy_clients,
+            forward_proxy,
+            forward_proxy_affinity: Arc::new(Mutex::new(HashMap::new())),
+            forward_proxy_trace_url: options.forward_proxy_trace_url,
+            #[cfg(test)]
+            forward_proxy_trace_overrides: Arc::new(Mutex::new(HashMap::new())),
+            xray_supervisor: Arc::new(Mutex::new(forward_proxy::XraySupervisor::new_with_time(
+                options.xray_binary,
+                options.xray_runtime_dir,
+                backend_time.clone(),
+            ))),
+            upstream,
+            key_store,
+            upstream_origin,
+            api_key_geo_origin: std::env::var("API_KEY_IP_GEO_ORIGIN")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "https://api.country.is".to_string()),
+            token_quota,
+            token_request_limit,
+            user_business_calls_1h_window,
+            user_business_call_bridge_diagnostics: Arc::new(Mutex::new(
+                UserBusinessCallBridgeDiagnostics::new(backend_time.instant_now()),
+            )),
+            research_request_affinity: Arc::new(Mutex::new(TokenAffinityState::new(
+                RESEARCH_REQUEST_AFFINITY_TTL_SECS,
+            ))),
+            research_request_owner_affinity: Arc::new(Mutex::new(TokenAffinityState::new(
+                RESEARCH_REQUEST_AFFINITY_TTL_SECS,
+            ))),
+            summary_windows_cache: Arc::new(Mutex::new(SummaryWindowsCacheState::default())),
+            dashboard_quota_charge_cache: Arc::new(Mutex::new(
+                DashboardQuotaChargeCacheState::default(),
+            )),
+            dashboard_hourly_request_window_cache: Arc::new(Mutex::new(
+                DashboardHourlyRequestWindowCacheState::default(),
+            )),
+            user_rankings_cache: Arc::new(Mutex::new(UserRankingsCacheState::default())),
+            analysis_pressure_cache: Arc::new(Mutex::new(AnalysisPressureCacheState::default())),
+            maintenance_runtime,
+            background_task_owner: Arc::new(()),
+            token_billing_locks: shared_token_billing_locks(),
+            mcp_session_init_locks: Arc::new(Mutex::new(HashMap::new())),
+            mcp_session_request_locks: Arc::new(Mutex::new(HashMap::new())),
+            low_quota_depletion_threshold: options.low_quota_depletion_threshold,
+            forward_proxy_runtime_started: Arc::new(AtomicBool::new(false)),
+            forward_proxy_runtime_transition_lock: Arc::new(Mutex::new(())),
+            post_ready_serving_tasks_started: Arc::new(AtomicBool::new(false)),
+            post_ready_serving_tasks_suppressed_logged: Arc::new(AtomicBool::new(false)),
+            user_business_calls_backfill_started: Arc::new(AtomicBool::new(false)),
+            server_pressure_rebuild_phase: Arc::new(AtomicU8::new(
+                Self::SERVER_PRESSURE_REBUILD_INACTIVE,
+            )),
+            server_pressure_rebuild_generation: Arc::new(AtomicU64::new(0)),
+            server_pressure_rebuild_transition_gate: Arc::new(RwLock::new(())),
+            server_pressure_rebuild_buffered_events: Arc::new(Mutex::new(Vec::new())),
+            observability_deferred_writer: Arc::new(Mutex::new(ObservabilityDeferredWriter::default())),
+            #[cfg(test)]
+            server_pressure_tail_replay_test_gate: Arc::new(
+                ServerPressureTailReplayTestGate::default(),
+            ),
+            #[cfg(test)]
+            reconciliation_controlled_retry: Arc::new(AtomicBool::new(false)),
+            health_readiness_grace_until: backend_time
+                .deadline_after(options.health_readiness_grace_period),
+            core_runtime: Arc::new(std::sync::OnceLock::new()),
+            backend_time,
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) async fn with_options_and_time<I, S>(
         keys: I,
@@ -518,11 +657,11 @@ impl TavilyProxy {
         );
         let forward_proxy = Arc::new(Mutex::new(forward_proxy_manager));
         let key_store = Arc::new(key_store);
-        let token_quota = TokenQuota::new(key_store.clone(), backend_time.clone());
+        let token_quota = TokenQuota::new(Some(key_store.clone()), backend_time.clone());
         let token_request_limit =
-            TokenRequestLimit::new(key_store.clone(), backend_time.clone());
+            TokenRequestLimit::new(Some(key_store.clone()), backend_time.clone());
         let user_business_calls_1h_window =
-            UserBusinessCalls1hWindow::new(key_store.clone(), backend_time.clone());
+            UserBusinessCalls1hWindow::new(Some(key_store.clone()), backend_time.clone());
         let system_settings = key_store.get_system_settings().await?;
         token_request_limit.set_request_limit(system_settings.request_rate_limit);
         let forward_proxy_clients = forward_proxy::ForwardProxyClientPool::new()?;
@@ -531,77 +670,16 @@ impl TavilyProxy {
             key_store.reconciliation_maintenance_hint(),
             backend_time.clone(),
         );
-        let mut proxy = Self {
-            client: forward_proxy_clients.direct_client(),
-            forward_proxy_clients,
-            forward_proxy,
-            forward_proxy_affinity: Arc::new(Mutex::new(HashMap::new())),
-            forward_proxy_trace_url: options.forward_proxy_trace_url,
-            #[cfg(test)]
-            forward_proxy_trace_overrides: Arc::new(Mutex::new(HashMap::new())),
-            xray_supervisor: Arc::new(Mutex::new(forward_proxy::XraySupervisor::new_with_time(
-                options.xray_binary,
-                options.xray_runtime_dir,
-                backend_time.clone(),
-            ))),
-            upstream,
-            key_store,
-            upstream_origin,
-            api_key_geo_origin: std::env::var("API_KEY_IP_GEO_ORIGIN")
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "https://api.country.is".to_string()),
+        let parts = ProxyShellParts {
+            key_store: KeyStoreSlot::attached(key_store),
             token_quota,
             token_request_limit,
             user_business_calls_1h_window,
-            user_business_call_bridge_diagnostics: Arc::new(Mutex::new(
-                UserBusinessCallBridgeDiagnostics::new(backend_time.instant_now()),
-            )),
-            research_request_affinity: Arc::new(Mutex::new(TokenAffinityState::new(
-                RESEARCH_REQUEST_AFFINITY_TTL_SECS,
-            ))),
-            research_request_owner_affinity: Arc::new(Mutex::new(TokenAffinityState::new(
-                RESEARCH_REQUEST_AFFINITY_TTL_SECS,
-            ))),
-            summary_windows_cache: Arc::new(Mutex::new(SummaryWindowsCacheState::default())),
-            dashboard_quota_charge_cache: Arc::new(Mutex::new(
-                DashboardQuotaChargeCacheState::default(),
-            )),
-            dashboard_hourly_request_window_cache: Arc::new(Mutex::new(
-                DashboardHourlyRequestWindowCacheState::default(),
-            )),
-            user_rankings_cache: Arc::new(Mutex::new(UserRankingsCacheState::default())),
-            analysis_pressure_cache: Arc::new(Mutex::new(AnalysisPressureCacheState::default())),
+            forward_proxy_clients,
+            forward_proxy,
             maintenance_runtime,
-            background_task_owner: Arc::new(()),
-            token_billing_locks: shared_token_billing_locks(),
-            mcp_session_init_locks: Arc::new(Mutex::new(HashMap::new())),
-            mcp_session_request_locks: Arc::new(Mutex::new(HashMap::new())),
-            low_quota_depletion_threshold: options.low_quota_depletion_threshold,
-            forward_proxy_runtime_started: Arc::new(AtomicBool::new(false)),
-            forward_proxy_runtime_transition_lock: Arc::new(Mutex::new(())),
-            post_ready_serving_tasks_started: Arc::new(AtomicBool::new(false)),
-            post_ready_serving_tasks_suppressed_logged: Arc::new(AtomicBool::new(false)),
-            user_business_calls_backfill_started: Arc::new(AtomicBool::new(false)),
-            server_pressure_rebuild_phase: Arc::new(AtomicU8::new(
-                Self::SERVER_PRESSURE_REBUILD_INACTIVE,
-            )),
-            server_pressure_rebuild_generation: Arc::new(AtomicU64::new(0)),
-            server_pressure_rebuild_transition_gate: Arc::new(RwLock::new(())),
-            server_pressure_rebuild_buffered_events: Arc::new(Mutex::new(Vec::new())),
-            observability_deferred_writer: Arc::new(Mutex::new(ObservabilityDeferredWriter::default())),
-            #[cfg(test)]
-            server_pressure_tail_replay_test_gate: Arc::new(
-                ServerPressureTailReplayTestGate::default(),
-            ),
-            #[cfg(test)]
-            reconciliation_controlled_retry: Arc::new(AtomicBool::new(false)),
-            health_readiness_grace_until: backend_time
-                .deadline_after(options.health_readiness_grace_period),
-            core_runtime: Arc::new(std::sync::OnceLock::new()),
-            backend_time,
         };
+        let mut proxy = Self::assemble(options, upstream, upstream_origin, parts, backend_time);
         proxy.user_business_calls_1h_window.backfill_recent().await?;
         proxy.spawn_request_stats_coalescer();
         info!(
@@ -617,6 +695,70 @@ impl TavilyProxy {
             phase_elapsed_ms = runtime_init_started.elapsed().as_millis() as u64,
             total_elapsed_ms = startup_started.elapsed().as_millis() as u64,
             "forward-proxy startup: runtime graph ready"
+        );
+        Ok(proxy)
+    }
+
+    /// Builds the store-less shell the dedicated `core` role runs on.
+    ///
+    /// Nothing here opens PostgreSQL or SQLite: the store slot stays detached, forward-proxy
+    /// settings come from the attached [`crate::core::CoreRuntime`] snapshot or safe offline
+    /// defaults, and every storeful accessor answers `ProxyError::StoreUnavailable` until the
+    /// data-plane wiring lands.
+    pub async fn for_core(
+        upstream: &str,
+        options: TavilyProxyOptions,
+        core_runtime: Arc<crate::core::CoreRuntime>,
+    ) -> Result<Self, ProxyError> {
+        let backend_time = BackendTime::system();
+        let upstream = Url::parse(upstream).map_err(|source| ProxyError::InvalidEndpoint {
+            endpoint: upstream.to_owned(),
+            source,
+        })?;
+        let upstream_origin = origin_from_url(&upstream);
+        let forward_proxy_settings = core_runtime
+            .snapshot()
+            .and_then(|cached| cached.snapshot.forward_proxy.clone())
+            .and_then(|value| {
+                serde_json::from_value::<forward_proxy::ForwardProxySettings>(value).ok()
+            })
+            .unwrap_or_default();
+        let forward_proxy_manager =
+            forward_proxy::ForwardProxyManager::new_with_settings_updated_at_and_time(
+                forward_proxy_settings,
+                0,
+                Vec::new(),
+                backend_time.clone(),
+            );
+        let forward_proxy = Arc::new(Mutex::new(forward_proxy_manager));
+        let forward_proxy_clients = forward_proxy::ForwardProxyClientPool::new()?;
+        let maintenance_runtime = MaintenanceRuntime::new(
+            std::sync::Weak::new(),
+            Arc::new(UpstreamReconciliationMaintenanceHint::default()),
+            backend_time.clone(),
+        );
+        let token_request_limit = TokenRequestLimit::new(None, backend_time.clone());
+        if let Some(settings) = core_runtime.settings() {
+            token_request_limit.set_request_limit(settings.request_rate_limit);
+        }
+        let parts = ProxyShellParts {
+            key_store: KeyStoreSlot::detached(),
+            token_quota: TokenQuota::new(None, backend_time.clone()),
+            token_request_limit,
+            user_business_calls_1h_window: UserBusinessCalls1hWindow::new(
+                None,
+                backend_time.clone(),
+            ),
+            forward_proxy_clients,
+            forward_proxy,
+            maintenance_runtime,
+        };
+        let proxy = Self::assemble(options, upstream, upstream_origin, parts, backend_time);
+        proxy.attach_core_runtime(core_runtime);
+        info!(
+            component = "forward_proxy",
+            event = "core_shell_ready",
+            "core proxy shell assembled without a key store"
         );
         Ok(proxy)
     }
@@ -1106,7 +1248,11 @@ impl TavilyProxy {
         }
 
         let deltas = Self::server_pressure_bucket_deltas(&batch);
-        let permit = match self.key_store.try_admit_observability_deferred_write() {
+        let Some(store) = self.key_store.get() else {
+            drop(transition);
+            return Err(self.requeue_server_pressure_deltas(batch, true).await);
+        };
+        let permit = match store.try_admit_observability_deferred_write() {
             Ok(permit) => permit,
             Err(reason) => {
                 drop(transition);
@@ -1119,10 +1265,7 @@ impl TavilyProxy {
                 return Err(delay);
             }
         };
-        let result = self
-            .key_store
-            .upsert_server_pressure_bucket_deltas(&deltas)
-            .await;
+        let result = store.upsert_server_pressure_bucket_deltas(&deltas).await;
         let _ = &permit;
         drop(transition);
         match result {
@@ -1557,6 +1700,9 @@ impl TavilyProxy {
 
         let proxy = self.clone();
         tokio::spawn(async move {
+            let Some(store) = proxy.key_store.get().cloned() else {
+                return;
+            };
             let mut attempt = 0usize;
             let mut admission_defers = 0usize;
             loop {
@@ -1651,8 +1797,7 @@ impl TavilyProxy {
                     }
                     proxy.fence_server_pressure_deferred_writer_for_rebuild().await;
                 }
-                match proxy
-                    .key_store
+                match store
                     .rebuild_server_pressure_buckets_with_cancel(|| {
                         proxy.server_pressure_source_rebuild_is_active(generation)
                     })
@@ -1695,8 +1840,7 @@ impl TavilyProxy {
                                     "forced server pressure tail replay failure".to_string(),
                                 ))
                             } else {
-                                proxy
-                                    .key_store
+                                store
                                     .upsert_server_pressure_event(
                                         event.created_at,
                                         &event.result_status,
@@ -1704,8 +1848,7 @@ impl TavilyProxy {
                                     .await
                             };
                             #[cfg(not(test))]
-                            let replay_result = proxy
-                                .key_store
+                            let replay_result = store
                                 .upsert_server_pressure_event(event.created_at, &event.result_status)
                                 .await;
                             if let Err(err) = replay_result {
@@ -1861,21 +2004,21 @@ impl TavilyProxy {
         &self,
     ) -> Result<ForwardProxySettingsResponse, ProxyError> {
         let manager = self.forward_proxy.lock().await;
-        forward_proxy::build_forward_proxy_settings_response(self.key_store.pg()?, &manager).await
+        forward_proxy::build_forward_proxy_settings_response(self.store()?.pg()?, &manager).await
     }
 
     pub async fn get_forward_proxy_live_stats(
         &self,
     ) -> Result<ForwardProxyLiveStatsResponse, ProxyError> {
         let manager = self.forward_proxy.lock().await;
-        forward_proxy::build_forward_proxy_live_stats_response(self.key_store.pg()?, &manager).await
+        forward_proxy::build_forward_proxy_live_stats_response(self.store()?.pg()?, &manager).await
     }
 
     pub async fn get_forward_proxy_error_stats(
         &self,
     ) -> Result<ForwardProxyErrorStatsResponse, ProxyError> {
         let manager = self.forward_proxy.lock().await;
-        forward_proxy::build_forward_proxy_error_stats_response(self.key_store.pg()?, &manager)
+        forward_proxy::build_forward_proxy_error_stats_response(self.store()?.pg()?, &manager)
             .await
     }
 
@@ -1890,7 +2033,7 @@ impl TavilyProxy {
             .filter(|key| !key.is_empty())
             .collect::<Vec<_>>();
         let updated = forward_proxy::set_forward_proxy_nodes_disabled(
-            self.key_store.pg()?,
+            self.store()?.pg()?,
             &self.backend_time,
             &normalized,
             disabled,
@@ -1940,6 +2083,15 @@ impl TavilyProxy {
         self.core_runtime.get().cloned()
     }
 
+    /// Returns the attached key store.
+    ///
+    /// The dedicated `core` role runs without one; every storeful path must surface
+    /// `ProxyError::StoreUnavailable` from here instead of reaching for the field.
+    pub(crate) fn store(&self) -> Result<&Arc<KeyStore>, ProxyError> {
+        self.key_store.require()
+    }
+
+
     fn core_key_lease(
         &self,
         excluded: Option<&str>,
@@ -1954,13 +2106,25 @@ impl TavilyProxy {
         })
     }
 
+    fn core_key_lease_for(
+        &self,
+        key_id: &str,
+    ) -> Option<crate::models::ApiKeyLease> {
+        let core = self.core_runtime()?;
+        let key = core.key_by_id(key_id, self.backend_time.now_ts())?;
+        Some(crate::models::ApiKeyLease {
+            id: key.id,
+            secret: key.secret,
+        })
+    }
+
     pub async fn get_system_settings(&self) -> Result<SystemSettings, ProxyError> {
         if let Some(core) = self.core_runtime()
             && let Some(settings) = core.settings()
         {
             return Ok(settings);
         }
-        self.key_store.get_system_settings().await
+        self.store()?.get_system_settings().await
     }
 
     /// Terminal attempt logging. In the dedicated core role the same fields are
@@ -1983,7 +2147,7 @@ impl TavilyProxy {
                 );
             });
         }
-        self.key_store.log_attempt(entry).await
+        self.store()?.log_attempt(entry).await
     }
 
     fn core_request_event(
@@ -2082,7 +2246,7 @@ impl TavilyProxy {
         if self.core_runtime().is_some() {
             return Ok(());
         }
-        self.key_store
+        self.store()?
             .set_api_key_transient_backoff_request_log_id(
                 key_id,
                 scope,
@@ -2097,7 +2261,7 @@ impl TavilyProxy {
         user_id: &str,
         shared: bool,
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .set_user_debug_info_shared(user_id, shared)
             .await
     }
@@ -2106,7 +2270,7 @@ impl TavilyProxy {
         &self,
         settings: &SystemSettings,
     ) -> Result<SystemSettings, ProxyError> {
-        let updated = self.key_store.set_system_settings(settings).await?;
+        let updated = self.store()?.set_system_settings(settings).await?;
         self.mark_upstream_reconciliation_maintenance_dirty();
         self.token_request_limit
             .set_request_limit(updated.request_rate_limit);
@@ -2117,7 +2281,7 @@ impl TavilyProxy {
         &self,
         count: i64,
     ) -> Result<SystemSettings, ProxyError> {
-        self.key_store
+        self.store()?
             .set_mcp_session_affinity_key_count(count)
             .await
     }
@@ -2127,7 +2291,7 @@ impl TavilyProxy {
         user_id: &str,
         key_id: &str,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .sync_user_primary_api_key_affinity(user_id, key_id)
             .await
     }
@@ -2233,7 +2397,7 @@ impl TavilyProxy {
                 FORWARD_PROXY_LABEL_SAVE_SETTINGS,
             ),
         );
-        forward_proxy::save_forward_proxy_settings(self.key_store.pg()?, normalized.clone())
+        forward_proxy::save_forward_proxy_settings(self.store()?.pg()?, normalized.clone())
             .await?;
         emit_forward_proxy_progress(
             progress,

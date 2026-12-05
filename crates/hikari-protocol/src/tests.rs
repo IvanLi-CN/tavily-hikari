@@ -337,3 +337,32 @@ fn affinity_contract_types_roundtrip() {
     assert_eq!(invalidate.bindings.len(), 2);
     assert_eq!(invalidate.bindings[1].kind, AffinityKind::ApiRoute);
 }
+
+#[test]
+fn affinity_observe_accepts_both_binding_kind_spellings() {
+    let contract = r#"{
+        "event_id": "0193f0c2-7b1a-7c3e-9f00-000000000014",
+        "kind": "mcp_session",
+        "subject_hash": "sha256:placeholder",
+        "key_id": "key_placeholder",
+        "observed_at": "2026-12-03T00:00:00Z",
+        "source_request_id": null
+    }"#;
+    let event: AffinityObserveEvent = serde_json::from_str(contract).expect("kind alias");
+    assert_eq!(event.binding_kind, "mcp_session");
+
+    let wire = r#"{
+        "event_id": "0193f0c2-7b1a-7c3e-9f00-000000000014",
+        "binding_kind": "mcp_session",
+        "subject_hash": "sha256:placeholder",
+        "key_id": "key_placeholder",
+        "observed_at": "2026-12-03T00:00:00Z"
+    }"#;
+    let event: AffinityObserveEvent = serde_json::from_str(wire).expect("binding_kind");
+    let encoded = serde_json::to_value(&event).expect("encode");
+    assert_eq!(encoded["binding_kind"], "mcp_session");
+    assert!(
+        encoded.get("kind").is_none(),
+        "serialization keeps the unambiguous field name"
+    );
+}

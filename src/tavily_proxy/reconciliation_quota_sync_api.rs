@@ -6,7 +6,7 @@ impl TavilyProxy {
         usage_base: &str,
         source: &str,
     ) -> Result<(i64, i64), ProxyError> {
-        let Some(secret) = self.key_store.fetch_api_key_secret(key_id).await? else {
+        let Some(secret) = self.store()?.fetch_api_key_secret(key_id).await? else {
             return Err(ProxyError::Database(sqlx::Error::RowNotFound));
         };
         let (limit, remaining) = match self
@@ -29,7 +29,7 @@ impl TavilyProxy {
             }
         };
         let now = self.backend_time.now_ts();
-        self.key_store
+        self.store()?
             .record_quota_sync_sample(key_id, limit, remaining, now, source)
             .await?;
         self.clear_transient_backoffs_after_success(key_id, source, None)
@@ -38,7 +38,7 @@ impl TavilyProxy {
     }
 
     pub async fn quota_sync_api_key_secret(&self, key_id: &str) -> Result<String, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_api_key_secret(key_id)
             .await?
             .ok_or_else(|| ProxyError::Database(sqlx::Error::RowNotFound))
@@ -93,5 +93,31 @@ impl TavilyProxy {
         )
         .await
         .map_err(normalize_quota_sync_fetch_error)
+    }
+}
+
+impl TavilyProxy {
+    pub(crate) fn with_research_drain_runtime_diagnostics(
+        mut status: UpstreamPrivacyStatus,
+    ) -> UpstreamPrivacyStatus {
+        let diagnostics = Self::research_drain_runtime_diagnostics();
+        let poll = &mut status.reconciliation_research_poll_diagnostics;
+        poll.foreground_pressure_defers = diagnostics.foreground_pressure_defers;
+        poll.remote_lease_defers = diagnostics.remote_lease_defers;
+        poll.read_budget_defers = diagnostics.read_budget_defers;
+        poll.control_defers = diagnostics.control_defers;
+        poll.remote_lease_waits = diagnostics.remote_lease_defers;
+        poll.remote_lease_wait_ms = 0;
+        status
+    }
+}
+
+fn normalize_quota_sync_fetch_error(err: ProxyError) -> ProxyError {
+    match err {
+        ProxyError::Http(http_err) if http_err.is_timeout() => ProxyError::Other(format!(
+            "quota_sync fetch timed out after {}s",
+            QUOTA_SYNC_FETCH_TIMEOUT_SECS
+        )),
+        other => other,
     }
 }

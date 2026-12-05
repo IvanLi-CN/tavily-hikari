@@ -28,6 +28,118 @@ impl RebalanceAuditEntry {
 }
 
 impl TavilyProxy {
+    /// Builds the terminal token-attempt event for the core usage spool.
+    ///
+    /// The event has no `attempts`: request logs come from the proxy attempt events and
+    /// this one only materializes the token log on control.
+    #[allow(clippy::too_many_arguments)]
+    fn core_token_attempt_event(
+        core: &crate::core::CoreRuntime,
+        token_id: &str,
+        method: &Method,
+        path: &str,
+        http_status: Option<i64>,
+        mcp_status: Option<i64>,
+        result_status: &str,
+        failure_kind: Option<&str>,
+        request_kind: &TokenRequestKind,
+    ) -> hikari_protocol::RequestEvent {
+        hikari_protocol::RequestEvent {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            request_id: None,
+            occurred_at: Some(
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ),
+            token_id: Some(token_id.to_string()),
+            account_id: core.token_account_id(token_id),
+            quota_leases: Vec::new(),
+            method: Some(method.as_str().to_string()),
+            path: Some(path.to_string()),
+            endpoint: Some(path.to_string()),
+            request_kind: Some(request_kind.key.clone()),
+            gateway_mode: None,
+            experiment_variant: None,
+            proxy_session_id: None,
+            routing_subject_hash: None,
+            outcome: result_status.to_string(),
+            http_status: http_status.and_then(|status| u16::try_from(status).ok()),
+            tavily_status: mcp_status.and_then(|status| u16::try_from(status).ok()),
+            failure_kind: failure_kind.map(str::to_string),
+            credits: None,
+            latency_ms: None,
+            ttfb_ms: None,
+            request_bytes: None,
+            response_bytes: None,
+            fallback_reason: None,
+            operational_class: None,
+            remote_addr: None,
+            client_ip: None,
+            client_ip_source: None,
+            client_ip_trusted: None,
+            ip_headers: Vec::new(),
+            forwarded_headers: Vec::new(),
+            dropped_headers: Vec::new(),
+            request_body_sha256: None,
+            response_body_sha256: None,
+            request_body_bytes: None,
+            response_body_bytes: None,
+            body_state: None,
+            body_dropped_reason: None,
+            attempts: Vec::new(),
+        }
+    }
+
+    /// Builds the rebalance-audit event for the core usage spool.
+    fn core_rebalance_audit_event(entry: &RebalanceAuditEntry) -> hikari_protocol::RequestEvent {
+        hikari_protocol::RequestEvent {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            request_id: None,
+            occurred_at: Some(
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ),
+            token_id: entry.auth_token_id.clone(),
+            account_id: None,
+            quota_leases: Vec::new(),
+            method: Some(entry.method.as_str().to_string()),
+            path: Some(entry.path.clone()),
+            endpoint: Some(entry.path.clone()),
+            request_kind: None,
+            gateway_mode: None,
+            experiment_variant: None,
+            proxy_session_id: entry.proxy_session_id.clone(),
+            routing_subject_hash: entry.routing_subject_hash.clone(),
+            outcome: entry.result_status.clone(),
+            http_status: Some(entry.response_status.as_u16()),
+            tavily_status: entry
+                .tavily_status_code
+                .and_then(|status| u16::try_from(status).ok()),
+            failure_kind: entry.failure_kind.clone(),
+            credits: None,
+            latency_ms: None,
+            ttfb_ms: None,
+            request_bytes: None,
+            response_bytes: None,
+            fallback_reason: entry.fallback_reason.clone(),
+            operational_class: Some(
+                crate::core::OPERATIONAL_CLASS_REBALANCE_AUDIT.to_string(),
+            ),
+            remote_addr: None,
+            client_ip: None,
+            client_ip_source: None,
+            client_ip_trusted: None,
+            ip_headers: Vec::new(),
+            forwarded_headers: Vec::new(),
+            dropped_headers: Vec::new(),
+            request_body_sha256: None,
+            response_body_sha256: None,
+            request_body_bytes: Some(entry.request_body.len() as u64),
+            response_body_bytes: Some(entry.response_body.len() as u64),
+            body_state: None,
+            body_dropped_reason: None,
+            attempts: Vec::new(),
+        }
+    }
+
     #[doc(hidden)]
     pub async fn public_blog_runtime_data(
         &self,
@@ -36,7 +148,7 @@ impl TavilyProxy {
         now: i64,
         historical_quota_timestamps: &[i64],
     ) -> Result<PublicBlogRuntimeData, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_public_blog_runtime_data(
                 metric_start,
                 history_start,
@@ -48,6 +160,11 @@ impl TavilyProxy {
 
     #[doc(hidden)]
     pub async fn enqueue_rebalance_audit(&self, entry: RebalanceAuditEntry) -> bool {
+        if let Some(core) = self.core_runtime() {
+            let event = Self::core_rebalance_audit_event(&entry);
+            core.record_usage(hikari_protocol::UsageEvent::RequestEvent(event));
+            return true;
+        }
         const MAX_AUDITS: usize = 64;
         const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
         let entry_size = entry.payload_len();
@@ -76,7 +193,10 @@ impl TavilyProxy {
         &self,
         batch: Vec<RebalanceAuditEntry>,
     ) -> Result<(), Duration> {
-        let permit = match self.key_store.try_admit_observability_deferred_write() {
+        let Some(store) = self.key_store.get() else {
+            return Err(self.requeue_rebalance_audits(batch, true).await);
+        };
+        let permit = match store.try_admit_observability_deferred_write() {
             Ok(permit) => permit,
             Err(reason) => {
                 let delay = self.requeue_rebalance_audits(batch, true).await;
@@ -88,7 +208,7 @@ impl TavilyProxy {
                 return Err(delay);
             }
         };
-        let committed = self.key_store.log_rebalance_audit_entries(batch.clone()).await;
+        let committed = store.log_rebalance_audit_entries(batch.clone()).await;
         let _ = &permit;
         let receipts = match committed {
             Ok(receipts) => receipts,
@@ -290,6 +410,10 @@ impl TavilyProxy {
             })
             .await?;
 
+        if self.core_runtime().is_some() {
+            // The core spooled the terminal request event; control derives pressure buckets.
+            return Ok(request_log_id);
+        }
         if let Err(err) = self
             .record_local_request_log_pressure_event(request_log_id)
             .await
@@ -311,7 +435,7 @@ impl TavilyProxy {
         request_log_id: i64,
     ) -> Result<(), ProxyError> {
         let event = self
-            .key_store
+            .store()?
             .fetch_server_pressure_event_for_request_log(request_log_id)
             .await?;
         if let Some(event) = event {
@@ -337,7 +461,25 @@ impl TavilyProxy {
         &self,
         binding: &McpSessionBinding,
     ) -> Result<(), ProxyError> {
-        self.key_store.create_or_replace_mcp_session(binding).await
+        if let Some(core) = self.core_runtime() {
+            if let Some(key_id) = binding.upstream_key_id.as_deref() {
+                let subject = binding
+                    .routing_subject_hash
+                    .as_deref()
+                    .unwrap_or(&binding.proxy_session_id);
+                core.observe_affinity(
+                    hikari_protocol::AffinityKind::McpSession,
+                    subject,
+                    key_id,
+                    Some(&binding.proxy_session_id),
+                    binding.auth_token_id.as_deref(),
+                    binding.user_id.as_deref(),
+                );
+            }
+            core.put_mcp_session(binding.clone());
+            return Ok(());
+        }
+        self.store()?.create_or_replace_mcp_session(binding).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -357,30 +499,47 @@ impl TavilyProxy {
         fallback_reason: Option<&str>,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
-        self.key_store
-            .create_or_replace_mcp_session(&McpSessionBinding {
-                proxy_session_id: proxy_session_id.to_string(),
-                upstream_session_id: upstream_session_id.map(str::to_string),
-                upstream_key_id: upstream_key_id.map(str::to_string),
-                auth_token_id: auth_token_id.map(str::to_string),
-                user_id: user_id.map(str::to_string),
-                protocol_version: protocol_version.map(str::to_string),
-                last_event_id: last_event_id.map(str::to_string),
-                gateway_mode: gateway_mode.to_string(),
-                experiment_variant: experiment_variant.to_string(),
-                ab_bucket,
-                routing_subject_hash: routing_subject_hash.map(str::to_string),
-                fallback_reason: fallback_reason.map(str::to_string),
-                rate_limited_until: None,
-                last_rate_limited_at: None,
-                last_rate_limit_reason: None,
-                created_at: now,
-                updated_at: now,
-                expires_at: now + MCP_SESSION_RETENTION_SECS,
-                revoked_at: None,
-                revoke_reason: None,
-            })
-            .await
+        let binding = McpSessionBinding {
+            proxy_session_id: proxy_session_id.to_string(),
+            upstream_session_id: upstream_session_id.map(str::to_string),
+            upstream_key_id: upstream_key_id.map(str::to_string),
+            auth_token_id: auth_token_id.map(str::to_string),
+            user_id: user_id.map(str::to_string),
+            protocol_version: protocol_version.map(str::to_string),
+            last_event_id: last_event_id.map(str::to_string),
+            gateway_mode: gateway_mode.to_string(),
+            experiment_variant: experiment_variant.to_string(),
+            ab_bucket,
+            routing_subject_hash: routing_subject_hash.map(str::to_string),
+            fallback_reason: fallback_reason.map(str::to_string),
+            rate_limited_until: None,
+            last_rate_limited_at: None,
+            last_rate_limit_reason: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: now + MCP_SESSION_RETENTION_SECS,
+            revoked_at: None,
+            revoke_reason: None,
+        };
+        if let Some(core) = self.core_runtime() {
+            if let Some(key_id) = binding.upstream_key_id.as_deref() {
+                let subject = binding
+                    .routing_subject_hash
+                    .as_deref()
+                    .unwrap_or(&binding.proxy_session_id);
+                core.observe_affinity(
+                    hikari_protocol::AffinityKind::McpSession,
+                    subject,
+                    key_id,
+                    Some(&binding.proxy_session_id),
+                    binding.auth_token_id.as_deref(),
+                    binding.user_id.as_deref(),
+                );
+            }
+            core.put_mcp_session(binding.clone());
+            return Ok(());
+        }
+        self.store()?.create_or_replace_mcp_session(&binding).await
     }
 
     pub async fn update_mcp_session_rebalance_metadata(
@@ -390,7 +549,17 @@ impl TavilyProxy {
         fallback_reason: Option<&str>,
     ) -> Result<(), ProxyError> {
         let now = self.backend_time.now_ts();
-        self.key_store
+        if let Some(core) = self.core_runtime() {
+            core.update_mcp_session_rebalance_metadata(
+                proxy_session_id,
+                routing_subject_hash,
+                fallback_reason,
+                now,
+                now + MCP_SESSION_RETENTION_SECS,
+            );
+            return Ok(());
+        }
+        self.store()?
             .update_mcp_session_rebalance_metadata(
                 proxy_session_id,
                 routing_subject_hash,
@@ -654,8 +823,25 @@ impl TavilyProxy {
         selection_effect_summary: Option<&str>,
         request_log_id: Option<i64>,
     ) -> Result<UserBusinessCallEventBridgeReceipt, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            // The core has no token-log table: the terminal attempt becomes one
+            // `RequestEvent` on the usage spool and control materializes the token log.
+            let event = Self::core_token_attempt_event(
+                &core,
+                token_id,
+                method,
+                path,
+                http_status,
+                mcp_status,
+                result_status,
+                failure_kind,
+                request_kind,
+            );
+            core.record_usage(hikari_protocol::UsageEvent::RequestEvent(event));
+            return Ok(UserBusinessCallEventBridgeReceipt::CoreSpooled { request_log_id });
+        }
         let decision = self
-            .key_store
+            .store()?
             .insert_token_log(
                 token_id,
                 method,
@@ -742,6 +928,7 @@ impl TavilyProxy {
             UserBusinessCallEventBridgeReceipt::Applied { .. } => {
                 diagnostics.applied = diagnostics.applied.saturating_add(1);
             }
+            UserBusinessCallEventBridgeReceipt::CoreSpooled { .. } => {}
             UserBusinessCallEventBridgeReceipt::Skipped { reason, .. } => match reason {
                 UserBusinessCallEventSkipReason::MissingUserId => {
                     diagnostics.missing_user_id = diagnostics.missing_user_id.saturating_add(1);
@@ -1238,8 +1425,21 @@ impl TavilyProxy {
         selection_effect_summary: Option<&str>,
         request_log_id: Option<i64>,
     ) -> Result<i64, ProxyError> {
+        if let Some(core) = self.core_runtime() {
+            // The core role has no request log table. Record the attempt in the local
+            // pending book (taking the preflight lease hold) and settle it against the
+            // lease journal; no request log id is read or written.
+            return Ok(core.record_pending_billing(
+                token_id,
+                billing_subject,
+                business_credits,
+                i64::from(counts_business_quota),
+                &request_kind.key,
+                result_status,
+            ));
+        }
         let (log_id, event) = self
-            .key_store
+            .store()?
             .insert_token_log_pending_billing(
                 token_id,
                 method,
@@ -1288,7 +1488,43 @@ impl TavilyProxy {
         &self,
         log_id: i64,
     ) -> Result<PendingBillingSettleOutcome, ProxyError> {
-        self.key_store.apply_pending_billing_log(log_id).await
+        if let Some(core) = self.core_runtime() {
+            let Some(pending) = core.take_pending_billing(log_id) else {
+                return Ok(match core.pending_billing_outcome(log_id) {
+                    crate::core::BillingSettleOutcome::AlreadySettled => {
+                        PendingBillingSettleOutcome::AlreadySettled
+                    }
+                    crate::core::BillingSettleOutcome::RetryLater => {
+                        PendingBillingSettleOutcome::RetryLater
+                    }
+                });
+            };
+            // The terminal charge settles the preflight reservation with the actual
+            // usage, so the spool carries one lease settlement for the request. Without
+            // a reservation (no hold was taken) the charge consumes local leases directly.
+            if let Some(reservation) = pending.reservation.as_ref() {
+                core.hand_off_pending_charge(
+                    &pending.token_id,
+                    reservation.clone(),
+                    pending.actual(),
+                );
+            }
+            let charge = self
+                .charge_token_quota(&pending.token_id, pending.credits)
+                .await;
+            core.clear_pending_charge(&pending.token_id);
+            return match charge {
+                Ok(()) => {
+                    core.complete_pending_billing(log_id);
+                    Ok(PendingBillingSettleOutcome::Charged)
+                }
+                Err(error) => {
+                    core.restore_pending_billing(pending);
+                    Err(error)
+                }
+            };
+        }
+        self.store()?.apply_pending_billing_log(log_id).await
     }
 
     pub async fn annotate_pending_billing_attempt(
@@ -1296,26 +1532,31 @@ impl TavilyProxy {
         log_id: i64,
         message: &str,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        if let Some(core) = self.core_runtime() {
+            core.annotate_pending_billing(log_id, message);
+            return Ok(());
+        }
+        self.store()?
             .annotate_pending_billing_log(log_id, message)
             .await
     }
 
     #[cfg(test)]
     pub(crate) async fn force_pending_billing_claim_miss_once(&self, log_id: i64) {
-        let mut forced = self
-            .key_store
-            .forced_pending_claim_miss_log_ids
-            .lock()
-            .await;
+        let Some(store) = self.key_store.get() else {
+            return;
+        };
+        let mut forced = store.forced_pending_claim_miss_log_ids.lock().await;
         forced.insert(log_id);
     }
 
     #[doc(hidden)]
     #[allow(dead_code)]
     pub fn force_quota_subject_lock_loss_once_for_subject(&self, billing_subject: &str) {
-        let mut forced = self
-            .key_store
+        let Some(store) = self.key_store.get() else {
+            return;
+        };
+        let mut forced = store
             .forced_quota_subject_lock_loss_subjects
             .lock()
             .expect("forced quota subject lock loss mutex poisoned");
@@ -1329,7 +1570,7 @@ impl TavilyProxy {
         since: i64,
         until: Option<i64>,
     ) -> Result<TokenSummary, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_token_summary_since(token_id, since, until)
             .await
     }
@@ -1341,7 +1582,7 @@ impl TavilyProxy {
         limit: usize,
         before_id: Option<i64>,
     ) -> Result<Vec<TokenLogRecord>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_token_logs(token_id, limit, before_id)
             .await
     }
@@ -1353,7 +1594,7 @@ impl TavilyProxy {
         before_id: Option<i64>,
         billing_filter: TokenLogBillingFilter,
     ) -> Result<Vec<TokenLogRecord>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_token_logs_by_billing(token_id, limit, before_id, billing_filter)
             .await
     }
@@ -1395,24 +1636,43 @@ impl TavilyProxy {
     ) -> Result<TokenQuotaVerdict, ProxyError> {
         if let Some(core) = self.core_runtime() {
             let now = self.backend_time.now_ts();
-            if !core.has_local_quota(billing_subject, now)
-                && let Err(error) = core
-                    .ensure_quota_block(billing_subject, "preflight")
-                    .await
-            {
-                tracing::warn!(
-                    component = "core",
-                    event = "lease_grant_failed",
-                    subject = %billing_subject,
-                    err = %error,
-                    "core lease grant failed; the local journal remains the only capacity"
-                );
-            }
-            if let Some(verdict) = core
-                .quota_verdict_for_token(billing_subject, now)
-                .or_else(|| core.quota_verdict_for_account(billing_subject, now))
-            {
-                return Ok(verdict);
+            let subject = QuotaSubject::from_billing_subject(billing_subject)?;
+            match &subject {
+                QuotaSubject::Token(token_id) => {
+                    if !core.has_local_quota(token_id, now)
+                        && let Err(error) =
+                            core.ensure_quota_block(token_id, "preflight").await
+                    {
+                        tracing::warn!(
+                            component = "core",
+                            event = "lease_grant_failed",
+                            token_id = %token_id,
+                            err = %error,
+                            "core lease grant failed; the local journal remains the only capacity"
+                        );
+                    }
+                    if let Some(verdict) = core.quota_verdict_for_token(token_id, now) {
+                        return Ok(verdict);
+                    }
+                }
+                QuotaSubject::Account(user_id) => {
+                    if !core.has_local_account_quota(user_id, now)
+                        && let Err(error) = core
+                            .ensure_quota_block_for_account(user_id, "preflight")
+                            .await
+                    {
+                        tracing::warn!(
+                            component = "core",
+                            event = "lease_grant_failed",
+                            account_id = %user_id,
+                            err = %error,
+                            "core lease grant failed; the local journal remains the only capacity"
+                        );
+                    }
+                    if let Some(verdict) = core.quota_verdict_for_account(user_id, now) {
+                        return Ok(verdict);
+                    }
+                }
             }
         }
         let now = self.backend_time.now_utc();
@@ -1421,11 +1681,51 @@ impl TavilyProxy {
             .await
     }
 
+    /// Reserves local lease capacity for one billable request in the dedicated core role.
+    ///
+    /// Store-backed roles keep their existing preflight path and return `None`. In core
+    /// the hold decrements the local lease journal immediately, so a block cannot be
+    /// reused in full for its whole TTL; dropping the guard without a terminal settlement
+    /// releases the unused capacity. When the remaining block does not cover the request,
+    /// the reservation asks control for a new block.
+    pub async fn hold_token_quota(
+        &self,
+        token_id: &str,
+        billing_subject: Option<&str>,
+        reserved_credits: i64,
+        request_kind: &str,
+    ) -> Result<Option<crate::core::CoreBillingHold>, ProxyError> {
+        let Some(core) = self.core_runtime() else {
+            return Ok(None);
+        };
+        let billing_subject = match billing_subject {
+            Some(subject) => subject.to_string(),
+            None => self.billing_subject_for_token(token_id).await?,
+        };
+        let requested = hikari_protocol::QuotaAmounts {
+            credits: reserved_credits.max(0),
+            raw_requests: 1,
+            business_calls: 1,
+        };
+        core.hold_billing_lease(token_id, &billing_subject, requested, request_kind)
+            .await
+            .map(Some)
+            .map_err(|denial| ProxyError::Other(format!("core lease hold denied: {denial}")))
+    }
+
     /// Charge business quota usage for a token by Tavily credits (1:1).
     /// `credits <= 0` is treated as a no-op.
     pub async fn charge_token_quota(&self, token_id: &str, credits: i64) -> Result<(), ProxyError> {
         if let Some(core) = self.core_runtime() {
-            core.consume_quota(token_id, credits, None, self.backend_time.now_ts())
+            let now = self.backend_time.now_ts();
+            if let Some((reservation, actual)) = core.take_pending_charge(token_id) {
+                return core
+                    .settle_quota_charge(token_id, actual, &reservation, now)
+                    .map_err(|error| {
+                        ProxyError::Other(format!("settle core lease: {error}"))
+                    });
+            }
+            core.consume_quota(token_id, credits, None, now)
                 .map_err(|error| ProxyError::Other(format!("consume core lease: {error}")))?;
             return Ok(());
         }

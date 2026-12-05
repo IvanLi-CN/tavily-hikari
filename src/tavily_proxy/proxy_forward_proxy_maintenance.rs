@@ -208,7 +208,7 @@ impl TavilyProxy {
                 }
             }
         }
-        forward_proxy::sync_manager_runtime_to_store(&self.key_store, manager).await
+        forward_proxy::sync_manager_runtime_to_store(self.store()?, manager).await
     }
 
     pub async fn maybe_run_forward_proxy_maintenance(&self) -> Result<(), ProxyError> {
@@ -506,7 +506,7 @@ impl TavilyProxy {
             }
         }
         let persisted = forward_proxy::load_forward_proxy_key_affinity(
-            self.key_store.pg()?,
+            self.store()?.pg()?,
             &self.backend_time,
             api_key_id,
         )
@@ -525,7 +525,7 @@ impl TavilyProxy {
         api_key_id: &str,
         record: forward_proxy::ForwardProxyAffinityRecord,
     ) -> Result<(), ProxyError> {
-        forward_proxy::save_forward_proxy_key_affinity(self.key_store.pg()?, api_key_id, &record)
+        forward_proxy::save_forward_proxy_key_affinity(self.store()?.pg()?, api_key_id, &record)
             .await?;
         let mut cache = self.forward_proxy_affinity.lock().await;
         cache.insert(
@@ -551,7 +551,7 @@ impl TavilyProxy {
             "SELECT registration_ip, registration_region FROM core.api_keys WHERE id = $1 LIMIT 1",
         )
         .bind(api_key_id)
-        .fetch_optional(self.key_store.pg()?)
+        .fetch_optional(self.store()?.pg()?)
         .await?;
         Ok(row.unwrap_or((None, None)))
     }
@@ -930,7 +930,7 @@ impl TavilyProxy {
             changed
         };
         forward_proxy::persist_forward_proxy_runtime_geo_metadata_atomic(
-            self.key_store.pg()?,
+            self.store()?.pg()?,
             &changed,
         )
         .await?;
@@ -1692,7 +1692,7 @@ impl TavilyProxy {
         is_probe: bool,
     ) -> Result<(), ProxyError> {
         forward_proxy::insert_forward_proxy_attempt(
-            self.key_store.pg()?,
+            self.store()?.pg()?,
             proxy_key,
             success,
             latency_ms,
@@ -1708,12 +1708,12 @@ impl TavilyProxy {
                 let bucket_start = (now.timestamp() / 3600) * 3600;
                 let sample_epoch_us = now.timestamp_micros();
                 forward_proxy::persist_forward_proxy_runtime_health_state(
-                    self.key_store.pg()?,
+                    self.store()?.pg()?,
                     &runtime,
                 )
                 .await?;
                 forward_proxy::upsert_forward_proxy_weight_hourly_bucket(
-                    self.key_store.pg()?,
+                    self.store()?.pg()?,
                     proxy_key,
                     bucket_start,
                     runtime.weight,
@@ -2046,12 +2046,10 @@ impl TavilyProxy {
         &self,
         token_id: &str,
     ) -> Result<String, ProxyError> {
-        Ok(
-            match self.key_store.find_user_id_by_token_fresh(token_id).await? {
-                Some(user_id) => QuotaSubject::Account(user_id).billing_subject(),
-                None => QuotaSubject::Token(token_id.to_string()).billing_subject(),
-            },
-        )
+        Ok(self
+            .quota_subject_for_token(token_id)
+            .await?
+            .billing_subject())
     }
 
     pub(crate) async fn reconcile_pending_billing_for_subject(
@@ -2059,8 +2057,15 @@ impl TavilyProxy {
         billing_subject: &str,
     ) -> Result<(), ProxyError> {
         let _settlement_phase = crate::observability::begin_request_phase("settlement");
+        if let Some(core) = self.core_runtime() {
+            // Pending billing is local: replay every attempt still recorded for the
+            // subject before the next request is admitted. A miss fails closed, exactly
+            // like the store-backed claim-miss path below.
+            let ids = core.pending_billing_ids_for_subject(billing_subject);
+            return self.settle_core_pending_billing(ids).await;
+        }
         let pending = self
-            .key_store
+            .store()?
             .list_pending_billing_log_ids(billing_subject)
             .await?;
         for log_id in pending {
@@ -2070,7 +2075,7 @@ impl TavilyProxy {
             // the quota precheck for the current request.
             let mut retry_later_attempts = 0;
             loop {
-                match self.key_store.apply_pending_billing_log(log_id).await? {
+                match self.store()?.apply_pending_billing_log(log_id).await? {
                     PendingBillingSettleOutcome::Charged
                     | PendingBillingSettleOutcome::AlreadySettled => break,
                     PendingBillingSettleOutcome::RetryLater => {
@@ -2087,6 +2092,26 @@ impl TavilyProxy {
                             .sleep(Duration::from_millis(10))
                             .await;
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Settles local pending billing records in order. A claim miss fails closed, just
+    /// like the store-backed `RetryLater` path.
+    async fn settle_core_pending_billing(&self, ids: Vec<i64>) -> Result<(), ProxyError> {
+        for log_id in ids {
+            match self.settle_pending_billing_attempt(log_id).await? {
+                PendingBillingSettleOutcome::Charged
+                | PendingBillingSettleOutcome::AlreadySettled => {}
+                PendingBillingSettleOutcome::RetryLater => {
+                    let msg = format!(
+                        "pending billing claim miss for local id={log_id}; blocking request until replay succeeds",
+                    );
+                    eprintln!("{msg}");
+                    let _ = self.annotate_pending_billing_attempt(log_id, &msg).await;
+                    return Err(ProxyError::Other(msg));
                 }
             }
         }
@@ -2120,13 +2145,20 @@ impl TavilyProxy {
                 crate::observability::begin_request_phase("billing_lock_wait");
             lock.lock_owned().await
         };
+        // The core role has no store, so the in-process mutex is the whole lock. The
+        // control/all roles keep the cross-instance database lease.
+        let subject_lock = if self.core_runtime().is_some() {
+            None
+        } else {
+            Some(QuotaSubjectLockGuard::new(
+                self.store()?.clone(),
+                billing_subject.to_string(),
+            ))
+        };
         Ok(TokenBillingGuard {
             billing_subject: billing_subject.to_string(),
             _local: local_guard,
-            _subject_lock: QuotaSubjectLockGuard::new(
-                self.key_store.clone(),
-                billing_subject.to_string(),
-            ),
+            _subject_lock: subject_lock,
         })
 }
 

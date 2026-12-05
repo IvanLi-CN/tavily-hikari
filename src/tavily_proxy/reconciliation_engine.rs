@@ -107,7 +107,7 @@ impl ReconciliationRemoteBudget {
 impl TavilyProxy {
     async fn persist_main_reconciliation_marker(&self) -> Result<bool, ProxyError> {
         match self
-            .key_store
+            .store()?
             .mark_upstream_reconciliation_run_completed_at(self.backend_time.now_ts())
             .await
         {
@@ -132,7 +132,7 @@ impl TavilyProxy {
         claimed_job: Option<(i64, i64)>,
     ) -> Result<ResearchCursorAcceptance, ProxyError> {
         match self
-            .key_store
+            .store()?
             .accept_upstream_reconciliation_research_page(cursor, wrapped, claimed_job, true)
             .await
         {
@@ -177,7 +177,7 @@ impl TavilyProxy {
             .await?
             .map(|until| until.saturating_sub(now))
             .or(self
-                .key_store
+                .store()?
                 .api_key_transient_backoff_state(key_id, Self::RECONCILIATION_BACKOFF_SCOPE)
                 .await?
                 .map(|state| state.retry_after_secs));
@@ -197,11 +197,11 @@ impl TavilyProxy {
         };
         let armed = match claimed_job {
             Some((job_id, claim_generation)) => {
-                self.key_store
+                self.store()?
                     .arm_api_key_transient_backoff_claimed(arm, job_id, claim_generation)
                     .await?
             }
-            None => self.key_store.arm_api_key_transient_backoff(arm).await?,
+            None => self.store()?.arm_api_key_transient_backoff(arm).await?,
         };
         Ok(armed.map(|state| state.cooldown_until).unwrap_or(cooldown_until))
     }
@@ -506,12 +506,12 @@ impl ReconciliationEngine {
                 break;
             }
             let local_billed = proxy
-                .key_store
+                .store()?
                 .reconciliation_local_billed_credits_for_finalization(&candidate)
                 .await?;
             let settlement_result = if candidate.settlement_mode == "shadow" {
                 proxy
-                    .key_store
+                    .store()?
                     .settle_upstream_reconciliation_shadow(
                         &candidate,
                         upstream_usage,
@@ -524,7 +524,7 @@ impl ReconciliationEngine {
                     .await
             } else {
                 proxy
-                    .key_store
+                    .store()?
                     .settle_upstream_reconciliation(
                         &candidate,
                         upstream_usage,
@@ -582,7 +582,7 @@ impl ReconciliationEngine {
         let usage_base = usage_base.to_string();
         let run_result = tokio::spawn(async move {
             let Some(attempt) = proxy
-                .key_store
+                .store()?
                 .upstream_reconciliation_claim_attempt(job_id, claim_generation)
                 .await?
             else {
@@ -703,7 +703,7 @@ impl ReconciliationEngine {
             && let Some(reason) = Self::active_settlement_integrity_reason(error)
         {
             proxy
-                .key_store
+                .store()?
                 .pause_upstream_reconciliation_for_integrity(reason)
                 .await?;
         }
@@ -985,7 +985,8 @@ impl TavilyProxy {
         remote_attempt: ReconciliationRemoteAttemptContext<'_>,
     ) -> Result<i64, (ProxyError, Option<i64>, bool)> {
         let secret = self
-            .key_store
+            .store()
+            .map_err(|err| (err, None, false))?
             .fetch_api_key_secret(key_id)
             .await
             .map_err(|err| (err, None, false))?
@@ -1175,7 +1176,8 @@ impl TavilyProxy {
         remote_attempt: ReconciliationRemoteAttemptContext<'_>,
     ) -> Result<ResearchPollOutcome, (ProxyError, Option<i64>, bool)> {
         let Some(secret) = self
-            .key_store
+            .store()
+            .map_err(|err| (err, None, false))?
             .fetch_api_key_secret(key_id)
             .await
             .map_err(|err| (err, None, false))?

@@ -13,25 +13,30 @@ impl TavilyProxy {
     /// Validate an access token in format `th-<id>-<secret>` and record usage.
     /// Returns true if valid and enabled.
     pub async fn validate_access_token(&self, token: &str) -> Result<bool, ProxyError> {
-        self.key_store.validate_access_token(token).await
+        if let Some(core) = self.core_runtime() {
+            return Ok(core
+                .authenticate_token(token, self.backend_time.now_ts())
+                .is_some());
+        }
+        self.store()?.validate_access_token(token).await
     }
 
     pub async fn admin_passkey_enabled(&self, scope: &AdminPasskeyScope) -> Result<bool, ProxyError> {
-        self.key_store.admin_passkey_enabled(scope).await
+        self.store()?.admin_passkey_enabled(scope).await
     }
 
     pub async fn ensure_admin_passkey_scope(
         &self,
         scope: &AdminPasskeyScope,
     ) -> Result<(), ProxyError> {
-        self.key_store.ensure_admin_passkey_scope(scope).await
+        self.store()?.ensure_admin_passkey_scope(scope).await
     }
 
     pub async fn admin_passkey_scope_status(
         &self,
         scope: &AdminPasskeyScope,
     ) -> Result<AdminPasskeyScopeStatus, ProxyError> {
-        self.key_store.admin_passkey_scope_status(scope).await
+        self.store()?.admin_passkey_scope_status(scope).await
     }
 
     pub async fn create_admin_passkey_reset_token(
@@ -39,7 +44,7 @@ impl TavilyProxy {
         scope: &AdminPasskeyScope,
         ttl_secs: i64,
     ) -> Result<AdminPasskeyResetTokenRecord, ProxyError> {
-        self.key_store
+        self.store()?
             .create_admin_passkey_reset_token(scope, ttl_secs)
             .await
     }
@@ -49,7 +54,7 @@ impl TavilyProxy {
         scope: &AdminPasskeyScope,
         token: &str,
     ) -> Result<Option<AdminPasskeyResetTokenRecord>, ProxyError> {
-        self.key_store
+        self.store()?
             .get_active_admin_passkey_reset_token(scope, token)
             .await
     }
@@ -59,7 +64,7 @@ impl TavilyProxy {
         scope: &AdminPasskeyScope,
         token_hash: &str,
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .consume_admin_passkey_reset_token_hash(scope, token_hash)
             .await
     }
@@ -73,7 +78,7 @@ impl TavilyProxy {
         label: Option<&str>,
         revoke_credential_ids: &[String],
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .complete_admin_passkey_reset_registration(
                 scope,
                 token_hash,
@@ -88,14 +93,14 @@ impl TavilyProxy {
     pub async fn get_admin_password_settings(
         &self,
     ) -> Result<Option<AdminPasswordSettingsRecord>, ProxyError> {
-        self.key_store.get_admin_password_settings().await
+        self.store()?.get_admin_password_settings().await
     }
 
     pub async fn set_admin_password_hash(
         &self,
         password_hash: &str,
     ) -> Result<AdminPasswordSettingsRecord, ProxyError> {
-        self.key_store.set_admin_password_hash(password_hash).await
+        self.store()?.set_admin_password_hash(password_hash).await
     }
 
     pub async fn disable_admin_password_preserving_login(
@@ -103,7 +108,7 @@ impl TavilyProxy {
         external_admin_login_available: bool,
         runtime_passkey_login_available: bool,
     ) -> Result<AdminPasswordSettingsRecord, ProxyError> {
-        self.key_store
+        self.store()?
             .disable_admin_password_preserving_login(
                 external_admin_login_available,
                 runtime_passkey_login_available,
@@ -118,7 +123,7 @@ impl TavilyProxy {
         runtime_passkey_login_available: bool,
         passkey_scope: Option<&AdminPasskeyScope>,
     ) -> Result<AdminPasswordSettingsRecord, ProxyError> {
-        self.key_store
+        self.store()?
             .disable_admin_password_preserving_login(
                 external_admin_login_available,
                 runtime_passkey_login_available,
@@ -131,7 +136,7 @@ impl TavilyProxy {
         &self,
         required: bool,
     ) -> Result<AdminPasswordSettingsRecord, ProxyError> {
-        self.key_store.set_admin_login_totp_required(required, None).await
+        self.store()?.set_admin_login_totp_required(required, None).await
     }
 
     pub async fn set_admin_login_totp_required_for_scope(
@@ -139,7 +144,7 @@ impl TavilyProxy {
         required: bool,
         passkey_scope: Option<&AdminPasskeyScope>,
     ) -> Result<AdminPasswordSettingsRecord, ProxyError> {
-        self.key_store
+        self.store()?
             .set_admin_login_totp_required(required, passkey_scope)
             .await
     }
@@ -147,7 +152,7 @@ impl TavilyProxy {
     pub async fn clear_admin_totp_secret_record_and_login_requirement(
         &self,
     ) -> Result<AdminPasswordSettingsRecord, ProxyError> {
-        self.key_store
+        self.store()?
             .clear_admin_totp_secret_record_and_login_requirement()
             .await
     }
@@ -156,7 +161,7 @@ impl TavilyProxy {
         &self,
         scope: &AdminPasskeyScope,
     ) -> Result<Vec<AdminPasskeyCredentialRecord>, ProxyError> {
-        self.key_store.list_active_admin_passkey_credentials(scope).await
+        self.store()?.list_active_admin_passkey_credentials(scope).await
     }
 
     pub async fn upsert_admin_passkey_credential(
@@ -166,7 +171,7 @@ impl TavilyProxy {
         passkey_json: &str,
         label: Option<&str>,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .upsert_admin_passkey_credential(scope, credential_id, passkey_json, label)
             .await
     }
@@ -177,7 +182,7 @@ impl TavilyProxy {
         credential_id: &str,
         passkey_json: &str,
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .update_admin_passkey_credential_after_auth(scope, credential_id, passkey_json)
             .await
     }
@@ -188,7 +193,7 @@ impl TavilyProxy {
         credential_id: &str,
         label: Option<&str>,
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .update_admin_passkey_credential_label(scope, credential_id, label)
             .await
     }
@@ -200,7 +205,7 @@ impl TavilyProxy {
         external_admin_login_available: bool,
         runtime_password_available: bool,
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .revoke_admin_passkey_credential_preserving_login(
                 scope,
                 credential_id,
@@ -218,7 +223,7 @@ impl TavilyProxy {
         state_json: &str,
         ttl_secs: i64,
     ) -> Result<AdminPasskeyChallengeRecord, ProxyError> {
-        self.key_store
+        self.store()?
             .insert_admin_passkey_challenge(scope, kind, reset_token, state_json, ttl_secs)
             .await
     }
@@ -229,7 +234,7 @@ impl TavilyProxy {
         id: &str,
         kind: AdminPasskeyChallengeKind,
     ) -> Result<Option<AdminPasskeyChallengeRecord>, ProxyError> {
-        self.key_store
+        self.store()?
             .consume_admin_passkey_challenge(scope, id, kind)
             .await
     }
@@ -240,7 +245,7 @@ impl TavilyProxy {
         credential_id: Option<&str>,
         ttl_secs: i64,
     ) -> Result<AdminPasskeySessionRecord, ProxyError> {
-        self.key_store
+        self.store()?
             .create_admin_passkey_session(scope, credential_id, ttl_secs)
             .await
     }
@@ -250,7 +255,7 @@ impl TavilyProxy {
         scope: &AdminPasskeyScope,
         token: &str,
     ) -> Result<Option<AdminPasskeySessionRecord>, ProxyError> {
-        self.key_store.get_active_admin_passkey_session(scope, token).await
+        self.store()?.get_active_admin_passkey_session(scope, token).await
     }
 
     pub async fn revoke_admin_passkey_session(
@@ -258,7 +263,7 @@ impl TavilyProxy {
         scope: &AdminPasskeyScope,
         token: &str,
     ) -> Result<(), ProxyError> {
-        self.key_store.revoke_admin_passkey_session(scope, token).await
+        self.store()?.revoke_admin_passkey_session(scope, token).await
     }
 
     pub async fn revoke_admin_passkey_sessions_for_credential(
@@ -266,7 +271,7 @@ impl TavilyProxy {
         scope: &AdminPasskeyScope,
         credential_id: &str,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .revoke_admin_passkey_sessions_for_credential(scope, credential_id)
             .await
     }
@@ -275,7 +280,7 @@ impl TavilyProxy {
         &self,
         scope: &AdminPasskeyScope,
     ) -> Result<(), ProxyError> {
-        self.key_store.revoke_all_admin_passkey_sessions(scope).await
+        self.store()?.revoke_all_admin_passkey_sessions(scope).await
     }
 
     /// Admin: create a new access token with optional note.
@@ -283,7 +288,7 @@ impl TavilyProxy {
         &self,
         note: Option<&str>,
     ) -> Result<AuthTokenSecret, ProxyError> {
-        self.key_store.create_access_token(note).await
+        self.store()?.create_access_token(note).await
     }
 
     /// Admin: create a new access token and bind it to the specified user.
@@ -292,7 +297,7 @@ impl TavilyProxy {
         user_id: &str,
         note: Option<&str>,
     ) -> Result<AuthTokenSecret, ProxyError> {
-        self.key_store
+        self.store()?
             .create_user_bound_access_token(user_id, note)
             .await
     }
@@ -304,14 +309,14 @@ impl TavilyProxy {
         count: usize,
         note: Option<&str>,
     ) -> Result<Vec<AuthTokenSecret>, ProxyError> {
-        self.key_store
+        self.store()?
             .create_access_tokens_batch(group, count, note)
             .await
     }
 
     /// Admin: list tokens for management.
     pub async fn list_access_tokens(&self) -> Result<Vec<AuthToken>, ProxyError> {
-        let mut tokens = self.key_store.list_access_tokens().await?;
+        let mut tokens = self.store()?.list_access_tokens().await?;
         self.populate_token_quota(&mut tokens).await?;
         Ok(tokens)
     }
@@ -320,7 +325,7 @@ impl TavilyProxy {
         &self,
         limit: usize,
     ) -> Result<Vec<AuthToken>, ProxyError> {
-        let mut tokens = self.key_store.list_disabled_access_tokens(limit).await?;
+        let mut tokens = self.store()?.list_disabled_access_tokens(limit).await?;
         self.populate_token_quota(&mut tokens).await?;
         Ok(tokens)
     }
@@ -329,7 +334,7 @@ impl TavilyProxy {
         &self,
         limit: usize,
     ) -> Result<Vec<String>, ProxyError> {
-        self.key_store.list_disabled_access_token_ids(limit).await
+        self.store()?.list_disabled_access_token_ids(limit).await
     }
 
     /// Admin: list tokens paginated.
@@ -349,7 +354,7 @@ impl TavilyProxy {
         filters: AdminTokenListFilters,
     ) -> Result<(Vec<AuthToken>, i64), ProxyError> {
         if filters.quota_state.is_some() {
-            let mut tokens = self.key_store.list_access_tokens_for_filters(&filters).await?;
+            let mut tokens = self.store()?.list_access_tokens_for_filters(&filters).await?;
             self.populate_token_quota(&mut tokens).await?;
             let quota_state = filters.quota_state.as_deref().unwrap_or("normal");
             tokens.retain(|token| {
@@ -374,7 +379,7 @@ impl TavilyProxy {
         }
 
         let (mut tokens, total) = self
-            .key_store
+            .store()?
             .list_access_tokens_filtered_paged(page, per_page, &filters)
             .await?;
         self.populate_token_quota(&mut tokens).await?;
@@ -386,14 +391,14 @@ impl TavilyProxy {
         ids: &[String],
         enabled: bool,
     ) -> Result<AdminTokenBatchMutationResult, ProxyError> {
-        self.key_store.set_access_tokens_enabled(ids, enabled).await
+        self.store()?.set_access_tokens_enabled(ids, enabled).await
     }
 
     pub async fn delete_access_tokens(
         &self,
         ids: &[String],
     ) -> Result<AdminTokenBatchMutationResult, ProxyError> {
-        self.key_store.delete_access_tokens(ids).await
+        self.store()?.delete_access_tokens(ids).await
     }
 
     pub(crate) async fn populate_token_quota(
@@ -405,7 +410,7 @@ impl TavilyProxy {
         }
         let ids: Vec<String> = tokens.iter().map(|t| t.id.clone()).collect();
         let verdicts = self.token_quota.snapshot_many(&ids).await?;
-        let token_bindings = self.key_store.list_user_bindings_for_tokens(&ids).await?;
+        let token_bindings = self.store()?.list_user_bindings_for_tokens(&ids).await?;
         let now = self.backend_time.now_utc();
         let now_ts = now.timestamp();
         let minute_bucket = now_ts - (now_ts % 60);
@@ -414,14 +419,14 @@ impl TavilyProxy {
         let day_window_start = start_of_local_day_utc_ts(local_now);
         let day_window_end = next_local_day_start_utc_ts(day_window_start);
         let token_hourly_oldest = self
-            .key_store
+            .store()?
             .earliest_usage_bucket_since_bulk(&ids, GRANULARITY_MINUTE, hour_window_start)
             .await?;
         let mut user_ids: Vec<String> = token_bindings.values().cloned().collect();
         user_ids.sort_unstable();
         user_ids.dedup();
         let account_hourly_oldest = self
-            .key_store
+            .store()?
             .earliest_account_usage_bucket_since_bulk(
                 &user_ids,
                 GRANULARITY_MINUTE,
@@ -460,7 +465,7 @@ impl TavilyProxy {
 
     /// Admin: delete a token by id code.
     pub async fn delete_access_token(&self, id: &str) -> Result<(), ProxyError> {
-        self.key_store.delete_access_token(id).await
+        self.store()?.delete_access_token(id).await
     }
 
     /// Admin: delete a token only when it belongs to a user and is not their last token.
@@ -469,7 +474,7 @@ impl TavilyProxy {
         user_id: &str,
         token_id: &str,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .delete_user_bound_access_token(user_id, token_id)
             .await
     }
@@ -480,12 +485,12 @@ impl TavilyProxy {
         id: &str,
         enabled: bool,
     ) -> Result<(), ProxyError> {
-        self.key_store.set_access_token_enabled(id, enabled).await
+        self.store()?.set_access_token_enabled(id, enabled).await
     }
 
     /// Admin: update token note.
     pub async fn update_access_token_note(&self, id: &str, note: &str) -> Result<(), ProxyError> {
-        self.key_store.update_access_token_note(id, note).await
+        self.store()?.update_access_token_note(id, note).await
     }
 
     /// Admin: get full token string for copy.
@@ -493,7 +498,7 @@ impl TavilyProxy {
         &self,
         id: &str,
     ) -> Result<Option<AuthTokenSecret>, ProxyError> {
-        self.key_store.get_access_token_secret(id).await
+        self.store()?.get_access_token_secret(id).await
     }
 
     /// Admin: rotate token secret while keeping the same token id.
@@ -502,7 +507,7 @@ impl TavilyProxy {
         &self,
         id: &str,
     ) -> Result<AuthTokenSecret, ProxyError> {
-        self.key_store.rotate_access_token_secret(id).await
+        self.store()?.rotate_access_token_secret(id).await
     }
 
     /// Create a one-time OAuth login state with TTL for CSRF/replay protection.
@@ -549,7 +554,7 @@ impl TavilyProxy {
         binding_hash: Option<&str>,
         bind_token_id: Option<&str>,
     ) -> Result<String, ProxyError> {
-        self.key_store
+        self.store()?
             .insert_oauth_login_state(provider, redirect_to, ttl_secs, binding_hash, bind_token_id)
             .await
     }
@@ -586,7 +591,7 @@ impl TavilyProxy {
         state: &str,
         binding_hash: Option<&str>,
     ) -> Result<Option<OAuthLoginStatePayload>, ProxyError> {
-        self.key_store
+        self.store()?
             .consume_oauth_login_state(provider, state, binding_hash)
             .await
     }
@@ -601,7 +606,7 @@ impl TavilyProxy {
         let operation_started = Instant::now();
         let context = Self::oauth_profile_log_context(profile);
         loop {
-            match self.key_store.upsert_oauth_account(profile).await {
+            match self.store()?.upsert_oauth_account(profile).await {
                 Ok(identity) => {
                     log_slow_db_operation(
                         "oauth account upsert",
@@ -645,7 +650,7 @@ impl TavilyProxy {
         let operation_started = Instant::now();
         let context = Self::oauth_profile_log_context(profile);
         loop {
-            match self.key_store.refresh_oauth_account_profile(profile).await {
+            match self.store()?.refresh_oauth_account_profile(profile).await {
                 Ok(identity) => {
                     log_slow_db_operation(
                         "oauth account profile refresh",
@@ -692,7 +697,7 @@ impl TavilyProxy {
         let context = Self::oauth_profile_log_context(profile);
         loop {
             match self
-                .key_store
+                .store()?
                 .refresh_oauth_account_profile_with_refresh_token(
                     profile,
                     refresh_token_ciphertext,
@@ -739,7 +744,7 @@ impl TavilyProxy {
         provider: &str,
         provider_user_id: &str,
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .oauth_account_exists(provider, provider_user_id)
             .await
     }
@@ -752,7 +757,7 @@ impl TavilyProxy {
         refresh_token_ciphertext: &str,
         refresh_token_nonce: &str,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .set_oauth_account_refresh_token(
                 provider,
                 provider_user_id,
@@ -768,7 +773,7 @@ impl TavilyProxy {
         user_id: &str,
         active: bool,
     ) -> Result<(), ProxyError> {
-        self.key_store.set_user_active_status(user_id, active).await
+        self.store()?.set_user_active_status(user_id, active).await
     }
 
     /// List OAuth accounts that can be refreshed offline.
@@ -776,7 +781,7 @@ impl TavilyProxy {
         &self,
         provider: &str,
     ) -> Result<Vec<OAuthAccountRefreshTokenRecord>, ProxyError> {
-        self.key_store
+        self.store()?
             .list_oauth_accounts_with_refresh_token(provider)
             .await
     }
@@ -788,7 +793,7 @@ impl TavilyProxy {
         provider_user_id: &str,
         attempted_at: i64,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .record_oauth_account_profile_sync_success(provider, provider_user_id, attempted_at)
             .await
     }
@@ -801,7 +806,7 @@ impl TavilyProxy {
         attempted_at: i64,
         error: &str,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .record_oauth_account_profile_sync_failure(
                 provider,
                 provider_user_id,
@@ -813,12 +818,12 @@ impl TavilyProxy {
 
     /// Read whether first-time third-party registration is enabled.
     pub async fn allow_registration(&self) -> Result<bool, ProxyError> {
-        self.key_store.allow_registration().await
+        self.store()?.allow_registration().await
     }
 
     /// Persist whether first-time third-party registration is enabled.
     pub async fn set_allow_registration(&self, allow: bool) -> Result<bool, ProxyError> {
-        self.key_store.set_allow_registration(allow).await
+        self.store()?.set_allow_registration(allow).await
     }
 
     /// Ensure one-to-one user token binding exists, creating a token only when missing.
@@ -827,7 +832,7 @@ impl TavilyProxy {
         user_id: &str,
         note: Option<&str>,
     ) -> Result<AuthTokenSecret, ProxyError> {
-        self.key_store
+        self.store()?
             .ensure_user_token_binding(user_id, note)
             .await
     }
@@ -839,19 +844,19 @@ impl TavilyProxy {
         note: Option<&str>,
         preferred_token_id: Option<&str>,
     ) -> Result<AuthTokenSecret, ProxyError> {
-        self.key_store
+        self.store()?
             .ensure_user_token_binding_with_preferred(user_id, note, preferred_token_id)
             .await
     }
 
     /// Fetch current user token by user_id. Does not auto-recreate when unavailable.
     pub async fn get_user_token(&self, user_id: &str) -> Result<UserTokenLookup, ProxyError> {
-        self.key_store.get_user_token(user_id).await
+        self.store()?.get_user_token(user_id).await
     }
 
     /// List tokens bound to the specified user.
     pub async fn list_user_tokens(&self, user_id: &str) -> Result<Vec<AuthToken>, ProxyError> {
-        let mut tokens = self.key_store.list_user_tokens(user_id).await?;
+        let mut tokens = self.store()?.list_user_tokens(user_id).await?;
         self.populate_token_quota(&mut tokens).await?;
         Ok(tokens)
     }
@@ -862,7 +867,7 @@ impl TavilyProxy {
         user_id: &str,
         token_id: &str,
     ) -> Result<bool, ProxyError> {
-        self.key_store.is_user_token_bound(user_id, token_id).await
+        self.store()?.is_user_token_bound(user_id, token_id).await
     }
 
     /// Get a token secret only when the token belongs to the specified user.
@@ -871,7 +876,7 @@ impl TavilyProxy {
         user_id: &str,
         token_id: &str,
     ) -> Result<Option<AuthTokenSecret>, ProxyError> {
-        self.key_store
+        self.store()?
             .get_user_token_secret(user_id, token_id)
             .await
     }
@@ -925,7 +930,7 @@ impl TavilyProxy {
         deduped_user_ids.dedup();
 
         let account_limits = self
-            .key_store
+            .store()?
             .resolve_account_quota_limits_bulk(&deduped_user_ids)
             .await?;
         let request_rate_totals = self
@@ -937,7 +942,7 @@ impl TavilyProxy {
             .snapshot_for_users(&deduped_user_ids)
             .await;
         let daily_totals = self
-            .key_store
+            .store()?
             .sum_account_usage_buckets_bulk(
                 &deduped_user_ids,
                 GRANULARITY_DAY,
@@ -945,7 +950,7 @@ impl TavilyProxy {
             )
             .await?;
         let legacy_daily_totals = self
-            .key_store
+            .store()?
             .sum_account_usage_buckets_bulk_between(
                 &deduped_user_ids,
                 GRANULARITY_HOUR,
@@ -954,19 +959,19 @@ impl TavilyProxy {
             )
             .await?;
         let monthly_totals = self
-            .key_store
+            .store()?
             .fetch_account_monthly_counts(&deduped_user_ids, month_start)
             .await?;
         let local_month_start = start_of_local_month_utc_ts(now.with_timezone(&Local));
         let recharge_delta = self
-            .key_store
+            .store()?
             .sum_linuxdo_credit_recharge_entitlements_for_users(
                 &deduped_user_ids,
                 local_month_start,
             )
             .await?;
         let log_metrics = self
-            .key_store
+            .store()?
             .fetch_user_log_metrics_bulk(
                 &deduped_user_ids,
                 resolved_daily_window.start,
@@ -974,7 +979,7 @@ impl TavilyProxy {
             )
             .await?;
         let debug_info_shared = self
-            .key_store
+            .store()?
             .user_debug_info_shared_bulk(&deduped_user_ids)
             .await?;
         let default_limits = AccountQuotaLimits::zero_base();
@@ -1037,7 +1042,7 @@ impl TavilyProxy {
         token_ids: &[String],
     ) -> Result<HashMap<String, TokenLogMetricsSummary>, ProxyError> {
         let daily_window = server_local_day_window_utc(self.backend_time.local_now());
-        self.key_store
+        self.store()?
             .fetch_token_log_metrics_bulk(token_ids, daily_window.start, daily_window.end)
             .await
     }
@@ -1046,13 +1051,13 @@ impl TavilyProxy {
         &self,
         user_ids: &[String],
     ) -> Result<HashMap<String, i64>, ProxyError> {
-        self.key_store
+        self.store()?
             .list_api_key_binding_counts_for_users(user_ids)
             .await
     }
 
     async fn backfill_current_month_broken_key_subjects(&self) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .backfill_current_month_auto_subject_breakages()
             .await
     }
@@ -1061,7 +1066,7 @@ impl TavilyProxy {
         &self,
         user_id: &str,
     ) -> Result<i64, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_account_monthly_broken_limit(user_id)
             .await
     }
@@ -1070,7 +1075,7 @@ impl TavilyProxy {
         &self,
         user_ids: &[String],
     ) -> Result<HashMap<String, i64>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_account_monthly_broken_limits_bulk(user_ids)
             .await
     }
@@ -1080,7 +1085,7 @@ impl TavilyProxy {
         user_id: &str,
         monthly_broken_limit: i64,
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .update_account_monthly_broken_limit(user_id, monthly_broken_limit)
             .await
     }
@@ -1090,7 +1095,7 @@ impl TavilyProxy {
         user_ids: &[String],
     ) -> Result<HashMap<String, i64>, ProxyError> {
         self.backfill_current_month_broken_key_subjects().await?;
-        self.key_store
+        self.store()?
             .fetch_monthly_broken_counts_for_users(
                 user_ids,
                 start_of_month(self.backend_time.now_utc()).timestamp(),
@@ -1103,7 +1108,7 @@ impl TavilyProxy {
         token_ids: &[String],
     ) -> Result<HashMap<String, i64>, ProxyError> {
         self.backfill_current_month_broken_key_subjects().await?;
-        self.key_store
+        self.store()?
             .fetch_monthly_broken_counts_for_tokens(
                 token_ids,
                 start_of_month(self.backend_time.now_utc()).timestamp(),
@@ -1116,7 +1121,7 @@ impl TavilyProxy {
         token_ids: &[String],
     ) -> Result<HashSet<String>, ProxyError> {
         self.backfill_current_month_broken_key_subjects().await?;
-        self.key_store
+        self.store()?
             .list_monthly_broken_subjects_for_tokens(
                 token_ids,
                 start_of_month(self.backend_time.now_utc()).timestamp(),
@@ -1131,7 +1136,7 @@ impl TavilyProxy {
         per_page: i64,
     ) -> Result<PaginatedMonthlyBrokenKeys, ProxyError> {
         self.backfill_current_month_broken_key_subjects().await?;
-        self.key_store
+        self.store()?
             .fetch_monthly_broken_keys_page(
                 BROKEN_KEY_SUBJECT_USER,
                 user_id,
@@ -1149,7 +1154,7 @@ impl TavilyProxy {
         per_page: i64,
     ) -> Result<PaginatedMonthlyBrokenKeys, ProxyError> {
         self.backfill_current_month_broken_key_subjects().await?;
-        self.key_store
+        self.store()?
             .fetch_monthly_broken_keys_page(
                 BROKEN_KEY_SUBJECT_TOKEN,
                 token_id,
@@ -1169,7 +1174,7 @@ impl TavilyProxy {
         tag_id: Option<&str>,
         activity_scope: AdminUserActivityScope,
     ) -> Result<(Vec<AdminUserIdentity>, i64), ProxyError> {
-        self.key_store
+        self.store()?
             .list_admin_users_paged(page, per_page, query, tag_id, activity_scope)
             .await
     }
@@ -1183,7 +1188,7 @@ impl TavilyProxy {
         let month_start = start_of_month(now).timestamp();
         let server_daily_window = server_local_day_window_utc(now.with_timezone(&Local));
         let minute_bucket = now.timestamp() - (now.timestamp() % SECS_PER_MINUTE);
-        self.key_store
+        self.store()?
             .list_admin_users_sorted_paged(
                 request.page,
                 request.per_page,
@@ -1208,13 +1213,13 @@ impl TavilyProxy {
         tag_id: Option<&str>,
         activity_scope: AdminUserActivityScope,
     ) -> Result<Vec<AdminUserIdentity>, ProxyError> {
-        self.key_store
+        self.store()?
             .list_admin_users_filtered(query, tag_id, activity_scope)
             .await
     }
 
     pub async fn get_admin_user_list_stats(&self) -> Result<AdminUserListStats, ProxyError> {
-        self.key_store.get_admin_user_list_stats().await
+        self.store()?.get_admin_user_list_stats().await
     }
 
     /// Admin: get a single user identity by id.
@@ -1222,14 +1227,14 @@ impl TavilyProxy {
         &self,
         user_id: &str,
     ) -> Result<Option<AdminUserIdentity>, ProxyError> {
-        self.key_store.get_admin_user_identity(user_id).await
+        self.store()?.get_admin_user_identity(user_id).await
     }
 
     pub async fn get_admin_user_identities(
         &self,
         user_ids: &[String],
     ) -> Result<HashMap<String, AdminUserIdentity>, ProxyError> {
-        self.key_store.get_admin_user_identities(user_ids).await
+        self.store()?.get_admin_user_identities(user_ids).await
     }
 
     /// Admin: resolve token owners in bulk for management views.
@@ -1242,7 +1247,7 @@ impl TavilyProxy {
         }
 
         let token_bindings = self
-            .key_store
+            .store()?
             .list_user_bindings_for_tokens(token_ids)
             .await?;
         if token_bindings.is_empty() {
@@ -1253,7 +1258,7 @@ impl TavilyProxy {
         user_ids.sort_unstable();
         user_ids.dedup();
 
-        let user_map = self.key_store.get_admin_user_identities(&user_ids).await?;
+        let user_map = self.store()?.get_admin_user_identities(&user_ids).await?;
         let mut owners = HashMap::with_capacity(token_bindings.len());
         for (token_id, user_id) in token_bindings {
             if let Some(identity) = user_map.get(&user_id) {
@@ -1271,7 +1276,7 @@ impl TavilyProxy {
         daily_credits_limit: i64,
         monthly_credits_limit: i64,
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .update_account_quota_limits(
                 user_id,
                 business_calls_1h_limit,
@@ -1289,7 +1294,7 @@ impl TavilyProxy {
         daily_credits_limit: i64,
         monthly_credits_limit: i64,
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .update_account_business_quota_limits(
                 user_id,
                 business_calls_1h_limit,
@@ -1302,7 +1307,7 @@ impl TavilyProxy {
     /// Admin: list all user tag definitions.
     pub async fn list_user_tags(&self) -> Result<Vec<AdminUserTag>, ProxyError> {
         Ok(self
-            .key_store
+            .store()?
             .list_user_tags()
             .await?
             .into_iter()
@@ -1322,7 +1327,7 @@ impl TavilyProxy {
         daily_credits_delta: i64,
         monthly_credits_delta: i64,
     ) -> Result<AdminUserTag, ProxyError> {
-        self.key_store
+        self.store()?
             .create_user_tag(
                 name,
                 display_name,
@@ -1349,7 +1354,7 @@ impl TavilyProxy {
         daily_credits_delta: i64,
         monthly_credits_delta: i64,
     ) -> Result<Option<AdminUserTag>, ProxyError> {
-        self.key_store
+        self.store()?
             .update_user_tag(
                 tag_id,
                 name,
@@ -1366,7 +1371,7 @@ impl TavilyProxy {
 
     /// Admin: delete a custom user tag definition.
     pub async fn delete_user_tag(&self, tag_id: &str) -> Result<bool, ProxyError> {
-        self.key_store.delete_user_tag(tag_id).await
+        self.store()?.delete_user_tag(tag_id).await
     }
 
     /// Admin: bind a custom tag to a user.
@@ -1375,7 +1380,7 @@ impl TavilyProxy {
         user_id: &str,
         tag_id: &str,
     ) -> Result<bool, ProxyError> {
-        self.key_store.bind_user_tag_to_user(user_id, tag_id).await
+        self.store()?.bind_user_tag_to_user(user_id, tag_id).await
     }
 
     /// Admin: unbind a tag from a user.
@@ -1384,7 +1389,7 @@ impl TavilyProxy {
         user_id: &str,
         tag_id: &str,
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .unbind_user_tag_from_user(user_id, tag_id)
             .await
     }
@@ -1395,7 +1400,7 @@ impl TavilyProxy {
         user_ids: &[String],
     ) -> Result<HashMap<String, Vec<AdminUserTagBinding>>, ProxyError> {
         let bindings = self
-            .key_store
+            .store()?
             .list_user_tag_bindings_for_users(user_ids)
             .await?;
         Ok(bindings
@@ -1417,11 +1422,11 @@ impl TavilyProxy {
         &self,
         user_id: &str,
     ) -> Result<Option<AdminUserQuotaDetails>, ProxyError> {
-        let Some(_) = self.key_store.get_admin_user_identity(user_id).await? else {
+        let Some(_) = self.store()?.get_admin_user_identity(user_id).await? else {
             return Ok(None);
         };
         let resolution = self
-            .key_store
+            .store()?
             .resolve_account_quota_resolution(user_id)
             .await?;
         Ok(Some(AdminUserQuotaDetails {
@@ -1445,7 +1450,7 @@ impl TavilyProxy {
         user_id: &str,
     ) -> Result<AdminUserQuotaDetails, ProxyError> {
         let resolution = self
-            .key_store
+            .store()?
             .resolve_account_quota_resolution(user_id)
             .await?;
         Ok(AdminUserQuotaDetails {
@@ -1468,7 +1473,7 @@ impl TavilyProxy {
         &self,
         user_id: &str,
     ) -> Result<LinuxDoCreditRechargeSummary, ProxyError> {
-        self.key_store
+        self.store()?
             .linuxdo_credit_recharge_summary_for_user(
                 user_id,
                 start_of_local_month_utc_ts(self.backend_time.local_now()),
@@ -1480,7 +1485,7 @@ impl TavilyProxy {
         &self,
         user_id: &str,
     ) -> Result<LinuxDoCreditRechargeAdminAudit, ProxyError> {
-        self.key_store
+        self.store()?
             .linuxdo_credit_recharge_admin_audit(
                 user_id,
                 start_of_local_month_utc_ts(self.backend_time.local_now()),
@@ -1492,7 +1497,7 @@ impl TavilyProxy {
         &self,
         user_id: &str,
     ) -> Result<AccountEntitlementSummary, ProxyError> {
-        self.key_store
+        self.store()?
             .account_entitlement_summary_for_user(
                 user_id,
                 start_of_local_month_utc_ts(self.backend_time.local_now()),
@@ -1506,7 +1511,7 @@ impl TavilyProxy {
         start_month: i64,
         end_month: i64,
     ) -> Result<Vec<UserBillingMonthSummary>, ProxyError> {
-        self.key_store
+        self.store()?
             .list_user_billing_month_summaries_for_user(user_id, start_month, end_month)
             .await
     }
@@ -1519,7 +1524,7 @@ impl TavilyProxy {
         end_month_before: Option<i64>,
         limit: i64,
     ) -> Result<Vec<AccountEntitlementRecord>, ProxyError> {
-        self.key_store
+        self.store()?
             .list_account_entitlements_for_user(
                 user_id,
                 scope_kind,
@@ -1534,18 +1539,18 @@ impl TavilyProxy {
         &self,
         record: &AccountEntitlementRecord,
     ) -> Result<AccountEntitlementRecord, ProxyError> {
-        self.key_store.create_account_entitlement(record).await
+        self.store()?.create_account_entitlement(record).await
     }
 
     pub async fn has_linuxdo_credit_recharge_orders(&self) -> Result<bool, ProxyError> {
-        self.key_store.has_linuxdo_credit_recharge_orders().await
+        self.store()?.has_linuxdo_credit_recharge_orders().await
     }
 
     pub async fn count_admin_linuxdo_credit_recharge_orders(
         &self,
         query: &LinuxDoCreditRechargeAdminListQuery,
     ) -> Result<i64, ProxyError> {
-        self.key_store
+        self.store()?
             .count_admin_linuxdo_credit_recharge_orders(query)
             .await
     }
@@ -1554,7 +1559,7 @@ impl TavilyProxy {
         &self,
         query: &LinuxDoCreditRechargeAdminListQuery,
     ) -> Result<i64, ProxyError> {
-        self.key_store
+        self.store()?
             .count_admin_linuxdo_credit_recharge_user_groups(query)
             .await
     }
@@ -1563,7 +1568,7 @@ impl TavilyProxy {
         &self,
         query: &LinuxDoCreditRechargeAdminListQuery,
     ) -> Result<Vec<LinuxDoCreditRechargeAdminOrder>, ProxyError> {
-        self.key_store
+        self.store()?
             .list_admin_linuxdo_credit_recharge_orders(query)
             .await
     }
@@ -1572,7 +1577,7 @@ impl TavilyProxy {
         &self,
         query: &LinuxDoCreditRechargeAdminListQuery,
     ) -> Result<Vec<LinuxDoCreditRechargeAdminUserGroup>, ProxyError> {
-        self.key_store
+        self.store()?
             .list_admin_linuxdo_credit_recharge_user_groups(query)
             .await
     }
@@ -1581,7 +1586,7 @@ impl TavilyProxy {
         &self,
         order: &LinuxDoCreditRechargeOrder,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .create_linuxdo_credit_recharge_order(order)
             .await
     }
@@ -1592,7 +1597,7 @@ impl TavilyProxy {
         payment_url: &str,
         updated_at: i64,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .update_linuxdo_credit_recharge_order_payment_url(
                 out_trade_no,
                 payment_url,
@@ -1607,7 +1612,7 @@ impl TavilyProxy {
         message: &str,
         updated_at: i64,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .mark_linuxdo_credit_recharge_order_failed(out_trade_no, message, updated_at)
             .await
     }
@@ -1616,7 +1621,7 @@ impl TavilyProxy {
         &self,
         out_trade_no: &str,
     ) -> Result<Option<LinuxDoCreditRechargeOrder>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_linuxdo_credit_recharge_order(out_trade_no)
             .await
     }
@@ -1626,7 +1631,7 @@ impl TavilyProxy {
         user_id: &str,
         limit: i64,
     ) -> Result<Vec<LinuxDoCreditRechargeOrder>, ProxyError> {
-        self.key_store
+        self.store()?
             .list_linuxdo_credit_recharge_orders_for_user(user_id, limit)
             .await
     }
@@ -1636,7 +1641,7 @@ impl TavilyProxy {
         expired_at: i64,
         limit: i64,
     ) -> Result<i64, ProxyError> {
-        self.key_store
+        self.store()?
             .expire_due_linuxdo_credit_recharge_orders(expired_at, limit)
             .await
     }
@@ -1646,7 +1651,7 @@ impl TavilyProxy {
         cancelled_at: i64,
         limit: i64,
     ) -> Result<i64, ProxyError> {
-        self.key_store
+        self.store()?
             .cancel_due_linuxdo_credit_recharge_orders(cancelled_at, limit)
             .await
     }
@@ -1655,7 +1660,7 @@ impl TavilyProxy {
         &self,
         now: i64,
     ) -> Result<bool, ProxyError> {
-        self.key_store
+        self.store()?
             .linuxdo_credit_recharge_lifecycle_due(now)
             .await
     }
@@ -1665,7 +1670,7 @@ impl TavilyProxy {
         now: i64,
         limit: i64,
     ) -> Result<Vec<LinuxDoCreditRechargeOrder>, ProxyError> {
-        self.key_store
+        self.store()?
             .list_linuxdo_credit_recharge_system_refund_candidates(now, limit)
             .await
     }
@@ -1677,7 +1682,7 @@ impl TavilyProxy {
         notify_payload: &str,
         paid_at: i64,
     ) -> Result<LinuxDoCreditRechargeOrder, ProxyError> {
-        self.key_store
+        self.store()?
             .apply_linuxdo_credit_recharge_payment(
                 out_trade_no,
                 trade_no,
@@ -1696,7 +1701,7 @@ impl TavilyProxy {
         refunded_at: i64,
         revoke_entitlements: bool,
     ) -> Result<LinuxDoCreditRechargeOrder, ProxyError> {
-        self.key_store
+        self.store()?
             .refund_linuxdo_credit_recharge_order(
                 out_trade_no,
                 next_status,
@@ -1713,7 +1718,7 @@ impl TavilyProxy {
         out_trade_no: &str,
         reserved_at: i64,
     ) -> Result<LinuxDoCreditRechargeOrder, ProxyError> {
-        self.key_store
+        self.store()?
             .reserve_linuxdo_credit_recharge_order_refund(out_trade_no, reserved_at)
             .await
     }
@@ -1725,7 +1730,7 @@ impl TavilyProxy {
         refund_payload: &str,
         updated_at: i64,
     ) -> Result<LinuxDoCreditRechargeOrder, ProxyError> {
-        self.key_store
+        self.store()?
             .mark_linuxdo_credit_recharge_order_refund_external_succeeded(
                 out_trade_no,
                 refund_actor,
@@ -1743,7 +1748,7 @@ impl TavilyProxy {
         message: &str,
         updated_at: i64,
     ) -> Result<LinuxDoCreditRechargeOrder, ProxyError> {
-        self.key_store
+        self.store()?
             .mark_linuxdo_credit_recharge_order_system_refund_failure(
                 out_trade_no,
                 attempts,
@@ -1760,7 +1765,7 @@ impl TavilyProxy {
         message: &str,
         updated_at: i64,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .release_linuxdo_credit_recharge_order_refund_reservation(
                 out_trade_no,
                 message,
@@ -1772,7 +1777,7 @@ impl TavilyProxy {
     pub async fn get_admin_totp_secret_record(
         &self,
     ) -> Result<Option<(String, String, i64)>, ProxyError> {
-        self.key_store.get_admin_totp_secret_record().await
+        self.store()?.get_admin_totp_secret_record().await
     }
 
     pub async fn set_admin_totp_secret_record(
@@ -1781,17 +1786,17 @@ impl TavilyProxy {
         nonce: &str,
         enabled_at: i64,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .set_admin_totp_secret_record(ciphertext, nonce, enabled_at)
             .await
     }
 
     pub async fn clear_admin_totp_secret_record(&self) -> Result<(), ProxyError> {
-        self.key_store.clear_admin_totp_secret_record().await
+        self.store()?.clear_admin_totp_secret_record().await
     }
 
     pub async fn get_admin_totp_failure_state(&self) -> Result<(i64, i64), ProxyError> {
-        self.key_store.get_admin_totp_failure_state().await
+        self.store()?.get_admin_totp_failure_state().await
     }
 
     pub async fn set_admin_totp_failure_state(
@@ -1799,13 +1804,13 @@ impl TavilyProxy {
         count: i64,
         locked_until: i64,
     ) -> Result<(), ProxyError> {
-        self.key_store
+        self.store()?
             .set_admin_totp_failure_state(count, locked_until)
             .await
     }
 
     pub async fn clear_admin_totp_failures(&self) -> Result<(), ProxyError> {
-        self.key_store.clear_admin_totp_failures().await
+        self.store()?.clear_admin_totp_failures().await
     }
 
     /// Create persisted user session.
@@ -1814,19 +1819,19 @@ impl TavilyProxy {
         user: &UserIdentity,
         session_max_age_secs: i64,
     ) -> Result<UserSession, ProxyError> {
-        self.key_store
+        self.store()?
             .create_user_session(user, session_max_age_secs)
             .await
     }
 
     /// Lookup valid user session from cookie token.
     pub async fn get_user_session(&self, token: &str) -> Result<Option<UserSession>, ProxyError> {
-        self.key_store.get_user_session(token).await
+        self.store()?.get_user_session(token).await
     }
 
     /// Revoke persisted user session token.
     pub async fn revoke_user_session(&self, token: &str) -> Result<(), ProxyError> {
-        self.key_store.revoke_user_session(token).await
+        self.store()?.revoke_user_session(token).await
     }
 
 }

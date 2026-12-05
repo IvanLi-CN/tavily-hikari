@@ -797,7 +797,7 @@ fn session_view(binding: &McpSessionBinding, now: i64) -> SessionView {
 
 async fn read_session(proxy: &TavilyProxy, session_id: &str, now: i64) -> Option<SessionView> {
     proxy
-        .get_active_mcp_session(session_id)
+        .get_active_mcp_session(session_id, None)
         .await
         .expect("read active mcp session")
         .map(|binding| session_view(&binding, now))

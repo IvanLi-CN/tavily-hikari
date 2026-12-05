@@ -120,7 +120,9 @@
       ],
       "include_prefixes": [
         "control::",
-        "core::"
+        "core::",
+        "tavily_proxy::core_data_plane_tests::",
+        "tavily_proxy::store_optional_shell_tests::"
       ]
     },
     {
@@ -653,7 +655,9 @@
       ],
       "filtered_test_threads": 2,
       "include_prefixes": [
-        "server::tests::core_control_contracts::"
+        "server::tests::core_control_contracts::",
+        "server::tests::core_billing_lease::",
+        "server::tests::core_usage_materialization::"
       ]
     },
     {

@@ -88,7 +88,7 @@ async fn proxy_handler(
         if let Some(proxy_session_id) = incoming_proxy_session_id.as_deref()
             && let Some(session) = state
                 .proxy
-                .get_active_mcp_session(proxy_session_id)
+                .get_active_mcp_session(proxy_session_id, token_id.as_deref())
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         {
@@ -224,10 +224,14 @@ async fn proxy_handler(
                 let proxy_session_id = incoming_proxy_session_id
                     .as_deref()
                     .expect("response-only branch requires session id");
-                if lookup_active_mcp_session_local_or_peer(&state, proxy_session_id)
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                    .is_none()
+                if lookup_active_mcp_session_local_or_peer(
+                    &state,
+                    proxy_session_id,
+                    token_id.as_deref(),
+                )
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .is_none()
                 {
                     let response_body = mcp_session_body(
                         "session_unavailable",
@@ -364,9 +368,13 @@ async fn proxy_handler(
         None
     };
     if let Some(proxy_session_id) = incoming_proxy_session_id.as_deref() {
-        let session = lookup_active_mcp_session_local_or_peer(&state, proxy_session_id)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let session = lookup_active_mcp_session_local_or_peer(
+            &state,
+            proxy_session_id,
+            token_id.as_deref(),
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
         let Some(session) = session else {
             return mcp_session_response(
@@ -967,7 +975,13 @@ async fn proxy_handler(
                             quota_exhausted_now(&verdict)
                         };
 
-                        if blocked {
+                        // A core hold below is the authoritative verdict when the batch
+                        // has reserved credits: it may top up a nearly drained block
+                        // from control. Without a hold the local preflight still rejects.
+                        let core_hold_covers_preflight = state.proxy.core_runtime().is_some()
+                            && reserved_billable_credits.is_some()
+                            && token_id.is_some();
+                        if blocked && !core_hold_covers_preflight {
                             let message =
                                 build_quota_error_message(&verdict, reserved_billable_credits);
                             let _ = state
@@ -999,6 +1013,54 @@ async fn proxy_handler(
             }
         }
     }
+
+    // Core holds the batch's expected credits in the local lease journal for the whole
+    // upstream call. The hold is released on every early return and charged at settlement.
+    let _quota_hold = if billable_flag && !using_dev_open_admin_fallback {
+        match (token_id.as_deref(), reserved_billable_credits) {
+            (Some(tid), Some(reserved_credits)) => {
+                match state
+                    .proxy
+                    .hold_token_quota(
+                        tid,
+                        billing_subject.as_deref(),
+                        reserved_credits,
+                        &path,
+                    )
+                    .await
+                {
+                    Ok(hold) => hold,
+                    Err(err) => {
+                        eprintln!("mcp quota lease hold failed for {path}: {err}");
+                        let verdict = _quota_verdict.clone().unwrap_or_else(|| {
+                            TokenQuotaVerdict::new_without_hourly_enforcement(0, 0, 0, 0, 0, 0)
+                        });
+                        let message =
+                            build_quota_error_message(&verdict, Some(reserved_credits));
+                        let _ = state
+                            .proxy
+                            .record_token_attempt_with_kind(
+                                tid,
+                                &method,
+                                &path,
+                                query.as_deref(),
+                                Some(StatusCode::TOO_MANY_REQUESTS.as_u16() as i64),
+                                None,
+                                true,
+                                "quota_exhausted",
+                                Some(&message),
+                                &request_kind,
+                            )
+                            .await;
+                        return quota_exceeded_response(&verdict, Some(reserved_credits));
+                    }
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     let mut business_calls_reservation = None;
     if let Some(tid) = token_id.as_deref()
@@ -1192,7 +1254,13 @@ async fn proxy_handler(
             }
         }
     } else if let Some(proxy_session_id) = incoming_proxy_session_id.as_deref() {
-        proxy_mcp_follow_up_with_retry(&state, proxy_session_id, proxy_request).await
+        proxy_mcp_follow_up_with_retry(
+            &state,
+            proxy_session_id,
+            token_id.as_deref(),
+            proxy_request,
+        )
+        .await
     } else {
         state.proxy.proxy_request(proxy_request).await
     };
@@ -1513,6 +1581,23 @@ async fn proxy_handler(
                 }
             }
             let mut billing_error: Option<String> = None;
+            if is_mcp_request
+                && analysis.status == "success"
+                && let Some(proxy_session_id) = incoming_proxy_session_id
+                    .as_deref()
+                    .or(stateless_rebalance_proxy_session_id.as_deref())
+                && let Some(key_id) = resp.api_key_id.as_deref()
+            {
+                // The core role publishes the key this terminal request was served with
+                // so another instance can resolve the session after a restart.
+                state.proxy.observe_mcp_session_affinity(
+                    proxy_session_id,
+                    key_id,
+                    rebalance_routing_subject_hash.as_deref(),
+                    token_id.as_deref(),
+                    token_user_id.as_deref(),
+                );
+            }
             if let Some(tid) = token_id.as_deref() {
                 let api_key_id = resp.api_key_id.as_deref();
                 let tavily_code: Option<i64> = analysis.tavily_status_code;

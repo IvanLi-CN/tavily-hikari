@@ -7,6 +7,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use ring::aead;
@@ -18,6 +19,7 @@ use sha2::{Digest, Sha256};
 pub const ENVELOPE_FORMAT_VERSION: u32 = 1;
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstanceKey([u8; KEY_LEN]);
@@ -206,7 +208,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("state");
-    let tmp = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
     {
         let mut file = OpenOptions::new()
             .create(true)

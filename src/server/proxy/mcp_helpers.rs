@@ -139,11 +139,12 @@ fn mcp_session_retry_after_secs(headers: &HeaderMap, now_ts: i64) -> i64 {
 async fn wait_for_mcp_session_retry_window(
     state: &Arc<AppState>,
     proxy_session_id: &str,
+    token_id: Option<&str>,
 ) -> Result<bool, ProxyError> {
     let mut waited = false;
     loop {
         let Some(session) =
-            lookup_active_mcp_session_local_or_peer(state, proxy_session_id).await?
+            lookup_active_mcp_session_local_or_peer(state, proxy_session_id, token_id).await?
         else {
             return Err(ProxyError::PinnedMcpSessionUnavailable);
         };
@@ -193,9 +194,11 @@ async fn annotate_request_log_key_effect_if_none(
 async fn proxy_mcp_follow_up_with_retry(
     state: &Arc<AppState>,
     proxy_session_id: &str,
+    token_id: Option<&str>,
     proxy_request: ProxyRequest,
 ) -> Result<ProxyResponse, ProxyError> {
-    let waited_before_send = wait_for_mcp_session_retry_window(state, proxy_session_id).await?;
+    let waited_before_send =
+        wait_for_mcp_session_retry_window(state, proxy_session_id, token_id).await?;
     let mut first_response = state.proxy.proxy_request(proxy_request.clone()).await?;
     let first_analysis = analyze_mcp_attempt(first_response.status, &first_response.body);
     let first_rate_limited =

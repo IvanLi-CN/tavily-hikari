@@ -106,10 +106,15 @@ impl TavilyProxy {
         let lease = {
             let _phase = crate::observability::begin_request_phase("key_selection");
             if let Some(key_id) = request.pinned_api_key_id.as_deref() {
-                let Some(lease) = self.key_store.try_acquire_specific_key(key_id).await? else {
-                    return Err(ProxyError::PinnedMcpSessionUnavailable);
-                };
-                lease
+                if self.core_runtime().is_some() {
+                    self.core_key_lease_for(key_id)
+                        .ok_or(ProxyError::PinnedMcpSessionUnavailable)?
+                } else {
+                    let Some(lease) = self.store()?.try_acquire_specific_key(key_id).await? else {
+                        return Err(ProxyError::PinnedMcpSessionUnavailable);
+                    };
+                    lease
+                }
             } else if request.prefer_mcp_session_affinity {
                 let selection = self
                     .acquire_key_for_mcp_session_init(request.auth_token_id.as_deref())
@@ -143,7 +148,7 @@ impl TavilyProxy {
 
         drop(url.query_pairs_mut());
 
-        let settings = self.key_store.get_system_settings().await?;
+        let settings = self.get_system_settings().await?;
         let sanitized_headers = self.sanitize_headers(
             &request.headers,
             &request.path,
@@ -1580,10 +1585,15 @@ impl TavilyProxy {
         let lease = {
             let _phase = crate::observability::begin_request_phase("key_selection");
             if let Some(fixed_key_id) = fixed_research_request_key_id {
-                self.key_store
-                    .try_acquire_specific_key(fixed_key_id)
-                    .await?
-                    .ok_or(ProxyError::NoAvailableKeys)?
+                if self.core_runtime().is_some() {
+                    self.core_key_lease_for(fixed_key_id)
+                        .ok_or(ProxyError::NoAvailableKeys)?
+                } else {
+                    self.store()?
+                        .try_acquire_specific_key(fixed_key_id)
+                        .await?
+                        .ok_or(ProxyError::NoAvailableKeys)?
+                }
             } else {
                 self.acquire_key_for_research_request(auth_token_id, research_request_id.as_deref())
                     .await?
@@ -1855,14 +1865,14 @@ impl TavilyProxy {
 
     /// 获取全部 API key 的统计信息，按状态与最近使用时间排序。
     pub async fn list_api_key_metrics(&self) -> Result<Vec<ApiKeyMetrics>, ProxyError> {
-        self.key_store.fetch_api_key_metrics(false).await
+        self.store()?.fetch_api_key_metrics(false).await
     }
 
     pub async fn list_dashboard_exhausted_key_metrics(
         &self,
         limit: usize,
     ) -> Result<Vec<ApiKeyMetrics>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_dashboard_exhausted_api_key_metrics(limit)
             .await
     }
@@ -1871,7 +1881,7 @@ impl TavilyProxy {
         &self,
         limit: usize,
     ) -> Result<Vec<String>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_dashboard_exhausted_api_key_ids(limit)
             .await
     }
@@ -1886,7 +1896,7 @@ impl TavilyProxy {
         registration_ip: Option<&str>,
         regions: &[String],
     ) -> Result<PaginatedApiKeyMetrics, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_api_key_metrics_page(page, per_page, groups, statuses, registration_ip, regions)
             .await
     }
@@ -1896,7 +1906,7 @@ impl TavilyProxy {
         &self,
         key_id: &str,
     ) -> Result<Option<ApiKeyMetrics>, ProxyError> {
-        self.key_store.fetch_api_key_metric_by_id(key_id).await
+        self.store()?.fetch_api_key_metric_by_id(key_id).await
     }
 
     /// 获取最近的请求日志，按时间倒序排列。
@@ -1905,14 +1915,14 @@ impl TavilyProxy {
         limit: usize,
     ) -> Result<Vec<RequestLogRecord>, ProxyError> {
         let (_, retention_since) = self.request_logs_retention_window().await?;
-        self.key_store.fetch_recent_logs(limit, Some(retention_since)).await
+        self.store()?.fetch_recent_logs(limit, Some(retention_since)).await
     }
 
     pub async fn latest_visible_request_log_id(
         &self,
         since: Option<i64>,
     ) -> Result<Option<i64>, ProxyError> {
-        self.key_store.fetch_latest_visible_request_log_id(since).await
+        self.store()?.fetch_latest_visible_request_log_id(since).await
     }
 
     pub async fn recent_request_log_signature(
@@ -1920,7 +1930,7 @@ impl TavilyProxy {
         limit: usize,
         since: i64,
     ) -> Result<Vec<(i64, i64)>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_recent_visible_request_log_signature(limit, since)
             .await
     }
@@ -1930,7 +1940,7 @@ impl TavilyProxy {
         user_ids: &[String],
         since: i64,
     ) -> Result<HashMap<String, i64>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_recent_client_ip_counts_by_user(user_ids, since)
             .await
     }
@@ -1943,15 +1953,15 @@ impl TavilyProxy {
         let since_24h = now - SECS_PER_DAY;
         let since_7d = now - 7 * SECS_PER_DAY;
         let recent_ip_addresses_24h = self
-            .key_store
+            .store()?
             .fetch_recent_client_ip_addresses_for_user(user_id, since_24h, ADMIN_USER_IP_ADDRESS_LIMIT)
             .await?;
         let recent_ip_addresses_7d = self
-            .key_store
+            .store()?
             .fetch_recent_client_ip_addresses_for_user(user_id, since_7d, ADMIN_USER_IP_ADDRESS_LIMIT)
             .await?;
         let recent_ip_timeline_7d = self
-            .key_store
+            .store()?
             .fetch_recent_client_ip_timeline_for_user(user_id, since_7d, ADMIN_USER_IP_TIMELINE_LIMIT)
             .await?;
         Ok(AdminUserIpUsage {
@@ -1965,7 +1975,7 @@ impl TavilyProxy {
         &self,
         limit: usize,
     ) -> Result<Vec<ObservedClientIpRequest>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_recent_client_ip_requests(limit)
             .await
     }
@@ -1978,13 +1988,13 @@ impl TavilyProxy {
         page: i64,
         per_page: i64,
     ) -> Result<(Vec<RequestLogRecord>, i64), ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_recent_logs_page(result_status, operational_class, page, per_page)
             .await
     }
 
     async fn request_logs_retention_window(&self) -> Result<(i64, i64), ProxyError> {
-        let settings = self.key_store.get_system_settings().await?;
+        let settings = self.store()?.get_system_settings().await?;
         let retention_days = settings.request_log_retention.max_log_retention_days;
         Ok((
             retention_days,
@@ -2013,7 +2023,7 @@ impl TavilyProxy {
     ) -> Result<RequestLogsPage, ProxyError> {
         let (_, retention_since) = self.request_logs_retention_window().await?;
         let since = Some(retention_since);
-        self.key_store
+        self.store()?
             .fetch_request_logs_page(
                 None,
                 since,
@@ -2055,7 +2065,7 @@ impl TavilyProxy {
     ) -> Result<RequestLogsCursorPage, ProxyError> {
         let (_, retention_since) = self.request_logs_retention_window().await?;
         let since = Some(since.unwrap_or(retention_since).max(retention_since));
-        self.key_store
+        self.store()?
             .fetch_request_logs_cursor_page(
                 None,
                 since,
@@ -2090,7 +2100,7 @@ impl TavilyProxy {
     ) -> Result<RequestLogsCatalog, ProxyError> {
         let (retention_days, retention_since) = self.request_logs_retention_window().await?;
         let since = Some(retention_since);
-        self.key_store
+        self.store()?
             .fetch_request_logs_catalog(
                 None,
                 since,
@@ -2115,18 +2125,18 @@ impl TavilyProxy {
         &self,
         log_id: i64,
     ) -> Result<Option<RequestLogBodiesRecord>, ProxyError> {
-        self.key_store.fetch_request_log_bodies(log_id).await
+        self.store()?.fetch_request_log_bodies(log_id).await
     }
 
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub async fn rebuild_request_log_catalog_for_test(&self) -> Result<(), ProxyError> {
-        self.key_store.rebuild_request_log_catalog_rollups().await
+        self.store()?.rebuild_request_log_catalog_rollups().await
     }
 
     /// Rebuild API-key request buckets from visible request logs.
     pub async fn rebuild_api_key_usage_buckets(&self) -> Result<(), ProxyError> {
-        self.key_store.rebuild_api_key_usage_buckets().await
+        self.store()?.rebuild_api_key_usage_buckets().await
     }
 
     /// 获取指定 key 在起始时间以来的汇总。
@@ -2135,7 +2145,7 @@ impl TavilyProxy {
         key_id: &str,
         since: i64,
     ) -> Result<ProxySummary, ProxyError> {
-        self.key_store.fetch_key_summary_since(key_id, since).await
+        self.store()?.fetch_key_summary_since(key_id, since).await
     }
 
     /// 获取指定 key 的最近日志（可选起始时间过滤）。
@@ -2147,7 +2157,7 @@ impl TavilyProxy {
     ) -> Result<Vec<RequestLogRecord>, ProxyError> {
         let (_, retention_since) = self.request_logs_retention_window().await?;
         let since = Some(since.unwrap_or(retention_since).max(retention_since));
-        self.key_store.fetch_key_logs(key_id, limit, since).await
+        self.store()?.fetch_key_logs(key_id, limit, since).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2166,7 +2176,7 @@ impl TavilyProxy {
     ) -> Result<RequestLogsPage, ProxyError> {
         let (_, retention_since) = self.request_logs_retention_window().await?;
         let since = Some(since.unwrap_or(retention_since).max(retention_since));
-        self.key_store
+        self.store()?
             .fetch_request_logs_page(
                 Some(key_id),
                 since,
@@ -2206,7 +2216,7 @@ impl TavilyProxy {
     ) -> Result<RequestLogsCursorPage, ProxyError> {
         let (_, retention_since) = self.request_logs_retention_window().await?;
         let since = Some(since.unwrap_or(retention_since).max(retention_since));
-        self.key_store
+        self.store()?
             .fetch_request_logs_cursor_page(
                 Some(key_id),
                 since,
@@ -2242,7 +2252,7 @@ impl TavilyProxy {
     ) -> Result<RequestLogsCatalog, ProxyError> {
         let (retention_days, retention_since) = self.request_logs_retention_window().await?;
         let since = Some(since.unwrap_or(retention_since).max(retention_since));
-        self.key_store
+        self.store()?
             .fetch_request_logs_catalog(
                 Some(key_id),
                 since,
@@ -2268,7 +2278,7 @@ impl TavilyProxy {
         key_id: &str,
         log_id: i64,
     ) -> Result<Option<RequestLogBodiesRecord>, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_key_request_log_bodies(key_id, log_id)
             .await
     }
@@ -2279,7 +2289,7 @@ impl TavilyProxy {
         page: i64,
         per_page: i64,
     ) -> Result<PaginatedApiKeyStickyUsers, ProxyError> {
-        self.key_store
+        self.store()?
             .fetch_key_sticky_users_page(key_id, page, per_page)
             .await
     }
@@ -2291,7 +2301,7 @@ impl TavilyProxy {
         let record = self.resolve_proxy_affinity_record(key_id, false).await?;
         let manager = self.forward_proxy.lock().await.clone();
         let live =
-            forward_proxy::build_forward_proxy_live_stats_response(self.key_store.pg()?, &manager)
+            forward_proxy::build_forward_proxy_live_stats_response(self.store()?.pg()?, &manager)
                 .await?;
         let mut nodes = Vec::new();
         for (role, proxy_key) in [

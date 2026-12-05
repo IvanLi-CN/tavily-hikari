@@ -2169,6 +2169,8 @@ pub enum ProxyError {
     },
     #[error("no API keys available in the store")]
     NoAvailableKeys,
+    #[error("key store is unavailable in this proxy role")]
+    StoreUnavailable,
     #[error("pinned MCP session key is unavailable")]
     PinnedMcpSessionUnavailable,
     #[error("database error: {0}")]
