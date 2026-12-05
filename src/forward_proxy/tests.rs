@@ -1683,11 +1683,16 @@ if __name__ == "__main__":
         .expect("create proxy");
         // A random closed port keeps the recorded attempt private to this test.
         let proxy_port = crate::tests::support::closed_loopback_port();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}/probe-{nonce}");
         let endpoint = ForwardProxyEndpoint::new_manual(
-            format!("http://127.0.0.1:{proxy_port}"),
+            proxy_url.clone(),
             "closed validation proxy".to_string(),
             ForwardProxyProtocol::Http,
-            Some(Url::parse(&format!("http://127.0.0.1:{proxy_port}")).expect("valid proxy url")),
+            Some(Url::parse(&proxy_url).expect("valid proxy url")),
             None,
         );
 
