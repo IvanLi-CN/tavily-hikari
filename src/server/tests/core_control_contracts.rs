@@ -76,6 +76,20 @@ fn static_dir(temp_dir: &tempfile::TempDir) -> PathBuf {
     dir
 }
 
+async fn status_without_auth(app: &Router, method: Method, path: &str) -> StatusCode {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("accept", "application/json")
+        .body(Body::empty())
+        .expect("test request");
+    app.clone()
+        .oneshot(request)
+        .await
+        .expect("router response")
+        .status()
+}
+
 async fn status_for(app: &Router, method: Method, path: &str) -> StatusCode {
     let request = Request::builder()
         .method(method)
@@ -364,7 +378,7 @@ async fn role_surfaces_keep_data_and_control_routes_separated() {
     );
     for path in ["/internal/v1/register", "/internal/v1/usage/batch"] {
         assert_eq!(
-            status_for(&control, Method::POST, path).await,
+            status_without_auth(&control, Method::POST, path).await,
             StatusCode::UNAUTHORIZED,
             "{path} must be mounted on the control role behind auth"
         );

@@ -1766,7 +1766,7 @@ mod serve_tests {
             (Method::POST, "/internal/v1/fleet/reconcile"),
         ] {
             assert_eq!(
-                status_for(&control_app, method.clone(), path).await,
+                status_without_auth(&control_app, method.clone(), path).await,
                 StatusCode::UNAUTHORIZED,
                 "control role must mount {method} {path} behind auth"
             );

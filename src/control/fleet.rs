@@ -1993,12 +1993,15 @@ mod tests {
             .last()
             .cloned()
             .expect("load");
-        assert_eq!(
-            core_route(&loaded)["handle"][0]["upstreams"]
-                .as_array()
-                .map(Vec::len),
-            Some(10)
-        );
+        let proxy = core_route(&loaded)["handle"]
+            .as_array()
+            .and_then(|handlers| {
+                handlers
+                    .iter()
+                    .find(|handler| handler["handler"] == "reverse_proxy")
+            })
+            .expect("reverse proxy handler");
+        assert_eq!(proxy["upstreams"].as_array().map(Vec::len), Some(10));
         assert!(
             fleet
                 .set_weights(WeightsRequest {
