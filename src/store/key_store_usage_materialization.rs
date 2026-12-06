@@ -345,6 +345,31 @@ impl KeyStore {
         Ok(MaterializeOutcome::Applied)
     }
 
+    /// Charges credits a core could not meter against its local lease journal.
+    ///
+    /// The core sends an excess `RequestEvent` (see
+    /// `CoreRuntime::settle_quota_charge`) instead of dropping the shortfall. Control is
+    /// the ledger of record, so this adds those credits to the same usage counters the
+    /// lease-settlement path feeds and claims the event marker in the same transaction.
+    pub(crate) async fn materialize_quota_excess_debt(
+        &self,
+        event_id: &str,
+        batch_id: &str,
+        scope: hikari_protocol::LeaseScope,
+        subject_id: &str,
+        credits: i64,
+        now: i64,
+    ) -> Result<MaterializeOutcome, ProxyError> {
+        let mut tx = self.begin_pg_write().await?;
+        if !claim_materialization(&mut tx, event_id, "quota_excess_debt", batch_id, now).await? {
+            tx.rollback().await?;
+            return Ok(MaterializeOutcome::AlreadyApplied);
+        }
+        add_consumed_credits_to_usage(&mut tx, scope, subject_id, credits, now).await?;
+        tx.commit().await?;
+        Ok(MaterializeOutcome::Applied)
+    }
+
     /// Applies one key-health transition. Every action is idempotent and shares the marker
     /// transaction with the existing key tables.
     pub(crate) async fn materialize_key_health(

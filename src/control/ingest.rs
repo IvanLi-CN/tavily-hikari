@@ -100,6 +100,9 @@ impl PostgresMaterializer {
                 Some(crate::core::OPERATIONAL_CLASS_REBALANCE_AUDIT) => {
                     self.rebalance_audit(batch_id, request).await
                 }
+                Some(crate::core::OPERATIONAL_CLASS_QUOTA_EXCESS_DEBT) => {
+                    self.quota_excess_debt(batch_id, request).await
+                }
                 _ if request.attempts.is_empty() => self
                     .store
                     .materialize_token_log(event_id, batch_id, request)
@@ -296,6 +299,54 @@ impl PostgresMaterializer {
             .map_err(|error| store_error("materialize rebalance audit", error))?;
         self.record_projection(batch_id, event, "rebalance_audit")
             .await
+    }
+
+    /// Charges credits a core could not meter locally.
+    ///
+    /// The core spools an excess `RequestEvent` when its lease journal cannot cover the
+    /// actual charge. Control is the ledger of record, so it adds those credits to the
+    /// same quota counters a lease settlement feeds, keyed by the event id so a replay of
+    /// the spool batch charges once. There is no request log and no lease row to update.
+    async fn quota_excess_debt(
+        &self,
+        batch_id: &str,
+        event: &hikari_protocol::RequestEvent,
+    ) -> Result<MaterializeOutcome, ControlError> {
+        let credits = event.credits.unwrap_or_default();
+        if credits <= 0 {
+            return self
+                .record_skipped(batch_id, event, "quota_excess_debt", "missing_credits")
+                .await;
+        }
+        let scope = if let Some(token_id) = event
+            .token_id
+            .as_deref()
+            .filter(|token_id| !token_id.trim().is_empty())
+        {
+            Some((hikari_protocol::LeaseScope::Token, token_id))
+        } else {
+            event
+                .account_id
+                .as_deref()
+                .filter(|account_id| !account_id.trim().is_empty())
+                .map(|account_id| (hikari_protocol::LeaseScope::User, account_id))
+        };
+        let Some((scope, subject_id)) = scope else {
+            return self
+                .record_skipped(batch_id, event, "quota_excess_debt", "missing_subject")
+                .await;
+        };
+        self.store
+            .materialize_quota_excess_debt(
+                &event.event_id,
+                batch_id,
+                scope,
+                subject_id,
+                credits,
+                self.store.backend_time.now_ts(),
+            )
+            .await
+            .map_err(|error| store_error("materialize quota excess debt", error))
     }
 
     async fn record_projection(
@@ -682,7 +733,11 @@ mod tests {
     }
 
     fn request_event(id: &str) -> Event {
-        Event::RequestEvent(RequestEvent {
+        Event::RequestEvent(request_event_body(id))
+    }
+
+    fn request_event_body(id: &str) -> RequestEvent {
+        RequestEvent {
             event_id: id.to_string(),
             request_id: Some("req-1".to_string()),
             occurred_at: None,
@@ -722,7 +777,7 @@ mod tests {
             body_state: None,
             body_dropped_reason: None,
             attempts: Vec::new(),
-        })
+        }
     }
 
     #[test]
@@ -764,6 +819,159 @@ mod tests {
     fn unsettlement_events_pass_validation() {
         let batch = envelope(vec![request_event("evt-1")]);
         validate_events(&batch).expect("valid request event");
+    }
+
+    // PostgreSQL coverage. Skipped (with a printed note) when TAVILY_TEST_PG_URL is unset.
+    // The materializer is built directly: these tests pin the projections, not the router.
+
+    async fn pg_materializer() -> Option<(crate::store::KeyStore, sqlx::PgPool)> {
+        let url = crate::tests::support::pg_test_database_url()?;
+        crate::tests::support::apply_pg_test_migrations(&url).await;
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect postgres");
+        let store =
+            crate::store::KeyStore::new_postgres_with_time(&url, crate::BackendTime::system())
+                .await
+                .expect("open store");
+        Some((store, pool))
+    }
+
+    async fn seed_user(pool: &sqlx::PgPool, user_id: &str, now: i64) {
+        sqlx::query(
+            "INSERT INTO core.users (id, active, created_at, updated_at) \
+             VALUES ($1, 1, $2, $2)",
+        )
+        .bind(user_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .expect("seed user");
+    }
+
+    async fn seed_lease(pool: &sqlx::PgPool, lease_id: &str, user_id: &str, now: i64) {
+        sqlx::query(
+            "INSERT INTO control.core_quota_leases \
+             (lease_id, request_id, instance_id, scope, subject_id, snapshot_revision, \
+              window_start, window_end, granted_credits, granted_raw_requests, \
+              granted_business_calls, expires_at, created_at, updated_at) \
+             VALUES ($1, $2, 'core-1', 'user', $3, 1, $4, $5, 100, 0, 0, $6, $7, $7)",
+        )
+        .bind(lease_id)
+        .bind(format!("req-{lease_id}"))
+        .bind(user_id)
+        .bind(now - 60)
+        .bind(now + 32 * 24 * 60 * 60)
+        .bind(now + 3_600)
+        .bind(now)
+        .execute(pool)
+        .await
+        .expect("seed lease");
+    }
+
+    async fn day_usage(pool: &sqlx::PgPool, user_id: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COALESCE(SUM(count), 0)::bigint FROM core.account_usage_buckets \
+             WHERE user_id = $1 AND granularity = 'day'",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .expect("day usage")
+    }
+
+    /// A terminal charge retried after a later failure reuses the settlement id derived
+    /// from the reservation. Control must apply the ledger and usage exactly once even
+    /// when the retry arrives in a separate batch.
+    #[tokio::test]
+    async fn duplicate_settlement_event_ids_apply_once() {
+        let Some((store, pool)) = pg_materializer().await else {
+            return;
+        };
+        let user_id = format!("usr-dup-{}", uuid::Uuid::new_v4().simple());
+        let lease_id = format!("lease-dup-{}", uuid::Uuid::new_v4().simple());
+        let now = 1_800_000_000_i64;
+        seed_user(&pool, &user_id, now).await;
+        seed_lease(&pool, &lease_id, &user_id, now).await;
+
+        let event_id = format!("settle-res-{}-{lease_id}", uuid::Uuid::new_v4().simple());
+        let settlement = UsageEvent::LeaseSettlement(hikari_protocol::LeaseSettlement {
+            event_id: event_id.clone(),
+            lease_id: lease_id.clone(),
+            scope: LeaseScope::User,
+            subject_id: user_id.clone(),
+            consumed: QuotaAmounts {
+                credits: 10,
+                raw_requests: 0,
+                business_calls: 0,
+            },
+            released: QuotaAmounts {
+                credits: 90,
+                raw_requests: 0,
+                business_calls: 0,
+            },
+            reason: Some("request_charge".to_string()),
+        });
+        let materializer = PostgresMaterializer::new(std::sync::Arc::new(store));
+        for batch_id in ["batch-dup-1", "batch-dup-2"] {
+            let report = materializer
+                .materialize(&envelope(vec![settlement.clone()]))
+                .await
+                .expect("materialize");
+            assert_eq!(report.state, "applied", "{batch_id}");
+        }
+        let ledger = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT consumed_credits, released_credits FROM control.core_quota_leases \
+             WHERE lease_id = $1",
+        )
+        .bind(&lease_id)
+        .fetch_one(&pool)
+        .await
+        .expect("ledger row");
+        assert_eq!(ledger, (10, 90), "the retried settlement applies once");
+        assert_eq!(day_usage(&pool, &user_id).await, 10);
+    }
+
+    /// Credits a core could not meter locally arrive as an excess debt event. Control must
+    /// charge them to the same quota counters and apply a replay once.
+    #[tokio::test]
+    async fn quota_excess_debt_charges_usage_once() {
+        let Some((store, pool)) = pg_materializer().await else {
+            return;
+        };
+        let user_id = format!("usr-debt-{}", uuid::Uuid::new_v4().simple());
+        let now = 1_800_000_000_i64;
+        seed_user(&pool, &user_id, now).await;
+
+        let event_id = format!("debt-res-{}-user-{user_id}", uuid::Uuid::new_v4().simple());
+        let debt = UsageEvent::RequestEvent(hikari_protocol::RequestEvent {
+            event_id: event_id.clone(),
+            request_id: Some("res-debt".to_string()),
+            token_id: None,
+            account_id: Some(user_id.clone()),
+            credits: Some(20),
+            operational_class: Some(crate::core::OPERATIONAL_CLASS_QUOTA_EXCESS_DEBT.to_string()),
+            ..request_event_body(&event_id)
+        });
+        let materializer = PostgresMaterializer::new(std::sync::Arc::new(store));
+        for _ in 0..2 {
+            let report = materializer
+                .materialize(&envelope(vec![debt.clone()]))
+                .await
+                .expect("materialize");
+            assert_eq!(report.state, "applied");
+        }
+        assert_eq!(
+            day_usage(&pool, &user_id).await,
+            20,
+            "the debt is charged exactly once"
+        );
+        let logs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM observability.request_logs WHERE request_user_id = $1",
+        )
+        .bind(&user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("request logs");
+        assert_eq!(logs, 0, "debt is not a request log");
     }
 
     #[test]

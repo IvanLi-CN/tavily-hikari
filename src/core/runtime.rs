@@ -63,6 +63,17 @@ pub const OPERATIONAL_CLASS_RECONCILIATION_USAGE: &str = "reconciliation_usage";
 pub const OPERATIONAL_CLASS_RECONCILIATION_RESEARCH_TERMINAL: &str =
     "reconciliation_research_terminal";
 pub const OPERATIONAL_CLASS_REBALANCE_AUDIT: &str = "rebalance_audit";
+/// `RequestEvent.operational_class` for credits the local lease journal could not meter.
+///
+/// A terminal charge whose actual usage exceeds the reservation is first paid from the
+/// remaining local capacity. When that capacity is short, the uncovered credits are
+/// written to the usage spool as a durable IOU instead of being dropped: `credits`
+/// carries the excess, `token_id` names the billed token, `account_id` names the bound
+/// account when the charge belongs to account scope, and `request_id` carries the
+/// reservation id. The control materializer charges it through the same usage counters
+/// a lease settlement uses. This is the smallest existing wire shape: no protocol field
+/// is added, and the event is never written as a request log.
+pub const OPERATIONAL_CLASS_QUOTA_EXCESS_DEBT: &str = "quota_excess_debt";
 const LEASE_DIR: &str = "leases";
 
 #[derive(Debug, Clone)]
@@ -398,22 +409,33 @@ impl CoreRuntime {
         }
     }
 
+    /// Settles a reservation and spools its settlements only on the first application.
+    ///
+    /// A retried terminal charge returns the recorded settlements from the journal, but
+    /// the spool is append-only: writing them again would duplicate event ids inside one
+    /// later batch, which control rejects wholesale. Control's marker on the first
+    /// attempt is the idempotency authority.
     pub fn settle_lease(
         &self,
         reservation: &LeaseReservation,
         actual: QuotaAmounts,
         reason: Option<&str>,
     ) -> io::Result<Vec<LeaseSettlement>> {
-        let settlements = self.leases.settle(reservation, actual, reason, now_ts())?;
-        for settlement in settlements.clone() {
-            self.record_usage(UsageEvent::LeaseSettlement(settlement));
+        let (settlements, replayed) =
+            self.leases
+                .settle_once(reservation, actual, reason, now_ts())?;
+        if !replayed {
+            for settlement in &settlements {
+                self.record_usage(UsageEvent::LeaseSettlement(settlement.clone()));
+            }
         }
         Ok(settlements)
     }
 
     /// Settles one preflight reservation with the request's actual usage and spools the
     /// resulting lease settlement. Any usage above the reservation is charged from the
-    /// remaining local capacity so an underestimated request is still metered.
+    /// remaining local capacity so an underestimated request is still metered; whatever
+    /// that capacity cannot cover is spooled as a durable debt event for control.
     pub fn settle_quota_charge(
         &self,
         token_id: &str,
@@ -421,23 +443,102 @@ impl CoreRuntime {
         reservation: &LeaseReservation,
         now: i64,
     ) -> io::Result<()> {
+        // A retried terminal charge replays the recorded settlement instead of releasing
+        // the reservation again. The spool is append-only, so a replay is not re-spooled:
+        // the first attempt already wrote the same deterministic ids, and a repeated
+        // event id inside one batch is rejected by control.
         let settlements = self.settle_lease(reservation, actual, Some("request_charge"))?;
         let applied = settlements
             .iter()
             .map(|settlement| settlement.consumed.credits)
             .sum::<i64>();
         let excess = (actual.credits - applied).max(0);
-        if excess > 0 {
-            self.consume_quota_amounts(
-                token_id,
-                QuotaAmounts {
-                    credits: excess,
-                    raw_requests: 0,
-                    business_calls: 0,
-                },
-                None,
+        if excess <= 0 {
+            return Ok(());
+        }
+        let Some(token) = self.token_entry(token_id) else {
+            tracing::warn!(
+                component = "core",
+                event = "quota_excess_debt_unattributed",
+                token_id = %token_id,
+                credits = excess,
+                "excess credits could not be attributed to a configured token"
+            );
+            return Ok(());
+        };
+        let account = token
+            .user_id
+            .as_deref()
+            .and_then(|user_id| self.account_entry(user_id));
+        let window_start = month_start_utc(now);
+        // Only the scopes that are actually metered need the excess charge. A bound
+        // token meters its account; an unbound token meters itself.
+        if let Some(account) = account
+            .as_ref()
+            .filter(|account| account.scope_mode == ScopeMode::Limited && account.enabled)
+        {
+            self.charge_quota_excess(
+                LeaseScope::User,
+                &account.id,
+                excess,
+                reservation,
+                window_start,
                 now,
             )?;
+        }
+        if token.scope_mode == ScopeMode::Limited {
+            self.charge_quota_excess(
+                LeaseScope::Token,
+                &token.id,
+                excess,
+                reservation,
+                window_start,
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Charges credits above the reservation from the remaining local capacity.
+    ///
+    /// Whatever the local journal takes is spooled as an `excess` lease settlement; the
+    /// rest is spooled as a [`OPERATIONAL_CLASS_QUOTA_EXCESS_DEBT`] event so control
+    /// charges it later. Both event ids derive from the reservation, and the journal
+    /// records the taken amount, so a retried terminal charge does not consume twice.
+    fn charge_quota_excess(
+        &self,
+        scope: LeaseScope,
+        subject_id: &str,
+        excess: i64,
+        reservation: &LeaseReservation,
+        window_start: i64,
+        now: i64,
+    ) -> io::Result<()> {
+        let charge = self.leases.consume_excess(
+            &reservation.reservation_id,
+            scope,
+            subject_id,
+            excess,
+            window_start,
+            now,
+        )?;
+        // A replayed charge already wrote its settlements and debt; the spool is
+        // append-only and duplicate ids would be rejected with the whole batch.
+        if charge.replayed {
+            return Ok(());
+        }
+        for settlement in charge.settlements {
+            self.record_usage(UsageEvent::LeaseSettlement(settlement));
+        }
+        let uncovered = (excess - charge.consumed_credits).max(0);
+        if uncovered > 0 {
+            self.record_usage(UsageEvent::RequestEvent(quota_excess_debt_event(
+                reservation,
+                scope,
+                subject_id,
+                uncovered,
+                now,
+            )));
         }
         Ok(())
     }
@@ -2204,6 +2305,73 @@ fn month_start_utc(now: i64) -> i64 {
         .unwrap_or(now)
 }
 
+/// Builds the durable IOU for credits the local lease journal could not meter.
+///
+/// The `RequestEvent` shape is reused instead of adding a protocol variant: `credits`
+/// carries the excess, `token_id` or `account_id` names the billed subject, and
+/// `request_id` carries the reservation id that produced it. Control keys the event on
+/// `event_id`, so the same reservation always maps to one charge per scope.
+fn quota_excess_debt_event(
+    reservation: &LeaseReservation,
+    scope: LeaseScope,
+    subject_id: &str,
+    credits: i64,
+    now: i64,
+) -> hikari_protocol::RequestEvent {
+    let (token_id, account_id) = match scope {
+        LeaseScope::User => (None, Some(subject_id.to_string())),
+        LeaseScope::Token => (Some(subject_id.to_string()), None),
+    };
+    hikari_protocol::RequestEvent {
+        event_id: format!(
+            "debt-{}-{}-{subject_id}",
+            reservation.reservation_id,
+            match scope {
+                LeaseScope::User => "user",
+                LeaseScope::Token => "token",
+            }
+        ),
+        request_id: Some(reservation.reservation_id.clone()),
+        occurred_at: Some(rfc3339(now)),
+        token_id,
+        account_id,
+        quota_leases: Vec::new(),
+        method: None,
+        path: None,
+        endpoint: None,
+        request_kind: None,
+        gateway_mode: None,
+        experiment_variant: None,
+        proxy_session_id: None,
+        routing_subject_hash: None,
+        outcome: crate::OUTCOME_SUCCESS.to_string(),
+        http_status: None,
+        tavily_status: None,
+        failure_kind: None,
+        credits: Some(credits),
+        latency_ms: None,
+        ttfb_ms: None,
+        request_bytes: None,
+        response_bytes: None,
+        fallback_reason: None,
+        operational_class: Some(OPERATIONAL_CLASS_QUOTA_EXCESS_DEBT.to_string()),
+        remote_addr: None,
+        client_ip: None,
+        client_ip_source: None,
+        client_ip_trusted: None,
+        ip_headers: Vec::new(),
+        forwarded_headers: Vec::new(),
+        dropped_headers: Vec::new(),
+        request_body_sha256: None,
+        response_body_sha256: None,
+        request_body_bytes: None,
+        response_body_bytes: None,
+        body_state: None,
+        body_dropped_reason: None,
+        attempts: Vec::new(),
+    }
+}
+
 fn month_end_utc(now: i64) -> i64 {
     use chrono::{Datelike, TimeZone};
     let time = Utc.timestamp_opt(now, 0).single().unwrap_or_else(Utc::now);
@@ -2241,6 +2409,7 @@ fn env_u64(key: &str, default: u64, min: u64) -> u64 {
 mod tests {
     use super::*;
     use crate::core::cache::compute_config_hash;
+    use hikari_protocol::QuotaLease;
 
     async fn mock_control(status: axum::http::StatusCode) -> String {
         use axum::response::IntoResponse;
@@ -2418,6 +2587,147 @@ mod tests {
             runtime.select_key(None, now).map(|key| key.id) != Some("key-backoff".to_string()),
             "rotation still skips a backed-off key"
         );
+    }
+
+    /// An excess charge that outgrows the local lease journal must still reach control:
+    /// the uncovered credits become a durable debt event, and a retry of the same
+    /// reservation neither consumes nor spools again.
+    #[test]
+    fn settle_quota_charge_spools_uncovered_excess_as_debt() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let runtime = runtime(dir.path());
+        let now = now_ts();
+        let mut snapshot = snapshot(1, now, true);
+        snapshot.tokens = vec![ConfigToken {
+            id: "tok-excess".to_string(),
+            secret_sha256: format!("sha256:{:x}", Sha256::digest(b"th-tok-excess-secret")),
+            enabled: true,
+            user_id: None,
+            scope_mode: ScopeMode::Limited,
+            limits: None,
+        }];
+        snapshot.accounts = Vec::new();
+        snapshot.config_hash = compute_config_hash(&snapshot);
+        let raw = serde_json::to_vec(&snapshot).expect("json");
+        runtime
+            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
+            .expect("apply");
+
+        // The lease journal lives in the same state directory; stop the runtime first so
+        // the test can write the grant and reservation directly.
+        let window = QuotaWindow {
+            month_start: month_start_utc(now),
+            month_end: month_end_utc(now),
+        };
+        let mut reservation = LeaseReservation::default();
+        drop(runtime);
+        let dir_leases = dir.path().join("leases");
+        {
+            let mut journal = super::super::lease::LeaseJournal::open(
+                &dir_leases,
+                super::super::lease::DEFAULT_LEASE_JOURNAL_BYTES,
+                now,
+            )
+            .expect("journal");
+            journal
+                .grant(
+                    &QuotaLease {
+                        scope: LeaseScope::Token,
+                        subject_id: "tok-excess".to_string(),
+                        lease_id: "lease-excess".to_string(),
+                        granted: QuotaAmounts {
+                            credits: 100,
+                            raw_requests: 10,
+                            business_calls: 10,
+                        },
+                        expires_at: now + 600,
+                    },
+                    window,
+                    now,
+                )
+                .expect("grant");
+            journal
+                .consume(
+                    "lease-excess",
+                    QuotaAmounts {
+                        credits: 100,
+                        raw_requests: 1,
+                        business_calls: 1,
+                    },
+                    None,
+                    now,
+                )
+                .expect("reserve");
+        }
+        let runtime = CoreRuntime::open(CoreRuntimeConfig::offline(
+            dir.path().to_path_buf(),
+            "instance-1",
+        ))
+        .expect("reopen");
+        reservation
+            .consumptions
+            .push(super::super::lease::LeaseConsumption {
+                lease_id: "lease-excess".to_string(),
+                scope: LeaseScope::Token,
+                subject_id: "tok-excess".to_string(),
+                consumed: QuotaAmounts {
+                    credits: 100,
+                    raw_requests: 1,
+                    business_calls: 1,
+                },
+            });
+
+        let actual = QuotaAmounts {
+            credits: 120,
+            raw_requests: 1,
+            business_calls: 1,
+        };
+        runtime
+            .settle_quota_charge("tok-excess", actual, &reservation, now)
+            .expect("first settlement");
+        runtime
+            .settle_quota_charge("tok-excess", actual, &reservation, now + 1)
+            .expect("retried settlement");
+
+        let events = runtime
+            .spool()
+            .replay()
+            .expect("spool")
+            .into_iter()
+            .map(|record| record.event)
+            .collect::<Vec<_>>();
+        let debts = events
+            .iter()
+            .filter_map(|event| match event {
+                UsageEvent::RequestEvent(request)
+                    if request.operational_class.as_deref()
+                        == Some(OPERATIONAL_CLASS_QUOTA_EXCESS_DEBT) =>
+                {
+                    Some(request)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(debts.len(), 1, "one debt event per reservation: {events:?}");
+        assert_eq!(
+            debts[0].credits,
+            Some(20),
+            "the uncovered excess is recorded"
+        );
+        assert_eq!(debts[0].token_id.as_deref(), Some("tok-excess"));
+        assert_eq!(
+            debts[0].request_id.as_deref(),
+            Some(reservation.reservation_id.as_str())
+        );
+        assert_eq!(
+            debts[0].event_id,
+            format!("debt-{}-token-tok-excess", reservation.reservation_id)
+        );
+        let settlements = events
+            .iter()
+            .filter(|event| matches!(event, UsageEvent::LeaseSettlement(_)))
+            .count();
+        assert_eq!(settlements, 1, "the retried settle does not re-spool");
     }
 
     #[test]
