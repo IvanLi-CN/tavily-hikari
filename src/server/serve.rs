@@ -323,7 +323,16 @@ async fn serve_with_shutdown(
             "linuxdo credit configuration loaded"
         );
     }
-    let router = build_app_router(state.clone(), role, blog_runtime_cors);
+    let control_plane = if mounts_internal_control_plane(role) {
+        let control_plane = Arc::new(
+            tavily_hikari::control::ControlPlane::from_proxy(&state.proxy),
+        );
+        control_plane.spawn_fleet_startup();
+        Some(control_plane)
+    } else {
+        None
+    };
+    let router = build_app_router(state.clone(), role, blog_runtime_cors, control_plane);
 
     // Reuse the same bounded singleflight that serves cold dashboard reads so
     // the first external clients after a rolling restart inherit its head
@@ -385,14 +394,9 @@ async fn serve_with_shutdown(
     .with_graceful_shutdown(async move {
         shutdown.await;
         if let Some(core) = shutdown_state.proxy.core_runtime() {
-            if let Err(error) = core.begin_drain() {
-                tracing::warn!(
-                    component = "shutdown",
-                    event = "core_drain_persist_failed",
-                    err = %error,
-                    "failed to persist the core draining state"
-                );
-            }
+            // A graceful process stop is not an authoritative control drain. Persisting
+            // `draining` here would make a Docker/host restart fail closed forever; the
+            // control drain endpoint writes the durable desired state instead.
             core.shutdown().await;
         }
         if role.serves_control() {
@@ -766,7 +770,7 @@ fn build_control_router(blog_runtime_cors: CorsLayer) -> Router<Arc<AppState>> {
         .route("/assets/*path", get(serve_asset))
 }
 
-fn build_data_router() -> Router<Arc<AppState>> {
+fn build_data_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/mcp", any(proxy_handler))
         .route("/mcp/*path", any(mcp_subpath_reject_handler))
@@ -779,6 +783,28 @@ fn build_data_router() -> Router<Arc<AppState>> {
             "/api/tavily/research/:request_id",
             get(tavily_http_research_result),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            core_admission_gate,
+        ))
+}
+
+async fn core_admission_gate(
+    State(state): State<Arc<AppState>>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if let Some(core) = state.proxy.core_runtime()
+        && core.desired_state() != hikari_protocol::DesiredState::Active
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "core is draining
+",
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 /// Internal core/control endpoints belong to the dedicated control role only; the
@@ -792,15 +818,23 @@ fn mounts_core_plane(role: Role) -> bool {
     role == Role::Core
 }
 
-fn build_app_router(state: Arc<AppState>, role: Role, blog_runtime_cors: CorsLayer) -> Router {
+fn build_app_router(
+    state: Arc<AppState>,
+    role: Role,
+    blog_runtime_cors: CorsLayer,
+    control_plane: Option<Arc<tavily_hikari::control::ControlPlane>>,
+) -> Router {
     let mut router = Router::<Arc<AppState>>::new();
     if role.serves_control() {
         router = router.merge(build_control_router(blog_runtime_cors));
     }
     if mounts_internal_control_plane(role) {
-        let control_plane = Arc::new(
-            tavily_hikari::control::ControlPlane::from_proxy(&state.proxy),
-        );
+        let control_plane = control_plane
+            .unwrap_or_else(|| {
+                Arc::new(tavily_hikari::control::ControlPlane::from_proxy(
+                    &state.proxy,
+                ))
+            });
         tracing::info!(
             component = "startup",
             event = "control_internal_plane_mounted",
@@ -811,7 +845,7 @@ fn build_app_router(state: Arc<AppState>, role: Role, blog_runtime_cors: CorsLay
         router = router.merge(tavily_hikari::control::internal_router(control_plane));
     }
     if mounts_core_plane(role) {
-        router = router
+        let core_internal = Router::new()
             .route(
                 tavily_hikari::core::api::META_PATH,
                 get(core_meta_endpoint),
@@ -819,10 +853,16 @@ fn build_app_router(state: Arc<AppState>, role: Role, blog_runtime_cors: CorsLay
             .route(
                 tavily_hikari::core::api::STATUS_PATH,
                 get(core_status_endpoint),
-            );
+            )
+            .route(
+                tavily_hikari::core::api::DRAIN_PATH,
+                post(core_drain_endpoint),
+            )
+            .layer(axum::middleware::from_fn(require_core_drain_token));
+        router = router.merge(core_internal);
     }
     if role.serves_core() {
-        router = router.merge(build_data_router());
+        router = router.merge(build_data_router(state.clone()));
     }
     router = router
         .route("/healthz", get(healthz_probe))
@@ -881,6 +921,63 @@ async fn core_status_endpoint(
 ) -> Result<Json<tavily_hikari::core::CoreStatus>, StatusCode> {
     let core = state.proxy.core_runtime().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(tavily_hikari::core::api::status(&core)))
+}
+
+async fn require_core_drain_token(
+    request: axum::http::Request<Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if tavily_hikari::core::api::internal_authorized(request.headers()) {
+        return next.run(request).await;
+    }
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        Json(hikari_protocol::ErrorEnvelope {
+            protocol_version: hikari_protocol::PROTOCOL_VERSION,
+            code: "unauthorized".to_string(),
+            message: "missing or invalid core internal bearer token".to_string(),
+            retryable: false,
+            details: serde_json::Value::Null,
+        }),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::WWW_AUTHENTICATE,
+        axum::http::HeaderValue::from_static("Bearer"),
+    );
+    response
+}
+
+async fn core_drain_endpoint(
+    State(state): State<Arc<AppState>>,
+    payload: Result<
+        Json<tavily_hikari::core::api::DrainRequest>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> axum::response::Response {
+    let Some(core) = state.proxy.core_runtime() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let request = match payload {
+        Ok(Json(request)) => request,
+        Err(rejection) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(hikari_protocol::ErrorEnvelope {
+                    protocol_version: hikari_protocol::PROTOCOL_VERSION,
+                    code: "invalid_payload".to_string(),
+                    message: rejection.body_text(),
+                    retryable: false,
+                    details: serde_json::Value::Null,
+                }),
+            )
+                .into_response();
+        }
+    };
+    match tavily_hikari::core::api::drain(&core, request) {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => (error.status(), Json(error.envelope())).into_response(),
+    }
 }
 
 async fn supports_html(headers: &HeaderMap) -> bool {
@@ -1229,6 +1326,11 @@ mod serve_tests {
         static_dir: Option<PathBuf>,
         dev_open_admin: bool,
     ) -> Arc<AppState> {
+        if std::env::var_os("CORE_CONTROL_TOKEN").is_none() {
+            // Bin integration tests compile the library without cfg(test); give the
+            // internal-route middleware a deterministic credential for this process.
+            unsafe { std::env::set_var("CORE_CONTROL_TOKEN", "test-core-control-token") };
+        }
         let db_str = db_path.to_string_lossy().to_string();
         let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
             .await
@@ -1251,10 +1353,24 @@ mod serve_tests {
         })
     }
 
+    async fn status_without_auth(app: &Router, method: Method, path: &str) -> StatusCode {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .expect("test request");
+        app.clone()
+            .oneshot(request)
+            .await
+            .expect("router response")
+            .status()
+    }
+
     async fn status_for(app: &Router, method: Method, path: &str) -> StatusCode {
         let request = Request::builder()
             .method(method)
             .uri(path)
+            .header("authorization", "Bearer test-core-control-token")
             .body(Body::empty())
             .expect("test request");
         app.clone()
@@ -1268,6 +1384,9 @@ mod serve_tests {
         state_dir: &std::path::Path,
         runtime: Arc<tavily_hikari::core::CoreRuntime>,
     ) -> Arc<AppState> {
+        if std::env::var_os("CORE_CONTROL_TOKEN").is_none() {
+            unsafe { std::env::set_var("CORE_CONTROL_TOKEN", "test-core-control-token") };
+        }
         let database_path = state_dir.join("unused.db").to_string_lossy().to_string();
         let proxy = TavilyProxy::for_core(
             DEFAULT_UPSTREAM,
@@ -1319,6 +1438,7 @@ mod serve_tests {
             state,
             Role::Control,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
 
         assert_eq!(
@@ -1355,6 +1475,7 @@ mod serve_tests {
             state,
             Role::Core,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
 
         assert_eq!(
@@ -1422,7 +1543,12 @@ mod serve_tests {
     async fn all_role_serves_both_planes_without_route_conflicts() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let state = build_role_test_state(&temp_dir.path().join("all-role.db"), None, false).await;
-        let app = build_app_router(state, Role::All, public_blog_runtime_cors_layer(Vec::new()));
+        let app = build_app_router(
+            state,
+            Role::All,
+            public_blog_runtime_cors_layer(Vec::new()),
+            None,
+        );
 
         assert_eq!(
             status_for(&app, Method::GET, "/api/version").await,
@@ -1483,11 +1609,13 @@ mod serve_tests {
             state,
             Role::Core,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
 
         let meta = Request::builder()
             .method(Method::GET)
             .uri("/internal/v1/meta")
+            .header("authorization", "Bearer test-core-control-token")
             .body(Body::empty())
             .expect("meta request");
         let response = app.clone().oneshot(meta).await.expect("meta response");
@@ -1496,6 +1624,7 @@ mod serve_tests {
         let status = Request::builder()
             .method(Method::GET)
             .uri("/internal/v1/status")
+            .header("authorization", "Bearer test-core-control-token")
             .body(Body::empty())
             .expect("status request");
         let response = app.clone().oneshot(status).await.expect("status response");
@@ -1528,6 +1657,7 @@ mod serve_tests {
             state,
             Role::Core,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
 
         assert_eq!(
@@ -1618,6 +1748,7 @@ mod serve_tests {
             control_state,
             Role::Control,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
         for (method, path) in [
             (Method::GET, "/internal/v1/config"),
@@ -1625,9 +1756,17 @@ mod serve_tests {
             (Method::POST, "/internal/v1/heartbeat"),
             (Method::POST, "/internal/v1/quota/lease"),
             (Method::POST, "/internal/v1/usage/batch"),
+            (Method::GET, "/internal/v1/fleet/instances"),
+            (Method::POST, "/internal/v1/fleet/releases"),
+            (Method::POST, "/internal/v1/fleet/deploy"),
+            (Method::POST, "/internal/v1/fleet/weights"),
+            (Method::POST, "/internal/v1/fleet/drain"),
+            (Method::POST, "/internal/v1/fleet/rollback"),
+            (Method::POST, "/internal/v1/fleet/prune"),
+            (Method::POST, "/internal/v1/fleet/reconcile"),
         ] {
             assert_eq!(
-                status_for(&control_app, method.clone(), path).await,
+                status_without_auth(&control_app, method.clone(), path).await,
                 StatusCode::UNAUTHORIZED,
                 "control role must mount {method} {path} behind auth"
             );
@@ -1643,6 +1782,7 @@ mod serve_tests {
             core_state,
             Role::Core,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
         let all_state = build_role_test_state(
             &temp_dir.path().join("internal-all.db"),
@@ -1654,6 +1794,7 @@ mod serve_tests {
             all_state,
             Role::All,
             public_blog_runtime_cors_layer(Vec::new()),
+            None,
         );
         for app in [&core_app, &all_app] {
             for (method, path) in [
@@ -1667,5 +1808,16 @@ mod serve_tests {
                 );
             }
         }
+
+        assert_eq!(
+            status_without_auth(&core_app, Method::POST, "/internal/v1/drain").await,
+            StatusCode::UNAUTHORIZED,
+            "core drain must stay behind the control bearer token"
+        );
+        assert_eq!(
+            status_for(&all_app, Method::POST, "/internal/v1/drain").await,
+            StatusCode::NOT_FOUND,
+            "the combined role keeps the rollback data plane and mounts no drain route"
+        );
     }
 }

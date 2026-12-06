@@ -14,12 +14,17 @@
 mod affinity;
 mod api;
 mod auth;
+mod caddy;
 mod config;
+mod docker;
 mod error;
+pub(crate) mod fleet;
 mod ingest;
 mod lease;
+mod transport;
 
 pub use api::router as internal_router;
+pub(crate) use auth::is_authorized;
 pub(crate) use error::ControlError;
 pub(crate) use ingest::UsageMaterializer;
 
@@ -27,12 +32,14 @@ use std::sync::Arc;
 
 use hikari_protocol::LeasePolicy;
 use sqlx::PgPool;
+use tracing::warn;
 
 use crate::TavilyProxy;
 use crate::store::KeyStore;
 
 /// Environment variable carrying the bearer token accepted by the internal endpoints.
 pub(crate) const CONTROL_TOKEN_ENV: &str = "CORE_CONTROL_TOKEN";
+pub(crate) const FLEET_TOKEN_ENV: &str = "HIKARI_FLEET_TOKEN";
 
 const DEFAULT_GRANT_BLOCK_CREDITS: i64 = 100;
 const DEFAULT_GRANT_BLOCK_RAW_REQUESTS: i64 = 50;
@@ -53,11 +60,13 @@ pub struct ControlPlane {
     pg: Option<PgPool>,
     store: Option<Arc<KeyStore>>,
     token: Option<String>,
+    fleet_token: Option<String>,
     policy: LeasePolicy,
     config_ttl_secs: i64,
     upstream_mcp_url: String,
     upstream_http_base: String,
     materializer: Arc<dyn UsageMaterializer>,
+    fleet: Option<Arc<fleet::Fleet>>,
 }
 
 impl ControlPlane {
@@ -74,10 +83,23 @@ impl ControlPlane {
         let pg = store.pg_pool.clone();
         let materializer: Arc<dyn UsageMaterializer> =
             Arc::new(ingest::PostgresMaterializer::new(store.clone()));
+        let fleet = match fleet::Fleet::from_env(pg.clone()) {
+            Ok(fleet) => fleet,
+            Err(error) => {
+                warn!(
+                    component = "control",
+                    event = "fleet_placement_disabled",
+                    err = %error,
+                    "core fleet placement is disabled by configuration"
+                );
+                None
+            }
+        };
         Self {
             pg,
             store: Some(store),
             token: env_non_empty(CONTROL_TOKEN_ENV),
+            fleet_token: env_non_empty(FLEET_TOKEN_ENV),
             policy: LeasePolicy {
                 grant_block_credits: DEFAULT_GRANT_BLOCK_CREDITS,
                 grant_block_raw_requests: DEFAULT_GRANT_BLOCK_RAW_REQUESTS,
@@ -95,6 +117,7 @@ impl ControlPlane {
             upstream_http_base: env_non_empty("TAVILY_HTTP_BASE")
                 .unwrap_or_else(|| DEFAULT_UPSTREAM_HTTP_BASE.to_string()),
             materializer,
+            fleet,
         }
     }
 
@@ -124,6 +147,10 @@ impl ControlPlane {
         self.token.as_deref()
     }
 
+    pub(crate) fn fleet_token(&self) -> Option<&str> {
+        self.fleet_token.as_deref()
+    }
+
     pub(crate) fn policy(&self) -> &LeasePolicy {
         &self.policy
     }
@@ -144,6 +171,92 @@ impl ControlPlane {
         self.materializer.as_ref()
     }
 
+    /// Fleet placement and the Caddy edge are optional: the control plane still serves
+    /// its other internal routes when `HIKARI_DOCKER_HOST` is not configured.
+    pub(crate) fn fleet(&self) -> Result<&Arc<fleet::Fleet>, ControlError> {
+        self.fleet.as_ref().ok_or_else(|| {
+            ControlError::unavailable(
+                "core fleet placement is not configured (set HIKARI_DOCKER_HOST)",
+            )
+        })
+    }
+
+    /// Startup reconciliation for the fleet; `None` when placement is not configured.
+    async fn startup_fleet(&self) -> Result<Option<fleet::StartupReport>, ControlError> {
+        let Some(fleet) = self.fleet.as_ref() else {
+            return Ok(None);
+        };
+        fleet.startup().await.map(Some)
+    }
+
+    /// Reconciles the fleet in the background so Docker or Caddy failures never block
+    /// the control listener. Called once from the control startup path.
+    pub fn spawn_fleet_startup(self: &Arc<Self>) {
+        const ATTEMPTS: usize = 5;
+        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+        let plane = self.clone();
+        tokio::spawn(async move {
+            // Docker and Caddy may still be booting when control starts; retry the
+            // idempotent reconciliation a few times before leaving it to the operator.
+            for attempt in 1..=ATTEMPTS {
+                match plane.startup_fleet().await {
+                    Ok(Some(report)) => {
+                        tracing::info!(
+                            component = "startup",
+                            event = "fleet_startup_reconciled",
+                            version = %report.version,
+                            release_registered = report.release_registered,
+                            deployed = report.deployed.len(),
+                            updated = report.reconcile.updated.len(),
+                            missing = report.reconcile.missing.len(),
+                            unknown = report.reconcile.unknown.len(),
+                            "reconciled the core fleet"
+                        );
+                        let reconcile_plane = plane.clone();
+                        tokio::spawn(async move {
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                                if let Ok(fleet) = reconcile_plane.fleet()
+                                    && let Err(error) = fleet.reconcile().await
+                                {
+                                    tracing::warn!(
+                                        component = "fleet",
+                                        event = "fleet_reconcile_failed",
+                                        err = ?error,
+                                        "periodic core fleet reconciliation failed"
+                                    );
+                                }
+                            }
+                        });
+                        return;
+                    }
+                    Ok(None) => {
+                        tracing::info!(
+                            component = "startup",
+                            event = "fleet_disabled",
+                            "core fleet placement is not configured"
+                        );
+                        return;
+                    }
+                    Err(error) if attempt < ATTEMPTS => tracing::warn!(
+                        component = "startup",
+                        event = "fleet_startup_retry",
+                        attempt,
+                        err = ?error,
+                        "core fleet startup reconciliation failed; retrying"
+                    ),
+                    Err(error) => tracing::warn!(
+                        component = "startup",
+                        event = "fleet_startup_failed",
+                        err = ?error,
+                        "core fleet startup reconciliation failed; the control plane keeps serving"
+                    ),
+                }
+                tokio::time::sleep(RETRY_DELAY).await;
+            }
+        });
+    }
+
     /// Current backend wall clock, shared with the ported storage helpers when present.
     pub(crate) fn now_ts(&self) -> i64 {
         self.store
@@ -158,6 +271,7 @@ impl ControlPlane {
             pg: None,
             store: None,
             token: token.map(str::to_owned),
+            fleet_token: token.map(str::to_owned),
             policy: LeasePolicy {
                 grant_block_credits: DEFAULT_GRANT_BLOCK_CREDITS,
                 grant_block_raw_requests: DEFAULT_GRANT_BLOCK_RAW_REQUESTS,
@@ -169,6 +283,7 @@ impl ControlPlane {
             upstream_mcp_url: crate::DEFAULT_UPSTREAM.to_string(),
             upstream_http_base: DEFAULT_UPSTREAM_HTTP_BASE.to_string(),
             materializer: Arc::new(ingest::DeferredMaterializer),
+            fleet: None,
         }
     }
 
@@ -176,6 +291,13 @@ impl ControlPlane {
     pub(crate) fn for_tests_with_pg(token: Option<&str>, pg: PgPool) -> Self {
         let mut plane = Self::for_tests(token);
         plane.pg = Some(pg);
+        plane
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests_with_fleet(token: Option<&str>, fleet: Arc<fleet::Fleet>) -> Self {
+        let mut plane = Self::for_tests(token);
+        plane.fleet = Some(fleet);
         plane
     }
 }

@@ -43,6 +43,9 @@ async fn proxy_state(
 ) -> Arc<AppState> {
     let db_path = temp_dir.path().join(db_name);
     let db_str = db_path.to_string_lossy().to_string();
+    if std::env::var_os("CORE_CONTROL_TOKEN").is_none() {
+        unsafe { std::env::set_var("CORE_CONTROL_TOKEN", CONTROL_TOKEN) };
+    }
     let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
         .await
         .expect("proxy created");
@@ -73,11 +76,26 @@ fn static_dir(temp_dir: &tempfile::TempDir) -> PathBuf {
     dir
 }
 
+async fn status_without_auth(app: &Router, method: Method, path: &str) -> StatusCode {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("accept", "application/json")
+        .body(Body::empty())
+        .expect("test request");
+    app.clone()
+        .oneshot(request)
+        .await
+        .expect("router response")
+        .status()
+}
+
 async fn status_for(app: &Router, method: Method, path: &str) -> StatusCode {
     let request = Request::builder()
         .method(method)
         .uri(path)
         .header("accept", "application/json")
+        .header("authorization", format!("Bearer {CONTROL_TOKEN}"))
         .body(Body::empty())
         .expect("test request");
     app.clone()
@@ -324,6 +342,7 @@ async fn role_surfaces_keep_data_and_control_routes_separated() {
         control_state,
         Role::Control,
         public_blog_runtime_cors_layer(Vec::new()),
+        None,
     );
 
     // Control never serves the data plane.
@@ -359,7 +378,7 @@ async fn role_surfaces_keep_data_and_control_routes_separated() {
     );
     for path in ["/internal/v1/register", "/internal/v1/usage/batch"] {
         assert_eq!(
-            status_for(&control, Method::POST, path).await,
+            status_without_auth(&control, Method::POST, path).await,
             StatusCode::UNAUTHORIZED,
             "{path} must be mounted on the control role behind auth"
         );
@@ -370,6 +389,7 @@ async fn role_surfaces_keep_data_and_control_routes_separated() {
         core_state,
         Role::Core,
         public_blog_runtime_cors_layer(Vec::new()),
+        None,
     );
 
     // Core never serves admin, SPA, scheduler, or control-internal routes.

@@ -4,7 +4,7 @@
   },
   "apps": {
     "http": {
-      "grace_period": "10s",
+      "grace_period": "300s",
       "servers": {
         "edge": {
           "listen": [":8080"],
@@ -52,19 +52,9 @@
               ],
               "handle": [
                 {
-                  "handler": "headers",
-                  "request": {
-                    "delete": ["CF-Connecting-IP", "True-Client-IP", "X-Real-IP", "Forwarded"]
-                  }
-                },
-                {
-                  "handler": "reverse_proxy",
-                  "upstreams": [
-                    {
-                      "dial": "core:8787"
-                    }
-                  ],
-                  "flush_interval": -1
+                  "handler": "static_response",
+                  "status_code": 503,
+                  "body": "core unavailable\n"
                 }
               ],
               "terminal": true

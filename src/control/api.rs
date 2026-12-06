@@ -23,7 +23,9 @@ use hikari_protocol::{
 };
 use serde::Serialize;
 
-use super::{ControlError, ControlPlane, affinity, auth::is_authorized, config, ingest, lease};
+use super::{
+    ControlError, ControlPlane, affinity, auth::is_authorized, config, fleet, ingest, lease,
+};
 
 /// Per-route body limits from the exchange contract.
 const CONFIG_BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
@@ -31,6 +33,7 @@ const USAGE_BODY_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 const LEASE_BODY_LIMIT_BYTES: usize = 8 * 1024;
 const HEARTBEAT_BODY_LIMIT_BYTES: usize = 64 * 1024;
 const AFFINITY_BODY_LIMIT_BYTES: usize = 64 * 1024;
+const FLEET_BODY_LIMIT_BYTES: usize = 64 * 1024;
 const RETRY_AFTER_SECS: u64 = 5;
 
 /// Builds the `/internal/v1/*` router for the control role.
@@ -55,6 +58,18 @@ where
             post(post_affinity_invalidate),
         )
         .layer(DefaultBodyLimit::max(AFFINITY_BODY_LIMIT_BYTES));
+    let fleet_router = Router::new()
+        .route("/internal/v1/fleet/instances", get(fleet_instances))
+        .route("/internal/v1/fleet/releases", post(fleet_register_release))
+        .route("/internal/v1/fleet/deploy", post(fleet_deploy))
+        .route("/internal/v1/fleet/weights", post(fleet_weights))
+        .route("/internal/v1/fleet/drain", post(fleet_drain))
+        .route("/internal/v1/fleet/retire", post(fleet_retire))
+        .route("/internal/v1/fleet/rollback", post(fleet_rollback))
+        .route("/internal/v1/fleet/prune", post(fleet_prune))
+        .route("/internal/v1/fleet/reconcile", post(fleet_reconcile))
+        .layer(DefaultBodyLimit::max(FLEET_BODY_LIMIT_BYTES))
+        .layer(middleware::from_fn(require_fleet_token));
 
     Router::new()
         .route("/internal/v1/register", post(register))
@@ -64,8 +79,44 @@ where
         .merge(usage_router)
         .merge(lease_router)
         .merge(affinity_router)
+        .merge(fleet_router)
         .layer(middleware::from_fn(require_control_token))
         .layer(Extension(plane))
+}
+
+async fn effective_instance_state(
+    plane: &ControlPlane,
+    instance_id: &str,
+    fallback: hikari_protocol::DesiredState,
+    fallback_deadline: Option<i64>,
+) -> Result<(hikari_protocol::DesiredState, Option<i64>), ControlError> {
+    let Ok(fleet) = plane.fleet() else {
+        return Ok((fallback, fallback_deadline));
+    };
+    match fleet.instance_state(instance_id).await? {
+        Some(state) => Ok(state),
+        None => Ok((fallback, fallback_deadline)),
+    }
+}
+
+async fn require_fleet_token(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let mut headers = HeaderMap::new();
+    if let Some(value) = request
+        .headers()
+        .get("x-hikari-fleet-token")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| header::HeaderValue::from_str(&format!("Bearer {value}")).ok())
+    {
+        headers.insert(header::AUTHORIZATION, value);
+    }
+    if !is_authorized(plane.fleet_token(), &headers) {
+        return ControlError::unauthorized().into_response();
+    }
+    next.run(request).await
 }
 
 async fn require_control_token(
@@ -114,10 +165,17 @@ async fn register(
     }
 
     let status = config::status(&plane).await?;
+    let (desired_state, _) = effective_instance_state(
+        &plane,
+        &request.instance_id,
+        status.desired_state,
+        status.drain_deadline,
+    )
+    .await?;
     Ok(Json(RegisterResponse {
         protocol_version: PROTOCOL_VERSION,
         instance_id: request.instance_id,
-        desired_state: status.desired_state,
+        desired_state,
         config_revision: status.config_revision,
         affinity_epoch: status.affinity_epoch,
         retry_after_secs: RETRY_AFTER_SECS,
@@ -146,6 +204,17 @@ async fn heartbeat(
     }
 
     let status = config::status(&plane).await?;
+    if let Ok(fleet) = plane.fleet()
+        && let Err(error) = fleet.observe_heartbeat(&heartbeat).await
+    {
+        tracing::warn!(
+            component = "control",
+            event = "fleet_heartbeat_observe_failed",
+            instance_id = %heartbeat.instance_id,
+            err = ?error,
+            "failed to record core heartbeat counters"
+        );
+    }
     Ok(Json(HeartbeatResponse {
         protocol_version: PROTOCOL_VERSION,
         desired_state: status.desired_state,
@@ -230,6 +299,86 @@ fn parse_json<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, ControlEr
         .map_err(|rejection| ControlError::invalid_payload(rejection.body_text()))
 }
 
+#[derive(Debug, Serialize)]
+struct InstancesResponse {
+    instances: Vec<fleet::InstanceRow>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReleaseResponse {
+    release: fleet::ReleaseRow,
+}
+
+async fn fleet_instances(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+) -> Result<Json<InstancesResponse>, ControlError> {
+    let instances = plane.fleet()?.list_instances().await?;
+    Ok(Json(InstancesResponse { instances }))
+}
+
+async fn fleet_register_release(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+    payload: Result<Json<fleet::ReleaseRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ReleaseResponse>), ControlError> {
+    let release = plane
+        .fleet()?
+        .register_release(parse_json(payload)?)
+        .await?;
+    Ok((StatusCode::CREATED, Json(ReleaseResponse { release })))
+}
+
+async fn fleet_deploy(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+    payload: Result<Json<fleet::DeployRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<InstancesResponse>), ControlError> {
+    let instances = plane.fleet()?.deploy(parse_json(payload)?).await?;
+    Ok((StatusCode::CREATED, Json(InstancesResponse { instances })))
+}
+
+async fn fleet_weights(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+    payload: Result<Json<fleet::WeightsRequest>, JsonRejection>,
+) -> Result<Json<InstancesResponse>, ControlError> {
+    let instances = plane.fleet()?.set_weights(parse_json(payload)?).await?;
+    Ok(Json(InstancesResponse { instances }))
+}
+
+async fn fleet_drain(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+    payload: Result<Json<fleet::DrainRequest>, JsonRejection>,
+) -> Result<Json<fleet::DrainOutcome>, ControlError> {
+    let outcome = plane.fleet()?.drain(parse_json(payload)?).await?;
+    Ok(Json(outcome))
+}
+
+async fn fleet_retire(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+    payload: Result<Json<fleet::RetireRequest>, JsonRejection>,
+) -> Result<Json<fleet::InstanceRow>, ControlError> {
+    let instance = plane.fleet()?.retire(parse_json(payload)?).await?;
+    Ok(Json(instance))
+}
+
+async fn fleet_rollback(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+    payload: Result<Json<fleet::RollbackRequest>, JsonRejection>,
+) -> Result<Json<InstancesResponse>, ControlError> {
+    let instances = plane.fleet()?.rollback(parse_json(payload)?).await?;
+    Ok(Json(InstancesResponse { instances }))
+}
+
+async fn fleet_prune(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+) -> Result<Json<fleet::PruneReport>, ControlError> {
+    Ok(Json(plane.fleet()?.prune().await?))
+}
+
+async fn fleet_reconcile(
+    Extension(plane): Extension<Arc<ControlPlane>>,
+) -> Result<Json<fleet::ReconcileReport>, ControlError> {
+    Ok(Json(plane.fleet()?.reconcile().await?))
+}
+
 fn snapshot_response(stored: &config::StoredConfig, etag: &str) -> Response {
     let mut response = Json(stored.snapshot.clone()).into_response();
     let headers = response.headers_mut();
@@ -281,7 +430,9 @@ mod tests {
     ) -> StatusCode {
         let mut builder = Request::builder().method(method).uri(path);
         if let Some(token) = auth {
-            builder = builder.header("authorization", format!("Bearer {token}"));
+            builder = builder
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-hikari-fleet-token", token);
         }
         let request = builder.body(Body::empty()).expect("test request");
         app.clone()
@@ -304,6 +455,14 @@ mod tests {
             (Method::POST, "/internal/v1/affinity/resolve"),
             (Method::POST, "/internal/v1/affinity/observe"),
             (Method::POST, "/internal/v1/affinity/invalidate"),
+            (Method::GET, "/internal/v1/fleet/instances"),
+            (Method::POST, "/internal/v1/fleet/releases"),
+            (Method::POST, "/internal/v1/fleet/deploy"),
+            (Method::POST, "/internal/v1/fleet/weights"),
+            (Method::POST, "/internal/v1/fleet/drain"),
+            (Method::POST, "/internal/v1/fleet/rollback"),
+            (Method::POST, "/internal/v1/fleet/prune"),
+            (Method::POST, "/internal/v1/fleet/reconcile"),
         ] {
             assert_eq!(
                 status_for(&app, method.clone(), path, None).await,
@@ -338,6 +497,22 @@ mod tests {
             status_for(&app, Method::GET, "/internal/v1/config", Some("s3cret")).await,
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test]
+    async fn fleet_routes_report_unavailable_without_placement() {
+        let app: Router = router(plane(Some("s3cret")));
+        for (method, path) in [
+            (Method::GET, "/internal/v1/fleet/instances"),
+            (Method::POST, "/internal/v1/fleet/reconcile"),
+            (Method::POST, "/internal/v1/fleet/prune"),
+        ] {
+            assert_eq!(
+                status_for(&app, method.clone(), path, Some("s3cret")).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{method} {path}"
+            );
+        }
     }
 
     async fn post_json(app: &Router, path: &str, body: &str) -> (StatusCode, serde_json::Value) {

@@ -1,7 +1,10 @@
-# Split data-plane/control-plane topology (phase 1).
+# Split data-plane/control-plane topology with control-owned core placement.
 #
-# One image runs twice: `core` owns /mcp and /api/tavily data routes, `control`
-# owns the API/SPA/schedulers. Caddy is the only host-facing listener.
+# One image runs as `control` only. The control plane creates per-version core containers
+# through the Docker socket proxy, gives each a static edge address, and atomically loads
+# the weighted data route into Caddy over its Unix admin socket. There is no resident
+# `core` service: cores are created, drained, and pruned by control.
+#
 # Rollback stays on docker-compose.yml (single process, role=all).
 name: tavily-hikari-split
 
@@ -11,13 +14,6 @@ x-healthcheck: &healthcheck
   start_period: 20s
   retries: 18
 
-x-healthcheck-core: &healthcheck-core
-  <<: *healthcheck
-  # core serves no /health route and runs no control-plane health surface;
-  # /readyz is its snapshot readiness probe (503 until a valid snapshot is
-  # attached), /healthz is liveness only.
-  test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8787/readyz"]
-
 x-healthcheck-control: &healthcheck-control
   <<: *healthcheck
   # /health keeps the pre-split strict xray readiness semantics for control.
@@ -26,7 +22,6 @@ x-healthcheck-control: &healthcheck-control
 x-hikari-env: &hikari-env
   PROXY_BIND: 0.0.0.0
   PROXY_PORT: 8787
-  # Both roles share this PostgreSQL database in phase 1.
   PROXY_DATABASE_URL: ${PROXY_DATABASE_URL:?set PROXY_DATABASE_URL to a postgres:// DSN}
   PROXY_DB_PATH: /srv/app/data/tavily_proxy.db
   WEB_STATIC_DIR: /srv/app/web
@@ -38,66 +33,105 @@ x-hikari: &hikari
   image: ${TAVILY_HIKARI_IMAGE:-ghcr.io/ivanli-cn/tavily-hikari:latest}
   restart: unless-stopped
   stop_grace_period: 30s
-  # Dedicated bridge so the edge address space is fixed and can be trusted
-  # through the admin system setting `trusted_proxy_cidrs`.
-  networks:
-    - hikari-split
-  environment:
-    <<: *hikari-env
+
 services:
-  core:
-    <<: *hikari
-    command: ["--role", "core"]
-    healthcheck: *healthcheck-core
+  # The only component with Docker access. Control reaches it on the data network;
+  # no core container ever joins that network or mounts the Docker socket.
+  socket-proxy:
+    image: ${DOCKER_SOCKET_PROXY_IMAGE:-tecnativa/docker-socket-proxy:0.2}
+    restart: unless-stopped
     environment:
-      <<: *hikari-env
-      # In-cluster control plane origin; Caddy never proxies this route.
-      CORE_CONTROL_URL: http://control:8787
-    # Role-local xray/runtime state must not be shared between the two processes.
+      # Control only needs container lifecycle, inspection, and network attach.
+      CONTAINERS: 1
+      NETWORKS: 1
+      POST: 1
+      DELETE: 1
+      LOG_LEVEL: warning
     volumes:
-      - tavily-hikari-core-data:/srv/app/data
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - hikari-data
 
   control:
     <<: *hikari
     command: ["--role", "control"]
     healthcheck: *healthcheck-control
+    environment:
+      <<: *hikari-env
+      # Placement provider. The socket proxy is the only Docker endpoint in this stack.
+      HIKARI_DOCKER_HOST: tcp://socket-proxy:2375
+      # Admin-only fleet token. It is intentionally absent from every core container.
+      HIKARI_FLEET_TOKEN: ${HIKARI_FLEET_TOKEN:?set HIKARI_FLEET_TOKEN to a control-only admin token}
+      # Image used for the control-owned core instances; pin a tag or digest in production.
+      HIKARI_CORE_IMAGE: ${TAVILY_HIKARI_IMAGE:?set TAVILY_HIKARI_IMAGE to a pinned core tag or digest}
+      # Absolute host path bind-mounted into every core instance state directory.
+      HIKARI_CORE_STATE_ROOT: ${HIKARI_CORE_STATE_ROOT:?set HIKARI_CORE_STATE_ROOT to an absolute host path}
+      HIKARI_CORE_EDGE_NETWORK: hikari-edge
+      HIKARI_CORE_CONTROL_NETWORK: hikari-core-control
+      HIKARI_CORE_EDGE_SUBNET: 172.31.240.0/24
+      HIKARI_CORE_IP_START: 172.31.240.10
+      HIKARI_CORE_CONTROL_URL: http://control:8787
+      HIKARI_PLACEMENT_ID: ${HIKARI_PLACEMENT_ID:-docker-local}
+      HIKARI_HOST_ID: ${HIKARI_HOST_ID:-split-host}
+      HIKARI_CADDY_ADMIN_SOCKET: /run/caddy/admin.sock
+      HIKARI_CADDY_BASE_CONFIG: /etc/caddy/bootstrap.json
     volumes:
+      # Mounted at the same absolute path control passes to Docker as the core bind
+      # source, so prune can remove state directories it created.
+      - ${HIKARI_CORE_STATE_ROOT:?set HIKARI_CORE_STATE_ROOT to an absolute host path}:${HIKARI_CORE_STATE_ROOT:?set HIKARI_CORE_STATE_ROOT to an absolute host path}
       - tavily-hikari-control-data:/srv/app/data
+      # Shared with Caddy so control can atomically load the data route.
+      - tavily-hikari-caddy-admin:/run/caddy
+      - ./ops/caddy/bootstrap.json:/etc/caddy/bootstrap.json:ro
+    networks:
+      - hikari-edge
+      - hikari-core-control
+      - hikari-data
+    depends_on:
+      - socket-proxy
 
   caddy:
     image: ${CADDY_IMAGE:-caddy:2}
     restart: unless-stopped
-    networks:
-      - hikari-split
-    depends_on:
-      core:
-        condition: service_started
-      control:
-        condition: service_started
-    # Edge only; core and control stay off the host network.
+    # Edge only; core and control stay off the host network. Caddy starts from its own
+    # persisted autosave (`--resume`) so a control outage never takes the data route down.
     ports:
       - "127.0.0.1:${SPLIT_EDGE_PORT:-8080}:8080"
     volumes:
       - ./ops/caddy/bootstrap.json:/etc/caddy/bootstrap.json:ro
       # Admin API is a Unix socket, never a host TCP port.
       - tavily-hikari-caddy-admin:/run/caddy
+      # Autosave target for --resume; survives host and container restarts.
+      - tavily-hikari-caddy-config:/config
     # The official image has no ENTRYPOINT, so name the binary explicitly; JSON is
     # Caddy's native config format and needs no adapter flag.
-    command: ["caddy", "run", "--config", "/etc/caddy/bootstrap.json"]
+    command: ["caddy", "run", "--resume", "--config", "/etc/caddy/bootstrap.json"]
+    networks:
+      - hikari-edge
 
 volumes:
-  tavily-hikari-core-data:
-    driver: local
   tavily-hikari-control-data:
     driver: local
   tavily-hikari-caddy-admin:
     driver: local
+  tavily-hikari-caddy-config:
+    driver: local
 
 networks:
-  hikari-split:
+  # Fixed names: control passes these to the Docker API when it creates core containers.
+  hikari-edge:
+    name: hikari-edge
     driver: bridge
     ipam:
       config:
-        # Fixed edge network. Add this CIDR to the admin system setting
-        # `trusted_proxy_cidrs` so forwarded client IPs replace Caddy's address.
+        # Static core addresses start at 172.31.240.10; Docker's dynamic pool starts at
+        # .128 so control and Caddy can never collide with a core address.
         - subnet: 172.31.240.0/24
+          gateway: 172.31.240.1
+          ip_range: 172.31.240.128/25
+  hikari-core-control:
+    name: hikari-core-control
+    driver: bridge
+  hikari-data:
+    name: hikari-data
+    driver: bridge

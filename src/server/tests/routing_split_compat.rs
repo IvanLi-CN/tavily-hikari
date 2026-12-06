@@ -25,6 +25,9 @@
         static_dir: Option<PathBuf>,
         dev_open_admin: bool,
     ) -> Arc<AppState> {
+        if std::env::var_os("CORE_CONTROL_TOKEN").is_none() {
+            unsafe { std::env::set_var("CORE_CONTROL_TOKEN", "test-core-control-token") };
+        }
         let db_str = db_path.to_string_lossy().to_string();
         let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
             .await
@@ -48,7 +51,12 @@
     }
 
     fn build_split_router(state: Arc<AppState>, role: Role) -> Router {
-        build_app_router(state, role, public_blog_runtime_cors_layer(Vec::new()))
+        build_app_router(
+            state,
+            role,
+            public_blog_runtime_cors_layer(Vec::new()),
+            None,
+        )
     }
 
     fn split_static_dir(temp_dir: &tempfile::TempDir) -> PathBuf {
@@ -97,8 +105,41 @@
         (status, headers, bytes)
     }
 
+    async fn split_request_with_auth(
+        app: &Router,
+        method: Method,
+        path: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Bytes) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("accept", "application/json")
+            .header(
+                "authorization",
+                format!("Bearer {}", std::env::var("CORE_CONTROL_TOKEN").unwrap_or_default()),
+            );
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let request = builder
+            .body(Body::from(body.unwrap_or_default().to_string()))
+            .expect("test request");
+        let response = app.clone().oneshot(request).await.expect("router response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        (status, headers, bytes)
+    }
+
     async fn split_status(app: &Router, method: Method, path: &str) -> StatusCode {
         split_request(app, method, path, None).await.0
+    }
+
+    async fn split_status_with_auth(app: &Router, method: Method, path: &str) -> StatusCode {
+        split_request_with_auth(app, method, path, None).await.0
     }
 
     async fn split_post_status(app: &Router, path: &str) -> StatusCode {
@@ -393,11 +434,11 @@
             split_state(&temp_dir.path().join("split-internal-core.db"), None, false).await;
         let core = build_split_router(core_state, Role::Core);
         assert_eq!(
-            split_status(&core, Method::GET, "/internal/v1/meta").await,
+            split_status_with_auth(&core, Method::GET, "/internal/v1/meta").await,
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
-            split_status(&core, Method::GET, "/internal/v1/status").await,
+            split_status_with_auth(&core, Method::GET, "/internal/v1/status").await,
             StatusCode::SERVICE_UNAVAILABLE
         );
         for (method, path) in [
