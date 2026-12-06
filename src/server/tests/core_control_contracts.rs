@@ -43,6 +43,9 @@ async fn proxy_state(
 ) -> Arc<AppState> {
     let db_path = temp_dir.path().join(db_name);
     let db_str = db_path.to_string_lossy().to_string();
+    if std::env::var_os("CORE_CONTROL_TOKEN").is_none() {
+        unsafe { std::env::set_var("CORE_CONTROL_TOKEN", CONTROL_TOKEN) };
+    }
     let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
         .await
         .expect("proxy created");
@@ -78,7 +81,7 @@ async fn status_for(app: &Router, method: Method, path: &str) -> StatusCode {
         .method(method)
         .uri(path)
         .header("accept", "application/json")
-        .header("authorization", "Bearer test-core-control-token")
+        .header("authorization", format!("Bearer {CONTROL_TOKEN}"))
         .body(Body::empty())
         .expect("test request");
     app.clone()

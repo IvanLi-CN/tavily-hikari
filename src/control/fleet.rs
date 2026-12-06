@@ -125,6 +125,8 @@ pub(crate) struct Fleet {
     caddy: CaddyClient,
     config: FleetConfig,
     gate: Mutex<()>,
+    #[cfg(test)]
+    skip_readiness_probe: bool,
 }
 
 impl std::fmt::Debug for Fleet {
@@ -284,6 +286,8 @@ impl Fleet {
             caddy,
             config,
             gate: Mutex::new(()),
+            #[cfg(test)]
+            skip_readiness_probe: false,
         })))
     }
 
@@ -300,6 +304,7 @@ impl Fleet {
             caddy,
             config,
             gate: Mutex::new(()),
+            skip_readiness_probe: true,
         }
     }
 
@@ -1061,6 +1066,10 @@ impl Fleet {
     }
 
     async fn instance_ready(&self, instance: &InstanceRow) -> bool {
+        #[cfg(test)]
+        if self.skip_readiness_probe {
+            return instance.state == "running" && instance.data_endpoint.is_some();
+        }
         let Some(dial) = instance.data_endpoint.as_deref() else {
             return false;
         };

@@ -25,6 +25,9 @@
         static_dir: Option<PathBuf>,
         dev_open_admin: bool,
     ) -> Arc<AppState> {
+        if std::env::var_os("CORE_CONTROL_TOKEN").is_none() {
+            unsafe { std::env::set_var("CORE_CONTROL_TOKEN", "test-core-control-token") };
+        }
         let db_str = db_path.to_string_lossy().to_string();
         let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
             .await
@@ -87,7 +90,7 @@
             .method(method)
             .uri(path)
             .header("accept", "application/json")
-            .header("authorization", "Bearer test-core-control-token");
+            .header("authorization", format!("Bearer {}", std::env::var("CORE_CONTROL_TOKEN").unwrap_or_default()));
         if body.is_some() {
             builder = builder.header("content-type", "application/json");
         }

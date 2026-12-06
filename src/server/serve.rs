@@ -1326,6 +1326,11 @@ mod serve_tests {
         static_dir: Option<PathBuf>,
         dev_open_admin: bool,
     ) -> Arc<AppState> {
+        if std::env::var_os("CORE_CONTROL_TOKEN").is_none() {
+            // Bin integration tests compile the library without cfg(test); give the
+            // internal-route middleware a deterministic credential for this process.
+            unsafe { std::env::set_var("CORE_CONTROL_TOKEN", "test-core-control-token") };
+        }
         let db_str = db_path.to_string_lossy().to_string();
         let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
             .await
@@ -1379,6 +1384,9 @@ mod serve_tests {
         state_dir: &std::path::Path,
         runtime: Arc<tavily_hikari::core::CoreRuntime>,
     ) -> Arc<AppState> {
+        if std::env::var_os("CORE_CONTROL_TOKEN").is_none() {
+            unsafe { std::env::set_var("CORE_CONTROL_TOKEN", "test-core-control-token") };
+        }
         let database_path = state_dir.join("unused.db").to_string_lossy().to_string();
         let proxy = TavilyProxy::for_core(
             DEFAULT_UPSTREAM,
