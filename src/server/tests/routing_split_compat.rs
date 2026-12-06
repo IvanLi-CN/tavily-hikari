@@ -89,8 +89,36 @@
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
+            .header("accept", "application/json");
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let request = builder
+            .body(Body::from(body.unwrap_or_default().to_string()))
+            .expect("test request");
+        let response = app.clone().oneshot(request).await.expect("router response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        (status, headers, bytes)
+    }
+
+    async fn split_request_with_auth(
+        app: &Router,
+        method: Method,
+        path: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Bytes) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
             .header("accept", "application/json")
-            .header("authorization", format!("Bearer {}", std::env::var("CORE_CONTROL_TOKEN").unwrap_or_default()));
+            .header(
+                "authorization",
+                format!("Bearer {}", std::env::var("CORE_CONTROL_TOKEN").unwrap_or_default()),
+            );
         if body.is_some() {
             builder = builder.header("content-type", "application/json");
         }
@@ -108,6 +136,10 @@
 
     async fn split_status(app: &Router, method: Method, path: &str) -> StatusCode {
         split_request(app, method, path, None).await.0
+    }
+
+    async fn split_status_with_auth(app: &Router, method: Method, path: &str) -> StatusCode {
+        split_request_with_auth(app, method, path, None).await.0
     }
 
     async fn split_post_status(app: &Router, path: &str) -> StatusCode {
@@ -402,11 +434,11 @@
             split_state(&temp_dir.path().join("split-internal-core.db"), None, false).await;
         let core = build_split_router(core_state, Role::Core);
         assert_eq!(
-            split_status(&core, Method::GET, "/internal/v1/meta").await,
+            split_status_with_auth(&core, Method::GET, "/internal/v1/meta").await,
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
-            split_status(&core, Method::GET, "/internal/v1/status").await,
+            split_status_with_auth(&core, Method::GET, "/internal/v1/status").await,
             StatusCode::SERVICE_UNAVAILABLE
         );
         for (method, path) in [

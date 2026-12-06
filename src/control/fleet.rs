@@ -2023,6 +2023,19 @@ mod tests {
         assert_eq!(drained.instance.desired_state, "draining");
         assert!(!drained.drain_delivered);
 
+        fleet
+            .register_release(ReleaseRequest {
+                version: "0.3.0".to_string(),
+                image: "hikari:0.3.0".to_string(),
+                protocol_min: 1,
+                protocol_max: 1,
+                config_schema_min: 1,
+                config_schema_max: 1,
+                features: Vec::new(),
+                build: None,
+            })
+            .await
+            .expect("register newer release");
         let newer = fleet
             .deploy(DeployRequest {
                 version: "0.3.0".to_string(),
