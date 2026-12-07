@@ -240,6 +240,9 @@ pub(crate) struct DrainOutcome {
 pub(crate) struct PruneReport {
     pub pruned: Vec<String>,
     pub retained: Vec<String>,
+    /// Instances whose registry row was deleted while their state directory was kept,
+    /// because the spool drain could not be proven at prune time.
+    pub state_dirs_retained: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -263,6 +266,32 @@ fn default_protocol() -> i32 {
 
 fn default_schema() -> i32 {
     1
+}
+
+/// Evidence that a pruned instance's spool holds no unacknowledged usage events.
+///
+/// Deleting the per-instance state directory destroys any spooled event that was never
+/// ingested, so prune only removes it with one of these proofs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpoolDrainProof {
+    /// The core answered the status fast path with an attached, empty spool.
+    StatusFastPath,
+    /// The instance was retired on purpose after a heartbeat reported no in-flight work
+    /// and an empty spool.
+    FinalHeartbeatAck,
+    /// No proof available: the spool may still hold events control never saw.
+    Unknown,
+}
+
+/// Answer of one core status fast-path probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpoolProbe {
+    /// The core answered with an attached, empty spool.
+    Drained,
+    /// The core answered and still reports this many unacknowledged events.
+    Residual(u64),
+    /// The core did not answer, or answered without a usable spool summary.
+    Unavailable,
 }
 
 impl Fleet {
@@ -368,16 +397,12 @@ impl Fleet {
         build: Value,
     ) -> Result<ReleaseRow, ControlError> {
         validate_release(version, image)?;
-        if protocol_min < 1 || protocol_max < protocol_min {
-            return Err(ControlError::invalid_payload(
-                "protocol range must satisfy 1 <= protocol_min <= protocol_max",
-            ));
-        }
-        if config_schema_min < 1 || config_schema_max < config_schema_min {
-            return Err(ControlError::invalid_payload(
-                "config schema range must satisfy 1 <= min <= max",
-            ));
-        }
+        ensure_range_intersects_control(
+            protocol_min,
+            protocol_max,
+            config_schema_min,
+            config_schema_max,
+        )?;
         let now = now_ts();
         sqlx::query(
             "INSERT INTO control.core_releases \
@@ -442,6 +467,10 @@ impl Fleet {
         }
         validate_weight(request.weight)?;
         let release = self.load_release(&request.version).await?;
+        // The stored range was validated when it was registered; a control upgrade can
+        // still make it incompatible, and a release that no core can speak must not be
+        // placed.
+        ensure_release_compatible(&release)?;
         if release.image != request.image {
             return Err(ControlError::conflict(format!(
                 "core version {} is registered with image {}, not {}",
@@ -576,6 +605,11 @@ impl Fleet {
                         "instance {instance_id} is not running and ready; refusing a non-zero weight"
                     )));
                 }
+                // Promoting an instance whose release no longer intersects control's
+                // protocol or config schema would route traffic to a core that cannot
+                // serve it, so re-check the stored range at promotion time.
+                let release = self.load_release(&instance.version).await?;
+                ensure_release_compatible(&release)?;
             }
         }
         self.update_weights(&request.weights).await?;
@@ -728,6 +762,7 @@ impl Fleet {
                     "rollback target {instance_id} is not running and ready"
                 )));
             }
+            ensure_release_compatible(&self.load_release(&instance.version).await?)?;
         }
         let ids = self.all_instance_ids().await?;
         let previous = self.load_weights(ids.iter()).await?;
@@ -775,7 +810,11 @@ impl Fleet {
         .map_err(|error| ControlError::database("fleet_prune_candidates", error))?;
         let mut pruned = Vec::new();
         let mut retained = Vec::new();
+        let mut state_dirs_retained = Vec::new();
         for row in candidates {
+            // The drain/status fast path is only answerable while the core still runs, so
+            // ask it before the container is removed.
+            let drain_proof = self.spool_drain_proof(&row).await;
             if let Some(runtime_ref) = row.runtime_ref.as_deref() {
                 match self.docker.inspect(runtime_ref).await {
                     Ok(Some(container)) if container.state == "running" => {
@@ -812,7 +851,18 @@ impl Fleet {
                 .execute(&self.pg)
                 .await
                 .map_err(|error| ControlError::database("fleet_prune_delete", error))?;
-            self.remove_state_dir(&row.instance_id);
+            if drain_proof == SpoolDrainProof::Unknown {
+                warn!(
+                    component = "control",
+                    event = "fleet_prune_state_dir_retained",
+                    instance_id = %row.instance_id,
+                    path = %self.config.state_root.join(&row.instance_id).display(),
+                    "kept the instance state directory because the spool drain is unproven"
+                );
+                state_dirs_retained.push(row.instance_id.clone());
+            } else {
+                self.remove_state_dir(&row.instance_id).await;
+            }
             pruned.push(row.instance_id);
         }
         if !pruned.is_empty() {
@@ -823,7 +873,11 @@ impl Fleet {
                 "pruned stopped core instances"
             );
         }
-        Ok(PruneReport { pruned, retained })
+        Ok(PruneReport {
+            pruned,
+            retained,
+            state_dirs_retained,
+        })
     }
 
     pub(crate) async fn reconcile(&self) -> Result<ReconcileReport, ControlError> {
@@ -1329,13 +1383,84 @@ impl Fleet {
         }
     }
 
-    fn remove_state_dir(&self, instance_id: &str) {
-        if instance_id.is_empty()
-            || instance_id.len() > MAX_INSTANCE_ID_LEN
-            || !instance_id.chars().all(|character| {
-                character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '+')
-            })
-        {
+    /// Placement budget used as the label-cardinality bound for the per-instance series.
+    pub(crate) fn max_replicas(&self) -> usize {
+        self.config.max_replicas
+    }
+
+    /// Evidence that pruning may delete this instance's state directory.
+    ///
+    /// The row's heartbeat counters are the last values control observed, not proof that
+    /// the spool is empty, so the drain/status fast path is asked first and a deliberately
+    /// retired instance is accepted only with its final drained heartbeat.
+    async fn spool_drain_proof(&self, row: &InstanceRow) -> SpoolDrainProof {
+        match self.probe_spool(row).await {
+            SpoolProbe::Drained => SpoolDrainProof::StatusFastPath,
+            SpoolProbe::Residual(unacked) => {
+                warn!(
+                    component = "control",
+                    event = "fleet_prune_spool_not_drained",
+                    instance_id = %row.instance_id,
+                    unacked_events = unacked,
+                    "core still reports unacknowledged spool events"
+                );
+                SpoolDrainProof::Unknown
+            }
+            SpoolProbe::Unavailable if final_heartbeat_ack_proves_drained(row) => {
+                SpoolDrainProof::FinalHeartbeatAck
+            }
+            SpoolProbe::Unavailable => SpoolDrainProof::Unknown,
+        }
+    }
+
+    /// Asks the core status fast path for the current spool state.
+    ///
+    /// The fast path is optional (REQ-CCP-015), so a stopped or unreachable core is
+    /// reported as [`SpoolProbe::Unavailable`] rather than an error.
+    async fn probe_spool(&self, row: &InstanceRow) -> SpoolProbe {
+        let Some(endpoint) = row.data_endpoint.as_deref() else {
+            return SpoolProbe::Unavailable;
+        };
+        let Some(token) = self.config.control_token.as_deref() else {
+            return SpoolProbe::Unavailable;
+        };
+        let Ok(response) = request_with_headers(
+            &Endpoint::Tcp(endpoint.to_string()),
+            "GET",
+            "/internal/v1/status",
+            None,
+            DRAIN_TIMEOUT,
+            Some(token),
+        )
+        .await
+        else {
+            return SpoolProbe::Unavailable;
+        };
+        if response.status != 200 {
+            return SpoolProbe::Unavailable;
+        }
+        let Ok(status) = serde_json::from_slice::<Value>(&response.body) else {
+            return SpoolProbe::Unavailable;
+        };
+        let Some(spool) = status.get("spool") else {
+            return SpoolProbe::Unavailable;
+        };
+        let (Some(attached), Some(unacked)) = (
+            spool.get("attached").and_then(Value::as_bool),
+            spool.get("unacked_events").and_then(Value::as_u64),
+        ) else {
+            return SpoolProbe::Unavailable;
+        };
+        if attached && unacked == 0 {
+            SpoolProbe::Drained
+        } else {
+            SpoolProbe::Residual(unacked)
+        }
+    }
+
+    /// Removes the per-instance state directory off the async worker.
+    async fn remove_state_dir(&self, instance_id: &str) {
+        if !state_dir_name_is_safe(instance_id) {
             warn!(
                 component = "control",
                 event = "fleet_prune_state_dir_skipped",
@@ -1344,21 +1469,33 @@ impl Fleet {
             );
             return;
         }
-        let path = self.config.state_root.join(instance_id);
-        if path.parent() != Some(self.config.state_root.as_path()) {
+        let root = self.config.state_root.clone();
+        let path = root.join(instance_id);
+        if path.parent() != Some(root.as_path()) {
             return;
         }
-        if let Err(error) = std::fs::remove_dir_all(&path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            warn!(
+        let path_str = path.display().to_string();
+        let name = instance_id.to_string();
+        let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&path)).await;
+        match removed {
+            Ok(Ok(())) => {}
+            Ok(Err(io_error)) if io_error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(Err(io_error)) => warn!(
                 component = "control",
                 event = "fleet_prune_state_dir_failed",
-                instance_id,
-                path = %path.display(),
-                err = %error,
+                instance_id = %name,
+                path = %path_str,
+                err = %io_error,
                 "failed to remove a pruned instance state directory"
-            );
+            ),
+            Err(join_error) => warn!(
+                component = "control",
+                event = "fleet_prune_state_dir_failed",
+                instance_id = %name,
+                path = %path_str,
+                err = %join_error,
+                "state directory removal task did not finish"
+            ),
         }
     }
 }
@@ -1487,6 +1624,84 @@ fn validate_release(version: &str, image: &str) -> Result<(), ControlError> {
     Ok(())
 }
 
+/// Validates a release's advertised ranges and requires each to intersect the protocol
+/// version and configuration schema control speaks right now (REQ-CCP-011).
+fn ensure_range_intersects_control(
+    protocol_min: i32,
+    protocol_max: i32,
+    config_schema_min: i32,
+    config_schema_max: i32,
+) -> Result<(), ControlError> {
+    if protocol_min < 1 || protocol_max < protocol_min {
+        return Err(ControlError::invalid_payload(
+            "protocol range must satisfy 1 <= protocol_min <= protocol_max",
+        ));
+    }
+    if config_schema_min < 1 || config_schema_max < config_schema_min {
+        return Err(ControlError::invalid_payload(
+            "config schema range must satisfy 1 <= min <= max",
+        ));
+    }
+    ensure_release_compatible_values(
+        protocol_min,
+        protocol_max,
+        config_schema_min,
+        config_schema_max,
+    )
+}
+
+/// Re-checks a stored release against control's current versions, so a registration made
+/// before a control upgrade cannot be deployed or promoted afterwards.
+fn ensure_release_compatible(release: &ReleaseRow) -> Result<(), ControlError> {
+    ensure_release_compatible_values(
+        release.protocol_min,
+        release.protocol_max,
+        release.config_schema_min,
+        release.config_schema_max,
+    )
+}
+
+fn ensure_release_compatible_values(
+    protocol_min: i32,
+    protocol_max: i32,
+    config_schema_min: i32,
+    config_schema_max: i32,
+) -> Result<(), ControlError> {
+    let protocol = hikari_protocol::PROTOCOL_VERSION as i32;
+    if !(protocol_min..=protocol_max).contains(&protocol) {
+        return Err(ControlError::incompatible_release(
+            protocol_min as u32,
+            protocol_max as u32,
+        ));
+    }
+    let schema = super::config::CONFIG_SCHEMA_VERSION as i32;
+    if !(config_schema_min..=config_schema_max).contains(&schema) {
+        return Err(ControlError::invalid_payload(format!(
+            "release config schema {config_schema_min}..={config_schema_max} does not \
+             intersect control schema {schema}"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether the row records the final heartbeat acknowledgement of a drained spool.
+///
+/// `retire` stops an instance only after heartbeats report no in-flight request and no
+/// unacknowledged event, so a retired row with a recorded heartbeat and an empty spool is
+/// control's own acknowledgement that the spool drained before the instance stopped.
+fn final_heartbeat_ack_proves_drained(row: &InstanceRow) -> bool {
+    row.desired_state == "retired" && row.spool_unacked == 0 && row.last_heartbeat.is_some()
+}
+
+/// Whether an instance id may be joined onto the configured state root for removal.
+fn state_dir_name_is_safe(instance_id: &str) -> bool {
+    !instance_id.is_empty()
+        && instance_id.len() <= MAX_INSTANCE_ID_LEN
+        && instance_id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '+')
+        })
+}
+
 fn validate_weight(weight: i32) -> Result<(), ControlError> {
     if (0..=100).contains(&weight) {
         Ok(())
@@ -1512,6 +1727,8 @@ mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
 
+    use axum::http::StatusCode;
+    use hikari_protocol::PROTOCOL_VERSION;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UnixListener};
 
@@ -2130,6 +2347,458 @@ mod tests {
                 .expect("state");
         assert_eq!(state, "stopped");
 
+        pool.close().await;
+    }
+    fn instance_row(instance_id: &str, version: &str, desired_state: &str) -> InstanceRow {
+        InstanceRow {
+            instance_id: instance_id.to_string(),
+            version: version.to_string(),
+            image: format!("hikari:{version}"),
+            placement_id: "docker-local".to_string(),
+            host_id: "test-host".to_string(),
+            runtime_ref: None,
+            data_endpoint: None,
+            desired_state: desired_state.to_string(),
+            weight: 0,
+            state: "stopped".to_string(),
+            config_revision: 0,
+            inflight: 0,
+            spool_unacked: 0,
+            last_heartbeat: None,
+            drain_deadline: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn release_row(version: &str) -> ReleaseRow {
+        ReleaseRow {
+            version: version.to_string(),
+            image: format!("hikari:{version}"),
+            protocol_min: default_protocol(),
+            protocol_max: default_protocol(),
+            config_schema_min: default_schema(),
+            config_schema_max: default_schema(),
+            features: json!([]),
+            build: json!({}),
+            registered_at: 0,
+        }
+    }
+
+    /// A fleet with no storage: the lazily connected pool never opens a connection, so
+    /// provider and drain-proof tests need no PostgreSQL.
+    fn offline_fleet(state_root: PathBuf, token: Option<&str>) -> Fleet {
+        let pool = PgPool::connect_lazy("postgres://hikari@127.0.0.1:1/hikari").expect("lazy pool");
+        let mut config = fleet_config(state_root);
+        config.control_token = token.map(str::to_owned);
+        Fleet::for_tests(
+            pool,
+            config,
+            DockerClient::from_host("tcp://127.0.0.1:1").expect("docker client"),
+            CaddyClient::new(
+                PathBuf::from("/tmp/hikari-caddy-probe.sock"),
+                PathBuf::from("/tmp/hikari-caddy-probe.json"),
+            ),
+        )
+    }
+
+    struct FakeStatus {
+        endpoint: String,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FakeStatus {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn start_fake_core_status(unacked: u64, attached: bool) -> FakeStatus {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind status");
+        let endpoint = listener.local_addr().expect("address").to_string();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buffer = [0_u8; 512];
+                while let Ok(read) = socket.read(&mut buffer).await {
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buffer[..read]);
+                    if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "instance_id": "probe",
+                    "state": "running",
+                    "ready": true,
+                    "spool": {
+                        "attached": attached,
+                        "bytes": 0,
+                        "unacked_events": unacked,
+                        "last_ack_seq": 0,
+                        "dropped_total": 0,
+                    },
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        FakeStatus { endpoint, handle }
+    }
+
+    #[test]
+    fn release_ranges_must_intersect_control_versions() {
+        assert!(ensure_range_intersects_control(1, 1, 1, 1).is_ok());
+        assert!(ensure_range_intersects_control(1, 4, 1, 3).is_ok());
+
+        let error = ensure_range_intersects_control(2, 5, 1, 1).expect_err("protocol gap");
+        assert_eq!(error.code(), "incompatible_version");
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+
+        let error = ensure_range_intersects_control(1, 1, 3, 9).expect_err("schema gap");
+        assert_eq!(error.code(), "invalid_payload");
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+
+        let error = ensure_range_intersects_control(0, 1, 1, 1).expect_err("min");
+        assert_eq!(error.code(), "invalid_payload");
+        let error = ensure_range_intersects_control(3, 2, 1, 1).expect_err("order");
+        assert_eq!(error.code(), "invalid_payload");
+    }
+
+    #[test]
+    fn stored_releases_are_rechecked_against_control_versions() {
+        assert!(ensure_release_compatible(&release_row("0.2.0")).is_ok());
+
+        let mut stale = release_row("0.3.0");
+        stale.protocol_min = default_protocol() + 1;
+        stale.protocol_max = default_protocol() + 2;
+        assert_eq!(
+            ensure_release_compatible(&stale)
+                .expect_err("stale protocol")
+                .code(),
+            "incompatible_version"
+        );
+
+        let mut stale = release_row("0.4.0");
+        stale.config_schema_min = default_schema() + 1;
+        stale.config_schema_max = default_schema() + 2;
+        assert_eq!(
+            ensure_release_compatible(&stale)
+                .expect_err("stale schema")
+                .code(),
+            "invalid_payload"
+        );
+    }
+
+    #[test]
+    fn state_dir_names_are_validated_before_removal() {
+        assert!(state_dir_name_is_safe("0.2.0-abcd1234"));
+        assert!(!state_dir_name_is_safe(""));
+        assert!(!state_dir_name_is_safe("../../etc"));
+        assert!(!state_dir_name_is_safe("sub/dir"));
+        assert!(!state_dir_name_is_safe(
+            &"x".repeat(MAX_INSTANCE_ID_LEN + 1)
+        ));
+    }
+
+    #[test]
+    fn only_a_final_drained_heartbeat_acknowledges_the_spool() {
+        let mut retired = instance_row("i-1", "0.2.0", "retired");
+        retired.last_heartbeat = Some(1_796_428_800);
+        assert!(final_heartbeat_ack_proves_drained(&retired));
+
+        retired.spool_unacked = 1;
+        assert!(!final_heartbeat_ack_proves_drained(&retired));
+
+        retired.spool_unacked = 0;
+        retired.last_heartbeat = None;
+        assert!(!final_heartbeat_ack_proves_drained(&retired));
+
+        let mut active = instance_row("i-2", "0.2.0", "active");
+        active.last_heartbeat = Some(1_796_428_800);
+        assert!(
+            !final_heartbeat_ack_proves_drained(&active),
+            "an instance that vanished while active is not an acknowledgement"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_probe_reports_the_live_spool_state() {
+        let state_root = tempfile::tempdir().expect("state root");
+        let fleet = offline_fleet(state_root.path().to_path_buf(), Some("probe-token"));
+        let mut row = instance_row("i-1", "0.2.0", "active");
+
+        let drained = start_fake_core_status(0, true).await;
+        row.data_endpoint = Some(drained.endpoint.clone());
+        assert_eq!(fleet.probe_spool(&row).await, SpoolProbe::Drained);
+
+        let residual = start_fake_core_status(4, true).await;
+        row.data_endpoint = Some(residual.endpoint.clone());
+        assert_eq!(fleet.probe_spool(&row).await, SpoolProbe::Residual(4));
+
+        let detached = start_fake_core_status(0, false).await;
+        row.data_endpoint = Some(detached.endpoint.clone());
+        assert_eq!(fleet.probe_spool(&row).await, SpoolProbe::Residual(0));
+
+        row.data_endpoint = Some("127.0.0.1:1".to_string());
+        assert_eq!(fleet.probe_spool(&row).await, SpoolProbe::Unavailable);
+        row.data_endpoint = None;
+        assert_eq!(fleet.probe_spool(&row).await, SpoolProbe::Unavailable);
+
+        let tokenless = offline_fleet(state_root.path().to_path_buf(), None);
+        row.data_endpoint = Some(drained.endpoint.clone());
+        assert_eq!(tokenless.probe_spool(&row).await, SpoolProbe::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn prune_proof_requires_evidence() {
+        let state_root = tempfile::tempdir().expect("state root");
+        let fleet = offline_fleet(state_root.path().to_path_buf(), Some("probe-token"));
+
+        let mut active = instance_row("i-1", "0.2.0", "active");
+        active.last_heartbeat = Some(1_796_428_800);
+        assert_eq!(
+            fleet.spool_drain_proof(&active).await,
+            SpoolDrainProof::Unknown
+        );
+
+        let mut retired = instance_row("i-2", "0.2.0", "retired");
+        retired.last_heartbeat = Some(1_796_428_800);
+        assert_eq!(
+            fleet.spool_drain_proof(&retired).await,
+            SpoolDrainProof::FinalHeartbeatAck
+        );
+
+        let drained = start_fake_core_status(0, true).await;
+        let mut probed = instance_row("i-3", "0.2.0", "active");
+        probed.data_endpoint = Some(drained.endpoint.clone());
+        assert_eq!(
+            fleet.spool_drain_proof(&probed).await,
+            SpoolDrainProof::StatusFastPath
+        );
+
+        let residual = start_fake_core_status(3, true).await;
+        probed.data_endpoint = Some(residual.endpoint.clone());
+        assert_eq!(
+            fleet.spool_drain_proof(&probed).await,
+            SpoolDrainProof::Unknown,
+            "residual spool events must never count as drained"
+        );
+    }
+
+    async fn insert_stopped_instance(
+        pool: &PgPool,
+        instance_id: &str,
+        version: &str,
+        desired_state: &str,
+        data_endpoint: Option<&str>,
+        last_heartbeat: Option<i64>,
+    ) {
+        sqlx::query(
+            "INSERT INTO control.core_instances \
+             (instance_id, version, image, placement_id, host_id, runtime_ref, data_endpoint, \
+              desired_state, weight, state, config_revision, inflight, spool_unacked, \
+              last_heartbeat, drain_deadline, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'docker-local', 'test-host', NULL, $4, $5, 0, 'stopped', \
+                     0, 0, 0, $6, NULL, 0, 0)",
+        )
+        .bind(instance_id)
+        .bind(version)
+        .bind(format!("hikari:{version}"))
+        .bind(data_endpoint)
+        .bind(desired_state)
+        .bind(last_heartbeat)
+        .execute(pool)
+        .await
+        .expect("insert instance");
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_unproven_state_dirs_and_removes_acknowledged_ones() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let docker = start_fake_docker().await;
+        let caddy = start_fake_caddy().await;
+        let state_root = tempfile::tempdir().expect("state root");
+        let base_config =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ops/caddy/bootstrap.json");
+        let mut config = fleet_config(state_root.path().to_path_buf());
+        config.control_token = Some("probe-token".to_string());
+        let fleet = Fleet::for_tests(
+            pool.clone(),
+            config,
+            DockerClient::from_host(&docker.endpoint).expect("docker client"),
+            CaddyClient::new(caddy.socket.clone(), base_config),
+        );
+        fleet
+            .register_release(ReleaseRequest {
+                version: "0.2.0".to_string(),
+                image: "hikari:0.2.0".to_string(),
+                protocol_min: default_protocol(),
+                protocol_max: default_protocol(),
+                config_schema_min: default_schema(),
+                config_schema_max: default_schema(),
+                features: Vec::new(),
+                build: None,
+            })
+            .await
+            .expect("register release");
+
+        let live = start_fake_core_status(0, true).await;
+        for (instance_id, desired_state, data_endpoint, heartbeat) in [
+            ("0.2.0-unknown", "active", None, None),
+            ("0.2.0-acked", "retired", None, Some(1_796_428_800)),
+            ("0.2.0-probed", "active", Some(live.endpoint.as_str()), None),
+        ] {
+            insert_stopped_instance(
+                &pool,
+                instance_id,
+                "0.2.0",
+                desired_state,
+                data_endpoint,
+                heartbeat,
+            )
+            .await;
+            let dir = state_root.path().join(instance_id);
+            std::fs::create_dir_all(&dir).expect("state dir");
+            std::fs::write(dir.join("spool.log"), b"unacked").expect("spool file");
+        }
+
+        let report = fleet.prune().await.expect("prune");
+        assert_eq!(
+            report.state_dirs_retained,
+            vec!["0.2.0-unknown".to_string()],
+            "{report:?}"
+        );
+        assert!(
+            report.pruned.contains(&"0.2.0-unknown".to_string()),
+            "the registry row is still deleted: {report:?}"
+        );
+        assert!(
+            state_root.path().join("0.2.0-unknown").exists(),
+            "an unproven spool must keep its state directory"
+        );
+        assert!(!state_root.path().join("0.2.0-acked").exists());
+        assert!(!state_root.path().join("0.2.0-probed").exists());
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM control.core_instances WHERE version = $1")
+                .bind("0.2.0")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+        assert_eq!(remaining, 0, "every pruned instance row is deleted");
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn incompatible_releases_are_rejected_at_register_and_at_promotion() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let docker = start_fake_docker().await;
+        let caddy = start_fake_caddy().await;
+        let state_root = tempfile::tempdir().expect("state root");
+        let base_config =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ops/caddy/bootstrap.json");
+        let fleet = Fleet::for_tests(
+            pool.clone(),
+            fleet_config(state_root.path().to_path_buf()),
+            DockerClient::from_host(&docker.endpoint).expect("docker client"),
+            CaddyClient::new(caddy.socket.clone(), base_config),
+        );
+
+        let error = fleet
+            .register_release(ReleaseRequest {
+                version: "9.0.0".to_string(),
+                image: "hikari:9.0.0".to_string(),
+                protocol_min: 9,
+                protocol_max: 9,
+                config_schema_min: default_schema(),
+                config_schema_max: default_schema(),
+                features: Vec::new(),
+                build: None,
+            })
+            .await
+            .expect_err("protocol gap");
+        assert_eq!(error.code(), "incompatible_version");
+        let error = fleet
+            .register_release(ReleaseRequest {
+                version: "9.1.0".to_string(),
+                image: "hikari:9.1.0".to_string(),
+                protocol_min: default_protocol(),
+                protocol_max: default_protocol(),
+                config_schema_min: 9,
+                config_schema_max: 9,
+                features: Vec::new(),
+                build: None,
+            })
+            .await
+            .expect_err("schema gap");
+        assert_eq!(error.code(), "invalid_payload");
+
+        // A release registered before a control upgrade stays stored; it must not be
+        // deployed afterwards.
+        sqlx::query(
+            "INSERT INTO control.core_releases \
+             (version, image, protocol_min, protocol_max, config_schema_min, \
+              config_schema_max, features, build, registered_at) \
+             VALUES ('0.5.0', 'hikari:0.5.0', 9, 9, 1, 1, '[]'::jsonb, '{}'::jsonb, 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed pre-upgrade release");
+        let error = fleet
+            .deploy(DeployRequest {
+                version: "0.5.0".to_string(),
+                image: "hikari:0.5.0".to_string(),
+                replicas: 1,
+                weight: 0,
+            })
+            .await
+            .expect_err("stale protocol deploy");
+        assert_eq!(error.code(), "incompatible_version");
+        assert_eq!(
+            docker.containers.lock().expect("containers").len(),
+            0,
+            "no container may be placed for an incompatible release"
+        );
+
+        sqlx::query(
+            "INSERT INTO control.core_instances \
+             (instance_id, version, image, placement_id, host_id, runtime_ref, data_endpoint, \
+              desired_state, weight, state, config_revision, inflight, spool_unacked, \
+              last_heartbeat, drain_deadline, created_at, updated_at) \
+             VALUES ('0.5.0-1', '0.5.0', 'hikari:0.5.0', 'docker-local', 'test-host', NULL, \
+                     '172.31.240.10:8787', 'active', 0, 'running', 0, 0, 0, NULL, NULL, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed stale instance");
+        let error = fleet
+            .set_weights(WeightsRequest {
+                weights: BTreeMap::from([("0.5.0-1".to_string(), 100)]),
+            })
+            .await
+            .expect_err("stale protocol promotion");
+        assert_eq!(error.code(), "incompatible_version");
+        // Draining (weight zero) stays allowed, so an operator can always pull traffic.
+        let drained = fleet
+            .set_weights(WeightsRequest {
+                weights: BTreeMap::from([("0.5.0-1".to_string(), 0)]),
+            })
+            .await
+            .expect("zero weight");
+        assert_eq!(drained[0].weight, 0);
         pool.close().await;
     }
 }

@@ -113,6 +113,8 @@ pub(crate) async fn grant(
             evaluate_scope(plane, &mut tx, subject, request.window.month_start, now).await?;
         if let Some(reason) = insufficient_metric(subject, availability) {
             tx.rollback().await.ok();
+            crate::observability::global_metrics()
+                .record_core_lease_denial(scope_label(subject.scope), reason);
             return Err(ControlError::quota_exhausted(
                 subject.scope,
                 reason,

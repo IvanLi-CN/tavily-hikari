@@ -60,6 +60,23 @@ impl ControlError {
         )
     }
 
+    /// A core release whose advertised protocol range excludes the version control speaks.
+    pub(crate) fn incompatible_release(protocol_min: u32, protocol_max: u32) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "incompatible_version",
+            format!(
+                "core release speaks protocol {protocol_min}..={protocol_max}, which does \
+                 not include control protocol {PROTOCOL_VERSION}"
+            ),
+            json!({
+                "supported": PROTOCOL_VERSION,
+                "protocol_min": protocol_min,
+                "protocol_max": protocol_max,
+            }),
+        )
+    }
+
     pub(crate) fn stale_revision(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "stale_revision", message, Value::Null)
     }

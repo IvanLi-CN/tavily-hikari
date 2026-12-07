@@ -261,7 +261,8 @@ async fn persist(pool: &PgPool, snapshot: &ConfigSnapshot) -> Result<(), Control
     Ok(())
 }
 
-async fn current_revision(pool: &PgPool) -> Result<u64, ControlError> {
+/// Current served snapshot revision, for readers outside this module (fleet metrics).
+pub(crate) async fn current_revision(pool: &PgPool) -> Result<u64, ControlError> {
     let revision: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(revision), 0)::bigint FROM control.core_config_revisions",
     )
