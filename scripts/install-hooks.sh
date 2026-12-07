@@ -46,6 +46,13 @@ if [ -e "$post_checkout_hook" ] || [ -L "$post_checkout_hook" ]; then
   fi
 fi
 
+if [ -e "$post_checkout_chain" ] || [ -L "$post_checkout_chain" ]; then
+  if grep -Fq "$managed_marker" "$post_checkout_chain" 2>/dev/null; then
+    mv "$post_checkout_chain" "$post_checkout_chain.managed-copy.bak"
+    warn "moved a managed copy out of $post_checkout_chain; chaining to it would loop forever"
+  fi
+fi
+
 if [ "$should_write_post_checkout" -eq 1 ]; then
   cat > "$post_checkout_hook" <<EOF_HOOK
 #!/bin/sh
@@ -67,6 +74,15 @@ esac
 
 chain="\$common_dir/hooks/post-checkout.local"
 [ -x "\$chain" ] || exit 0
+
+# Never chain to this same file: a managed copy landing at the chain path
+# would exec this script in an endless loop.
+chain_inode="\$(ls -di "\$chain" 2>/dev/null | awk '{print \$1}')"
+self_inode="\$(ls -di "\$0" 2>/dev/null | awk '{print \$1}')"
+if [ -n "\$chain_inode" ] && [ "\$chain_inode" = "\$self_inode" ]; then
+  exit 0
+fi
+
 exec "\$chain" "\$@"
 EOF_HOOK
   chmod +x "$post_checkout_hook"
