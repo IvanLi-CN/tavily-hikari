@@ -11,7 +11,15 @@ use sqlx::{PgConnection, Row};
 use crate::error::{Error, Result, postgres_error};
 use crate::types::ColumnKind;
 
+/// Schemas that carry snapshot-managed business tables. Load, copy and verify only touch these;
+/// `control` holds control-plane bookkeeping the snapshot never contains, and its `jsonb`
+/// columns have no affinity-preserving SQLite mapping.
 pub const SCHEMAS: [&str; 2] = ["core", "observability"];
+
+/// Every schema the embedded migrations create. `reset_target` drops exactly this list, so a
+/// schema missing here survives a `--reset` and makes the next `sqlx::migrate!` run collide on
+/// `CREATE TABLE` (the `control` schema hit exactly that).
+pub const RESET_SCHEMAS: [&str; 3] = ["core", "observability", "control"];
 
 #[derive(Debug, Clone)]
 pub struct TargetColumn {
@@ -134,21 +142,21 @@ fn pg_row_error(err: sqlx::Error) -> Error {
     Error::msg(format!("decode catalog row: {err}"))
 }
 
-/// Returns the number of user tables currently present in `core` and `observability`.
+/// Returns the number of user tables currently present in every managed schema.
 pub async fn target_table_count(conn: &mut PgConnection) -> Result<i64> {
     sqlx::query_scalar(
         "SELECT count(*) FROM information_schema.tables \
          WHERE table_schema = ANY($1) AND table_type = 'BASE TABLE'",
     )
-    .bind(&SCHEMAS[..])
+    .bind(&RESET_SCHEMAS[..])
     .fetch_one(&mut *conn)
     .await
     .map_err(|err| postgres_error("count target tables", err))
 }
 
-/// Drops both managed schemas and forgets applied migrations so `migrate` can rebuild them.
+/// Drops every managed schema and forgets applied migrations so `migrate` can rebuild them.
 pub async fn reset_target(conn: &mut PgConnection) -> Result<()> {
-    for schema in SCHEMAS {
+    for schema in RESET_SCHEMAS {
         let sql = format!(
             "DROP SCHEMA IF EXISTS {} CASCADE",
             crate::sqlite::quote_ident(schema)
@@ -235,4 +243,45 @@ pub async fn foreign_key_order(
         }
     }
     Ok(ordered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A migration that creates a schema outside `SCHEMAS` would survive `--reset`, and the
+    /// next `sqlx::migrate!` run would fail on the tables it already created.
+    #[test]
+    fn reset_covers_every_schema_the_migrations_create() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/store/pg/migrations");
+        let mut created = BTreeSet::new();
+        for entry in std::fs::read_dir(&dir).expect("migration directory") {
+            let path = entry.expect("migration entry").path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("sql") {
+                continue;
+            }
+            let sql = std::fs::read_to_string(&path).expect("read migration");
+            for line in sql.lines() {
+                let upper = line.trim_start().to_ascii_uppercase();
+                let Some(rest) = upper.strip_prefix("CREATE SCHEMA IF NOT EXISTS ") else {
+                    continue;
+                };
+                let name = rest
+                    .split(|c: char| c.is_whitespace() || c == ';')
+                    .next()
+                    .unwrap_or_default();
+                if !name.is_empty() {
+                    created.insert(name.to_ascii_lowercase());
+                }
+            }
+        }
+        assert!(!created.is_empty(), "no CREATE SCHEMA found in migrations");
+        for schema in created {
+            assert!(
+                RESET_SCHEMAS.contains(&schema.as_str()),
+                "migration creates schema {schema} but RESET_SCHEMAS does not list it, so --reset would not drop it"
+            );
+        }
+    }
 }
