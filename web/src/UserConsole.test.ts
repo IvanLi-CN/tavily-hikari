@@ -1126,12 +1126,12 @@ describe('UserConsole probe step definitions', () => {
     expect(researchResultDetail).toBe('Research status: completed')
   })
 
-  it('fails the API usage probe when upstream account fields leak into the response', async () => {
+  it('fails the API usage probe when the upstream account leaks into the response', async () => {
     globalThis.fetch = mock(async () => {
       return new Response(JSON.stringify({
         tokenId: 'zjvc',
         dailySuccess: 1,
-        nested: { current_plan: 'free' },
+        account: { current_plan: 'free', paygo_usage: 0, paygo_limit: 0 },
       }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
@@ -1141,8 +1141,26 @@ describe('UserConsole probe step definitions', () => {
     const usageStep = buildApiProbeStepDefinitions(apiProbeText).find((step) => step.id === 'api-usage')
 
     await expect(usageStep?.run('th-zjvc-secret', { requestId: null })).rejects.toThrow(
-      'Usage leaked current_plan',
+      'Usage leaked account',
     )
+  })
+
+  it('accepts the documented Hikari usage compatibility account', async () => {
+    globalThis.fetch = mock(async () => {
+      return new Response(JSON.stringify({
+        key: { usage: 3, limit: 15000 },
+        account: { current_plan: 'Hikari', plan_usage: 3, plan_limit: 15000, paygo_usage: 0, paygo_limit: 0 },
+        tokenId: 'zjvc',
+        dailySuccess: 1,
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as typeof fetch
+
+    const usageStep = buildApiProbeStepDefinitions(apiProbeText).find((step) => step.id === 'api-usage')
+
+    await expect(usageStep?.run('th-zjvc-secret', { requestId: null })).resolves.toBeNull()
   })
 
   it('allows API usage values that contain upstream field-name substrings', async () => {

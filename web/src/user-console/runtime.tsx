@@ -137,16 +137,6 @@ const USER_CONSOLE_SECRET_PREWARM_DELAY_MS = 120
 const BASE_MCP_PROBE_STEP_COUNT = 4
 const BASE_API_PROBE_STEP_COUNT = 7
 const USER_TOKEN_LOG_LIMIT = 50
-const TAVILY_USAGE_UPSTREAM_ONLY_FIELDS = [
-  'key',
-  'account',
-  'plan_limit',
-  'paygo_limit',
-  'current_plan',
-  'planLimit',
-  'paygoLimit',
-  'currentPlan',
-] as const
 
 export type GuideLanguage = 'toml' | 'json' | 'bash'
 export type GuideKey = 'codex' | 'hikariCli' | 'claude' | 'vscode' | 'claudeDesktop' | 'cursor' | 'windsurf' | 'cherryStudio' | 'other'
@@ -556,30 +546,18 @@ function envelopeError(payload: unknown): string | null {
   return getProbeEnvelopeError(payload)
 }
 
-function findTavilyUsageUpstreamOnlyField(value: unknown): string | null {
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const field = findTavilyUsageUpstreamOnlyField(item)
-      if (field) return field
-    }
-    return null
-  }
-  const map = asRecord(value)
-  if (!map) return null
-  for (const [field, nested] of Object.entries(map)) {
-    if (TAVILY_USAGE_UPSTREAM_ONLY_FIELDS.includes(field as typeof TAVILY_USAGE_UPSTREAM_ONLY_FIELDS[number])) {
-      return field
-    }
-    const nestedField = findTavilyUsageUpstreamOnlyField(nested)
-    if (nestedField) return nestedField
-  }
-  return null
-}
-
 function assertTavilyUsageProbeBoundary(payload: unknown, probeText: ApiProbeText): void {
-  const field = findTavilyUsageUpstreamOnlyField(payload)
-  if (field) {
-    throw new Error(formatTemplate(probeText.errors.usageLeakedUpstreamField, { field }))
+  // `/api/tavily/usage` documents its own `key`/`account` compatibility objects
+  // (docs/tavily-http-api-proxy.md §5.4). They describe Hikari's downstream quota, so the
+  // only boundary failure is an upstream-shaped account: a foreign plan or PAYGO amounts.
+  const account = asRecord(asRecord(payload)?.account)
+  if (!account) return
+  if (
+    account.current_plan !== 'Hikari'
+    || account.paygo_usage !== 0
+    || account.paygo_limit !== 0
+  ) {
+    throw new Error(formatTemplate(probeText.errors.usageLeakedUpstreamField, { field: 'account' }))
   }
 }
 
