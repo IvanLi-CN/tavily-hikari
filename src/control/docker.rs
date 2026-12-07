@@ -275,6 +275,17 @@ fn create_body(spec: &CoreContainerSpec) -> String {
             "Binds": [format!("{}:{CONTAINER_DATA_DIR}", spec.state_dir.display())],
             "RestartPolicy": { "Name": "unless-stopped" },
             "NetworkMode": spec.edge_network,
+            // The image's default healthcheck probes the control-plane `/health`
+            // route, which the core role does not serve. Probe core readiness
+            // instead so Docker reports the container truthfully. Durations are
+            // nanoseconds, as the Engine API requires.
+            "HealthCheck": {
+                "Test": ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8787/readyz"],
+                "Interval": 5_000_000_000_i64,
+                "Timeout": 5_000_000_000_i64,
+                "StartPeriod": 20_000_000_000_i64,
+                "Retries": 18,
+            },
         },
         "NetworkingConfig": { "EndpointsConfig": endpoints },
     })
@@ -489,6 +500,22 @@ mod tests {
         assert_eq!(
             value["HostConfig"]["Binds"],
             json!(["/var/lib/hikari/core/0.2.0-ab12:/srv/app/data"])
+        );
+        // The core role serves /readyz, not the control-plane /health the image
+        // healthcheck defaults to; the container must carry an explicit probe.
+        assert_eq!(
+            value["HostConfig"]["HealthCheck"]["Test"],
+            json!([
+                "CMD",
+                "curl",
+                "--fail",
+                "--silent",
+                "http://127.0.0.1:8787/readyz"
+            ])
+        );
+        assert_eq!(
+            value["HostConfig"]["HealthCheck"]["Interval"],
+            5_000_000_000_i64
         );
         assert_eq!(
             value["NetworkingConfig"]["EndpointsConfig"]["hikari-edge"]["IPAMConfig"]["IPv4Address"],

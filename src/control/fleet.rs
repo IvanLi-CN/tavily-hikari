@@ -1324,11 +1324,36 @@ impl Fleet {
         .fetch_all(&self.pg)
         .await
         .map_err(|error| ControlError::database("fleet_used_addresses", error))?;
-        Ok(endpoints
+        let mut used: HashSet<Ipv4Addr> = endpoints
             .iter()
             .filter_map(|endpoint| endpoint.rsplit_once(':').map(|(ip, _)| ip))
             .filter_map(|ip| ip.parse::<Ipv4Addr>().ok())
-            .collect())
+            .collect();
+        // A container left from a previous registry (wiped DB, manual stop) still owns
+        // its static address, and a blind reallocation makes Docker reject the create
+        // with "address already in use". Keep the live edge addresses out of the pool.
+        match self.docker.list_core_containers().await {
+            Ok(containers) => {
+                for container in containers {
+                    if let Some(ip) = container
+                        .data_endpoint()
+                        .and_then(|endpoint| {
+                            endpoint.rsplit_once(':').map(|(ip, _)| ip.to_string())
+                        })
+                        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+                    {
+                        used.insert(ip);
+                    }
+                }
+            }
+            Err(error) => warn!(
+                component = "control",
+                event = "fleet_edge_address_list_failed",
+                err = %error,
+                "could not list live core containers while allocating an edge address"
+            ),
+        }
+        Ok(used)
     }
 
     async fn deliver_drain(
