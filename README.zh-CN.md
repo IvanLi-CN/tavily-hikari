@@ -119,29 +119,43 @@ curl -X POST http://127.0.0.1:8787/api/keys \
 
 若需要运行自定义镜像，可在 compose 文件里将 `image` 替换为 `build: .` 并在本地构建 `web/dist` 后执行 `docker compose up --build`。
 
-### Split Compose（Caddy 边缘 + core/control 双进程）
+### Split Compose（Caddy 边缘 + control 编排 core 池）
 
-[`docker-compose.split.yml`](docker-compose.split.yml) 让同一镜像分别以 `--role core` 与
-`--role control` 启动，并由 [`ops/caddy/bootstrap.json`](ops/caddy/bootstrap.json) 定义的
-Caddy 边缘分流。Caddy 只绑定宿主 loopback（默认 `127.0.0.1:8080`），core 与 control 都不发布宿主端口。
+[`docker-compose.split.yml`](docker-compose.split.yml) 只常驻 control、socket-proxy 与 Caddy，
+并由 [`ops/caddy/bootstrap.json`](ops/caddy/bootstrap.json) 定义的 Caddy 边缘分流。没有常驻
+`core` 服务：control 通过受限 Docker socket proxy 按版本创建核心容器，给每个实例分配固定的
+`hikari-edge` 地址，并通过 Caddy admin Unix socket 原子加载加权数据路由。Caddy 只绑定宿主
+loopback（默认 `127.0.0.1:8080`），没有角色发布宿主端口。
 
 ```bash
 export PROXY_DATABASE_URL='postgres://user:pass@host:5432/tavily_hikari?sslmode=disable'
-# 可选：export TAVILY_HIKARI_IMAGE=ghcr.io/ivanli-cn/tavily-hikari:<tag>
+# 必填：固定的核心/control 镜像（tag 或 digest，禁止 :latest）。
+export TAVILY_HIKARI_IMAGE='ghcr.io/ivanli-cn/tavily-hikari:<tag>'
+# 必填：core/control 内部 bearer token，会下发给每个核心容器。
+export CORE_CONTROL_TOKEN='<control bearer>'
+# 必填：仅 control 持有的 fleet 管理 token，不下发给核心容器。
+export HIKARI_FLEET_TOKEN='<fleet admin token>'
+# 必填：存放每个核心状态与 spool 的宿主绝对路径。
+export HIKARI_CORE_STATE_ROOT='/var/lib/tavily-hikari/cores'
 docker compose -f docker-compose.split.yml up -d
 
 curl -i http://127.0.0.1:8080/api/version        # control
-curl -i http://127.0.0.1:8080/mcp                # core；无凭据返回 401
+curl -i http://127.0.0.1:8080/mcp                # core 池；未加权前返回 503
 curl -i http://127.0.0.1:8080/internal/v1/meta   # 边缘直接返回 404
 
 docker compose -f docker-compose.split.yml down
 ```
 
 数据路由（`/mcp`、`/api/tavily/search|extract|crawl|map|research`、
-`/api/tavily/research/<request_id>`）进入 core；`/api/tavily/usage`、其余 `/api/*`、
-`/auth/*`、SPA 与 PWA 路径进入 control。`/internal` 与 `/internal/*` 不会转发到任何后端。
-MCP/SSE 响应即时 flush；core 不可用时数据路由返回 `503`，control 仍可访问。Caddy 管理面只监听
-Unix socket（容器内 `/run/caddy/admin.sock`），不暴露宿主 TCP 端口。
+`/api/tavily/research/<request_id>`）进入 control 编排的 core 池；`/api/tavily/usage`、其余
+`/api/*`、`/auth/*`、SPA 与 PWA 路径进入 control。`/internal` 与 `/internal/*` 不会转发到任何
+后端。MCP/SSE 响应即时 flush；池为空或未就绪时数据路由返回 `503`，control 仍可访问。Caddy
+管理面只监听 Unix socket（容器内 `/run/caddy/admin.sock`），不暴露宿主 TCP 端口。
+
+启动时 control 会登记自身版本、以权重 `0` 部署一个核心，等 `/readyz` 通过后才赋予全部流量。
+后续版本同样以权重 `0` 加入；用 `POST /internal/v1/fleet/weights`（0/10/50/100）、`drain` 或
+`rollback` 调整流量，核心退役后再 `prune`。fleet 端点同时要求 control bearer 与
+`X-Hikari-Fleet-Token` 头，被攻陷的核心无法管理核心池。
 
 split 的 bridge 网络固定为 `172.31.240.0/24`。部署时请把该 CIDR 加入管理员系统设置
 `trusted_proxy_cidrs`（默认只信任 `127.0.0.0/8` 与 `::1/128`）；否则所有请求的客户端 IP 都会

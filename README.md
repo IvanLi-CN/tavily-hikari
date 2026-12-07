@@ -130,31 +130,47 @@ curl -X POST http://127.0.0.1:8787/api/keys \
 
 The stock [`docker-compose.yml`](docker-compose.yml) exposes port 8787 and mounts a `tavily-hikari-data` volume. Override any CLI flag with additional environment variables if needed.
 
-### Split Compose (Caddy edge, core + control)
+### Split Compose (Caddy edge + control-managed core pool)
 
-[`docker-compose.split.yml`](docker-compose.split.yml) runs the same image twice with
-`--role core` and `--role control`, behind the Caddy edge in
-[`ops/caddy/bootstrap.json`](ops/caddy/bootstrap.json). Caddy listens only on host loopback
-(`127.0.0.1:8080` by default); neither role publishes a host port.
+[`docker-compose.split.yml`](docker-compose.split.yml) runs the control role behind the Caddy
+edge in [`ops/caddy/bootstrap.json`](ops/caddy/bootstrap.json). There is no resident `core`
+service: control creates per-version core containers through a restricted Docker socket proxy,
+gives each a static `hikari-edge` address, and atomically loads the weighted data route into
+Caddy over its Unix admin socket. Caddy listens only on host loopback (`127.0.0.1:8080` by
+default); no role publishes a host port.
 
 ```bash
 export PROXY_DATABASE_URL='postgres://user:pass@host:5432/tavily_hikari?sslmode=disable'
-# Optionally pin the release image: export TAVILY_HIKARI_IMAGE=ghcr.io/ivanli-cn/tavily-hikari:<tag>
+# Required: a pinned core/control image (tag or digest, never :latest).
+export TAVILY_HIKARI_IMAGE='ghcr.io/ivanli-cn/tavily-hikari:<tag>'
+# Required: the internal core/control bearer token, shared with every core container.
+export CORE_CONTROL_TOKEN='<control bearer>'
+# Required: a control-only fleet admin token; never given to core containers.
+export HIKARI_FLEET_TOKEN='<fleet admin token>'
+# Required: an absolute host directory for per-core state and spool volumes.
+export HIKARI_CORE_STATE_ROOT='/var/lib/tavily-hikari/cores'
 docker compose -f docker-compose.split.yml up -d
 
 curl -i http://127.0.0.1:8080/api/version        # control plane
-curl -i http://127.0.0.1:8080/mcp                # core, 401 without credentials
+curl -i http://127.0.0.1:8080/mcp                # core pool, 503 until a core is weighted
 curl -i http://127.0.0.1:8080/internal/v1/meta   # 404 directly from the edge
 
 docker compose -f docker-compose.split.yml down
 ```
 
 Data routes (`/mcp`, `/api/tavily/search|extract|crawl|map|research`, and
-`/api/tavily/research/<request_id>`) go to `core`; `/api/tavily/usage` and every other
-`/api/*`, `/auth/*`, SPA, and PWA path go to `control`. `/internal` and `/internal/*` are
-never proxied. MCP/SSE responses are flushed immediately, and if `core` is unavailable its
-routes return `503` while `control` stays reachable. Caddy's admin endpoint is a Unix socket
-(`/run/caddy/admin.sock` inside the container), not a host TCP port.
+`/api/tavily/research/<request_id>`) go to the control-managed core pool;
+`/api/tavily/usage` and every other `/api/*`, `/auth/*`, SPA, and PWA path go to `control`.
+`/internal` and `/internal/*` are never proxied. MCP/SSE responses are flushed immediately,
+and while the pool is empty or unready those routes return `503` while `control` stays
+reachable. Caddy's admin endpoint is a Unix socket (`/run/caddy/admin.sock` inside the
+container), not a host TCP port.
+
+At startup control registers its release, deploys one core at weight `0`, waits for
+`/readyz`, and only then gives it the whole pool. Further releases join at weight `0`; move
+traffic with `POST /internal/v1/fleet/weights` (0/10/50/100), `drain` or `rollback`, and
+`prune` after a core is retired. The fleet endpoints require both the control bearer and the
+`X-Hikari-Fleet-Token` header, so a compromised core cannot manage the pool.
 
 The single-process [`docker-compose.yml`](docker-compose.yml) remains the rollback entrypoint.
 
