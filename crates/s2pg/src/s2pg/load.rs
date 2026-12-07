@@ -14,7 +14,8 @@
 //! abort the COPY on a primary-key conflict. Suspension is transactional DDL: a failed load
 //! rolls back and leaves every trigger enabled.
 //!
-//! `--reset` drops `core` and `observability` and clears this tool's `_sqlx_migrations`
+//! `--reset` drops every managed schema (`core`, `observability`, `control`) and clears this
+//! tool's `_sqlx_migrations`
 //! bookkeeping; without the latter `sqlx::migrate!` would consider the baseline already
 //! applied and leave the schemas empty.
 
@@ -137,14 +138,14 @@ pub async fn preflight_target(pg: &mut PgConnection, reset: bool) -> Result<()> 
          WHERE table_schema = ANY($1) AND table_type = 'BASE TABLE' \
          ORDER BY 1 LIMIT $2",
     )
-    .bind(&catalog::SCHEMAS[..])
+    .bind(&catalog::RESET_SCHEMAS[..])
     .bind(NON_EMPTY_HINT_ROWS)
     .fetch_all(&mut *pg)
     .await
     .map_err(|err| postgres_error("list existing target tables", err))?;
     Err(Error::msg(format!(
-        "target database is not empty ({count} tables in core/observability: {}); \
-         pass --reset to drop both schemas first",
+        "target database is not empty ({count} tables in core/observability/control: {}); \
+         pass --reset to drop every managed schema first",
         existing.join(", ")
     )))
 }
