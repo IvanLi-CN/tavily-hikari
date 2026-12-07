@@ -16,6 +16,9 @@
 - 参考：用户已有的 `token-ne` 项目采用“Rust 数据面核心 + 控制面 + Caddy 加权核心池 + 配置快照 + 核心私有 usage spool + Docker 生命周期编排”的形态。本主题采用相同边界，并针对 Tavily Hikari 的实时配额要求增加 `quota lease`，避免把控制面放入每次请求的同步路径。
 - 2026-12-03：补充交换协议与 Core 本地状态布局，明确消息字段、磁盘格式、恢复顺序和各层生命周期默认值。
 - 2026-12-03：修正配额为 user/token 两个独立 scope（归属用户的 token 当前 unlimited）；配置快照改为硬过期，并补充断电重启、核心先启动、control 崩溃/维护窗口和 Caddy 持久化路由合同。
+- 2026-12-04：实现阶段 1–3 并合并。`crates/hikari-protocol` 提供 wire 类型与 fixtures；`control` 提供配置签发、租约账本、幂等摄入、亲和 API 与 fleet registry；`core` 以加密快照、本地租约 journal、usage spool、本地 session/affinity cache 运行且不依赖 PostgreSQL；`docker-compose.split.yml` 只常驻 `control`/`socket-proxy`/`caddy`。
+- 2026-12-04：fleet 编排落地：control 经 Docker socket proxy 按版本创建核心容器（`hikari-edge` 静态地址、`unless-stopped`、独立状态目录），经 Caddy admin Unix socket 原子加载加权数据路由，提供 instances/releases/deploy/weights/drain/retire/rollback/prune/reconcile 内部端点，并在非 0 权重前校验 `/readyz` 与实例生命周期。
+- 2026-12-06：拆分运行期加固：结算事件使用稳定 id 并处理未覆盖的 excess credits；affinity cache 按 owner 分键；本地 revoke 发布 tombstone；spool 对不可重试批次记录 dropped range 后继续上传；快照在 `refresh_after` 后重发；lease journal 中段损坏返回错误而非截断后续记录。
 - 现有约束：ADR 0012 已将存储统一到 PostgreSQL；本主题不改变该决定，只把 PostgreSQL 所有权收窄到 control。
 - 现有约束：ADR 0009 的运行指标边界继续有效；核心内部指标只用于调试，外部 Prometheus 只抓 control。
 
