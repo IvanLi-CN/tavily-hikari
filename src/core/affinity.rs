@@ -7,7 +7,7 @@
 //! request retries control. `affinity_epoch` bumps and per-binding invalidations clear
 //! the matching entries immediately.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use hikari_protocol::{AffinityBinding, AffinityKind};
 
@@ -42,6 +42,9 @@ impl AffinityEntry {
 struct CacheKey {
     kind: &'static str,
     subject: String,
+    /// Owner scope of an authoritative miss; only [`AffinityKind::McpSession`] misses carry
+    /// one, so a miss for one token is never an answer for another token.
+    owner: Option<String>,
 }
 
 #[derive(Debug)]
@@ -50,7 +53,7 @@ struct Slot {
     generation: u64,
 }
 
-/// Bounded cache keyed by binding kind and subject hash.
+/// Bounded cache keyed by binding kind, subject hash, and (for session misses) owner token.
 #[derive(Debug)]
 pub struct AffinityCache {
     max_entries: usize,
@@ -89,8 +92,23 @@ impl AffinityCache {
     }
 
     /// Returns a live entry, dropping it once either TTL elapsed.
-    pub fn get(&mut self, kind: AffinityKind, subject: &str, now: i64) -> Option<AffinityEntry> {
-        let key = Self::key(kind, subject);
+    ///
+    /// A positive binding is keyed by `(kind, subject)` and carries its owner, so the caller
+    /// can refuse to serve it to a different token instead of falling through to control.
+    /// An authoritative miss is keyed with `owner_token_id`, because one token's miss must
+    /// never answer for another token.
+    pub fn get(
+        &mut self,
+        kind: AffinityKind,
+        subject: &str,
+        owner_token_id: Option<&str>,
+        now: i64,
+    ) -> Option<AffinityEntry> {
+        self.live(Self::key(kind, subject, None), now)
+            .or_else(|| self.live(Self::key(kind, subject, owner_token_id), now))
+    }
+
+    fn live(&mut self, key: CacheKey, now: i64) -> Option<AffinityEntry> {
         let slot = self.entries.get(&key)?;
         if slot.entry.cached_until <= now
             || slot
@@ -147,7 +165,7 @@ impl AffinityCache {
             expires_at,
             cached_until,
         };
-        self.insert(kind, subject, entry);
+        self.insert(kind, subject, None, entry);
     }
 
     /// Records a binding this instance owns, such as a research-request affinity.
@@ -170,10 +188,18 @@ impl AffinityCache {
             expires_at,
             cached_until: expires_at.unwrap_or_else(|| now.saturating_add(self.positive_ttl_secs)),
         };
-        self.insert(kind, subject, entry);
+        self.insert(kind, subject, None, entry);
     }
 
-    pub fn put_negative(&mut self, kind: AffinityKind, subject: &str, now: i64) {
+    /// Records an authoritative miss for `owner_token_id`; a miss for one token is never an
+    /// answer for another token.
+    pub fn put_negative(
+        &mut self,
+        kind: AffinityKind,
+        subject: &str,
+        owner_token_id: Option<&str>,
+        now: i64,
+    ) {
         let entry = AffinityEntry {
             key_id: None,
             owner_token_id: None,
@@ -181,21 +207,23 @@ impl AffinityCache {
             expires_at: None,
             cached_until: now.saturating_add(self.negative_ttl_secs),
         };
-        self.insert(kind, subject, entry);
+        self.insert(kind, subject, owner_token_id, entry);
     }
 
-    /// Drops the bindings named by a control invalidation command.
+    /// Drops every entry for the bindings named by a control invalidation command,
+    /// including the owner-scoped variants of the same subject.
     pub fn invalidate(&mut self, bindings: &[AffinityBinding]) -> usize {
-        let mut removed = 0;
-        for binding in bindings {
-            if self
-                .entries
-                .remove(&Self::key(binding.kind, &binding.subject_hash))
-                .is_some()
-            {
-                removed += 1;
-            }
+        if bindings.is_empty() {
+            return 0;
         }
+        let named: HashSet<(&'static str, &str)> = bindings
+            .iter()
+            .map(|binding| (kind_label(binding.kind), binding.subject_hash.as_str()))
+            .collect();
+        let before = self.entries.len();
+        self.entries
+            .retain(|key, _| !named.contains(&(key.kind, key.subject.as_str())));
+        let removed = before - self.entries.len();
         if removed > 0 {
             self.compact_order();
         }
@@ -221,15 +249,34 @@ impl AffinityCache {
         self.compact_order();
     }
 
-    fn key(kind: AffinityKind, subject: &str) -> CacheKey {
+    fn key(kind: AffinityKind, subject: &str, owner_token_id: Option<&str>) -> CacheKey {
         CacheKey {
             kind: kind_label(kind),
             subject: subject.to_string(),
+            owner: Self::owner_scope(kind, owner_token_id),
         }
     }
 
-    fn insert(&mut self, kind: AffinityKind, subject: &str, entry: AffinityEntry) {
-        let key = Self::key(kind, subject);
+    /// Only an authoritative session miss is owner-scoped; every other key is the bare
+    /// `(kind, subject)` pair.
+    fn owner_scope(kind: AffinityKind, owner_token_id: Option<&str>) -> Option<String> {
+        if kind != AffinityKind::McpSession {
+            return None;
+        }
+        owner_token_id
+            .map(str::trim)
+            .filter(|owner| !owner.is_empty())
+            .map(str::to_string)
+    }
+
+    fn insert(
+        &mut self,
+        kind: AffinityKind,
+        subject: &str,
+        owner_token_id: Option<&str>,
+        entry: AffinityEntry,
+    ) {
+        let key = Self::key(kind, subject, owner_token_id);
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.entries.insert(key.clone(), Slot { entry, generation });
@@ -292,7 +339,7 @@ mod tests {
         let mut cache = AffinityCache::new(8);
         cache.put_positive(AffinityKind::McpSession, "s-1", "key-1", Some(3), None, 100);
         let hit = cache
-            .get(AffinityKind::McpSession, "s-1", 150)
+            .get(AffinityKind::McpSession, "s-1", None, 150)
             .expect("cached binding");
         assert_eq!(hit.key_id.as_deref(), Some("key-1"));
         assert_eq!(hit.binding_revision, Some(3));
@@ -301,6 +348,7 @@ mod tests {
                 .get(
                     AffinityKind::McpSession,
                     "s-1",
+                    None,
                     100 + AFFINITY_POSITIVE_TTL_SECS + 1
                 )
                 .is_none(),
@@ -320,9 +368,15 @@ mod tests {
             Some(120),
             100,
         );
-        assert!(cache.get(AffinityKind::McpSession, "s-1", 110).is_some());
         assert!(
-            cache.get(AffinityKind::McpSession, "s-1", 121).is_none(),
+            cache
+                .get(AffinityKind::McpSession, "s-1", None, 110)
+                .is_some()
+        );
+        assert!(
+            cache
+                .get(AffinityKind::McpSession, "s-1", None, 121)
+                .is_none(),
             "a binding past expires_at is absent even inside the cache TTL"
         );
     }
@@ -330,9 +384,9 @@ mod tests {
     #[test]
     fn negative_entries_expire_faster_than_positive_ones() {
         let mut cache = AffinityCache::new(8);
-        cache.put_negative(AffinityKind::ResearchRequest, "r-1", 100);
+        cache.put_negative(AffinityKind::ResearchRequest, "r-1", None, 100);
         let miss = cache
-            .get(AffinityKind::ResearchRequest, "r-1", 110)
+            .get(AffinityKind::ResearchRequest, "r-1", None, 110)
             .expect("negative answer cached");
         assert!(!miss.is_positive());
         assert!(
@@ -340,6 +394,7 @@ mod tests {
                 .get(
                     AffinityKind::ResearchRequest,
                     "r-1",
+                    None,
                     100 + AFFINITY_NEGATIVE_TTL_SECS + 1
                 )
                 .is_none(),
@@ -355,11 +410,21 @@ mod tests {
         cache.put_positive(AffinityKind::McpSession, "c", "k-c", None, None, 100);
         assert_eq!(cache.len(), 2);
         assert!(
-            cache.get(AffinityKind::McpSession, "a", 100).is_none(),
+            cache
+                .get(AffinityKind::McpSession, "a", None, 100)
+                .is_none(),
             "the oldest entry is evicted first"
         );
-        assert!(cache.get(AffinityKind::McpSession, "b", 100).is_some());
-        assert!(cache.get(AffinityKind::McpSession, "c", 100).is_some());
+        assert!(
+            cache
+                .get(AffinityKind::McpSession, "b", None, 100)
+                .is_some()
+        );
+        assert!(
+            cache
+                .get(AffinityKind::McpSession, "c", None, 100)
+                .is_some()
+        );
     }
 
     #[test]
@@ -372,10 +437,14 @@ mod tests {
             binding(AffinityKind::McpSession, "missing"),
         ]);
         assert_eq!(removed, 1);
-        assert!(cache.get(AffinityKind::McpSession, "s-1", 100).is_none());
         assert!(
             cache
-                .get(AffinityKind::ResearchRequest, "r-1", 100)
+                .get(AffinityKind::McpSession, "s-1", None, 100)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(AffinityKind::ResearchRequest, "r-1", None, 100)
                 .is_some(),
             "other kinds survive the invalidation"
         );
@@ -397,6 +466,7 @@ mod tests {
                 .get(
                     AffinityKind::ResearchRequest,
                     "r-1",
+                    None,
                     100 + AFFINITY_POSITIVE_TTL_SECS + 1
                 )
                 .is_some(),
@@ -404,16 +474,56 @@ mod tests {
         );
         assert!(
             cache
-                .get(AffinityKind::ResearchRequest, "r-1", 100 + 86_400)
+                .get(AffinityKind::ResearchRequest, "r-1", None, 100 + 86_400)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_miss_for_one_token_is_not_an_answer_for_another() {
+        let mut cache = AffinityCache::new(8);
+        cache.put_negative(AffinityKind::McpSession, "s-1", Some("tok2"), 100);
+        assert!(
+            cache
+                .get(AffinityKind::McpSession, "s-1", Some("tok1"), 100)
+                .is_none(),
+            "the owner of a cached miss must not answer for another token"
+        );
+        assert!(
+            cache
+                .get(AffinityKind::McpSession, "s-1", Some("tok2"), 100)
+                .is_some_and(|entry| !entry.is_positive())
+        );
+    }
+
+    #[test]
+    fn a_positive_binding_is_never_keyed_away_from_its_subject() {
+        let mut cache = AffinityCache::new(8);
+        cache.put_positive_with_owner(
+            AffinityKind::McpSession,
+            "s-1",
+            "k-1",
+            Some("tok1"),
+            Some(1),
+            None,
+            100,
+        );
+        assert_eq!(
+            cache.len(),
+            1,
+            "a positive binding occupies the subject key even when it carries an owner"
+        );
+        let foreign = cache
+            .get(AffinityKind::McpSession, "s-1", Some("tok2"), 100)
+            .expect("the entry is found so the caller can refuse to serve it");
+        assert_eq!(foreign.owner_token_id.as_deref(), Some("tok1"));
     }
 
     #[test]
     fn clearing_reports_every_dropped_entry() {
         let mut cache = AffinityCache::new(8);
         cache.put_positive(AffinityKind::McpSession, "s-1", "k-1", None, None, 100);
-        cache.put_negative(AffinityKind::ApiRoute, "a-1", 100);
+        cache.put_negative(AffinityKind::ApiRoute, "a-1", None, 100);
         assert_eq!(cache.clear(), 2);
         assert!(cache.is_empty());
     }

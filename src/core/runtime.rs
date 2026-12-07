@@ -11,11 +11,12 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use hikari_protocol::{
-    AffinityBinding, AffinityKind, AffinityObserveEvent, AffinityResolveRequest, BuildInfo,
-    ConfigAccount, ConfigKey, ConfigSnapshot, ConfigToken, DesiredState, ErrorEnvelope, Heartbeat,
-    HeartbeatPayload, HeartbeatResponse, HeartbeatType, LeasePolicy, LeaseScope, LeaseSettlement,
-    LeaseSubject, LeaseSubjects, PROTOCOL_VERSION, QuotaAmounts, QuotaWindow, RegisterRequest,
-    ScopeMode, SpoolSummary, UsageBatch, UsageBatchPayload, UsageBatchType, UsageEvent,
+    AffinityBinding, AffinityInvalidate, AffinityKind, AffinityObserveEvent,
+    AffinityResolveRequest, BuildInfo, ConfigAccount, ConfigKey, ConfigSnapshot, ConfigToken,
+    DesiredState, ErrorEnvelope, Heartbeat, HeartbeatPayload, HeartbeatResponse, HeartbeatType,
+    LeasePolicy, LeaseScope, LeaseSettlement, LeaseSubject, LeaseSubjects, PROTOCOL_VERSION,
+    QuotaAmounts, QuotaWindow, RegisterRequest, ScopeMode, SpoolSummary, UsageBatch,
+    UsageBatchPayload, UsageBatchType, UsageEvent,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,7 +35,7 @@ use super::lease::{
     DEFAULT_LEASE_JOURNAL_BYTES, LeaseDenial, LeaseManager, LeaseReservation, subjects_for_token,
 };
 use super::sessions::McpSessionCache;
-use super::spool::{SpoolLimits, UsageSpool};
+use super::spool::{DroppedBatch, SpoolLimits, SpoolRecord, UsageSpool};
 use crate::{
     MCP_EXPERIMENT_VARIANT_CONTROL, MCP_GATEWAY_MODE_REBALANCE, MCP_SESSION_RETENTION_SECS,
     McpSessionBinding,
@@ -63,6 +64,17 @@ pub const OPERATIONAL_CLASS_RECONCILIATION_USAGE: &str = "reconciliation_usage";
 pub const OPERATIONAL_CLASS_RECONCILIATION_RESEARCH_TERMINAL: &str =
     "reconciliation_research_terminal";
 pub const OPERATIONAL_CLASS_REBALANCE_AUDIT: &str = "rebalance_audit";
+/// `RequestEvent.operational_class` for credits the local lease journal could not meter.
+///
+/// A terminal charge whose actual usage exceeds the reservation is first paid from the
+/// remaining local capacity. When that capacity is short, the uncovered credits are
+/// written to the usage spool as a durable IOU instead of being dropped: `credits`
+/// carries the excess, `token_id` names the billed token, `account_id` names the bound
+/// account when the charge belongs to account scope, and `request_id` carries the
+/// reservation id. The control materializer charges it through the same usage counters
+/// a lease settlement uses. This is the smallest existing wire shape: no protocol field
+/// is added, and the event is never written as a request log.
+pub const OPERATIONAL_CLASS_QUOTA_EXCESS_DEBT: &str = "quota_excess_debt";
 const LEASE_DIR: &str = "leases";
 
 #[derive(Debug, Clone)]
@@ -209,6 +221,9 @@ pub struct CoreRuntime {
     inflight: AtomicU64,
     active_streams: AtomicU64,
     affinity_epoch: AtomicU64,
+    /// Monotonic revision for revocations this instance publishes to control. Control only
+    /// accepts a strictly newer invalidation revision, so it is seeded from wall time.
+    revocation_revision: AtomicU64,
     key_rotation: AtomicU64,
     config_source: RwLock<String>,
     billing: Mutex<BillingBook>,
@@ -314,6 +329,7 @@ impl CoreRuntime {
             inflight: AtomicU64::new(0),
             active_streams: AtomicU64::new(0),
             affinity_epoch: AtomicU64::new(0),
+            revocation_revision: AtomicU64::new(0),
             key_rotation: AtomicU64::new(0),
             config_source: RwLock::new(config_source.to_string()),
             billing: Mutex::new(BillingBook::default()),
@@ -398,22 +414,33 @@ impl CoreRuntime {
         }
     }
 
+    /// Settles a reservation and spools its settlements only on the first application.
+    ///
+    /// A retried terminal charge returns the recorded settlements from the journal, but
+    /// the spool is append-only: writing them again would duplicate event ids inside one
+    /// later batch, which control rejects wholesale. Control's marker on the first
+    /// attempt is the idempotency authority.
     pub fn settle_lease(
         &self,
         reservation: &LeaseReservation,
         actual: QuotaAmounts,
         reason: Option<&str>,
     ) -> io::Result<Vec<LeaseSettlement>> {
-        let settlements = self.leases.settle(reservation, actual, reason, now_ts())?;
-        for settlement in settlements.clone() {
-            self.record_usage(UsageEvent::LeaseSettlement(settlement));
+        let (settlements, replayed) =
+            self.leases
+                .settle_once(reservation, actual, reason, now_ts())?;
+        if !replayed {
+            for settlement in &settlements {
+                self.record_usage(UsageEvent::LeaseSettlement(settlement.clone()));
+            }
         }
         Ok(settlements)
     }
 
     /// Settles one preflight reservation with the request's actual usage and spools the
     /// resulting lease settlement. Any usage above the reservation is charged from the
-    /// remaining local capacity so an underestimated request is still metered.
+    /// remaining local capacity so an underestimated request is still metered; whatever
+    /// that capacity cannot cover is spooled as a durable debt event for control.
     pub fn settle_quota_charge(
         &self,
         token_id: &str,
@@ -421,23 +448,102 @@ impl CoreRuntime {
         reservation: &LeaseReservation,
         now: i64,
     ) -> io::Result<()> {
+        // A retried terminal charge replays the recorded settlement instead of releasing
+        // the reservation again. The spool is append-only, so a replay is not re-spooled:
+        // the first attempt already wrote the same deterministic ids, and a repeated
+        // event id inside one batch is rejected by control.
         let settlements = self.settle_lease(reservation, actual, Some("request_charge"))?;
         let applied = settlements
             .iter()
             .map(|settlement| settlement.consumed.credits)
             .sum::<i64>();
         let excess = (actual.credits - applied).max(0);
-        if excess > 0 {
-            self.consume_quota_amounts(
-                token_id,
-                QuotaAmounts {
-                    credits: excess,
-                    raw_requests: 0,
-                    business_calls: 0,
-                },
-                None,
+        if excess <= 0 {
+            return Ok(());
+        }
+        let Some(token) = self.token_entry(token_id) else {
+            tracing::warn!(
+                component = "core",
+                event = "quota_excess_debt_unattributed",
+                token_id = %token_id,
+                credits = excess,
+                "excess credits could not be attributed to a configured token"
+            );
+            return Ok(());
+        };
+        let account = token
+            .user_id
+            .as_deref()
+            .and_then(|user_id| self.account_entry(user_id));
+        let window_start = month_start_utc(now);
+        // Only the scopes that are actually metered need the excess charge. A bound
+        // token meters its account; an unbound token meters itself.
+        if let Some(account) = account
+            .as_ref()
+            .filter(|account| account.scope_mode == ScopeMode::Limited && account.enabled)
+        {
+            self.charge_quota_excess(
+                LeaseScope::User,
+                &account.id,
+                excess,
+                reservation,
+                window_start,
                 now,
             )?;
+        }
+        if token.scope_mode == ScopeMode::Limited {
+            self.charge_quota_excess(
+                LeaseScope::Token,
+                &token.id,
+                excess,
+                reservation,
+                window_start,
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Charges credits above the reservation from the remaining local capacity.
+    ///
+    /// Whatever the local journal takes is spooled as an `excess` lease settlement; the
+    /// rest is spooled as a [`OPERATIONAL_CLASS_QUOTA_EXCESS_DEBT`] event so control
+    /// charges it later. Both event ids derive from the reservation, and the journal
+    /// records the taken amount, so a retried terminal charge does not consume twice.
+    fn charge_quota_excess(
+        &self,
+        scope: LeaseScope,
+        subject_id: &str,
+        excess: i64,
+        reservation: &LeaseReservation,
+        window_start: i64,
+        now: i64,
+    ) -> io::Result<()> {
+        let charge = self.leases.consume_excess(
+            &reservation.reservation_id,
+            scope,
+            subject_id,
+            excess,
+            window_start,
+            now,
+        )?;
+        // A replayed charge already wrote its settlements and debt; the spool is
+        // append-only and duplicate ids would be rejected with the whole batch.
+        if charge.replayed {
+            return Ok(());
+        }
+        for settlement in charge.settlements {
+            self.record_usage(UsageEvent::LeaseSettlement(settlement));
+        }
+        let uncovered = (excess - charge.consumed_credits).max(0);
+        if uncovered > 0 {
+            self.record_usage(UsageEvent::RequestEvent(quota_excess_debt_event(
+                reservation,
+                scope,
+                subject_id,
+                uncovered,
+                now,
+            )));
         }
         Ok(())
     }
@@ -674,11 +780,17 @@ impl CoreRuntime {
     }
 
     /// Whether any record, including a revoked tombstone, is held for the session.
-    pub fn knows_mcp_session(&self, proxy_session_id: &str) -> bool {
+    /// True while a record is held, revoked included; an expired record is dropped first.
+    pub fn knows_mcp_session(&self, proxy_session_id: &str, now: i64) -> bool {
         self.sessions
             .lock()
             .expect("session cache lock")
-            .contains(proxy_session_id)
+            .holds(proxy_session_id, now)
+    }
+
+    /// Drops records past their expiry, including revocation tombstones.
+    pub fn prune_mcp_sessions(&self, now: i64) -> usize {
+        self.sessions.lock().expect("session cache lock").prune(now)
     }
 
     pub fn put_mcp_session(&self, binding: McpSessionBinding) {
@@ -777,11 +889,21 @@ impl CoreRuntime {
             .clear_rate_limit(proxy_session_id, now, expires_at)
     }
 
+    /// Revokes a session locally and publishes the tombstone so control stops serving it.
+    ///
+    /// The local record only blocks a resolve while it exists; control still holds the row,
+    /// so a resolve after the bounded tombstone expires would resurrect the session unless
+    /// control is told to revoke it too.
     pub fn revoke_mcp_session(&self, proxy_session_id: &str, reason: &str, now: i64) -> bool {
-        self.sessions
-            .lock()
-            .expect("session cache lock")
-            .revoke(proxy_session_id, reason, now)
+        let revoked =
+            self.sessions
+                .lock()
+                .expect("session cache lock")
+                .revoke(proxy_session_id, reason, now);
+        if revoked {
+            self.publish_session_revocation(proxy_session_id);
+        }
+        revoked
     }
 
     pub fn revoke_mcp_sessions_for_token_key(
@@ -791,10 +913,15 @@ impl CoreRuntime {
         reason: &str,
         now: i64,
     ) -> usize {
-        self.sessions
+        let revoked = self
+            .sessions
             .lock()
             .expect("session cache lock")
-            .revoke_for_token_key(token_id, upstream_key_id, reason, now)
+            .revoke_for_token_key(token_id, upstream_key_id, reason, now);
+        for proxy_session_id in &revoked {
+            self.publish_session_revocation(proxy_session_id);
+        }
+        revoked.len()
     }
 
     pub fn revoke_mcp_sessions_for_user_key(
@@ -804,10 +931,15 @@ impl CoreRuntime {
         reason: &str,
         now: i64,
     ) -> usize {
-        self.sessions
+        let revoked = self
+            .sessions
             .lock()
             .expect("session cache lock")
-            .revoke_for_user_key(user_id, upstream_key_id, reason, now)
+            .revoke_for_user_key(user_id, upstream_key_id, reason, now);
+        for proxy_session_id in &revoked {
+            self.publish_session_revocation(proxy_session_id);
+        }
+        revoked.len()
     }
 
     pub fn latest_mcp_session_for_token(
@@ -854,7 +986,7 @@ impl CoreRuntime {
         proxy_session_id: &str,
         token_id: Option<&str>,
     ) -> Option<McpSessionBinding> {
-        if self.knows_mcp_session(proxy_session_id) {
+        if self.knows_mcp_session(proxy_session_id, now_ts()) {
             return None;
         }
         let account_id = token_id
@@ -917,11 +1049,12 @@ impl CoreRuntime {
         account_id: Option<&str>,
     ) -> Option<AffinityEntry> {
         let now = now_ts();
-        let cached =
-            self.affinity
-                .lock()
-                .expect("affinity cache lock")
-                .get(kind, subject_hash, now);
+        let cached = self.affinity.lock().expect("affinity cache lock").get(
+            kind,
+            subject_hash,
+            token_id,
+            now,
+        );
         if let Some(entry) = cached {
             // A binding resolved for one token is never served to another token. Returning
             // a miss (instead of falling through to control) keeps a foreign session id
@@ -969,10 +1102,10 @@ impl CoreRuntime {
                             response.expires_at,
                             now,
                         );
-                        cache.get(kind, subject_hash, now)
+                        cache.get(kind, subject_hash, Some(token_id), now)
                     }
                     None => {
-                        cache.put_negative(kind, subject_hash, now);
+                        cache.put_negative(kind, subject_hash, Some(token_id), now);
                         None
                     }
                 }
@@ -1053,19 +1186,127 @@ impl CoreRuntime {
 
     /// Drops the bindings named by a control invalidation command.
     ///
-    /// Returns the number of cached bindings and local session records removed.
+    /// A session is cached under its proxy session id and, when it has one, its routing
+    /// subject hash, so naming either one purges every subject the local record owns
+    /// together with the record itself. Returns the number of cached bindings and local
+    /// session records removed.
     pub fn invalidate_affinity(&self, bindings: &[AffinityBinding]) -> usize {
+        let widened = {
+            let sessions = self.sessions.lock().expect("session cache lock");
+            let mut widened = bindings.to_vec();
+            for subject in sessions.subjects_for_invalidate(bindings) {
+                if !widened.iter().any(|binding| {
+                    binding.kind == AffinityKind::McpSession && binding.subject_hash == subject
+                }) {
+                    widened.push(AffinityBinding {
+                        kind: AffinityKind::McpSession,
+                        subject_hash: subject,
+                    });
+                }
+            }
+            widened
+        };
         let cached = self
             .affinity
             .lock()
             .expect("affinity cache lock")
-            .invalidate(bindings);
+            .invalidate(&widened);
         let sessions = self
             .sessions
             .lock()
             .expect("session cache lock")
-            .apply_invalidate(bindings);
+            .apply_invalidate(&widened);
         cached + sessions
+    }
+
+    /// Tells control a locally revoked session must stop resolving, and drops its affinity.
+    ///
+    /// The local tombstone only blocks a resolve while it is held, so control has to learn
+    /// about the revocation; otherwise the session comes back once the tombstone ages out.
+    /// The local half runs inline and the control call is best-effort: a failed publish
+    /// leaves the tombstone authoritative instead of resurrecting the session.
+    fn publish_session_revocation(&self, proxy_session_id: &str) {
+        let Some(request) = self.session_revocation_request(proxy_session_id) else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            if let Err(error) = client.invalidate_affinity(&request).await {
+                tracing::debug!(
+                    component = "core",
+                    event = "affinity_revocation_dropped",
+                    err = %error,
+                    "control did not accept the session revocation"
+                );
+            }
+        });
+    }
+
+    /// Awaits the revocation publish; the spawn-free half of
+    /// [`Self::publish_session_revocation`].
+    pub async fn send_session_revocation(
+        &self,
+        proxy_session_id: &str,
+    ) -> Result<(), ControlError> {
+        let request = self
+            .session_revocation_request(proxy_session_id)
+            .ok_or_else(|| ControlError::Decode("no session to revoke".to_string()))?;
+        let Some(client) = self.client.as_ref() else {
+            return Err(ControlError::NotConfigured);
+        };
+        client.invalidate_affinity(&request).await.map(|_| ())
+    }
+
+    /// Drops the session's local affinity entries and builds the control invalidation.
+    fn session_revocation_request(&self, proxy_session_id: &str) -> Option<AffinityInvalidate> {
+        let subjects = {
+            let sessions = self.sessions.lock().expect("session cache lock");
+            let subjects = sessions.subjects_for(proxy_session_id);
+            if subjects.is_empty() {
+                None
+            } else {
+                Some(subjects)
+            }
+        };
+        // A record that already aged out has no identity left to name; the caller's own
+        // tombstone was the only thing that blocked the resolve.
+        let subjects = subjects?;
+        let bindings: Vec<AffinityBinding> = subjects
+            .iter()
+            .map(|subject| AffinityBinding {
+                kind: AffinityKind::McpSession,
+                subject_hash: subject.clone(),
+            })
+            .collect();
+        self.affinity
+            .lock()
+            .expect("affinity cache lock")
+            .invalidate(&bindings);
+        Some(AffinityInvalidate {
+            protocol_version: PROTOCOL_VERSION,
+            revision: self.next_revocation_revision(),
+            bindings,
+        })
+    }
+
+    /// Next invalidation revision.
+    ///
+    /// Control accepts only a revision above the last one it applied and raises
+    /// `affinity_epoch` to it, so the counter stays in the epoch's own range: one above the
+    /// newest epoch this instance has seen, never a wall-clock value that would dwarf it.
+    fn next_revocation_revision(&self) -> u64 {
+        let epoch = self.affinity_epoch.load(Ordering::Relaxed);
+        self.revocation_revision
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(epoch.max(current).saturating_add(1))
+            })
+            .map(|previous| previous.max(epoch).saturating_add(1))
+            .unwrap_or_else(|previous| previous.max(epoch).saturating_add(1))
     }
 
     pub fn clear_affinity_cache(&self) -> usize {
@@ -1077,6 +1318,7 @@ impl CoreRuntime {
         let entry = self.affinity.lock().expect("affinity cache lock").get(
             AffinityKind::ResearchRequest,
             request_id,
+            None,
             now,
         )?;
         Some((
@@ -1534,6 +1776,91 @@ impl CoreRuntime {
         self.report_key_health(key_id, KEY_HEALTH_BACKOFF_CLEARED, scope, None, None, None);
     }
 
+    /// Uploads one spool batch; the test seam for the retry/drop decision.
+    #[cfg(test)]
+    pub(crate) async fn upload_spool_for_test(
+        &self,
+        batch: &[SpoolRecord],
+    ) -> Result<(), ControlError> {
+        let Some(client) = self.client.as_ref() else {
+            return Err(ControlError::NotConfigured);
+        };
+        self.upload_spool_batch(client, batch.to_vec()).await
+    }
+
+    /// Uploads one spool batch and advances or drops its range.
+    ///
+    /// A rejected payload (`invalid_payload`, `413`, `400`) can never succeed on retry, so
+    /// it is discarded with its sequence range recorded and the next batch proceeds. A
+    /// transport failure or `5xx` leaves the cursor untouched for the next attempt, since
+    /// control may still commit it.
+    async fn upload_spool_batch(
+        &self,
+        client: &ControlClient,
+        batch: Vec<SpoolRecord>,
+    ) -> Result<(), ControlError> {
+        let through = batch.iter().map(|record| record.seq).max().unwrap_or(0);
+        let first = batch.iter().map(|record| record.seq).min().unwrap_or(0);
+        let count = batch.len() as u64;
+        let event_ids: Vec<String> = batch.iter().map(|record| record.event_id.clone()).collect();
+        let envelope = UsageBatch {
+            protocol_version: PROTOCOL_VERSION,
+            message_id: Uuid::new_v4().to_string(),
+            sent_at: now_rfc3339(),
+            message_type: UsageBatchType::UsageBatch,
+            instance_id: self.config.instance_id.clone(),
+            payload: UsageBatchPayload {
+                batch_id: Uuid::new_v4().to_string(),
+                core_version: self.config.version.clone(),
+                events: batch.into_iter().map(|record| record.event).collect(),
+            },
+        };
+        let batch_id = envelope.payload.batch_id.clone();
+        match client.usage_batch(&envelope).await {
+            Ok(_) => {
+                if let Err(error) = self.spool.ack(through) {
+                    tracing::warn!(
+                        component = "core",
+                        event = "spool_ack_failed",
+                        err = %error,
+                        "failed to acknowledge the usage spool"
+                    );
+                }
+                Ok(())
+            }
+            Err(error) if !usage_error_is_retryable(&error) => {
+                let reason = usage_error_code(&error);
+                tracing::warn!(
+                    component = "core",
+                    event = "usage_batch_dropped",
+                    batch_id = %batch_id,
+                    first_seq = first,
+                    last_seq = through,
+                    events = count,
+                    err = %error,
+                    "control rejected the usage batch permanently; dropping it"
+                );
+                let dropped = DroppedBatch {
+                    first_seq: first,
+                    last_seq: through,
+                    batch_id,
+                    event_ids,
+                    reason,
+                };
+                if let Err(error) = self.spool.discard(dropped) {
+                    tracing::warn!(
+                        component = "core",
+                        event = "spool_discard_failed",
+                        err = %error,
+                        "failed to drop the rejected usage batch"
+                    );
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// The snapshot `lease_policy` may change with each revision.
     pub fn current_lease_policy(&self) -> LeasePolicy {
         self.snapshot()
@@ -1880,38 +2207,14 @@ impl CoreRuntime {
                             return;
                         }
                     };
-                    let through = batch.iter().map(|record| record.seq).max().unwrap_or(0);
-                    let envelope = UsageBatch {
-                        protocol_version: PROTOCOL_VERSION,
-                        message_id: Uuid::new_v4().to_string(),
-                        sent_at: now_rfc3339(),
-                        message_type: UsageBatchType::UsageBatch,
-                        instance_id: runtime.config.instance_id.clone(),
-                        payload: UsageBatchPayload {
-                            batch_id: Uuid::new_v4().to_string(),
-                            core_version: runtime.config.version.clone(),
-                            events: batch.into_iter().map(|record| record.event).collect(),
-                        },
-                    };
-                    match client.usage_batch(&envelope).await {
-                        Ok(_) => {
-                            if let Err(error) = runtime.spool.ack(through) {
-                                tracing::warn!(
-                                    component = "core",
-                                    event = "spool_ack_failed",
-                                    err = %error,
-                                    "failed to acknowledge the usage spool"
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                component = "core",
-                                event = "usage_upload_failed",
-                                err = %error,
-                                "usage batch upload failed; the spool will retry"
-                            );
-                        }
+                    let outcome = runtime.upload_spool_batch(client, batch).await;
+                    if let Err(error) = outcome {
+                        tracing::warn!(
+                            component = "core",
+                            event = "spool_upload_failed",
+                            err = %error,
+                            "usage spool upload attempt failed"
+                        );
                     }
                 }
             }
@@ -2204,6 +2507,73 @@ fn month_start_utc(now: i64) -> i64 {
         .unwrap_or(now)
 }
 
+/// Builds the durable IOU for credits the local lease journal could not meter.
+///
+/// The `RequestEvent` shape is reused instead of adding a protocol variant: `credits`
+/// carries the excess, `token_id` or `account_id` names the billed subject, and
+/// `request_id` carries the reservation id that produced it. Control keys the event on
+/// `event_id`, so the same reservation always maps to one charge per scope.
+fn quota_excess_debt_event(
+    reservation: &LeaseReservation,
+    scope: LeaseScope,
+    subject_id: &str,
+    credits: i64,
+    now: i64,
+) -> hikari_protocol::RequestEvent {
+    let (token_id, account_id) = match scope {
+        LeaseScope::User => (None, Some(subject_id.to_string())),
+        LeaseScope::Token => (Some(subject_id.to_string()), None),
+    };
+    hikari_protocol::RequestEvent {
+        event_id: format!(
+            "debt-{}-{}-{subject_id}",
+            reservation.reservation_id,
+            match scope {
+                LeaseScope::User => "user",
+                LeaseScope::Token => "token",
+            }
+        ),
+        request_id: Some(reservation.reservation_id.clone()),
+        occurred_at: Some(rfc3339(now)),
+        token_id,
+        account_id,
+        quota_leases: Vec::new(),
+        method: None,
+        path: None,
+        endpoint: None,
+        request_kind: None,
+        gateway_mode: None,
+        experiment_variant: None,
+        proxy_session_id: None,
+        routing_subject_hash: None,
+        outcome: crate::OUTCOME_SUCCESS.to_string(),
+        http_status: None,
+        tavily_status: None,
+        failure_kind: None,
+        credits: Some(credits),
+        latency_ms: None,
+        ttfb_ms: None,
+        request_bytes: None,
+        response_bytes: None,
+        fallback_reason: None,
+        operational_class: Some(OPERATIONAL_CLASS_QUOTA_EXCESS_DEBT.to_string()),
+        remote_addr: None,
+        client_ip: None,
+        client_ip_source: None,
+        client_ip_trusted: None,
+        ip_headers: Vec::new(),
+        forwarded_headers: Vec::new(),
+        dropped_headers: Vec::new(),
+        request_body_sha256: None,
+        response_body_sha256: None,
+        request_body_bytes: None,
+        response_body_bytes: None,
+        body_state: None,
+        body_dropped_reason: None,
+        attempts: Vec::new(),
+    }
+}
+
 fn month_end_utc(now: i64) -> i64 {
     use chrono::{Datelike, TimeZone};
     let time = Utc.timestamp_opt(now, 0).single().unwrap_or_else(Utc::now);
@@ -2222,6 +2592,33 @@ fn now_rfc3339() -> String {
     rfc3339(now_ts())
 }
 
+/// Whether re-sending the same usage batch can still succeed.
+///
+/// Control answers `invalid_payload` (and the payload-level `413`/`400`) only because the
+/// batch itself is unacceptable, so retrying it wedges every later batch behind it. A
+/// transport failure, `503`, or any other status is retryable: control may commit later.
+/// Control's error code for a permanently rejected batch, or `http_<status>` when the
+/// envelope carried none.
+fn usage_error_code(error: &ControlError) -> String {
+    match error {
+        ControlError::Http { status, code, .. } => {
+            code.clone().unwrap_or_else(|| format!("http_{status}"))
+        }
+        _ => "unknown".to_string(),
+    }
+}
+
+fn usage_error_is_retryable(error: &ControlError) -> bool {
+    match error {
+        ControlError::Http { status, code, .. } => {
+            let status = *status;
+            let permanent_status = status == 400 || status == 413 || status == 422;
+            !permanent_status && code.as_deref() != Some("invalid_payload")
+        }
+        ControlError::Transport(_) | ControlError::NotConfigured | ControlError::Decode(_) => true,
+    }
+}
+
 fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
@@ -2238,605 +2635,9 @@ fn env_u64(key: &str, default: u64, min: u64) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::cache::compute_config_hash;
-
-    async fn mock_control(status: axum::http::StatusCode) -> String {
-        use axum::response::IntoResponse;
-        let app = axum::Router::new().route(
-            "/internal/v1/config",
-            axum::routing::get(move || async move { (status, "unavailable").into_response() }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let address = listener.local_addr().expect("addr");
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("mock control");
-        });
-        format!("http://{address}")
-    }
-
-    fn snapshot(revision: u64, now: i64, desired_keys: bool) -> ConfigSnapshot {
-        let full_token = "th-tok1-secret";
-        ConfigSnapshot {
-            protocol_version: PROTOCOL_VERSION,
-            config_schema_version: CONFIG_SCHEMA_VERSION,
-            revision,
-            issued_at: rfc3339(now),
-            refresh_after: rfc3339(now + 900),
-            expires_at: rfc3339(now + 1800),
-            signature: None,
-            features: features(),
-            lease_policy: default_lease_policy(),
-            tokens: vec![ConfigToken {
-                id: "tok1".to_string(),
-                secret_sha256: format!("sha256:{:x}", Sha256::digest(full_token.as_bytes())),
-                enabled: true,
-                user_id: Some("usr1".to_string()),
-                scope_mode: ScopeMode::Unlimited,
-                limits: None,
-            }],
-            accounts: vec![ConfigAccount {
-                id: "usr1".to_string(),
-                enabled: true,
-                scope_mode: ScopeMode::Limited,
-                limits: None,
-            }],
-            keys: if desired_keys {
-                vec![ConfigKey {
-                    id: "key1".to_string(),
-                    secret: "tvly-secret".to_string(),
-                    status: "active".to_string(),
-                    quota_limit: None,
-                    quota_remaining: Some(10),
-                    quota_synced_at: None,
-                    transient_backoff: None,
-                }]
-            } else {
-                Vec::new()
-            },
-            settings: serde_json::json!({
-                "request_rate_limit": 12,
-                "trusted_proxy_cidrs": ["10.0.0.0/8"],
-            }),
-            routing: serde_json::json!({
-                "rebalance_mcp_enabled": true,
-                "mcp_session_affinity_key_count": 3
-            }),
-            upstream: serde_json::json!({}),
-            forward_proxy: None,
-            retention: serde_json::json!({}),
-            affinity_epoch: 4,
-            config_hash: String::new(),
-        }
-    }
-
-    fn runtime(dir: &Path) -> Arc<CoreRuntime> {
-        CoreRuntime::open(CoreRuntimeConfig::offline(dir.to_path_buf(), "instance-1"))
-            .expect("runtime")
-    }
-
-    #[test]
-    fn offline_runtime_is_not_ready_without_a_snapshot_then_becomes_ready() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let runtime = runtime(dir.path());
-        assert!(!runtime.is_ready());
-        let now = now_ts();
-        let mut snapshot = snapshot(1, now, true);
-        snapshot.config_hash = compute_config_hash(&snapshot);
-        let raw = serde_json::to_vec(&snapshot).expect("json");
-        runtime
-            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
-            .expect("apply");
-        assert!(runtime.is_ready());
-        assert_eq!(runtime.status().config_revision, 1);
-        assert_eq!(
-            runtime
-                .snapshot()
-                .expect("snapshot")
-                .snapshot
-                .affinity_epoch,
-            4
-        );
-    }
-
-    #[test]
-    fn snapshot_authenticates_token_and_selects_key() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let runtime = runtime(dir.path());
-        let now = now_ts();
-        let mut snapshot = snapshot(1, now, true);
-        snapshot.config_hash = compute_config_hash(&snapshot);
-        let raw = serde_json::to_vec(&snapshot).expect("json");
-        runtime
-            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
-            .expect("apply");
-
-        let token = runtime
-            .authenticate_token("th-tok1-secret", now)
-            .expect("token");
-        assert_eq!(token.token_id, "tok1");
-        assert_eq!(token.user_id.as_deref(), Some("usr1"));
-        assert!(runtime.authenticate_token("th-tok1-wrong", now).is_none());
-
-        let settings = runtime.settings().expect("settings");
-        assert_eq!(settings.request_rate_limit, 12);
-        assert!(settings.rebalance_mcp_enabled);
-        assert_eq!(settings.mcp_session_affinity_key_count, 3);
-
-        let key = runtime.select_key(None, now).expect("key");
-        assert_eq!(key.id, "key1");
-        assert!(runtime.select_key(Some("key1"), now).is_none());
-    }
-
-    #[test]
-    fn rotation_and_pinned_lookup_reject_quarantined_and_depleted_keys() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let runtime = runtime(dir.path());
-        let now = now_ts();
-        let mut snapshot = snapshot(1, now, false);
-        let key = |id: &str, status: &str| ConfigKey {
-            id: id.to_string(),
-            secret: format!("tvly-{id}"),
-            status: status.to_string(),
-            quota_limit: None,
-            quota_remaining: Some(10),
-            quota_synced_at: None,
-            transient_backoff: None,
-        };
-        let mut backed_off = key("key-backoff", "active");
-        backed_off.transient_backoff = Some(serde_json::json!([{
-            "scope": "key",
-            "cooldown_until": now + 600,
-            "retry_after_secs": 600
-        }]));
-        snapshot.keys = vec![
-            key("key-active", "active"),
-            key("key-quarantined", KEY_HEALTH_QUARANTINED),
-            key("key-depleted", KEY_HEALTH_LOW_QUOTA_DEPLETED),
-            backed_off,
-        ];
-        snapshot.config_hash = compute_config_hash(&snapshot);
-        let raw = serde_json::to_vec(&snapshot).expect("json");
-        runtime
-            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
-            .expect("apply");
-
-        assert_eq!(
-            runtime.select_key(None, now).expect("active key").id,
-            "key-active"
-        );
-        assert!(runtime.key_by_id("key-quarantined", now).is_none());
-        assert!(runtime.key_by_id("key-depleted", now).is_none());
-        assert!(
-            runtime.key_by_id("key-backoff", now).is_some(),
-            "a pinned lookup bypasses rotation transient backoff"
-        );
-        assert!(
-            runtime.select_key(None, now).map(|key| key.id) != Some("key-backoff".to_string()),
-            "rotation still skips a backed-off key"
-        );
-    }
-
-    #[test]
-    fn draining_desired_state_fails_readiness_after_restart() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let runtime = runtime(dir.path());
-        let now = now_ts();
-        let mut snapshot = snapshot(1, now, true);
-        snapshot.config_hash = compute_config_hash(&snapshot);
-        let raw = serde_json::to_vec(&snapshot).expect("json");
-        runtime
-            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
-            .expect("apply");
-        assert!(runtime.is_ready());
-        runtime.begin_drain().expect("drain");
-        assert!(!runtime.is_ready());
-
-        let reopened = CoreRuntime::open(CoreRuntimeConfig::offline(
-            dir.path().to_path_buf(),
-            "instance-1",
-        ))
-        .expect("reopen");
-        assert_eq!(reopened.desired_state(), DesiredState::Draining);
-        assert!(!reopened.is_ready());
-    }
-
-    #[test]
-    fn retired_drain_persists_deadline_and_never_becomes_ready_after_restart() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let runtime = runtime(dir.path());
-        let now = now_ts();
-        let mut snapshot = snapshot(1, now, true);
-        snapshot.config_hash = compute_config_hash(&snapshot);
-        let raw = serde_json::to_vec(&snapshot).expect("json");
-        runtime
-            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
-            .expect("apply");
-        assert!(runtime.is_ready());
-
-        let duplicate = runtime
-            .apply_drain(DesiredState::Retired, Some(now + 60), "req-retire")
-            .expect("retire");
-        assert!(!duplicate);
-        assert!(!runtime.is_ready());
-        assert_eq!(runtime.status().drain_deadline, Some(now + 60));
-
-        // Replaying the same request id is idempotent and keeps the original deadline.
-        assert!(
-            runtime
-                .apply_drain(DesiredState::Retired, None, "req-retire")
-                .expect("repeat")
-        );
-        assert_eq!(runtime.status().drain_deadline, Some(now + 60));
-
-        let reopened = CoreRuntime::open(CoreRuntimeConfig::offline(
-            dir.path().to_path_buf(),
-            "instance-1",
-        ))
-        .expect("reopen");
-        assert_eq!(reopened.desired_state(), DesiredState::Retired);
-        assert_eq!(reopened.status().drain_deadline, Some(now + 60));
-        assert!(!reopened.is_ready());
-        assert_eq!(reopened.state_name(now), "retired");
-    }
-
-    #[test]
-    fn heartbeat_active_does_not_resurrect_a_drained_instance() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let runtime = runtime(dir.path());
-        let now = now_ts();
-        let mut snapshot = snapshot(1, now, true);
-        snapshot.config_hash = compute_config_hash(&snapshot);
-        let raw = serde_json::to_vec(&snapshot).expect("json");
-        runtime
-            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
-            .expect("apply");
-        runtime
-            .apply_drain(DesiredState::Retired, Some(now + 60), "req-retire")
-            .expect("retire");
-
-        // The global control state is still `active`; the heartbeat response must not
-        // overwrite the per-instance retired state or its drain deadline.
-        assert!(!runtime.apply_heartbeat_fields(DesiredState::Active, None, 0, 0));
-        assert_eq!(runtime.desired_state(), DesiredState::Retired);
-        assert_eq!(runtime.status().drain_deadline, Some(now + 60));
-        assert!(!runtime.is_ready());
-    }
-
-    #[test]
-    fn usage_events_are_spooled_and_offsets_survive_reopen() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let runtime = runtime(dir.path());
-        runtime.record_usage(UsageEvent::RequestEvent(hikari_protocol::RequestEvent {
-            event_id: "e-1".to_string(),
-            request_id: None,
-            occurred_at: None,
-            token_id: None,
-            account_id: None,
-            quota_leases: Vec::new(),
-            method: None,
-            path: None,
-            endpoint: None,
-            request_kind: None,
-            gateway_mode: None,
-            experiment_variant: None,
-            proxy_session_id: None,
-            routing_subject_hash: None,
-            outcome: "success".to_string(),
-            http_status: None,
-            tavily_status: None,
-            failure_kind: None,
-            credits: None,
-            latency_ms: None,
-            ttfb_ms: None,
-            request_bytes: None,
-            response_bytes: None,
-            fallback_reason: None,
-            operational_class: None,
-            remote_addr: None,
-            client_ip: None,
-            client_ip_source: None,
-            client_ip_trusted: None,
-            ip_headers: Vec::new(),
-            forwarded_headers: Vec::new(),
-            dropped_headers: Vec::new(),
-            request_body_sha256: None,
-            response_body_sha256: None,
-            request_body_bytes: None,
-            response_body_bytes: None,
-            body_state: None,
-            body_dropped_reason: None,
-            attempts: Vec::new(),
-        }));
-        assert_eq!(runtime.status().spool.unacked_events, 1);
-        let reopened = CoreRuntime::open(CoreRuntimeConfig::offline(
-            dir.path().to_path_buf(),
-            "instance-1",
-        ))
-        .expect("reopen");
-        let batch = reopened.spool().next_batch(10, 1_000_000).expect("batch");
-        assert_eq!(batch.len(), 1);
-        reopened.spool().ack(1).expect("ack");
-        assert_eq!(reopened.status().spool.unacked_events, 0);
-    }
-
-    #[test]
-    fn expired_snapshot_no_longer_authenticates_or_readies() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let runtime = runtime(dir.path());
-        let now = now_ts();
-        let mut snapshot = snapshot(1, now, true);
-        snapshot.expires_at = rfc3339(now + 1);
-        snapshot.refresh_after = rfc3339(now);
-        snapshot.config_hash = compute_config_hash(&snapshot);
-        let raw = serde_json::to_vec(&snapshot).expect("json");
-        runtime
-            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
-            .expect("apply");
-        assert!(runtime.authenticate_token("th-tok1-secret", now).is_some());
-        assert!(
-            runtime
-                .authenticate_token("th-tok1-secret", now + 60)
-                .is_none()
-        );
-        assert!(!runtime.is_ready_at(now + 60));
-    }
-
-    #[tokio::test]
-    async fn control_outage_keeps_a_valid_cached_snapshot_ready() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let base = mock_control(axum::http::StatusCode::SERVICE_UNAVAILABLE).await;
-        let mut config = CoreRuntimeConfig::offline(dir.path().to_path_buf(), "instance-1");
-        config.control_url = Some(base);
-        let runtime = CoreRuntime::open(config).expect("runtime");
-        let now = now_ts();
-        let mut snapshot = snapshot(1, now, true);
-        snapshot.config_hash = compute_config_hash(&snapshot);
-        let raw = serde_json::to_vec(&snapshot).expect("json");
-        runtime
-            .apply_snapshot(snapshot, &raw, SnapshotSource::Test)
-            .expect("apply");
-
-        let error = runtime.pull_config().await.expect_err("control is down");
-        assert!(error.is_unavailable());
-        assert!(runtime.is_ready());
-        assert!(runtime.authenticate_token("th-tok1-secret", now).is_some());
-    }
-}
+#[path = "runtime_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod affinity_tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-    use std::time::{Duration, Instant};
-
-    #[derive(Clone)]
-    struct AffinityMock {
-        resolve_calls: Arc<AtomicUsize>,
-        observe_calls: Arc<AtomicUsize>,
-        delay: Duration,
-    }
-
-    async fn resolve(
-        axum::extract::State(mock): axum::extract::State<AffinityMock>,
-    ) -> axum::Json<serde_json::Value> {
-        mock.resolve_calls.fetch_add(1, AtomicOrdering::SeqCst);
-        tokio::time::sleep(mock.delay).await;
-        axum::Json(serde_json::json!({
-            "protocol_version": PROTOCOL_VERSION,
-            "request_id": "r-1",
-            "found": true,
-            "key_id": "key-1",
-            "binding_revision": 3,
-            "expires_at": now_ts() + 600
-        }))
-    }
-
-    async fn observe(
-        axum::extract::State(mock): axum::extract::State<AffinityMock>,
-    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
-        mock.observe_calls.fetch_add(1, AtomicOrdering::SeqCst);
-        (
-            axum::http::StatusCode::ACCEPTED,
-            axum::Json(serde_json::json!({
-                "protocol_version": PROTOCOL_VERSION,
-                "event_id": "e-1",
-                "binding_revision": 4,
-                "expires_at": null
-            })),
-        )
-    }
-
-    async fn affinity_control(delay: Duration) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        let resolve_calls = Arc::new(AtomicUsize::new(0));
-        let observe_calls = Arc::new(AtomicUsize::new(0));
-        let mock = AffinityMock {
-            resolve_calls: resolve_calls.clone(),
-            observe_calls: observe_calls.clone(),
-            delay,
-        };
-        let app = axum::Router::new()
-            .route(
-                "/internal/v1/affinity/resolve",
-                axum::routing::post(resolve),
-            )
-            .route(
-                "/internal/v1/affinity/observe",
-                axum::routing::post(observe),
-            )
-            .with_state(mock);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let address = listener.local_addr().expect("addr");
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("mock affinity control");
-        });
-        (format!("http://{address}"), resolve_calls, observe_calls)
-    }
-
-    fn control_runtime(dir: &Path, base: &str) -> Arc<CoreRuntime> {
-        let mut config = CoreRuntimeConfig::offline(dir.to_path_buf(), "instance-1");
-        config.control_url = Some(base.to_string());
-        config.control_token = Some("secret".to_string());
-        CoreRuntime::open(config).expect("runtime")
-    }
-
-    #[tokio::test]
-    async fn resolve_hits_the_cache_before_control() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (base, resolve_calls, _observe_calls) =
-            affinity_control(Duration::from_millis(0)).await;
-        let runtime = control_runtime(dir.path(), &base);
-
-        let first = runtime
-            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
-            .await
-            .expect("resolved binding");
-        assert_eq!(first.key_id.as_deref(), Some("key-1"));
-        assert_eq!(first.binding_revision, Some(3));
-        assert_eq!(resolve_calls.load(AtomicOrdering::SeqCst), 1);
-
-        let second = runtime
-            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
-            .await
-            .expect("cached binding");
-        assert_eq!(second.key_id.as_deref(), Some("key-1"));
-        assert_eq!(
-            resolve_calls.load(AtomicOrdering::SeqCst),
-            1,
-            "a cache hit must not reach control"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_cached_binding_is_never_served_to_a_different_token() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (base, resolve_calls, _observe_calls) =
-            affinity_control(Duration::from_millis(0)).await;
-        let runtime = control_runtime(dir.path(), &base);
-
-        let owner = runtime
-            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
-            .await
-            .expect("owner resolves");
-        assert_eq!(owner.key_id.as_deref(), Some("key-1"));
-
-        let foreign = runtime
-            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok2"), None)
-            .await;
-        assert!(
-            foreign.is_none(),
-            "another token must not reuse the binding"
-        );
-        assert_eq!(
-            resolve_calls.load(AtomicOrdering::SeqCst),
-            1,
-            "the foreign lookup must not query control through the cached binding"
-        );
-
-        assert!(
-            runtime
-                .recover_mcp_session("s-1", Some("tok2"))
-                .await
-                .is_none(),
-            "recovery must not re-attribute the session to a different token"
-        );
-        assert!(!runtime.knows_mcp_session("s-1"));
-
-        let recovered = runtime
-            .recover_mcp_session("s-1", Some("tok1"))
-            .await
-            .expect("the owner recovers the session");
-        assert_eq!(recovered.auth_token_id.as_deref(), Some("tok1"));
-    }
-
-    #[tokio::test]
-    async fn a_slow_control_degrades_to_the_local_cache_without_panicking() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (base, resolve_calls, _observe_calls) = affinity_control(Duration::from_secs(5)).await;
-        let runtime = control_runtime(dir.path(), &base);
-
-        let started = Instant::now();
-        let resolved = runtime
-            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
-            .await;
-        assert!(resolved.is_none(), "a timeout is a miss, not a panic");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the request waits for the bounded lease timeout, not for control"
-        );
-        assert_eq!(resolve_calls.load(AtomicOrdering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn a_new_affinity_epoch_drops_the_cached_bindings() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (base, resolve_calls, _observe_calls) =
-            affinity_control(Duration::from_millis(0)).await;
-        let runtime = control_runtime(dir.path(), &base);
-        runtime
-            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
-            .await
-            .expect("first resolve");
-        assert_eq!(resolve_calls.load(AtomicOrdering::SeqCst), 1);
-
-        runtime.apply_heartbeat_fields(DesiredState::Active, None, 0, runtime.affinity_epoch() + 1);
-        assert_eq!(
-            runtime.clear_affinity_cache(),
-            0,
-            "the epoch already cleared it"
-        );
-
-        runtime
-            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
-            .await
-            .expect("second resolve");
-        assert_eq!(
-            resolve_calls.load(AtomicOrdering::SeqCst),
-            2,
-            "the advanced epoch forces a fresh resolve"
-        );
-    }
-
-    #[tokio::test]
-    async fn invalidation_drops_only_the_named_binding_and_observe_reaches_control() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (base, resolve_calls, observe_calls) = affinity_control(Duration::from_millis(0)).await;
-        let runtime = control_runtime(dir.path(), &base);
-        runtime
-            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
-            .await
-            .expect("resolve");
-
-        runtime
-            .send_affinity_observe(
-                AffinityKind::McpSession,
-                "s-1",
-                "key-1",
-                Some("req-1"),
-                Some("tok1"),
-                None,
-            )
-            .await
-            .expect("observe");
-        assert_eq!(observe_calls.load(AtomicOrdering::SeqCst), 1);
-
-        let removed = runtime.invalidate_affinity(&[AffinityBinding {
-            kind: AffinityKind::McpSession,
-            subject_hash: "s-1".to_string(),
-        }]);
-        assert_eq!(removed, 1);
-        runtime
-            .resolve_affinity(AffinityKind::McpSession, "s-1", Some("tok1"), None)
-            .await
-            .expect("re-resolved");
-        assert_eq!(resolve_calls.load(AtomicOrdering::SeqCst), 2);
-    }
-}
+#[path = "runtime_affinity_tests.rs"]
+mod affinity_tests;

@@ -7,6 +7,7 @@
 //! request is denied instead of borrowing unmetered capacity.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -69,9 +70,121 @@ impl HeldLease {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseReservation {
+    /// Identity of one logical reservation, created once when the block is reserved.
+    /// Settlement event ids derive from it so a retried terminal charge reuses the
+    /// same ids instead of charging control a second time.
+    pub reservation_id: String,
     pub consumptions: Vec<LeaseConsumption>,
+}
+
+impl Default for LeaseReservation {
+    fn default() -> Self {
+        Self {
+            reservation_id: Uuid::new_v4().to_string(),
+            consumptions: Vec::new(),
+        }
+    }
+}
+
+/// Stable id of the settlement event for one reservation and lease. Control keys its
+/// materialization marker on this id, so a replay of the same settlement is a no-op.
+fn settlement_event_id(reservation_id: &str, lease_id: &str) -> String {
+    format!("settle-{reservation_id}-{lease_id}")
+}
+
+/// Settlements already applied in this journal file, keyed by reservation id.
+///
+/// A terminal charge can be retried after a later step failed. The reservation itself is
+/// journaled when it consumes capacity, and the settle entry carries its `reservation_id`,
+/// so the derived event ids are stable. Keeping the recorded events here lets the retry
+/// return them instead of releasing the reservation a second time.
+#[derive(Debug, Default)]
+struct SettledReservations {
+    events: HashMap<String, Vec<LeaseSettlement>>,
+    order: VecDeque<String>,
+}
+
+/// Retries only happen while the pending billing record is in memory, so the cache is
+/// bounded well above the request rate of one billing subject.
+const SETTLED_RESERVATIONS: usize = 8_192;
+
+impl SettledReservations {
+    fn record(&mut self, reservation_id: &str, event: LeaseSettlement) {
+        let entry = self
+            .events
+            .entry(reservation_id.to_string())
+            .or_insert_with(|| {
+                self.order.push_back(reservation_id.to_string());
+                Vec::new()
+            });
+        entry.push(event);
+        while self.order.len() > SETTLED_RESERVATIONS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.events.remove(&oldest);
+            }
+        }
+    }
+
+    fn contains(&self, reservation_id: &str) -> bool {
+        self.events.contains_key(reservation_id)
+    }
+
+    fn forget_missing_leases(&mut self, leases: &HashMap<String, HeldLease>) {
+        self.events.retain(|_, events| {
+            events
+                .iter()
+                .any(|event| leases.contains_key(&event.lease_id))
+        });
+        self.order.retain(|id| self.events.contains_key(id));
+    }
+}
+
+/// Local excess charge recorded for one reservation and scope.
+///
+/// A terminal charge may need credits above the reservation. The journal meters that from
+/// the remaining local capacity and records which lease paid how much. The runtime then
+/// spools one settlement per paid lease plus a debt event for the shortfall. Recording the
+/// per-lease amounts, not just the total, lets a retried charge rebuild byte-identical
+/// events (same ids and amounts); control's event-id marker makes the replay a no-op.
+#[derive(Debug, Default)]
+struct ExcessCharges {
+    taken: HashMap<(String, LeaseScope), Vec<(String, i64)>>,
+    order: VecDeque<(String, LeaseScope)>,
+}
+
+impl ExcessCharges {
+    fn record(&mut self, reservation_id: &str, scope: LeaseScope, lease_id: &str, credits: i64) {
+        let key = (reservation_id.to_string(), scope);
+        let entry = self.taken.entry(key.clone()).or_insert_with(|| {
+            self.order.push_back(key);
+            Vec::new()
+        });
+        entry.push((lease_id.to_string(), credits));
+        while self.order.len() > SETTLED_RESERVATIONS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.taken.remove(&oldest);
+            }
+        }
+    }
+
+    fn get(&self, reservation_id: &str, scope: LeaseScope) -> Option<&[(String, i64)]> {
+        self.taken
+            .get(&(reservation_id.to_string(), scope))
+            .map(Vec::as_slice)
+    }
+}
+
+/// One scope's share of a terminal excess charge.
+#[derive(Debug)]
+pub struct ExcessCharge {
+    /// Credits actually taken from local leases for this scope.
+    pub consumed_credits: i64,
+    /// One settlement per lease that paid the excess. Rebuilt identically on a retry.
+    pub settlements: Vec<LeaseSettlement>,
+    /// True when this reservation already applied the charge in this journal.
+    pub replayed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +249,10 @@ struct JournalEntry {
     expires_at: Option<i64>,
     #[serde(default)]
     request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reservation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     at: i64,
 }
 
@@ -158,6 +275,8 @@ pub struct LeaseJournal {
     seq: u64,
     max_bytes: u64,
     leases: HashMap<String, HeldLease>,
+    settled: SettledReservations,
+    excess: ExcessCharges,
     denied_total: u64,
 }
 
@@ -179,12 +298,15 @@ impl LeaseJournal {
         fs::create_dir_all(dir)?;
         let journal_path = dir.join(JOURNAL_FILE);
         let mut leases = HashMap::new();
+        let mut settled = SettledReservations::default();
+        let mut excess = ExcessCharges::default();
         let mut seq = 0_u64;
         let mut valid_bytes = 0_u64;
         let mut denied_total = 0_u64;
         if let Ok(bytes) = fs::read(&journal_path) {
             let mut offset = 0_usize;
             for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+                let tail = !line.ends_with(b"\n");
                 let text = std::str::from_utf8(line).unwrap_or("");
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
@@ -192,14 +314,27 @@ impl LeaseJournal {
                     valid_bytes = offset as u64;
                     continue;
                 }
-                let Ok(entry) = serde_json::from_str::<JournalEntry>(trimmed) else {
-                    break;
+                let parsed = serde_json::from_str::<JournalEntry>(trimmed)
+                    .ok()
+                    .filter(|entry| entry.v == JOURNAL_FORMAT_VERSION);
+                let Some(entry) = parsed else {
+                    if tail {
+                        // A torn trailing write: the record never completed, so truncating it
+                        // loses nothing and keeps the next append aligned.
+                        break;
+                    }
+                    // A complete but unparsable record means later grants are still readable.
+                    // Truncating here would erase them, so stop and report instead.
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{JOURNAL_FILE} is corrupt at byte {offset}: the record is neither a \
+                             valid journal entry nor a torn tail; later grants were not replayed"
+                        ),
+                    ));
                 };
-                if entry.v != JOURNAL_FORMAT_VERSION {
-                    break;
-                }
                 seq = seq.max(entry.seq);
-                apply_entry(&mut leases, &entry, now);
+                apply_entry(&mut leases, &mut settled, &mut excess, &entry, now);
                 offset += line.len();
                 valid_bytes = offset as u64;
             }
@@ -225,6 +360,8 @@ impl LeaseJournal {
             seq,
             max_bytes: max_bytes.max(1024 * 1024),
             leases,
+            settled,
+            excess,
             denied_total,
         })
     }
@@ -298,6 +435,8 @@ impl LeaseJournal {
             window_end: Some(window.month_end),
             expires_at: Some(lease.expires_at),
             request_id: None,
+            reservation_id: None,
+            reason: None,
             at: now,
         })
     }
@@ -307,6 +446,20 @@ impl LeaseJournal {
         lease_id: &str,
         consumed: QuotaAmounts,
         request_id: Option<&str>,
+        now: i64,
+    ) -> io::Result<()> {
+        self.consume_linked(lease_id, consumed, request_id, None, now)
+    }
+
+    /// Records a consume entry, optionally linked to the reservation of a terminal excess
+    /// charge. The link lets journal replay rebuild which lease paid how much for that
+    /// reservation, so a retried charge produces identical settlements.
+    fn consume_linked(
+        &mut self,
+        lease_id: &str,
+        consumed: QuotaAmounts,
+        request_id: Option<&str>,
+        reservation_id: Option<&str>,
         now: i64,
     ) -> io::Result<()> {
         let Some(lease) = self.leases.get_mut(lease_id) else {
@@ -340,6 +493,8 @@ impl LeaseJournal {
             window_end: None,
             expires_at: None,
             request_id: request_id.map(str::to_string),
+            reservation_id: reservation_id.map(str::to_string),
+            reason: None,
             at: now,
         })
     }
@@ -352,6 +507,25 @@ impl LeaseJournal {
         reason: Option<&str>,
         now: i64,
     ) -> io::Result<Vec<LeaseSettlement>> {
+        self.settle_once(reservation, actual, reason, now)
+            .map(|(events, _)| events)
+    }
+
+    /// Records a terminal settlement and reports whether this reservation was already
+    /// settled. A replay returns the recorded events without touching the journal again.
+    pub fn settle_once(
+        &mut self,
+        reservation: &LeaseReservation,
+        actual: QuotaAmounts,
+        reason: Option<&str>,
+        now: i64,
+    ) -> io::Result<(Vec<LeaseSettlement>, bool)> {
+        // The same reservation can be settled again when a later step of the terminal
+        // charge fails and the pending record is retried. Return the recorded events; the
+        // journal must not release the reservation a second time.
+        if let Some(events) = self.settled.events.get(&reservation.reservation_id) {
+            return Ok((events.clone(), true));
+        }
         let mut remaining = actual;
         let mut events = Vec::with_capacity(reservation.consumptions.len());
         for consumption in &reservation.consumptions {
@@ -416,10 +590,12 @@ impl LeaseJournal {
                 window_end: None,
                 expires_at: None,
                 request_id: None,
+                reservation_id: Some(reservation.reservation_id.clone()),
+                reason: reason.map(str::to_string),
                 at: now,
             })?;
             events.push(LeaseSettlement {
-                event_id: Uuid::new_v4().to_string(),
+                event_id: settlement_event_id(&reservation.reservation_id, &consumption.lease_id),
                 lease_id: consumption.lease_id.clone(),
                 scope,
                 subject_id,
@@ -428,7 +604,114 @@ impl LeaseJournal {
                 reason: reason.map(str::to_string),
             });
         }
-        Ok(events)
+        for event in &events {
+            self.settled
+                .record(&reservation.reservation_id, event.clone());
+        }
+        Ok((events, false))
+    }
+
+    /// Charges credits above a reservation from the remaining local capacity.
+    ///
+    /// The result is recorded against the reservation id, so a retried terminal charge
+    /// reuses the recorded amount and does not consume the local journal twice. Control
+    /// receives one settlement per touched lease, keyed by a deterministic event id.
+    pub fn consume_excess(
+        &mut self,
+        reservation_id: &str,
+        scope: LeaseScope,
+        subject_id: &str,
+        requested_credits: i64,
+        window_start: i64,
+        now: i64,
+    ) -> io::Result<ExcessCharge> {
+        if let Some(taken) = self.excess.get(reservation_id, scope) {
+            // A retry of the same terminal charge: rebuild the settlements from the
+            // journaled amounts. Control keys materialization on their ids, so sending
+            // them again cannot double-charge; the local journal is not touched.
+            let mut settlements = Vec::new();
+            let mut consumed_credits = 0_i64;
+            for (lease_id, credits) in taken {
+                if *credits <= 0 {
+                    continue;
+                }
+                consumed_credits += credits;
+                settlements.push(LeaseSettlement {
+                    event_id: format!("excess-{reservation_id}-{lease_id}"),
+                    lease_id: lease_id.clone(),
+                    scope,
+                    subject_id: subject_id.to_string(),
+                    consumed: QuotaAmounts {
+                        credits: *credits,
+                        raw_requests: 0,
+                        business_calls: 0,
+                    },
+                    released: QuotaAmounts::default(),
+                    reason: Some("quota_excess".to_string()),
+                });
+            }
+            return Ok(ExcessCharge {
+                consumed_credits,
+                settlements,
+                replayed: true,
+            });
+        }
+        let mut remaining = requested_credits.max(0);
+        let mut settlements = Vec::new();
+        let mut lease_ids = self
+            .leases
+            .values()
+            .filter(|lease| {
+                lease.scope == scope
+                    && lease.subject_id == subject_id
+                    && lease.window_start == window_start
+                    && lease.expires_at > now
+                    && !lease.terminal()
+            })
+            .map(|lease| (lease.expires_at, lease.lease_id.clone()))
+            .collect::<Vec<_>>();
+        lease_ids.sort();
+        for (_, lease_id) in lease_ids {
+            if remaining <= 0 {
+                break;
+            }
+            let Some(lease) = self.leases.get(&lease_id) else {
+                continue;
+            };
+            let take = remaining.min(lease.outstanding().credits);
+            if take <= 0 {
+                continue;
+            }
+            let consumed = QuotaAmounts {
+                credits: take,
+                raw_requests: 0,
+                business_calls: 0,
+            };
+            // One entry per lease: the consume carries the reservation link, so replay
+            // can rebuild the same excess settlements without a second record kind.
+            self.consume_linked(&lease_id, consumed, None, Some(reservation_id), now)?;
+            self.excess.record(reservation_id, scope, &lease_id, take);
+            remaining -= take;
+            settlements.push(LeaseSettlement {
+                event_id: format!("excess-{reservation_id}-{lease_id}"),
+                lease_id,
+                scope,
+                subject_id: subject_id.to_string(),
+                consumed,
+                released: QuotaAmounts::default(),
+                reason: Some("quota_excess".to_string()),
+            });
+        }
+        let taken = requested_credits.max(0) - remaining;
+        if taken == 0 {
+            // Record the empty charge too, so a retry does not scan the journal again.
+            self.excess.record(reservation_id, scope, "", 0);
+        }
+        Ok(ExcessCharge {
+            consumed_credits: taken,
+            settlements,
+            replayed: false,
+        })
     }
 
     pub fn expire(&mut self, now: i64) -> io::Result<Vec<String>> {
@@ -458,6 +741,8 @@ impl LeaseJournal {
                 window_end: None,
                 expires_at: None,
                 request_id: None,
+                reservation_id: None,
+                reason: None,
                 at: now,
             })?;
         }
@@ -484,6 +769,8 @@ impl LeaseJournal {
                 window_end: Some(lease.window_end),
                 expires_at: Some(lease.expires_at),
                 request_id: None,
+                reservation_id: None,
+                reason: None,
                 at: now,
             };
             let bytes = serde_json::to_vec(&entry)
@@ -500,6 +787,13 @@ impl LeaseJournal {
             .read(true)
             .open(&self.journal_path)?;
         self.bytes = lines.len() as u64;
+        self.settled.forget_missing_leases(&self.leases);
+        self.excess
+            .taken
+            .retain(|(reservation_id, _), _| self.settled.contains(reservation_id));
+        self.excess
+            .order
+            .retain(|key| self.excess.taken.contains_key(key));
         write_json(
             &self.dir.join(CHECKPOINT_FILE),
             &Checkpoint {
@@ -532,7 +826,13 @@ impl LeaseJournal {
     }
 }
 
-fn apply_entry(leases: &mut HashMap<String, HeldLease>, entry: &JournalEntry, _now: i64) {
+fn apply_entry(
+    leases: &mut HashMap<String, HeldLease>,
+    settled: &mut SettledReservations,
+    excess: &mut ExcessCharges,
+    entry: &JournalEntry,
+    _now: i64,
+) {
     match entry.kind.as_str() {
         "grant" => {
             let Some(granted) = entry.granted else {
@@ -563,6 +863,14 @@ fn apply_entry(leases: &mut HashMap<String, HeldLease>, entry: &JournalEntry, _n
                     .consumed
                     .business_calls
                     .saturating_add(consumed.business_calls);
+                if let Some(reservation_id) = entry.reservation_id.as_deref() {
+                    excess.record(
+                        reservation_id,
+                        entry.scope,
+                        &entry.lease_id,
+                        consumed.credits,
+                    );
+                }
             }
         }
         "settle" => {
@@ -587,6 +895,22 @@ fn apply_entry(leases: &mut HashMap<String, HeldLease>, entry: &JournalEntry, _n
                     .released
                     .business_calls
                     .saturating_add(released.business_calls);
+                // Rebuild the same event the live settle call produced so a retry after a
+                // restart is idempotent for this journal file.
+                if let Some(reservation_id) = entry.reservation_id.as_deref() {
+                    settled.record(
+                        reservation_id,
+                        LeaseSettlement {
+                            event_id: settlement_event_id(reservation_id, &entry.lease_id),
+                            lease_id: entry.lease_id.clone(),
+                            scope: entry.scope,
+                            subject_id: entry.subject_id.clone(),
+                            consumed: entry.consumed.unwrap_or_default(),
+                            released,
+                            reason: entry.reason.clone(),
+                        },
+                    );
+                }
             }
         }
         "expire" => {
@@ -784,6 +1108,39 @@ impl LeaseManager {
     ) -> io::Result<Vec<LeaseSettlement>> {
         let mut journal = self.journal();
         journal.settle(reservation, actual, reason, now)
+    }
+
+    /// Settles a reservation once and reports whether it was a replay.
+    pub fn settle_once(
+        &self,
+        reservation: &LeaseReservation,
+        actual: QuotaAmounts,
+        reason: Option<&str>,
+        now: i64,
+    ) -> io::Result<(Vec<LeaseSettlement>, bool)> {
+        let mut journal = self.journal();
+        journal.settle_once(reservation, actual, reason, now)
+    }
+
+    /// Charges credits above the reservation from the remaining local capacity.
+    pub fn consume_excess(
+        &self,
+        reservation_id: &str,
+        scope: LeaseScope,
+        subject_id: &str,
+        requested_credits: i64,
+        window_start: i64,
+        now: i64,
+    ) -> io::Result<ExcessCharge> {
+        let mut journal = self.journal();
+        journal.consume_excess(
+            reservation_id,
+            scope,
+            subject_id,
+            requested_credits,
+            window_start,
+            now,
+        )
     }
 
     pub fn expire(&self, now: i64) -> io::Result<Vec<String>> {
@@ -1221,6 +1578,45 @@ mod tests {
         );
     }
 
+    /// A complete record in the middle of the journal is corruption, not a torn tail:
+    /// stopping at it would silently discard every grant written after it.
+    #[test]
+    fn mid_file_corruption_stops_and_reports_instead_of_truncating_later_grants() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let window = window();
+        let now = 1_800_000_000;
+        let mut journal =
+            LeaseJournal::open(dir.path(), DEFAULT_LEASE_JOURNAL_BYTES, now).expect("open");
+        journal
+            .grant(&lease("l-1", LeaseScope::User, "u-1", window), window, now)
+            .expect("first grant");
+        journal
+            .grant(&lease("l-2", LeaseScope::User, "u-1", window), window, now)
+            .expect("second grant");
+        drop(journal);
+
+        let path = dir.path().join(JOURNAL_FILE);
+        let bytes = fs::read_to_string(&path).expect("read");
+        let mut lines: Vec<&str> = bytes.lines().collect();
+        assert_eq!(lines.len(), 2);
+        lines.insert(1, "{\"v\":1,\"seq\":9,\"kind\":\"gran");
+        let corrupted = format!("{}\n", lines.join("\n"));
+        fs::write(&path, &corrupted).expect("write corrupt middle");
+
+        let error = LeaseJournal::open(dir.path(), DEFAULT_LEASE_JOURNAL_BYTES, now)
+            .expect_err("a complete unparsable record must be reported");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("corrupt at byte"),
+            "the error names the position: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).expect("read after failure"),
+            corrupted,
+            "the later grants are never discarded"
+        );
+    }
+
     #[tokio::test]
     async fn limited_scope_fails_closed_without_control() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1360,6 +1756,156 @@ mod tests {
         // remaining 98 credits are the part of the grant that was never reserved.
         assert_eq!(available.credits, 98);
         assert_eq!(settlements[0].released.credits, 1);
+    }
+
+    /// Settling the same reservation twice must reuse the deterministic event ids and
+    /// leave the released capacity in the journal exactly once. This is the retry path
+    /// after a later step of the terminal charge failed.
+    #[test]
+    fn repeated_settlement_of_one_reservation_is_idempotent() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let now = 1_800_000_000;
+        let window = window();
+        let mut journal =
+            LeaseJournal::open(dir.path(), DEFAULT_LEASE_JOURNAL_BYTES, now).expect("open");
+        journal
+            .grant(&lease("l-1", LeaseScope::User, "u-1", window), window, now)
+            .expect("grant 100");
+        let mut reservation = LeaseReservation::default();
+        reservation.consumptions.push(LeaseConsumption {
+            lease_id: "l-1".to_string(),
+            scope: LeaseScope::User,
+            subject_id: "u-1".to_string(),
+            consumed: QuotaAmounts {
+                credits: 50,
+                raw_requests: 0,
+                business_calls: 0,
+            },
+        });
+        journal
+            .consume(
+                "l-1",
+                QuotaAmounts {
+                    credits: 50,
+                    raw_requests: 0,
+                    business_calls: 0,
+                },
+                None,
+                now,
+            )
+            .expect("reserve 50");
+
+        let actual = QuotaAmounts {
+            credits: 10,
+            raw_requests: 0,
+            business_calls: 0,
+        };
+        let first = journal
+            .settle(&reservation, actual, Some("request_charge"), now)
+            .expect("first settle");
+        let second = journal
+            .settle(&reservation, actual, Some("request_charge"), now + 1)
+            .expect("retried settle");
+        assert_eq!(first, second, "a retry reuses the recorded settlement");
+        assert_eq!(
+            first[0].event_id,
+            format!("settle-{}-l-1", reservation.reservation_id)
+        );
+        assert_eq!(
+            journal
+                .available(LeaseScope::User, "u-1", window.month_start, now)
+                .credits,
+            50,
+            "a retry must not release the unused reservation twice"
+        );
+        drop(journal);
+
+        let mut reopened =
+            LeaseJournal::open(dir.path(), DEFAULT_LEASE_JOURNAL_BYTES, now).expect("reopen");
+        assert_eq!(
+            reopened
+                .settle(&reservation, actual, Some("request_charge"), now)
+                .expect("settle after reopen"),
+            first,
+            "the reservation identity survives a journal replay"
+        );
+        assert_eq!(
+            reopened
+                .available(LeaseScope::User, "u-1", window.month_start, now)
+                .credits,
+            50
+        );
+    }
+
+    /// Excess credits above a reservation are taken from remaining local capacity and
+    /// recorded against the reservation; the shortfall is reported so the runtime can
+    /// spool it as debt instead of dropping it.
+    #[test]
+    fn excess_charge_reports_the_uncovered_shortfall_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let now = 1_800_000_000;
+        let window = window();
+        let mut journal =
+            LeaseJournal::open(dir.path(), DEFAULT_LEASE_JOURNAL_BYTES, now).expect("open");
+        journal
+            .grant(&lease("l-1", LeaseScope::User, "u-1", window), window, now)
+            .expect("grant 100");
+        let reservation_id = "res-1";
+        let first = journal
+            .consume_excess(
+                reservation_id,
+                LeaseScope::User,
+                "u-1",
+                120,
+                window.month_start,
+                now,
+            )
+            .expect("excess charge");
+        assert!(!first.replayed);
+        assert_eq!(first.consumed_credits, 100, "local capacity covers 100");
+        assert_eq!(first.settlements.len(), 1);
+        assert_eq!(first.settlements[0].consumed.credits, 100);
+        assert_eq!(
+            first.settlements[0].event_id,
+            format!("excess-{reservation_id}-l-1")
+        );
+
+        let retry = journal
+            .consume_excess(
+                reservation_id,
+                LeaseScope::User,
+                "u-1",
+                120,
+                window.month_start,
+                now,
+            )
+            .expect("retried excess charge");
+        assert!(retry.replayed, "the retry reuses the journaled charge");
+        assert_eq!(retry.consumed_credits, 100);
+        assert_eq!(retry.settlements, first.settlements);
+        assert_eq!(
+            journal
+                .available(LeaseScope::User, "u-1", window.month_start, now)
+                .credits,
+            0,
+            "the excess is taken from local capacity exactly once"
+        );
+        drop(journal);
+
+        let mut reopened =
+            LeaseJournal::open(dir.path(), DEFAULT_LEASE_JOURNAL_BYTES, now).expect("reopen");
+        let replay = reopened
+            .consume_excess(
+                reservation_id,
+                LeaseScope::User,
+                "u-1",
+                120,
+                window.month_start,
+                now,
+            )
+            .expect("replayed excess charge");
+        assert!(replay.replayed);
+        assert_eq!(replay.consumed_credits, 100);
     }
 
     /// A released reservation may be granted to another core, but never to both: the

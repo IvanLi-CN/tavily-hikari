@@ -51,9 +51,20 @@ impl McpSessionCache {
         self.sessions.is_empty()
     }
 
-    /// True when a record exists, revoked or not; used to keep a revocation authoritative
+    /// True while a record is held, revoked or not; used to keep a revocation authoritative
     /// against a control resolve that has not caught up yet.
-    pub fn contains(&self, proxy_session_id: &str) -> bool {
+    ///
+    /// A record past its expiry is dropped first, so a revocation tombstone stops blocking
+    /// a resolve once it ages out instead of pinning the id forever.
+    pub fn holds(&mut self, proxy_session_id: &str, now: i64) -> bool {
+        if self
+            .sessions
+            .get(proxy_session_id)
+            .is_some_and(|binding| binding.expires_at <= now)
+        {
+            self.remove(proxy_session_id);
+            return false;
+        }
         self.sessions.contains_key(proxy_session_id)
     }
 
@@ -211,13 +222,15 @@ impl McpSessionCache {
         })
     }
 
+    /// Revokes every session the token pinned to `upstream_key_id`, returning their ids so
+    /// the caller can publish the revocation instead of leaving control's row live.
     pub fn revoke_for_token_key(
         &mut self,
         token_id: &str,
         upstream_key_id: &str,
         reason: &str,
         now: i64,
-    ) -> usize {
+    ) -> Vec<String> {
         let ids: Vec<String> = self
             .sessions
             .values()
@@ -228,16 +241,19 @@ impl McpSessionCache {
             })
             .map(|binding| binding.proxy_session_id.clone())
             .collect();
-        ids.iter().filter(|id| self.revoke(id, reason, now)).count()
+        ids.into_iter()
+            .filter(|id| self.revoke(id, reason, now))
+            .collect()
     }
 
+    /// Revokes every session the user pinned to `upstream_key_id`, returning their ids.
     pub fn revoke_for_user_key(
         &mut self,
         user_id: &str,
         upstream_key_id: &str,
         reason: &str,
         now: i64,
-    ) -> usize {
+    ) -> Vec<String> {
         let ids: Vec<String> = self
             .sessions
             .values()
@@ -248,7 +264,9 @@ impl McpSessionCache {
             })
             .map(|binding| binding.proxy_session_id.clone())
             .collect();
-        ids.iter().filter(|id| self.revoke(id, reason, now)).count()
+        ids.into_iter()
+            .filter(|id| self.revoke(id, reason, now))
+            .collect()
     }
 
     /// Removes records named by a control invalidation command.
@@ -275,6 +293,56 @@ impl McpSessionCache {
             }
         }
         removed
+    }
+
+    /// Subjects a control invalidation names for a session record.
+    ///
+    /// A record is reachable by its proxy session id and by its routing subject hash, so a
+    /// command naming either one must purge both affinity keys as well as the record.
+    pub fn subjects_for_invalidate(
+        &self,
+        bindings: &[hikari_protocol::AffinityBinding],
+    ) -> Vec<String> {
+        let mut subjects = Vec::new();
+        for binding in bindings {
+            if binding.kind != hikari_protocol::AffinityKind::McpSession {
+                continue;
+            }
+            let named = binding.subject_hash.as_str();
+            for record in self.sessions.values() {
+                if record.proxy_session_id != named
+                    && record.routing_subject_hash.as_deref() != Some(named)
+                {
+                    continue;
+                }
+                for subject in [
+                    Some(record.proxy_session_id.as_str()),
+                    record.routing_subject_hash.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if !subjects.iter().any(|seen| seen == subject) {
+                        subjects.push(subject.to_string());
+                    }
+                }
+            }
+        }
+        subjects
+    }
+
+    /// Every affinity subject under which a record may be cached.
+    pub fn subjects_for(&self, proxy_session_id: &str) -> Vec<String> {
+        let Some(record) = self.sessions.get(proxy_session_id) else {
+            return Vec::new();
+        };
+        let mut subjects = vec![record.proxy_session_id.clone()];
+        if let Some(routing) = record.routing_subject_hash.as_deref()
+            && routing != record.proxy_session_id
+        {
+            subjects.push(routing.to_string());
+        }
+        subjects
     }
 
     pub fn prune(&mut self, now: i64) -> usize {
@@ -484,13 +552,17 @@ mod tests {
             100,
         ));
         assert!(cache.revoke("s-1", "pinned_key_unavailable", 120));
-        assert!(cache.contains("s-1"), "the tombstone stays");
+        assert!(
+            cache.holds("s-1", 130),
+            "the tombstone stays while it is held"
+        );
         assert!(cache.get_active("s-1", 130).is_none());
         assert!(!cache.has_active_for_token("tok1", 130));
         assert!(!cache.touch("s-1", None, Some("e"), 140, 400));
-        assert_eq!(
-            cache.revoke_for_token_key("tok1", "key1", "rebound", 150),
-            0,
+        assert!(
+            cache
+                .revoke_for_token_key("tok1", "key1", "rebound", 150)
+                .is_empty(),
             "an already revoked record is not revoked twice"
         );
         assert!(
@@ -498,7 +570,7 @@ mod tests {
             "the tombstone never becomes active again"
         );
         assert!(
-            !cache.contains("s-1"),
+            !cache.holds("s-1", 900),
             "the tombstone ages out with its bounded expiry"
         );
     }
@@ -527,8 +599,11 @@ mod tests {
             },
         ]);
         assert_eq!(removed, 1);
-        assert!(!cache.contains("s-2"));
-        assert!(cache.contains("s-1"), "other kinds do not remove sessions");
+        assert!(!cache.holds("s-2", 110));
+        assert!(
+            cache.holds("s-1", 110),
+            "other kinds do not remove sessions"
+        );
     }
 
     #[test]
@@ -556,9 +631,9 @@ mod tests {
             120,
         ));
         assert_eq!(cache.len(), 2);
-        assert!(!cache.contains("s-1"));
-        assert!(cache.contains("s-2"));
-        assert!(cache.contains("s-3"));
+        assert!(!cache.holds("s-1", 120));
+        assert!(cache.holds("s-2", 120));
+        assert!(cache.holds("s-3", 120));
         assert_eq!(
             cache
                 .latest_for_token("tok1", 130)
