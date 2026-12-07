@@ -131,9 +131,13 @@ pub(crate) fn render_config(base: &Value, upstreams: &[Upstream]) -> Result<Valu
             weighted.push(json!({ "dial": upstream.dial }));
         }
     }
+    // Caddy's reverse_proxy has no top-level `lb_policy` field; the selection
+    // policy lives under `load_balancing.selection_policy`. Round robin over the
+    // duplicated dials below is what turns the configured weight into a share of
+    // the pool.
     let reverse_proxy = json!({
         "handler": "reverse_proxy",
-        "lb_policy": "round_robin",
+        "load_balancing": { "selection_policy": { "policy": "round_robin" } },
         "upstreams": weighted,
         "flush_interval": -1,
         "health_checks": {
@@ -240,7 +244,30 @@ mod tests {
         assert_eq!(handlers[0]["handler"], "headers");
         let proxy = &handlers[1];
         assert_eq!(proxy["handler"], "reverse_proxy");
-        assert_eq!(proxy["lb_policy"], "round_robin");
+        assert_eq!(
+            proxy["load_balancing"]["selection_policy"]["policy"],
+            "round_robin"
+        );
+        // Caddy rejects unknown reverse_proxy fields at config load. Keep the
+        // rendered handler inside the set Caddy actually accepts so a rename
+        // here cannot silently break the data route.
+        let mut keys: Vec<&str> = proxy
+            .as_object()
+            .expect("proxy object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "flush_interval",
+                "handler",
+                "health_checks",
+                "load_balancing",
+                "upstreams",
+            ]
+        );
         assert_eq!(proxy["flush_interval"], -1);
         let dials = proxy["upstreams"].as_array().expect("upstreams");
         assert_eq!(dials.len(), 16);
@@ -356,7 +383,9 @@ mod tests {
         let body = request.split("\r\n\r\n").nth(1).expect("body");
         let loaded: Value = serde_json::from_str(body).expect("json");
         assert_eq!(
-            loaded.pointer("/apps/http/servers/edge/routes/1/handle/1/lb_policy"),
+            loaded.pointer(
+                "/apps/http/servers/edge/routes/1/handle/1/load_balancing/selection_policy/policy"
+            ),
             Some(&json!("round_robin"))
         );
         assert_eq!(
