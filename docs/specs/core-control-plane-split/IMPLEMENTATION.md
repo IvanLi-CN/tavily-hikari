@@ -34,19 +34,19 @@
 3. **核心实例编排**：control 通过 Docker Engine API 和 Caddy admin socket 管理精确版本实例、0/10/50/100 切流、排水、回滚和按 spool 清零自动清理；active 容器使用可跨主机重启的 restart policy，Caddy 持久化数据路由，draining/retired 不自动 ready。
 4. **删除单进程残留**：移除单二进制模式、数据面中的管理路由/调度器和核心的 sqlx/store 依赖；更新 README、Compose、发布工作流和运维 Runbook。生产 SPA 业务代码保持不变；本地 Vite dev proxy 需要按路径拆分 core/control target。
 
-阶段 1–3 均已实现：拆分后的 `core` 不依赖 PostgreSQL，配置快照硬过期与本地租约生效，control 通过 Docker socket proxy 与 Caddy admin socket 编排核心池。阶段 4 只完成了“核心去 sqlx/store 依赖”与 Compose/README 更新；删除 `all` 单进程模式和 rollout 工作流未执行，意图是保留可回滚入口。
+阶段 1–3 均已实现：拆分后的 `core` 不依赖 PostgreSQL，配置快照硬过期与本地租约生效，control 通过 Docker socket proxy 与 Caddy admin socket 编排核心池。阶段 4 的删除动作有意未执行，保留单进程回滚入口（见 Future Directions）。
+
+## Future Directions（非当前交付）
+
+- 跨机/多主机 placement：当前只实现同机 Docker provider。`REQ-CCP-015` 要求的是 provider 可替换与协议解耦（已满足），不是同时实现远程 provider；当真正跨机时，再按该条要求为控制与数据链路加 TLS/mTLS 或受控私网，并保持 `placement_id`/`host_id`/`runtime_ref`/`data_endpoint` 语义。
+- 阶段 4：删除 `--role all`、数据面内的管理路由/调度器与 `web/` 资产，并将 `core` 从 `src/lib.rs` 完全拆出、去掉 sqlx/store 链接。当前有意保留单进程作为回滚入口。
 
 ## Remaining Gaps
 
-- 阶段 4 未完成：`--role all`、数据面内的管理路由/调度器与 `web/` 资产仍保留在单二进制，作为回滚路径；未删除，也未将 core 从 `src/lib.rs` 中完全拆出。
-- placement provider 只有同机 Docker 一种实现；跨机 agent/远程 Docker provider、TLS/mTLS 链路未实现，但 `register`/config/usage/quota/affinity 协议已与 provider 解耦。
-- 核心版本协议/schema 交集校验（control 拒绝无交集 release 并在 deploy/weight 时复核）尚未实现；当前 release 登记只校验范围合法。
-- token 禁用尚未即时 bump 配置 revision（缺 hook），仍等 `refresh_after`；revoke publish 命中 `stale_revision` 时本地 tombstone 到下次 heartbeat 前为权威。
-- fleet 运维缺 Prometheus 指标/告警（核心版本、实例状态、权重、在途、spool 未确认、租约拒绝、摄入延迟）与运维 Runbook。
-- 自动清理只依据最近心跳上报的 inflight/spool 计数；缺少最终 spool ack 证明，且状态目录删除仍在异步 worker 内同步执行。
+- token 禁用尚未即时 bump 配置 revision（缺 store/admin hook），仍等 `refresh_after`；revoke publish 命中 `stale_revision` 时本地 tombstone 到下次 heartbeat 前为权威。
+- fleet 运维 Runbook（指标告警阈值、切流/回滚/排水操作手册）尚未编写；指标本体已由 `REQ-CCP-012` 实现。
 - 静态 edge IP 分配未限制在 Docker 动态地址池之外；异常/未知容器不会被 prune 纳入。
 - 请求日志正文保留、脱敏和 GC 在拆分模式下由 control 摄入路径承担，但仍需按 control 配置验证全链路。
-- 本地开发 Vite proxy 与启动脚本只验证了 `control`/`core` 双 target，未覆盖跨机场景。
 
 ## Related Changes
 
