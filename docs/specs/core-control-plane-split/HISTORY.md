@@ -19,6 +19,7 @@
 - 2026-12-04：实现阶段 1–3 并合并。`crates/hikari-protocol` 提供 wire 类型与 fixtures；`control` 提供配置签发、租约账本、幂等摄入、亲和 API 与 fleet registry；`core` 以加密快照、本地租约 journal、usage spool、本地 session/affinity cache 运行且不依赖 PostgreSQL；`docker-compose.split.yml` 只常驻 `control`/`socket-proxy`/`caddy`。
 - 2026-12-04：fleet 编排落地：control 经 Docker socket proxy 按版本创建核心容器（`hikari-edge` 静态地址、`unless-stopped`、独立状态目录），经 Caddy admin Unix socket 原子加载加权数据路由，提供 instances/releases/deploy/weights/drain/retire/rollback/prune/reconcile 内部端点，并在非 0 权重前校验 `/readyz` 与实例生命周期。
 - 2026-12-06：拆分运行期加固：结算事件使用稳定 id 并处理未覆盖的 excess credits；affinity cache 按 owner 分键；本地 revoke 发布 tombstone；spool 对不可重试批次记录 dropped range 后继续上传；快照在 `refresh_after` 后重发；lease journal 中段损坏返回错误而非截断后续记录。
+- 2026-12-07：补齐 `REQ-CCP-011`/`REQ-CCP-012`/自动清理证据：control 发布核心版本、实例状态、权重、在途、spool 未确认、租约拒绝、config revision、摄入延迟与按版本请求/错误/延迟指标（复用单一 observability registry、低基数标签）；release 的协议与配置 schema 范围必须在登记、deploy、权重与回滚时与 control 版本相交，否则返回 4xx；prune 只有在拿到核心 `/internal/v1/status` 或最终心跳的 spool 清零证明后才删除实例状态目录，否则只删 registry 行并保留目录，删除改走 `spawn_blocking`。
 - 现有约束：ADR 0012 已将存储统一到 PostgreSQL；本主题不改变该决定，只把 PostgreSQL 所有权收窄到 control。
 - 现有约束：ADR 0009 的运行指标边界继续有效；核心内部指标只用于调试，外部 Prometheus 只抓 control。
 

@@ -21,6 +21,7 @@ mod error;
 pub(crate) mod fleet;
 mod ingest;
 mod lease;
+mod telemetry;
 mod transport;
 
 pub use api::router as internal_router;
@@ -191,9 +192,13 @@ impl ControlPlane {
 
     /// Reconciles the fleet in the background so Docker or Caddy failures never block
     /// the control listener. Called once from the control startup path.
+    ///
+    /// Also starts the core fleet metrics refresher, which publishes the registry view
+    /// even when core placement is not configured on this host.
     pub fn spawn_fleet_startup(self: &Arc<Self>) {
         const ATTEMPTS: usize = 5;
         const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+        telemetry::spawn_refresher(self);
         let plane = self.clone();
         tokio::spawn(async move {
             // Docker and Caddy may still be booting when control starts; retry the

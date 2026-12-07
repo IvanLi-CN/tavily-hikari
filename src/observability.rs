@@ -1,3 +1,33 @@
+//! The single Prometheus registry for both process roles.
+//!
+//! The control plane is the only external scrape target (REQ-CCP-010), so every series
+//! here is exported by [`start_exporter`] on the control `/metrics` listener. Core-side
+//! counters use the same registry, which keeps one metrics stack instead of two.
+//!
+//! ## Control-plane core fleet series (REQ-CCP-012)
+//!
+//! [`Metrics::publish_core_fleet`] replaces the fleet view on every refresh; the label
+//! cardinality is bounded by `max_replicas` instances and the registered release set:
+//!
+//! | series | meaning | alert recipe |
+//! | --- | --- | --- |
+//! | `hikari_core_version_info{version}` | one sample per placed core version | version spread during a rollout |
+//! | `hikari_core_instance_state{instance_id,version,state}` | current lifecycle state (value 1) | any `state!="running"` outside a rollout |
+//! | `hikari_core_instance_weight{instance_id,version}` | Caddy weight control configured | unexpected non-zero weight on an old version |
+//! | `hikari_core_instance_inflight{instance_id,version}` | in-flight requests from the last heartbeat | stuck in-flight during drain |
+//! | `hikari_core_instance_spool_unacked{instance_id,version}` | unacknowledged spool events from the last heartbeat | `sum by (instance_id) (hikari_core_instance_spool_unacked)` rising |
+//! | `hikari_core_instance_config_revision{instance_id,version}` | snapshot revision the core reported | `hikari_core_instance_config_revision != on() hikari_control_config_revision` |
+//! | `hikari_core_instance_last_heartbeat_timestamp_seconds{instance_id,version}` | unix seconds of the last heartbeat | `time() - hikari_core_instance_last_heartbeat_timestamp_seconds > 300`, or the series missing for an active instance |
+//! | `hikari_control_config_revision` | revision control currently serves | reference for the mismatch alert |
+//! | `hikari_core_usage_ingest_lag_seconds` | seconds since the last accepted usage batch | `> 300` on a busy deployment means the ingest path stalled |
+//! | `hikari_core_usage_ingest_pending_events` | usage events still awaiting projection (24h window) | non-zero and rising |
+//! | `hikari_core_lease_denials_total{scope,reason}` | quota lease denials by scope and reason | `rate(...[5m])` spike |
+//! | `hikari_core_requests_total{version,status_class,outcome}` | ingested terminal core requests | error ratio per version |
+//! | `hikari_core_request_duration_seconds{version,outcome}` | ingested core request latency | p95 per version |
+//!
+//! Labels stay low cardinality by construction: instance ids, versions, lifecycle states,
+//! lease scopes/reasons, status classes, and outcomes only. Tokens, keys, request ids,
+//! URLs, SQL, bodies, and error text are never used as label values.
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -13,6 +43,10 @@ use std::{
 #[cfg(test)]
 use std::future::Future;
 
+/// Control-plane core fleet metric surface tests (VER-CCP-012).
+#[cfg(test)]
+mod fleet_metrics_tests;
+
 use axum::extract::Extension;
 use axum::{
     Router,
@@ -24,8 +58,8 @@ use axum::{
     routing::get,
 };
 use prometheus::{
-    Counter, Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry,
-    TextEncoder,
+    Counter, Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    Registry, TextEncoder,
 };
 #[cfg(test)]
 use tokio::sync::Notify;
@@ -39,6 +73,17 @@ const HISTOGRAM_BUCKETS: &[f64] = &[
 ];
 
 const HTTP_LABELS: &[&str] = &["route_family", "method", "status_class", "outcome"];
+/// Labels of the per-instance control fleet series.
+///
+/// `instance_id` is bounded by `max_replicas` (the publisher truncates at the placement
+/// budget) and `version` by the registered release set, so the tuple count stays low.
+const CORE_INSTANCE_LABELS: &[&str] = &["instance_id", "version"];
+const CORE_INSTANCE_STATE_LABELS: &[&str] = &["instance_id", "version", "state"];
+const CORE_LEASE_DENIAL_LABELS: &[&str] = &["scope", "reason"];
+const CORE_REQUEST_LABELS: &[&str] = &["version", "status_class", "outcome"];
+const CORE_REQUEST_DURATION_LABELS: &[&str] = &["version", "outcome"];
+/// Longest `version` label accepted from a core usage batch before it is folded to `other`.
+const MAX_CORE_VERSION_LABEL_LEN: usize = 64;
 const HTTP_DURATION_LABELS: &[&str] = &["route_family", "method", "outcome", "phase"];
 const HTTP_REQUEST_DURATION_LABELS: &[&str] =
     &["route_family", "method", "operation", "outcome", "phase"];
@@ -461,6 +506,32 @@ where
     (result, output)
 }
 
+/// One control-observed core instance, published as per-instance fleet series.
+#[derive(Debug, Clone)]
+pub struct CoreInstanceSample {
+    pub instance_id: String,
+    pub version: String,
+    pub state: String,
+    pub weight: i64,
+    pub inflight: i64,
+    pub spool_unacked: i64,
+    pub config_revision: i64,
+    /// Unix seconds of the last observed heartbeat; `None` when control never saw one.
+    pub last_heartbeat: Option<i64>,
+}
+
+/// Everything one control-plane metrics refresh publishes (REQ-CCP-012).
+#[derive(Debug, Clone, Default)]
+pub struct CoreFleetSample {
+    pub instances: Vec<CoreInstanceSample>,
+    /// Placement budget: instances beyond it are not published per-instance.
+    pub max_instances: usize,
+    pub control_config_revision: Option<i64>,
+    /// Seconds since the last accepted usage batch; `None` until one arrives.
+    pub usage_ingest_lag_seconds: Option<i64>,
+    pub usage_ingest_pending_events: i64,
+}
+
 #[derive(Debug)]
 pub struct Metrics {
     registry: Registry,
@@ -478,6 +549,19 @@ pub struct Metrics {
     process_memory_bytes: IntGaugeVec,
     observability_flush: IntCounterVec,
     observability_dropped: IntCounterVec,
+    core_version_info: IntGaugeVec,
+    core_instance_state: IntGaugeVec,
+    core_instance_weight: IntGaugeVec,
+    core_instance_inflight: IntGaugeVec,
+    core_instance_spool_unacked: IntGaugeVec,
+    core_instance_config_revision: IntGaugeVec,
+    core_instance_last_heartbeat: IntGaugeVec,
+    control_config_revision: IntGauge,
+    usage_ingest_lag: IntGauge,
+    usage_ingest_pending: IntGauge,
+    core_lease_denials: IntCounterVec,
+    core_requests: IntCounterVec,
+    core_request_duration: HistogramVec,
     route_allowlist: Option<HashSet<&'static str>>,
     cardinality_slots: Box<[AtomicU64]>,
     event_tx: mpsc::Sender<MetricEvent>,
@@ -602,8 +686,110 @@ impl Metrics {
                 "hikari_observability_dropped_total",
                 "Samples dropped by bounded observability limits.",
             )
-            .const_labels(const_labels),
+            .const_labels(const_labels.clone()),
             &["reason"],
+        )?;
+        let core_version_info = IntGaugeVec::new(
+            Opts::new(
+                "hikari_core_version_info",
+                "Core version currently placed by the control plane (always 1).",
+            )
+            .const_labels(const_labels.clone()),
+            &["version"],
+        )?;
+        let core_instance_state = IntGaugeVec::new(
+            Opts::new(
+                "hikari_core_instance_state",
+                "Control-observed core instance state; the current state is 1.",
+            )
+            .const_labels(const_labels.clone()),
+            CORE_INSTANCE_STATE_LABELS,
+        )?;
+        let core_instance_weight = IntGaugeVec::new(
+            Opts::new(
+                "hikari_core_instance_weight",
+                "Edge weight the control plane configured for a core instance.",
+            )
+            .const_labels(const_labels.clone()),
+            CORE_INSTANCE_LABELS,
+        )?;
+        let core_instance_inflight = IntGaugeVec::new(
+            Opts::new(
+                "hikari_core_instance_inflight",
+                "In-flight requests a core instance reported in its last heartbeat.",
+            )
+            .const_labels(const_labels.clone()),
+            CORE_INSTANCE_LABELS,
+        )?;
+        let core_instance_spool_unacked = IntGaugeVec::new(
+            Opts::new(
+                "hikari_core_instance_spool_unacked",
+                "Unacknowledged spool events a core instance reported in its last heartbeat.",
+            )
+            .const_labels(const_labels.clone()),
+            CORE_INSTANCE_LABELS,
+        )?;
+        let core_instance_config_revision = IntGaugeVec::new(
+            Opts::new(
+                "hikari_core_instance_config_revision",
+                "Configuration snapshot revision a core instance reported in its last heartbeat.",
+            )
+            .const_labels(const_labels.clone()),
+            CORE_INSTANCE_LABELS,
+        )?;
+        let core_instance_last_heartbeat = IntGaugeVec::new(
+            Opts::new(
+                "hikari_core_instance_last_heartbeat_timestamp_seconds",
+                "Unix seconds of the last heartbeat control observed from a core instance.",
+            )
+            .const_labels(const_labels.clone()),
+            CORE_INSTANCE_LABELS,
+        )?;
+        let control_config_revision = IntGauge::with_opts(
+            Opts::new(
+                "hikari_control_config_revision",
+                "Configuration snapshot revision the control plane currently serves.",
+            )
+            .const_labels(const_labels.clone()),
+        )?;
+        let usage_ingest_lag = IntGauge::with_opts(
+            Opts::new(
+                "hikari_core_usage_ingest_lag_seconds",
+                "Seconds since control accepted the most recent core usage batch.",
+            )
+            .const_labels(const_labels.clone()),
+        )?;
+        let usage_ingest_pending = IntGauge::with_opts(
+            Opts::new(
+                "hikari_core_usage_ingest_pending_events",
+                "Usage events awaiting projection inside the bounded ingest window.",
+            )
+            .const_labels(const_labels.clone()),
+        )?;
+        let core_lease_denials = IntCounterVec::new(
+            Opts::new(
+                "hikari_core_lease_denials_total",
+                "Quota lease denials by core-reported scope and reason.",
+            )
+            .const_labels(const_labels.clone()),
+            CORE_LEASE_DENIAL_LABELS,
+        )?;
+        let core_requests = IntCounterVec::new(
+            Opts::new(
+                "hikari_core_requests_total",
+                "Terminal core requests ingested from usage batches, by core version.",
+            )
+            .const_labels(const_labels.clone()),
+            CORE_REQUEST_LABELS,
+        )?;
+        let core_request_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "hikari_core_request_duration_seconds",
+                "Terminal core request latency ingested from usage batches, by core version.",
+            )
+            .const_labels(const_labels.clone())
+            .buckets(HISTOGRAM_BUCKETS.to_vec()),
+            CORE_REQUEST_DURATION_LABELS,
         )?;
 
         for collector in [
@@ -620,6 +806,19 @@ impl Metrics {
             Box::new(process_memory_bytes.clone()),
             Box::new(observability_flush.clone()),
             Box::new(observability_dropped.clone()),
+            Box::new(core_version_info.clone()),
+            Box::new(core_instance_state.clone()),
+            Box::new(core_instance_weight.clone()),
+            Box::new(core_instance_inflight.clone()),
+            Box::new(core_instance_spool_unacked.clone()),
+            Box::new(core_instance_config_revision.clone()),
+            Box::new(core_instance_last_heartbeat.clone()),
+            Box::new(control_config_revision.clone()),
+            Box::new(usage_ingest_lag.clone()),
+            Box::new(usage_ingest_pending.clone()),
+            Box::new(core_lease_denials.clone()),
+            Box::new(core_requests.clone()),
+            Box::new(core_request_duration.clone()),
         ] {
             registry.register(collector)?;
         }
@@ -640,6 +839,19 @@ impl Metrics {
             process_memory_bytes,
             observability_flush,
             observability_dropped,
+            core_version_info,
+            core_instance_state,
+            core_instance_weight,
+            core_instance_inflight,
+            core_instance_spool_unacked,
+            core_instance_config_revision,
+            core_instance_last_heartbeat,
+            control_config_revision,
+            usage_ingest_lag,
+            usage_ingest_pending,
+            core_lease_denials,
+            core_requests,
+            core_request_duration,
             route_allowlist,
             cardinality_slots: (0..MAX_CARDINALITY_TUPLES)
                 .map(|_| AtomicU64::new(0))
@@ -988,6 +1200,139 @@ impl Metrics {
         self.enqueue_event(MetricEvent::Drop {
             reason: normalize_reason(reason),
         });
+    }
+
+    /// Whether this registry records samples at all.
+    pub fn recording_enabled(&self) -> bool {
+        self.recording_enabled
+    }
+
+    /// Replaces the control-plane core fleet series with `sample`.
+    ///
+    /// Every per-instance family is rewritten, so an instance that left the registry
+    /// disappears from `/metrics` instead of leaving a stale sample behind. Instances
+    /// beyond [`CoreFleetSample::max_instances`] are not published per-instance, which
+    /// bounds the `instance_id` label by the placement budget.
+    pub fn publish_core_fleet(&self, sample: &CoreFleetSample) {
+        if !self.recording_enabled {
+            return;
+        }
+        self.core_version_info.reset();
+        self.core_instance_state.reset();
+        self.core_instance_weight.reset();
+        self.core_instance_inflight.reset();
+        self.core_instance_spool_unacked.reset();
+        self.core_instance_config_revision.reset();
+        self.core_instance_last_heartbeat.reset();
+
+        let budget = sample.max_instances.max(1);
+        let mut published_versions: Vec<&str> = Vec::new();
+        for instance in sample.instances.iter().take(budget) {
+            if instance.instance_id.is_empty() {
+                continue;
+            }
+            let labels = [instance.instance_id.as_str(), instance.version.as_str()];
+            if !self.admit_label_tuple("hikari_core_instance_weight", &labels) {
+                self.record_drop("cardinality");
+                continue;
+            }
+            self.core_instance_weight
+                .with_label_values(&labels)
+                .set(instance.weight);
+            self.core_instance_inflight
+                .with_label_values(&labels)
+                .set(instance.inflight);
+            self.core_instance_spool_unacked
+                .with_label_values(&labels)
+                .set(instance.spool_unacked);
+            self.core_instance_config_revision
+                .with_label_values(&labels)
+                .set(instance.config_revision);
+            if let Some(heartbeat) = instance.last_heartbeat {
+                self.core_instance_last_heartbeat
+                    .with_label_values(&labels)
+                    .set(heartbeat);
+            }
+            self.core_instance_state
+                .with_label_values(&[labels[0], labels[1], core_state_label(&instance.state)])
+                .set(1);
+            if !published_versions.contains(&instance.version.as_str()) {
+                published_versions.push(instance.version.as_str());
+            }
+        }
+        for version in published_versions {
+            self.core_version_info.with_label_values(&[version]).set(1);
+        }
+        self.control_config_revision
+            .set(sample.control_config_revision.unwrap_or(0).max(0));
+        if let Some(lag) = sample.usage_ingest_lag_seconds {
+            self.usage_ingest_lag.set(lag.max(0));
+        }
+        self.usage_ingest_pending
+            .set(sample.usage_ingest_pending_events.max(0));
+    }
+
+    /// Counts one quota lease denial with the closed scope/reason vocabulary.
+    pub fn record_core_lease_denial(&self, scope: &str, reason: &str) {
+        if !self.recording_enabled {
+            return;
+        }
+        let scope = match scope {
+            "user" => "user",
+            "token" => "token",
+            _ => "other",
+        };
+        let reason = match reason {
+            "insufficient_credits" => "insufficient_credits",
+            "insufficient_raw_requests" => "insufficient_raw_requests",
+            "insufficient_business_calls" => "insufficient_business_calls",
+            _ => "other",
+        };
+        if self.admit_label_tuple("hikari_core_lease_denials_total", &[scope, reason]) {
+            self.core_lease_denials
+                .with_label_values(&[scope, reason])
+                .inc();
+        } else {
+            self.record_drop("cardinality");
+        }
+    }
+
+    /// Counts one ingested terminal core request by core version, status class, and outcome.
+    pub fn record_core_request(
+        &self,
+        version: &str,
+        status_class: &str,
+        outcome: &str,
+        latency: Option<Duration>,
+    ) {
+        if !self.recording_enabled {
+            return;
+        }
+        let version = bounded_core_version(version);
+        let status_class = match status_class {
+            "2xx" => "2xx",
+            "3xx" => "3xx",
+            "4xx" => "4xx",
+            "5xx" => "5xx",
+            _ => "none",
+        };
+        let outcome = normalize_outcome(outcome);
+        if !self.admit_label_tuple(
+            "hikari_core_requests_total",
+            &[version, status_class, outcome],
+        ) || !self.admit_label_tuple("hikari_core_request_duration_seconds", &[version, outcome])
+        {
+            self.record_drop("cardinality");
+            return;
+        }
+        self.core_requests
+            .with_label_values(&[version, status_class, outcome])
+            .inc();
+        if let Some(latency) = latency {
+            self.core_request_duration
+                .with_label_values(&[version, outcome])
+                .observe(latency.as_secs_f64());
+        }
     }
 
     fn enqueue_event(&self, event: MetricEvent) {
@@ -1690,6 +2035,42 @@ fn legacy_request_phase(phase: &str) -> &'static str {
         "response_body" => "response_body",
         "persistence" => "persistence",
         "ack" => "settlement",
+        _ => "other",
+    }
+}
+
+/// Classifies one core-reported terminal request into the bounded metric labels.
+///
+/// A reported HTTP status wins; otherwise the declared outcome is normalized, so the
+/// per-version request and error series never take an arbitrary value from a core.
+pub fn core_request_class(http_status: Option<u16>, outcome: &str) -> (&'static str, &'static str) {
+    match http_status.and_then(|status| StatusCode::from_u16(status).ok()) {
+        Some(status) => (status_class(status), outcome_for_status(status)),
+        None => ("none", normalize_outcome(outcome)),
+    }
+}
+
+/// Bounds a core-reported version to a release-shaped token so it cannot widen the
+/// `version` label; anything else folds to `other`.
+fn bounded_core_version(version: &str) -> &str {
+    let trimmed = version.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CORE_VERSION_LABEL_LEN
+        || !trimmed.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | '+')
+        })
+    {
+        return "other";
+    }
+    trimmed
+}
+
+/// Folds a control-observed instance state into the closed lifecycle vocabulary.
+fn core_state_label(state: &str) -> &'static str {
+    match state {
+        "starting" => "starting",
+        "running" => "running",
+        "stopped" => "stopped",
         _ => "other",
     }
 }

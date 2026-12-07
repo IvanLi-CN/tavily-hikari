@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use hikari_protocol::{PROTOCOL_VERSION, UsageBatch, UsageBatchType, UsageEvent};
@@ -611,6 +612,9 @@ pub(crate) async fn accept(
         .map_err(|error| ControlError::database("commit usage batch", error))?;
 
     let duplicate_events = batch.payload.events.len() - accepted_events;
+    if batch_created {
+        record_core_version_request_metrics(&batch);
+    }
     let materialization = match plane.materializer().materialize(&batch).await {
         Ok(report) => report,
         Err(error) => {
@@ -654,6 +658,31 @@ pub(crate) async fn accept(
         duplicate_events,
         materialization: materialization.state,
     })
+}
+
+/// Counts a newly accepted batch's terminal requests by core version, status class, and
+/// outcome (REQ-CCP-012).
+///
+/// Only a newly inserted batch is counted, so a duplicate delivery cannot inflate the
+/// per-version request, error, or latency series.
+fn record_core_version_request_metrics(batch: &UsageBatch) {
+    let metrics = crate::observability::global_metrics();
+    if !metrics.recording_enabled() {
+        return;
+    }
+    for event in &batch.payload.events {
+        let UsageEvent::RequestEvent(request) = event else {
+            continue;
+        };
+        let (status_class, outcome) =
+            crate::observability::core_request_class(request.http_status, &request.outcome);
+        metrics.record_core_request(
+            &batch.payload.core_version,
+            status_class,
+            outcome,
+            request.latency_ms.map(Duration::from_millis),
+        );
+    }
 }
 
 /// Whether the batch reports a key state change that alters key selectability.
