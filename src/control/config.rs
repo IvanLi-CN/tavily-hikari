@@ -55,11 +55,30 @@ pub(crate) async fn current(plane: &ControlPlane) -> Result<StoredConfig, Contro
     let latest = load_latest(pool).await?;
     let now = plane.now_ts();
     if let Some(latest) = &latest
-        && latest.expires_at > now
+        && is_fresh(latest, now)
     {
         return Ok(latest.clone());
     }
 
+    issue(plane, latest.as_ref()).await
+}
+
+/// Issues a fresh revision immediately instead of waiting for `refresh_after`.
+///
+/// A key or token that became unselectable changes what core may serve, so control spends a
+/// revision on it whenever an existing hook projects such a change rather than letting the
+/// stale snapshot stand until its refresh point.
+pub(crate) async fn bump(plane: &ControlPlane) -> Result<StoredConfig, ControlError> {
+    let pool = plane.pg()?;
+    let latest = load_latest(pool).await?;
+    issue(plane, latest.as_ref()).await
+}
+
+async fn issue(
+    plane: &ControlPlane,
+    latest: Option<&StoredConfig>,
+) -> Result<StoredConfig, ControlError> {
+    let pool = plane.pg()?;
     let revision = latest.map(|stored| stored.revision + 1).unwrap_or(1);
     let affinity_epoch = affinity_epoch(pool).await?;
     let snapshot = build_snapshot(plane, revision, affinity_epoch).await?;
@@ -67,6 +86,22 @@ pub(crate) async fn current(plane: &ControlPlane) -> Result<StoredConfig, Contro
     load_latest(pool)
         .await?
         .ok_or_else(|| ControlError::unavailable("config snapshot was not persisted"))
+}
+
+/// Whether the stored snapshot may still be served as-is.
+///
+/// `expires_at` is the hard deadline and `refresh_after` the point where control reissues,
+/// so a key or token disabled between two full TTLs is not served until `expires_at`.
+fn is_fresh(stored: &StoredConfig, now: i64) -> bool {
+    if stored.expires_at <= now {
+        return false;
+    }
+    match parse_timestamp("refresh_after", &stored.snapshot.refresh_after) {
+        Ok(refresh_after) => now < refresh_after,
+        // An unreadable `refresh_after` cannot be honoured; fall back to the hard deadline
+        // instead of reissuing on every read.
+        Err(_) => true,
+    }
 }
 
 /// Publishes a full snapshot with revision/hash idempotency.
@@ -518,7 +553,145 @@ fn snapshot_upstream(plane: &ControlPlane, settings: &crate::SystemSettings) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hikari_protocol::LeasePolicy;
+    use std::sync::Arc;
+
+    use hikari_protocol::{LeasePolicy, UsageBatch, UsageBatchPayload, UsageBatchType, UsageEvent};
+
+    /// A control plane with PostgreSQL and the real materializer, serialized against the
+    /// other PostgreSQL suites by an advisory lock (config revisions are global rows).
+    async fn pg_plane() -> Option<(
+        ControlPlane,
+        PgPool,
+        sqlx::pool::PoolConnection<sqlx::Postgres>,
+    )> {
+        let url = crate::tests::support::pg_test_database_url()?;
+        crate::tests::support::apply_pg_test_migrations(&url).await;
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect postgres");
+        let mut lock = pool.acquire().await.expect("acquire config test lock");
+        sqlx::query("SELECT pg_advisory_lock(918_273_648)")
+            .execute(&mut *lock)
+            .await
+            .expect("take config test lock");
+        let store = Arc::new(
+            crate::store::KeyStore::new_postgres_with_time(&url, crate::BackendTime::system())
+                .await
+                .expect("open store"),
+        );
+        let mut plane = ControlPlane::for_tests_with_pg(Some("token"), pool.clone());
+        plane.store = Some(store.clone());
+        plane.materializer = Arc::new(super::super::ingest::PostgresMaterializer::new(store));
+        Some((plane, pool, lock))
+    }
+
+    fn usage_batch(events: Vec<UsageEvent>) -> UsageBatch {
+        UsageBatch {
+            protocol_version: PROTOCOL_VERSION,
+            message_id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
+            sent_at: rfc3339(Utc::now().timestamp()),
+            message_type: UsageBatchType::UsageBatch,
+            instance_id: "core-1".to_string(),
+            payload: UsageBatchPayload {
+                batch_id: format!("batch-{}", uuid::Uuid::new_v4().simple()),
+                core_version: "0.3.0".to_string(),
+                events,
+            },
+        }
+    }
+
+    /// A snapshot whose `refresh_after` has passed is reissued: control must not keep
+    /// serving a revision built before a key or token was disabled.
+    #[tokio::test]
+    async fn a_snapshot_past_refresh_after_is_reissued() {
+        let Some((plane, pool, _lock)) = pg_plane().await else {
+            return;
+        };
+        let now = plane.now_ts();
+        let issued = current(&plane).await.expect("issue snapshot");
+        let refresh_after = parse_timestamp("refresh_after", &issued.snapshot.refresh_after)
+            .expect("refresh_after");
+        let expires_at =
+            parse_timestamp("expires_at", &issued.snapshot.expires_at).expect("expires_at");
+        assert!(refresh_after < expires_at);
+
+        // Still inside the refresh window: the stored revision is served unchanged.
+        let again = current(&plane).await.expect("serve snapshot");
+        assert_eq!(again.revision, issued.revision);
+
+        // Simulate the refresh point passing while the hard deadline is still ahead by
+        // publishing a revision whose `refresh_after` is already behind us.
+        let mut stale = issued.snapshot.clone();
+        stale.revision = issued.revision + 1;
+        stale.issued_at = rfc3339(now - 600);
+        stale.refresh_after = rfc3339(now - 60);
+        stale.expires_at = rfc3339(now + 600);
+        stale.config_hash = compute_config_hash(&stale);
+        publish(&plane, stale.clone()).await.expect("publish stale");
+
+        let reissued = current(&plane).await.expect("reissue snapshot");
+        assert_eq!(
+            reissued.revision,
+            stale.revision + 1,
+            "a snapshot past refresh_after is replaced instead of served"
+        );
+        assert!(reissued.config_hash != stale.config_hash);
+
+        // The fresh revision is served as-is on the next read.
+        let served = current(&plane).await.expect("serve reissued");
+        assert_eq!(served.revision, reissued.revision);
+
+        // Leave no reissue window behind for the next test sharing this database.
+        let _ = pool;
+    }
+
+    /// A key that becomes unselectable changes the served snapshot, so control reissues it
+    /// from the existing key-health projection instead of waiting for `refresh_after`.
+    #[tokio::test]
+    async fn key_health_that_changes_selectability_reissues_the_snapshot() {
+        let Some((plane, pool, _lock)) = pg_plane().await else {
+            return;
+        };
+        let key_id = format!("key-{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO core.api_keys (id, api_key, status, created_at, last_used_at) \
+             VALUES ($1, $2, 'active', 0, 0) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(&key_id)
+        .bind(format!("secret-{key_id}"))
+        .execute(&pool)
+        .await
+        .expect("seed key");
+
+        let before = current(&plane).await.expect("issue snapshot").revision;
+        let batch = usage_batch(vec![UsageEvent::KeyHealth(
+            hikari_protocol::KeyHealthEvent {
+                event_id: format!("evt-{}", uuid::Uuid::new_v4().simple()),
+                key_id: key_id.clone(),
+                scope: None,
+                outcome: crate::core::KEY_HEALTH_QUARANTINED.to_string(),
+                cooldown_until: None,
+                retry_after_secs: None,
+                source_request_id: Some("core".to_string()),
+            },
+        )]);
+        super::super::ingest::accept(&plane, batch)
+            .await
+            .expect("ingest key health");
+
+        let after = current(&plane).await.expect("read snapshot").revision;
+        assert!(
+            after > before,
+            "a quarantined key must not wait for refresh_after (before={before}, after={after})"
+        );
+        let stored = current(&plane).await.expect("read snapshot");
+        assert!(
+            stored
+                .snapshot
+                .keys
+                .iter()
+                .any(|key| key.id == key_id && key.status == crate::core::KEY_HEALTH_QUARANTINED),
+            "the reissued snapshot reflects the quarantine"
+        );
+    }
 
     fn sample_snapshot() -> ConfigSnapshot {
         ConfigSnapshot {

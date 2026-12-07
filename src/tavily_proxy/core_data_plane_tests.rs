@@ -504,7 +504,7 @@ async fn core_mcp_sessions_live_in_the_local_cache() {
             .expect("has active")
     );
     assert!(
-        core.knows_mcp_session(session_id),
+        core.knows_mcp_session(session_id, now),
         "the tombstone blocks a later resolve from resurrecting the session"
     );
 }

@@ -1103,6 +1103,153 @@ mod tests {
         }
     }
 
+    /// A locally revoked session must not come back once its tombstone ages out: control
+    /// still holds the row, so the core has to publish the revocation.
+    #[tokio::test]
+    async fn a_revoked_session_does_not_resurrect_after_the_local_tombstone_ages_out() {
+        let Some(fixture) = pg_fixture().await else {
+            return;
+        };
+        let plane = std::sync::Arc::new(ControlPlane::for_tests_with_pg(
+            Some("token"),
+            fixture.pool.clone(),
+        ));
+        let server = control_stub(plane.clone()).await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let runtime = crate::core::CoreRuntime::open({
+            let mut config =
+                crate::core::CoreRuntimeConfig::offline(dir.path().to_path_buf(), "instance-1");
+            config.control_url = Some(server);
+            config.control_token = Some("token".to_string());
+            config
+        })
+        .expect("runtime");
+        // A core publishes one revision above the newest epoch it has seen, which it learns
+        // from a heartbeat or snapshot; control rejects a revision it already applied.
+        let epoch: i64 = sqlx::query_scalar(
+            "SELECT GREATEST( \
+                 COALESCE((SELECT affinity_epoch FROM control.core_control_state \
+                           WHERE singleton = 1), 0), \
+                 COALESCE((SELECT MAX(revision) FROM control.core_affinity_invalidations), 0) \
+             )::bigint",
+        )
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("read affinity epoch");
+        runtime.apply_heartbeat_response(&hikari_protocol::HeartbeatResponse {
+            protocol_version: PROTOCOL_VERSION,
+            desired_state: hikari_protocol::DesiredState::Active,
+            drain_deadline: None,
+            config_revision: 0,
+            affinity_epoch: epoch.max(0) as u64,
+            retry_after_secs: 0,
+        });
+        let subject = unique_subject();
+        let now = chrono::Utc::now().timestamp();
+        seed_key(&fixture.pool, "key-revoked").await;
+        let mut event = observe_event("mcp_session", &subject, "key-revoked");
+        event.owner_token_id = Some("tok-1".to_string());
+        observe(&fixture.plane, event).await.expect("observe");
+        assert_found(
+            &fixture.plane,
+            AffinityKind::McpSession,
+            &subject,
+            "key-revoked",
+        )
+        .await;
+
+        // The record outlives the tombstone, so the tombstone is what expires first.
+        runtime.put_mcp_session(crate::McpSessionBinding {
+            proxy_session_id: subject.clone(),
+            upstream_session_id: Some("upstream-1".to_string()),
+            upstream_key_id: Some("key-revoked".to_string()),
+            auth_token_id: Some("tok-1".to_string()),
+            user_id: Some("usr-1".to_string()),
+            protocol_version: Some("2025-06-18".to_string()),
+            last_event_id: None,
+            gateway_mode: crate::MCP_GATEWAY_MODE_UPSTREAM.to_string(),
+            experiment_variant: crate::MCP_EXPERIMENT_VARIANT_CONTROL.to_string(),
+            ab_bucket: None,
+            routing_subject_hash: None,
+            fallback_reason: None,
+            rate_limited_until: None,
+            last_rate_limited_at: None,
+            last_rate_limit_reason: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: now + 86_400,
+            revoked_at: None,
+            revoke_reason: None,
+        });
+        assert!(runtime.revoke_mcp_session(&subject, "pinned_key_unavailable", now));
+        runtime
+            .send_session_revocation(&subject)
+            .await
+            .expect("publish the revocation");
+
+        // Control now answers `revoked` instead of serving the row.
+        let response = resolve(
+            &fixture.plane,
+            resolve_request(AffinityKind::McpSession, &subject),
+        )
+        .await
+        .expect("resolve revoked session");
+        assert!(!response.found);
+        assert_eq!(response.reason.as_deref(), Some("revoked"));
+
+        // Age the tombstone out and resolve again: the session must not come back.
+        let later = now + crate::core::sessions::MCP_SESSION_TOMBSTONE_SECS + 1;
+        assert_eq!(runtime.prune_mcp_sessions(later), 1);
+        assert!(!runtime.knows_mcp_session(&subject, later));
+        assert!(
+            runtime
+                .recover_mcp_session(&subject, Some("tok-1"))
+                .await
+                .is_none(),
+            "an aged-out tombstone must not resurrect a revoked session"
+        );
+    }
+
+    /// A control stub that answers resolve and invalidate through the real handlers.
+    async fn control_stub(plane: std::sync::Arc<ControlPlane>) -> String {
+        async fn resolve_route(
+            axum::extract::State(plane): axum::extract::State<std::sync::Arc<ControlPlane>>,
+            axum::Json(request): axum::Json<AffinityResolveRequest>,
+        ) -> axum::Json<AffinityResolveResponse> {
+            axum::Json(resolve(&plane, request).await.expect("resolve"))
+        }
+        async fn invalidate_route(
+            axum::extract::State(plane): axum::extract::State<std::sync::Arc<ControlPlane>>,
+            axum::Json(request): axum::Json<AffinityInvalidate>,
+        ) -> axum::Json<serde_json::Value> {
+            let ack = invalidate(&plane, request).await.expect("invalidate");
+            axum::Json(serde_json::json!({
+                "protocol_version": ack.protocol_version,
+                "revision": ack.revision,
+                "applied": ack.applied,
+                "invalidated": ack.invalidated,
+            }))
+        }
+        let app = axum::Router::new()
+            .route(
+                "/internal/v1/affinity/resolve",
+                axum::routing::post(resolve_route),
+            )
+            .route(
+                "/internal/v1/affinity/invalidate",
+                axum::routing::post(invalidate_route),
+            )
+            .with_state(plane);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("control stub");
+        });
+        format!("http://{address}")
+    }
+
     #[tokio::test]
     async fn expired_mcp_binding_is_reported_as_expired() {
         let Some(fixture) = pg_fixture().await else {

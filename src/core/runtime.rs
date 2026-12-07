@@ -11,11 +11,12 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use hikari_protocol::{
-    AffinityBinding, AffinityKind, AffinityObserveEvent, AffinityResolveRequest, BuildInfo,
-    ConfigAccount, ConfigKey, ConfigSnapshot, ConfigToken, DesiredState, ErrorEnvelope, Heartbeat,
-    HeartbeatPayload, HeartbeatResponse, HeartbeatType, LeasePolicy, LeaseScope, LeaseSettlement,
-    LeaseSubject, LeaseSubjects, PROTOCOL_VERSION, QuotaAmounts, QuotaWindow, RegisterRequest,
-    ScopeMode, SpoolSummary, UsageBatch, UsageBatchPayload, UsageBatchType, UsageEvent,
+    AffinityBinding, AffinityInvalidate, AffinityKind, AffinityObserveEvent,
+    AffinityResolveRequest, BuildInfo, ConfigAccount, ConfigKey, ConfigSnapshot, ConfigToken,
+    DesiredState, ErrorEnvelope, Heartbeat, HeartbeatPayload, HeartbeatResponse, HeartbeatType,
+    LeasePolicy, LeaseScope, LeaseSettlement, LeaseSubject, LeaseSubjects, PROTOCOL_VERSION,
+    QuotaAmounts, QuotaWindow, RegisterRequest, ScopeMode, SpoolSummary, UsageBatch,
+    UsageBatchPayload, UsageBatchType, UsageEvent,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,7 +35,7 @@ use super::lease::{
     DEFAULT_LEASE_JOURNAL_BYTES, LeaseDenial, LeaseManager, LeaseReservation, subjects_for_token,
 };
 use super::sessions::McpSessionCache;
-use super::spool::{SpoolLimits, UsageSpool};
+use super::spool::{DroppedBatch, SpoolLimits, SpoolRecord, UsageSpool};
 use crate::{
     MCP_EXPERIMENT_VARIANT_CONTROL, MCP_GATEWAY_MODE_REBALANCE, MCP_SESSION_RETENTION_SECS,
     McpSessionBinding,
@@ -220,6 +221,9 @@ pub struct CoreRuntime {
     inflight: AtomicU64,
     active_streams: AtomicU64,
     affinity_epoch: AtomicU64,
+    /// Monotonic revision for revocations this instance publishes to control. Control only
+    /// accepts a strictly newer invalidation revision, so it is seeded from wall time.
+    revocation_revision: AtomicU64,
     key_rotation: AtomicU64,
     config_source: RwLock<String>,
     billing: Mutex<BillingBook>,
@@ -325,6 +329,7 @@ impl CoreRuntime {
             inflight: AtomicU64::new(0),
             active_streams: AtomicU64::new(0),
             affinity_epoch: AtomicU64::new(0),
+            revocation_revision: AtomicU64::new(0),
             key_rotation: AtomicU64::new(0),
             config_source: RwLock::new(config_source.to_string()),
             billing: Mutex::new(BillingBook::default()),
@@ -775,11 +780,17 @@ impl CoreRuntime {
     }
 
     /// Whether any record, including a revoked tombstone, is held for the session.
-    pub fn knows_mcp_session(&self, proxy_session_id: &str) -> bool {
+    /// True while a record is held, revoked included; an expired record is dropped first.
+    pub fn knows_mcp_session(&self, proxy_session_id: &str, now: i64) -> bool {
         self.sessions
             .lock()
             .expect("session cache lock")
-            .contains(proxy_session_id)
+            .holds(proxy_session_id, now)
+    }
+
+    /// Drops records past their expiry, including revocation tombstones.
+    pub fn prune_mcp_sessions(&self, now: i64) -> usize {
+        self.sessions.lock().expect("session cache lock").prune(now)
     }
 
     pub fn put_mcp_session(&self, binding: McpSessionBinding) {
@@ -878,11 +889,21 @@ impl CoreRuntime {
             .clear_rate_limit(proxy_session_id, now, expires_at)
     }
 
+    /// Revokes a session locally and publishes the tombstone so control stops serving it.
+    ///
+    /// The local record only blocks a resolve while it exists; control still holds the row,
+    /// so a resolve after the bounded tombstone expires would resurrect the session unless
+    /// control is told to revoke it too.
     pub fn revoke_mcp_session(&self, proxy_session_id: &str, reason: &str, now: i64) -> bool {
-        self.sessions
-            .lock()
-            .expect("session cache lock")
-            .revoke(proxy_session_id, reason, now)
+        let revoked =
+            self.sessions
+                .lock()
+                .expect("session cache lock")
+                .revoke(proxy_session_id, reason, now);
+        if revoked {
+            self.publish_session_revocation(proxy_session_id);
+        }
+        revoked
     }
 
     pub fn revoke_mcp_sessions_for_token_key(
@@ -892,10 +913,15 @@ impl CoreRuntime {
         reason: &str,
         now: i64,
     ) -> usize {
-        self.sessions
+        let revoked = self
+            .sessions
             .lock()
             .expect("session cache lock")
-            .revoke_for_token_key(token_id, upstream_key_id, reason, now)
+            .revoke_for_token_key(token_id, upstream_key_id, reason, now);
+        for proxy_session_id in &revoked {
+            self.publish_session_revocation(proxy_session_id);
+        }
+        revoked.len()
     }
 
     pub fn revoke_mcp_sessions_for_user_key(
@@ -905,10 +931,15 @@ impl CoreRuntime {
         reason: &str,
         now: i64,
     ) -> usize {
-        self.sessions
+        let revoked = self
+            .sessions
             .lock()
             .expect("session cache lock")
-            .revoke_for_user_key(user_id, upstream_key_id, reason, now)
+            .revoke_for_user_key(user_id, upstream_key_id, reason, now);
+        for proxy_session_id in &revoked {
+            self.publish_session_revocation(proxy_session_id);
+        }
+        revoked.len()
     }
 
     pub fn latest_mcp_session_for_token(
@@ -955,7 +986,7 @@ impl CoreRuntime {
         proxy_session_id: &str,
         token_id: Option<&str>,
     ) -> Option<McpSessionBinding> {
-        if self.knows_mcp_session(proxy_session_id) {
+        if self.knows_mcp_session(proxy_session_id, now_ts()) {
             return None;
         }
         let account_id = token_id
@@ -1018,11 +1049,12 @@ impl CoreRuntime {
         account_id: Option<&str>,
     ) -> Option<AffinityEntry> {
         let now = now_ts();
-        let cached =
-            self.affinity
-                .lock()
-                .expect("affinity cache lock")
-                .get(kind, subject_hash, now);
+        let cached = self.affinity.lock().expect("affinity cache lock").get(
+            kind,
+            subject_hash,
+            token_id,
+            now,
+        );
         if let Some(entry) = cached {
             // A binding resolved for one token is never served to another token. Returning
             // a miss (instead of falling through to control) keeps a foreign session id
@@ -1070,10 +1102,10 @@ impl CoreRuntime {
                             response.expires_at,
                             now,
                         );
-                        cache.get(kind, subject_hash, now)
+                        cache.get(kind, subject_hash, Some(token_id), now)
                     }
                     None => {
-                        cache.put_negative(kind, subject_hash, now);
+                        cache.put_negative(kind, subject_hash, Some(token_id), now);
                         None
                     }
                 }
@@ -1154,19 +1186,127 @@ impl CoreRuntime {
 
     /// Drops the bindings named by a control invalidation command.
     ///
-    /// Returns the number of cached bindings and local session records removed.
+    /// A session is cached under its proxy session id and, when it has one, its routing
+    /// subject hash, so naming either one purges every subject the local record owns
+    /// together with the record itself. Returns the number of cached bindings and local
+    /// session records removed.
     pub fn invalidate_affinity(&self, bindings: &[AffinityBinding]) -> usize {
+        let widened = {
+            let sessions = self.sessions.lock().expect("session cache lock");
+            let mut widened = bindings.to_vec();
+            for subject in sessions.subjects_for_invalidate(bindings) {
+                if !widened.iter().any(|binding| {
+                    binding.kind == AffinityKind::McpSession && binding.subject_hash == subject
+                }) {
+                    widened.push(AffinityBinding {
+                        kind: AffinityKind::McpSession,
+                        subject_hash: subject,
+                    });
+                }
+            }
+            widened
+        };
         let cached = self
             .affinity
             .lock()
             .expect("affinity cache lock")
-            .invalidate(bindings);
+            .invalidate(&widened);
         let sessions = self
             .sessions
             .lock()
             .expect("session cache lock")
-            .apply_invalidate(bindings);
+            .apply_invalidate(&widened);
         cached + sessions
+    }
+
+    /// Tells control a locally revoked session must stop resolving, and drops its affinity.
+    ///
+    /// The local tombstone only blocks a resolve while it is held, so control has to learn
+    /// about the revocation; otherwise the session comes back once the tombstone ages out.
+    /// The local half runs inline and the control call is best-effort: a failed publish
+    /// leaves the tombstone authoritative instead of resurrecting the session.
+    fn publish_session_revocation(&self, proxy_session_id: &str) {
+        let Some(request) = self.session_revocation_request(proxy_session_id) else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            if let Err(error) = client.invalidate_affinity(&request).await {
+                tracing::debug!(
+                    component = "core",
+                    event = "affinity_revocation_dropped",
+                    err = %error,
+                    "control did not accept the session revocation"
+                );
+            }
+        });
+    }
+
+    /// Awaits the revocation publish; the spawn-free half of
+    /// [`Self::publish_session_revocation`].
+    pub async fn send_session_revocation(
+        &self,
+        proxy_session_id: &str,
+    ) -> Result<(), ControlError> {
+        let request = self
+            .session_revocation_request(proxy_session_id)
+            .ok_or_else(|| ControlError::Decode("no session to revoke".to_string()))?;
+        let Some(client) = self.client.as_ref() else {
+            return Err(ControlError::NotConfigured);
+        };
+        client.invalidate_affinity(&request).await.map(|_| ())
+    }
+
+    /// Drops the session's local affinity entries and builds the control invalidation.
+    fn session_revocation_request(&self, proxy_session_id: &str) -> Option<AffinityInvalidate> {
+        let subjects = {
+            let sessions = self.sessions.lock().expect("session cache lock");
+            let subjects = sessions.subjects_for(proxy_session_id);
+            if subjects.is_empty() {
+                None
+            } else {
+                Some(subjects)
+            }
+        };
+        // A record that already aged out has no identity left to name; the caller's own
+        // tombstone was the only thing that blocked the resolve.
+        let subjects = subjects?;
+        let bindings: Vec<AffinityBinding> = subjects
+            .iter()
+            .map(|subject| AffinityBinding {
+                kind: AffinityKind::McpSession,
+                subject_hash: subject.clone(),
+            })
+            .collect();
+        self.affinity
+            .lock()
+            .expect("affinity cache lock")
+            .invalidate(&bindings);
+        Some(AffinityInvalidate {
+            protocol_version: PROTOCOL_VERSION,
+            revision: self.next_revocation_revision(),
+            bindings,
+        })
+    }
+
+    /// Next invalidation revision.
+    ///
+    /// Control accepts only a revision above the last one it applied and raises
+    /// `affinity_epoch` to it, so the counter stays in the epoch's own range: one above the
+    /// newest epoch this instance has seen, never a wall-clock value that would dwarf it.
+    fn next_revocation_revision(&self) -> u64 {
+        let epoch = self.affinity_epoch.load(Ordering::Relaxed);
+        self.revocation_revision
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(epoch.max(current).saturating_add(1))
+            })
+            .map(|previous| previous.max(epoch).saturating_add(1))
+            .unwrap_or_else(|previous| previous.max(epoch).saturating_add(1))
     }
 
     pub fn clear_affinity_cache(&self) -> usize {
@@ -1178,6 +1318,7 @@ impl CoreRuntime {
         let entry = self.affinity.lock().expect("affinity cache lock").get(
             AffinityKind::ResearchRequest,
             request_id,
+            None,
             now,
         )?;
         Some((
@@ -1635,6 +1776,91 @@ impl CoreRuntime {
         self.report_key_health(key_id, KEY_HEALTH_BACKOFF_CLEARED, scope, None, None, None);
     }
 
+    /// Uploads one spool batch; the test seam for the retry/drop decision.
+    #[cfg(test)]
+    pub(crate) async fn upload_spool_for_test(
+        &self,
+        batch: &[SpoolRecord],
+    ) -> Result<(), ControlError> {
+        let Some(client) = self.client.as_ref() else {
+            return Err(ControlError::NotConfigured);
+        };
+        self.upload_spool_batch(client, batch.to_vec()).await
+    }
+
+    /// Uploads one spool batch and advances or drops its range.
+    ///
+    /// A rejected payload (`invalid_payload`, `413`, `400`) can never succeed on retry, so
+    /// it is discarded with its sequence range recorded and the next batch proceeds. A
+    /// transport failure or `5xx` leaves the cursor untouched for the next attempt, since
+    /// control may still commit it.
+    async fn upload_spool_batch(
+        &self,
+        client: &ControlClient,
+        batch: Vec<SpoolRecord>,
+    ) -> Result<(), ControlError> {
+        let through = batch.iter().map(|record| record.seq).max().unwrap_or(0);
+        let first = batch.iter().map(|record| record.seq).min().unwrap_or(0);
+        let count = batch.len() as u64;
+        let event_ids: Vec<String> = batch.iter().map(|record| record.event_id.clone()).collect();
+        let envelope = UsageBatch {
+            protocol_version: PROTOCOL_VERSION,
+            message_id: Uuid::new_v4().to_string(),
+            sent_at: now_rfc3339(),
+            message_type: UsageBatchType::UsageBatch,
+            instance_id: self.config.instance_id.clone(),
+            payload: UsageBatchPayload {
+                batch_id: Uuid::new_v4().to_string(),
+                core_version: self.config.version.clone(),
+                events: batch.into_iter().map(|record| record.event).collect(),
+            },
+        };
+        let batch_id = envelope.payload.batch_id.clone();
+        match client.usage_batch(&envelope).await {
+            Ok(_) => {
+                if let Err(error) = self.spool.ack(through) {
+                    tracing::warn!(
+                        component = "core",
+                        event = "spool_ack_failed",
+                        err = %error,
+                        "failed to acknowledge the usage spool"
+                    );
+                }
+                Ok(())
+            }
+            Err(error) if !usage_error_is_retryable(&error) => {
+                let reason = usage_error_code(&error);
+                tracing::warn!(
+                    component = "core",
+                    event = "usage_batch_dropped",
+                    batch_id = %batch_id,
+                    first_seq = first,
+                    last_seq = through,
+                    events = count,
+                    err = %error,
+                    "control rejected the usage batch permanently; dropping it"
+                );
+                let dropped = DroppedBatch {
+                    first_seq: first,
+                    last_seq: through,
+                    batch_id,
+                    event_ids,
+                    reason,
+                };
+                if let Err(error) = self.spool.discard(dropped) {
+                    tracing::warn!(
+                        component = "core",
+                        event = "spool_discard_failed",
+                        err = %error,
+                        "failed to drop the rejected usage batch"
+                    );
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// The snapshot `lease_policy` may change with each revision.
     pub fn current_lease_policy(&self) -> LeasePolicy {
         self.snapshot()
@@ -1981,38 +2207,14 @@ impl CoreRuntime {
                             return;
                         }
                     };
-                    let through = batch.iter().map(|record| record.seq).max().unwrap_or(0);
-                    let envelope = UsageBatch {
-                        protocol_version: PROTOCOL_VERSION,
-                        message_id: Uuid::new_v4().to_string(),
-                        sent_at: now_rfc3339(),
-                        message_type: UsageBatchType::UsageBatch,
-                        instance_id: runtime.config.instance_id.clone(),
-                        payload: UsageBatchPayload {
-                            batch_id: Uuid::new_v4().to_string(),
-                            core_version: runtime.config.version.clone(),
-                            events: batch.into_iter().map(|record| record.event).collect(),
-                        },
-                    };
-                    match client.usage_batch(&envelope).await {
-                        Ok(_) => {
-                            if let Err(error) = runtime.spool.ack(through) {
-                                tracing::warn!(
-                                    component = "core",
-                                    event = "spool_ack_failed",
-                                    err = %error,
-                                    "failed to acknowledge the usage spool"
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                component = "core",
-                                event = "usage_upload_failed",
-                                err = %error,
-                                "usage batch upload failed; the spool will retry"
-                            );
-                        }
+                    let outcome = runtime.upload_spool_batch(client, batch).await;
+                    if let Err(error) = outcome {
+                        tracing::warn!(
+                            component = "core",
+                            event = "spool_upload_failed",
+                            err = %error,
+                            "usage spool upload attempt failed"
+                        );
                     }
                 }
             }
@@ -2388,6 +2590,33 @@ fn month_end_utc(now: i64) -> i64 {
 
 fn now_rfc3339() -> String {
     rfc3339(now_ts())
+}
+
+/// Whether re-sending the same usage batch can still succeed.
+///
+/// Control answers `invalid_payload` (and the payload-level `413`/`400`) only because the
+/// batch itself is unacceptable, so retrying it wedges every later batch behind it. A
+/// transport failure, `503`, or any other status is retryable: control may commit later.
+/// Control's error code for a permanently rejected batch, or `http_<status>` when the
+/// envelope carried none.
+fn usage_error_code(error: &ControlError) -> String {
+    match error {
+        ControlError::Http { status, code, .. } => {
+            code.clone().unwrap_or_else(|| format!("http_{status}"))
+        }
+        _ => "unknown".to_string(),
+    }
+}
+
+fn usage_error_is_retryable(error: &ControlError) -> bool {
+    match error {
+        ControlError::Http { status, code, .. } => {
+            let status = *status;
+            let permanent_status = status == 400 || status == 413 || status == 422;
+            !permanent_status && code.as_deref() != Some("invalid_payload")
+        }
+        ControlError::Transport(_) | ControlError::NotConfigured | ControlError::Decode(_) => true,
+    }
 }
 
 fn env_non_empty(key: &str) -> Option<String> {

@@ -612,7 +612,7 @@ pub(crate) async fn accept(
 
     let duplicate_events = batch.payload.events.len() - accepted_events;
     let materialization = match plane.materializer().materialize(&batch).await {
-        Ok(report) => report.state,
+        Ok(report) => report,
         Err(error) => {
             warn!(
                 component = "control",
@@ -621,9 +621,30 @@ pub(crate) async fn accept(
                 err = %error.message(),
                 "usage batch is durable but materialization failed"
             );
-            "failed"
+            MaterializeReport {
+                materialized: 0,
+                deferred: 0,
+                failed: batch.payload.events.len(),
+                state: "failed",
+            }
         }
     };
+
+    // A key that became unselectable changes what every instance may serve, so the snapshot
+    // is reissued now instead of staying valid until its `refresh_after`.
+    if batch_created
+        && materialization.materialized > 0
+        && batch_changes_key_selectability(&batch)
+        && let Err(error) = super::config::bump(plane).await
+    {
+        warn!(
+            component = "control",
+            event = "config_reissue_failed",
+            batch_id = %batch.payload.batch_id,
+            err = %error.message(),
+            "key health changed but the config snapshot was not reissued"
+        );
+    }
 
     Ok(IngestAck {
         protocol_version: PROTOCOL_VERSION,
@@ -631,7 +652,25 @@ pub(crate) async fn accept(
         batch_created,
         accepted_events,
         duplicate_events,
-        materialization,
+        materialization: materialization.state,
+    })
+}
+
+/// Whether the batch reports a key state change that alters key selectability.
+///
+/// These are the outcomes `core` projects into `api_keys`, `api_key_quarantines`, or the
+/// snapshot's key status, so a snapshot built before them no longer reflects control.
+fn batch_changes_key_selectability(batch: &UsageBatch) -> bool {
+    batch.payload.events.iter().any(|event| {
+        let UsageEvent::KeyHealth(health) = event else {
+            return false;
+        };
+        matches!(
+            health.outcome.as_str(),
+            crate::core::KEY_HEALTH_MARKED_EXHAUSTED
+                | crate::core::KEY_HEALTH_RESTORED_ACTIVE
+                | crate::core::KEY_HEALTH_QUARANTINED
+        )
     })
 }
 

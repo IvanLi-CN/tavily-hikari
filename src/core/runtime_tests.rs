@@ -1,6 +1,7 @@
 use super::*;
 use crate::core::cache::compute_config_hash;
 use hikari_protocol::QuotaLease;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 async fn mock_control(status: axum::http::StatusCode) -> String {
     use axum::response::IntoResponse;
@@ -461,6 +462,161 @@ fn usage_events_are_spooled_and_offsets_survive_reopen() {
     assert_eq!(batch.len(), 1);
     reopened.spool().ack(1).expect("ack");
     assert_eq!(reopened.status().spool.unacked_events, 0);
+}
+
+/// A batch control rejects permanently must not wedge the ones behind it: the rejected
+/// range is recorded with its ids, the cursor advances, and the next batch still uploads.
+#[tokio::test]
+async fn a_poison_batch_is_dropped_and_the_good_one_behind_it_uploads() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let poison_calls = Arc::new(AtomicUsize::new(0));
+    let good_batches = Arc::new(AtomicUsize::new(0));
+    let app = {
+        let poison_calls = poison_calls.clone();
+        let good_batches = good_batches.clone();
+        axum::Router::new().route(
+            "/internal/v1/usage/batch",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let poison_calls = poison_calls.clone();
+                let good_batches = good_batches.clone();
+                async move { panic_free_batch(&body, &poison_calls, &good_batches) }
+            }),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("mock control");
+    });
+
+    let runtime = CoreRuntime::open({
+        let mut config = CoreRuntimeConfig::offline(dir.path().to_path_buf(), "instance-1");
+        config.control_url = Some(format!("http://{address}"));
+        config.control_token = Some("secret".to_string());
+        config
+    })
+    .expect("runtime");
+
+    // Two events spooled together, uploaded as two separate batches so the poison one can
+    // be rejected on its own without blocking the other.
+    runtime.record_usage(probe_request_event("poison"));
+    runtime.record_usage(probe_request_event("good"));
+    let spool = runtime.spool();
+    let poison = spool.next_batch(1, 1_000_000).expect("poison batch");
+    let good = spool
+        .next_batch(10, 1_000_000)
+        .expect("good batch")
+        .into_iter()
+        .filter(|record| record.event_id != "poison")
+        .collect::<Vec<_>>();
+    assert_eq!(poison.len(), 1);
+    assert_eq!(good.len(), 1);
+
+    runtime
+        .upload_spool_for_test(&poison)
+        .await
+        .expect("poison attempt");
+    let dropped = runtime.spool().dropped_batches();
+    assert_eq!(dropped.len(), 1, "the rejection is reported");
+    assert_eq!(dropped[0].event_ids, vec!["poison".to_string()]);
+    assert_eq!(dropped[0].reason, "invalid_payload");
+    assert_eq!(poison_calls.load(AtomicOrdering::SeqCst), 1);
+
+    runtime
+        .upload_spool_for_test(&good)
+        .await
+        .expect("good attempt");
+    assert_eq!(
+        good_batches.load(AtomicOrdering::SeqCst),
+        1,
+        "the batch after the poison one is uploaded"
+    );
+    assert_eq!(runtime.status().spool.unacked_events, 0);
+    assert_eq!(runtime.spool().dropped_batches().len(), 1);
+}
+
+fn probe_request_event(id: &str) -> UsageEvent {
+    let mut event = hikari_protocol::RequestEvent {
+        event_id: "e-1".to_string(),
+        request_id: None,
+        occurred_at: None,
+        token_id: None,
+        account_id: None,
+        quota_leases: Vec::new(),
+        method: None,
+        path: None,
+        endpoint: None,
+        request_kind: None,
+        gateway_mode: None,
+        experiment_variant: None,
+        proxy_session_id: None,
+        routing_subject_hash: None,
+        outcome: "success".to_string(),
+        http_status: None,
+        tavily_status: None,
+        failure_kind: None,
+        credits: None,
+        latency_ms: None,
+        ttfb_ms: None,
+        request_bytes: None,
+        response_bytes: None,
+        fallback_reason: None,
+        operational_class: None,
+        remote_addr: None,
+        client_ip: None,
+        client_ip_source: None,
+        client_ip_trusted: None,
+        ip_headers: Vec::new(),
+        forwarded_headers: Vec::new(),
+        dropped_headers: Vec::new(),
+        request_body_sha256: None,
+        response_body_sha256: None,
+        request_body_bytes: None,
+        response_body_bytes: None,
+        body_state: None,
+        body_dropped_reason: None,
+        attempts: Vec::new(),
+    };
+    event.event_id = id.to_string();
+    UsageEvent::RequestEvent(event)
+}
+
+fn panic_free_batch(
+    body: &serde_json::Value,
+    poison_calls: &Arc<AtomicUsize>,
+    good_batches: &Arc<AtomicUsize>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let poison = body["payload"]["events"].as_array().is_some_and(|events| {
+        events
+            .iter()
+            .any(|event| event["event_id"] == serde_json::json!("poison"))
+    });
+    if poison {
+        poison_calls.fetch_add(1, AtomicOrdering::SeqCst);
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "code": "invalid_payload",
+                "message": "poison batch",
+                "details": serde_json::Value::Null,
+                "retryable": false
+            })),
+        )
+            .into_response();
+    }
+    good_batches.fetch_add(1, AtomicOrdering::SeqCst);
+    axum::Json(serde_json::json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "batch_id": body["payload"]["batch_id"],
+        "batch_created": true,
+        "accepted_events": 1,
+        "duplicate_events": 0
+    }))
+    .into_response()
 }
 
 #[test]

@@ -306,6 +306,7 @@ impl LeaseJournal {
         if let Ok(bytes) = fs::read(&journal_path) {
             let mut offset = 0_usize;
             for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+                let tail = !line.ends_with(b"\n");
                 let text = std::str::from_utf8(line).unwrap_or("");
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
@@ -313,12 +314,25 @@ impl LeaseJournal {
                     valid_bytes = offset as u64;
                     continue;
                 }
-                let Ok(entry) = serde_json::from_str::<JournalEntry>(trimmed) else {
-                    break;
+                let parsed = serde_json::from_str::<JournalEntry>(trimmed)
+                    .ok()
+                    .filter(|entry| entry.v == JOURNAL_FORMAT_VERSION);
+                let Some(entry) = parsed else {
+                    if tail {
+                        // A torn trailing write: the record never completed, so truncating it
+                        // loses nothing and keeps the next append aligned.
+                        break;
+                    }
+                    // A complete but unparsable record means later grants are still readable.
+                    // Truncating here would erase them, so stop and report instead.
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{JOURNAL_FILE} is corrupt at byte {offset}: the record is neither a \
+                             valid journal entry nor a torn tail; later grants were not replayed"
+                        ),
+                    ));
                 };
-                if entry.v != JOURNAL_FORMAT_VERSION {
-                    break;
-                }
                 seq = seq.max(entry.seq);
                 apply_entry(&mut leases, &mut settled, &mut excess, &entry, now);
                 offset += line.len();
@@ -1561,6 +1575,45 @@ mod tests {
                 .available(LeaseScope::User, "u-1", window.month_start, now)
                 .credits,
             100
+        );
+    }
+
+    /// A complete record in the middle of the journal is corruption, not a torn tail:
+    /// stopping at it would silently discard every grant written after it.
+    #[test]
+    fn mid_file_corruption_stops_and_reports_instead_of_truncating_later_grants() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let window = window();
+        let now = 1_800_000_000;
+        let mut journal =
+            LeaseJournal::open(dir.path(), DEFAULT_LEASE_JOURNAL_BYTES, now).expect("open");
+        journal
+            .grant(&lease("l-1", LeaseScope::User, "u-1", window), window, now)
+            .expect("first grant");
+        journal
+            .grant(&lease("l-2", LeaseScope::User, "u-1", window), window, now)
+            .expect("second grant");
+        drop(journal);
+
+        let path = dir.path().join(JOURNAL_FILE);
+        let bytes = fs::read_to_string(&path).expect("read");
+        let mut lines: Vec<&str> = bytes.lines().collect();
+        assert_eq!(lines.len(), 2);
+        lines.insert(1, "{\"v\":1,\"seq\":9,\"kind\":\"gran");
+        let corrupted = format!("{}\n", lines.join("\n"));
+        fs::write(&path, &corrupted).expect("write corrupt middle");
+
+        let error = LeaseJournal::open(dir.path(), DEFAULT_LEASE_JOURNAL_BYTES, now)
+            .expect_err("a complete unparsable record must be reported");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("corrupt at byte"),
+            "the error names the position: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).expect("read after failure"),
+            corrupted,
+            "the later grants are never discarded"
         );
     }
 

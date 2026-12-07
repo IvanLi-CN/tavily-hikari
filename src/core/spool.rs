@@ -59,8 +59,23 @@ struct AckState {
     last_ack_seq: u64,
     #[serde(default)]
     dropped_ranges: Vec<[u64; 2]>,
+    /// Batches control rejected permanently. Kept apart from the capacity ranges because
+    /// the loss is a rejection, not pressure, and the ids are what make it auditable.
+    #[serde(default)]
+    dropped_batches: Vec<DroppedBatch>,
     #[serde(default)]
     dropped_total: u64,
+}
+
+/// One usage batch control answered with a permanent rejection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DroppedBatch {
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub batch_id: String,
+    pub event_ids: Vec<String>,
+    /// Control's error code, e.g. `invalid_payload`.
+    pub reason: String,
 }
 
 impl Default for AckState {
@@ -70,6 +85,7 @@ impl Default for AckState {
             processed_seq: 0,
             last_ack_seq: 0,
             dropped_ranges: Vec::new(),
+            dropped_batches: Vec::new(),
             dropped_total: 0,
         }
     }
@@ -91,6 +107,7 @@ struct SpoolInner {
     last_ack_seq: u64,
     dropped_total: u64,
     dropped_ranges: Vec<[u64; 2]>,
+    dropped_batches: Vec<DroppedBatch>,
     current_segment: Option<u64>,
     current_bytes: u64,
     segments: Vec<Segment>,
@@ -209,6 +226,7 @@ impl UsageSpool {
                 last_ack_seq: ack.last_ack_seq,
                 dropped_total: ack.dropped_total,
                 dropped_ranges: ack.dropped_ranges,
+                dropped_batches: ack.dropped_batches,
                 current_segment,
                 current_bytes,
                 segments,
@@ -351,38 +369,50 @@ impl UsageSpool {
             };
         }
         inner.last_ack_seq = through;
-        write_json(
-            &inner.dir.join(ACK_FILE),
-            &AckState {
-                format_version: SPOOL_FORMAT_VERSION,
-                processed_seq: inner.processed_seq,
-                last_ack_seq: inner.last_ack_seq,
-                dropped_ranges: inner.dropped_ranges.clone(),
-                dropped_total: inner.dropped_total,
-            },
-        )?;
-        let processed = inner.processed_seq;
-        let current = inner.current_segment.unwrap_or(u64::MAX);
-        let removable = inner
-            .segments
-            .iter()
-            .filter(|segment| segment.max_seq <= processed && segment.index != current)
-            .map(|segment| segment.index)
-            .collect::<Vec<_>>();
-        for index in removable {
-            inner.remove_segment(index, true)?;
+        finish_ack(&mut inner)
+    }
+
+    /// Discards one batch control will never accept and keeps the rest uploading.
+    ///
+    /// A poison batch is unrecoverable: retrying it re-sends the same rejected payload and
+    /// wedges every later batch behind it. The batch's range is recorded with its batch and
+    /// event ids so the loss stays auditable, and the cursor moves past it.
+    pub fn discard(&self, dropped: DroppedBatch) -> io::Result<()> {
+        if dropped.event_ids.is_empty() {
+            return Ok(());
         }
-        if inner.current_segment.is_some_and(|index| {
-            inner
-                .segments
-                .iter()
-                .find(|segment| segment.index == index)
-                .is_some_and(|segment| segment.max_seq <= processed)
-        }) {
-            inner.current_segment = None;
-            inner.current_bytes = 0;
+        let first_seq = dropped.first_seq;
+        let last_seq = dropped.last_seq;
+        let count = dropped.event_ids.len() as u64;
+        let mut inner = self.inner.lock().expect("spool lock");
+        let through = last_seq.max(inner.processed_seq);
+        if through > inner.processed_seq {
+            let (acked, next) = advance_ack_cursor(&inner, through)?;
+            inner.processed_seq = through;
+            inner.unacked_events = inner.unacked_events.saturating_sub(acked);
+            inner.ack_cursor = next;
+            inner.oldest_unacked_at = match next {
+                Some(cursor) => recorded_at_at_cursor(&inner, cursor)?,
+                None => {
+                    inner.unacked_events = 0;
+                    None
+                }
+            };
         }
-        Ok(())
+        inner.last_ack_seq = inner.last_ack_seq.max(through);
+        inner.dropped_total = inner.dropped_total.saturating_add(count);
+        debug_assert!(first_seq <= last_seq);
+        inner.dropped_batches.push(dropped);
+        finish_ack(&mut inner)
+    }
+
+    /// Batches control rejected permanently, oldest first.
+    pub fn dropped_batches(&self) -> Vec<DroppedBatch> {
+        self.inner
+            .lock()
+            .expect("spool lock")
+            .dropped_batches
+            .clone()
     }
 
     pub fn status(&self) -> SpoolStatus {
@@ -541,6 +571,43 @@ impl SpoolInner {
         self.oldest_unacked_at = None;
         Ok(())
     }
+}
+
+/// Persists the cursor checkpoint and drops the segments it fully confirmed.
+fn finish_ack(inner: &mut SpoolInner) -> io::Result<()> {
+    write_json(
+        &inner.dir.join(ACK_FILE),
+        &AckState {
+            format_version: SPOOL_FORMAT_VERSION,
+            processed_seq: inner.processed_seq,
+            last_ack_seq: inner.last_ack_seq,
+            dropped_ranges: inner.dropped_ranges.clone(),
+            dropped_batches: inner.dropped_batches.clone(),
+            dropped_total: inner.dropped_total,
+        },
+    )?;
+    let processed = inner.processed_seq;
+    let current = inner.current_segment.unwrap_or(u64::MAX);
+    let removable = inner
+        .segments
+        .iter()
+        .filter(|segment| segment.max_seq <= processed && segment.index != current)
+        .map(|segment| segment.index)
+        .collect::<Vec<_>>();
+    for index in removable {
+        inner.remove_segment(index, true)?;
+    }
+    if inner.current_segment.is_some_and(|index| {
+        inner
+            .segments
+            .iter()
+            .find(|segment| segment.index == index)
+            .is_some_and(|segment| segment.max_seq <= processed)
+    }) {
+        inner.current_segment = None;
+        inner.current_bytes = 0;
+    }
+    Ok(())
 }
 
 /// Advances the ack cursor to the first record above `through` and returns how many records
@@ -1055,6 +1122,59 @@ mod tests {
             .map(|record| record.event_id)
             .collect::<Vec<_>>();
         assert_eq!(ids, vec!["e-1", "e-2", "e-50"]);
+    }
+
+    #[test]
+    fn a_discarded_batch_keeps_its_range_and_ids_and_the_rest_uploads() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let now = 1_800_000_000;
+        let spool = UsageSpool::open(dir.path(), limits()).expect("open");
+        spool.append(request_event("poison"), now).expect("append");
+        spool.append(request_event("good"), now).expect("append");
+
+        let batch = spool.next_batch(10, 1_000_000).expect("batch");
+        assert_eq!(batch.len(), 2);
+
+        // A poison batch is the first record alone; control rejects it permanently.
+        spool
+            .discard(DroppedBatch {
+                first_seq: batch[0].seq,
+                last_seq: batch[0].seq,
+                batch_id: "batch-1".to_string(),
+                event_ids: vec![batch[0].event_id.clone()],
+                reason: "invalid_payload".to_string(),
+            })
+            .expect("discard poison batch");
+
+        let remaining = spool.next_batch(10, 1_000_000).expect("next batch");
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|record| record.event_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["good"],
+            "the batch after the dropped one still uploads"
+        );
+        assert_eq!(
+            spool.dropped_batches(),
+            vec![DroppedBatch {
+                first_seq: 1,
+                last_seq: 1,
+                batch_id: "batch-1".to_string(),
+                event_ids: vec!["poison".to_string()],
+                reason: "invalid_payload".to_string(),
+            }]
+        );
+        assert_eq!(spool.status().dropped_total, 1);
+
+        spool.ack(remaining[0].seq).expect("ack remainder");
+        let reopened = UsageSpool::open(dir.path(), limits()).expect("reopen");
+        assert_eq!(
+            reopened.dropped_batches()[0].event_ids,
+            vec!["poison".to_string()],
+            "the dropped batch survives a restart"
+        );
+        assert_eq!(reopened.status().unacked_events, 0);
     }
 
     #[test]
