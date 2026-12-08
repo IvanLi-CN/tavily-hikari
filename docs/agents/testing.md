@@ -21,6 +21,16 @@ The backend runner enforces manifest coverage before CI fan-out. Do not bypass i
 test command, skipping a shard, or changing a selector to hide an unmatched test. Test upstreams
 must stay stubbed or sandboxed; production Tavily endpoints require explicit approval.
 
+## PostgreSQL-backed tests
+
+`TAVILY_TEST_PG_URL` is an input, not permission to start a database. The test database must be
+provided by the selected execution environment; do not start a PostgreSQL server on the host as
+part of a test run. When no execution environment provides one, report the missing validation
+instead of creating a host database.
+
+Fixture-specific preconditions (`--pg-url`, schema reset, `psql`) are documented in
+`scripts/pg-parity/README.md`.
+
 ## GitHub Actions Performance Recovery A/B
 
 `.github/workflows/performance-recovery.yml` is a manual-only A/B comparison gate on the GitHub-hosted

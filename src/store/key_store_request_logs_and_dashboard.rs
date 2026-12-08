@@ -11,8 +11,10 @@ struct RequestLogCatalogRollupKeyParts<'a> {
     operational_class: &'a str,
 }
 
-const DASHBOARD_QUOTA_RECOVERY_PAGE_SIZE: i64 = 32;
-const DASHBOARD_QUOTA_RECOVERY_PRE_WINDOW_SECS: i64 = 24 * 60 * 60;
+/// Cold recovery reads the quota window in bounded pages. Each page keeps at most
+/// `PAGE_SIZE` samples in memory (roughly 100 KiB at the current sample width) while the
+/// covering `(captured_at DESC, key_id, id)` index keeps the page scan index-only.
+const DASHBOARD_QUOTA_RECOVERY_PAGE_SIZE: i64 = 1_024;
 const DASHBOARD_QUOTA_SOURCE_PAGE_SIZE: i64 = 32;
 const DASHBOARD_QUOTA_SOURCE_MAX_PAGES: usize = 4;
 const DASHBOARD_QUOTA_RECOVERY_MAX_ATTEMPTS: usize = 3;

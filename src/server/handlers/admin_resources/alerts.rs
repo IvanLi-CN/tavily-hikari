@@ -38,12 +38,21 @@ async fn get_alert_catalog(
     }
 
     let key = "catalog";
-    if let Some((AdminAlertsReadCacheValue::Catalog(catalog), observed_at, entry_generation, generation)) =
+    if let Some((
+        AdminAlertsReadCacheValue::Catalog(catalog),
+        observed_at,
+        entry_generation,
+        generation,
+        canonical_token,
+    )) =
         admin_alerts_canonical_last_good(state.as_ref(), key).await
     {
         let pressure_reason = state.proxy.admin_alerts_cache_warm_pressure_reason();
         let stale_reason = pressure_reason.unwrap_or("projection_refresh");
-        if entry_generation == generation && pressure_reason.is_none() {
+        if entry_generation == generation
+            && pressure_reason.is_none()
+            && canonical_token_covers_live_fence(canonical_token.as_ref())
+        {
             tracing::debug!(
                 component = "admin_read",
                 event = "alerts_last_good_served",
@@ -59,6 +68,9 @@ async fn get_alert_catalog(
             route = "/api/alerts/catalog",
             coverage = "stale",
             stale_reason,
+            canonical_build_generation = ?canonical_token.map(|token| token.build_generation),
+            canonical_source_fence = ?canonical_token.map(|token| token.source_fence),
+            canonical_live_fence = ?canonical_token.map(|token| token.live_fence),
             "served canonical Alerts catalog from prior projection generation"
         );
         return Ok(
@@ -149,12 +161,21 @@ async fn get_alert_events(
         per_page,
     };
     let cache_key = alert_read_cache_key("events", &cache_query);
-    if let Some((AdminAlertsReadCacheValue::Events(events), observed_at, entry_generation, generation)) =
+    if let Some((
+        AdminAlertsReadCacheValue::Events(events),
+        observed_at,
+        entry_generation,
+        generation,
+        canonical_token,
+    )) =
         admin_alerts_canonical_last_good(state.as_ref(), &cache_key).await
     {
         let pressure_reason = state.proxy.admin_alerts_cache_warm_pressure_reason();
         let stale_reason = pressure_reason.unwrap_or("projection_refresh");
-        if entry_generation == generation && pressure_reason.is_none() {
+        if entry_generation == generation
+            && pressure_reason.is_none()
+            && canonical_token_covers_live_fence(canonical_token.as_ref())
+        {
             tracing::debug!(
                 component = "admin_read",
                 event = "alerts_last_good_served",
@@ -170,6 +191,9 @@ async fn get_alert_events(
             route = "/api/alerts/events",
             coverage = "stale",
             stale_reason,
+            canonical_build_generation = ?canonical_token.map(|token| token.build_generation),
+            canonical_source_fence = ?canonical_token.map(|token| token.source_fence),
+            canonical_live_fence = ?canonical_token.map(|token| token.live_fence),
             "served canonical Alerts events from prior projection generation"
         );
         return Ok(
@@ -254,12 +278,21 @@ async fn get_alert_groups(
         per_page,
     };
     let cache_key = alert_read_cache_key("groups", &cache_query);
-    if let Some((AdminAlertsReadCacheValue::Groups(groups), observed_at, entry_generation, generation)) =
+    if let Some((
+        AdminAlertsReadCacheValue::Groups(groups),
+        observed_at,
+        entry_generation,
+        generation,
+        canonical_token,
+    )) =
         admin_alerts_canonical_last_good(state.as_ref(), &cache_key).await
     {
         let pressure_reason = state.proxy.admin_alerts_cache_warm_pressure_reason();
         let stale_reason = pressure_reason.unwrap_or("projection_refresh");
-        if entry_generation == generation && pressure_reason.is_none() {
+        if entry_generation == generation
+            && pressure_reason.is_none()
+            && canonical_token_covers_live_fence(canonical_token.as_ref())
+        {
             tracing::debug!(
                 component = "admin_read",
                 event = "alerts_last_good_served",
@@ -275,6 +308,9 @@ async fn get_alert_groups(
             route = "/api/alerts/groups",
             coverage = "stale",
             stale_reason,
+            canonical_build_generation = ?canonical_token.map(|token| token.build_generation),
+            canonical_source_fence = ?canonical_token.map(|token| token.source_fence),
+            canonical_live_fence = ?canonical_token.map(|token| token.live_fence),
             "served canonical Alerts groups from prior projection generation"
         );
         return Ok(

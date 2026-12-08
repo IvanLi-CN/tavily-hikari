@@ -90,6 +90,47 @@ struct RequestLogBodyGcCursor {
 const META_KEY_REQUEST_LOG_BODY_GC_CURSOR_V1: &str = "request_log_body_gc_cursor_v1";
 const REQUEST_LOG_BODY_GC_SCAN_MULTIPLIER: i64 = 64;
 
+/// Existence probes for request-log rows past the retention threshold. They run on every GC
+/// pass and usually find nothing, so the descending order is load-bearing: without it
+/// PostgreSQL plans an unordered `LIMIT 1` as a sequential scan under a generic prepared
+/// statement and reads the whole table on each probe. With it, the plan is an index-only scan
+/// on `idx_request_logs_time` that stops at the newest candidate row.
+pub(crate) const REQUEST_LOG_OLD_ROW_PROBE_SQL: &str = "SELECT 1::bigint FROM observability.request_logs WHERE created_at < $1 ORDER BY created_at DESC, id DESC LIMIT 1";
+pub(crate) const REQUEST_LOG_OLD_ROW_PROBE_DAY_SQL: &str = "SELECT 1::bigint FROM observability.request_logs WHERE created_at >= $1 AND created_at < $2 AND created_at < $3 ORDER BY created_at DESC, id DESC LIMIT 1";
+
+/// Same existence contract for the catalog rollups, ordered along its primary key.
+pub(crate) const REQUEST_LOG_OLD_ROLLUP_PROBE_SQL: &str = "SELECT 1::bigint FROM observability.request_log_catalog_rollups WHERE bucket_start < $1 ORDER BY bucket_start DESC LIMIT 1";
+pub(crate) const REQUEST_LOG_OLD_ROLLUP_PROBE_DAY_SQL: &str = "SELECT 1::bigint FROM observability.request_log_catalog_rollups WHERE bucket_start >= $1 AND bucket_start < $2 AND bucket_start < $3 ORDER BY bucket_start DESC LIMIT 1";
+
+/// Body-candidate page reads. The scalar `created_at >= $2` / `created_at <= $5` bounds restate
+/// what the adjacent keyset `OR` predicates already imply: PostgreSQL only turns plain scalar
+/// comparisons into index conditions, and the `OR` form alone leaves the lower bound as a heap
+/// filter. Without the restated bounds each page rescans the whole retained window and sorts it,
+/// instead of reading just the 64x batch window the cursor points at. Together with
+/// `idx_request_logs_body_gc_scan` the scan stays on body-bearing rows in `(created_at, id)` order.
+pub(crate) const REQUEST_LOG_BODY_GC_CANDIDATES_FROM_CURSOR_SQL: &str = r#"
+    SELECT id, created_at, request_user_id, result_status, request_kind_key,
+           request_kind_label, request_kind_detail, path, request_body, response_body
+    FROM observability.request_logs
+    WHERE created_at >= $1
+      AND created_at >= $2
+      AND created_at <= $5
+      AND (created_at > $2 OR (created_at = $3 AND id > $4))
+      AND (created_at < $5 OR (created_at = $6 AND id <= $7))
+      AND (request_body IS NOT NULL OR response_body IS NOT NULL)
+    ORDER BY created_at ASC, id ASC
+"#;
+pub(crate) const REQUEST_LOG_BODY_GC_CANDIDATES_FROM_START_SQL: &str = r#"
+    SELECT id, created_at, request_user_id, result_status, request_kind_key,
+           request_kind_label, request_kind_detail, path, request_body, response_body
+    FROM observability.request_logs
+    WHERE created_at >= $1
+      AND created_at <= $2
+      AND (created_at < $2 OR (created_at = $3 AND id <= $4))
+      AND (request_body IS NOT NULL OR response_body IS NOT NULL)
+    ORDER BY created_at ASC, id ASC
+"#;
+
 fn request_value_bucket_for_stored_request_log(
     request_kind_key: &str,
     body: Option<&[u8]>,
@@ -645,9 +686,7 @@ impl KeyStore {
     ) -> Result<bool, ProxyError> {
         let exists = match target_day {
             Some((day_start, day_end)) => {
-                sqlx::query_scalar::<_, i64>(
-                    "SELECT 1::bigint FROM observability.request_logs WHERE created_at >= $1 AND created_at < $2 AND created_at < $3 LIMIT 1",
-                )
+                sqlx::query_scalar::<_, i64>(REQUEST_LOG_OLD_ROW_PROBE_DAY_SQL)
                 .bind(day_start)
                 .bind(day_end)
                 .bind(threshold)
@@ -655,9 +694,7 @@ impl KeyStore {
                 .await?
             }
             None => {
-                sqlx::query_scalar::<_, i64>(
-                    "SELECT 1::bigint FROM observability.request_logs WHERE created_at < $1 LIMIT 1",
-                )
+                sqlx::query_scalar::<_, i64>(REQUEST_LOG_OLD_ROW_PROBE_SQL)
                 .bind(threshold)
                 .fetch_optional(self.pg()?)
                 .await?
@@ -681,9 +718,7 @@ impl KeyStore {
         }
         let exists = match target_day {
             Some((day_start, day_end)) => {
-                sqlx::query_scalar::<_, i64>(
-                    "SELECT 1::bigint FROM observability.request_log_catalog_rollups WHERE bucket_start >= $1 AND bucket_start < $2 AND bucket_start < $3 LIMIT 1",
-                )
+                sqlx::query_scalar::<_, i64>(REQUEST_LOG_OLD_ROLLUP_PROBE_DAY_SQL)
                 .bind(day_start)
                 .bind(day_end)
                 .bind(threshold)
@@ -691,9 +726,7 @@ impl KeyStore {
                 .await?
             }
             None => {
-                sqlx::query_scalar::<_, i64>(
-                    "SELECT 1::bigint FROM observability.request_log_catalog_rollups WHERE bucket_start < $1 LIMIT 1",
-                )
+                sqlx::query_scalar::<_, i64>(REQUEST_LOG_OLD_ROLLUP_PROBE_SQL)
                 .bind(threshold)
                 .fetch_optional(self.pg()?)
                 .await?
@@ -731,6 +764,7 @@ impl KeyStore {
                 SELECT id, created_at
                 FROM observability.request_logs
                 WHERE created_at >= $1
+                  AND created_at >= $2
                   AND (created_at > $2 OR (created_at = $3 AND id > $4))
                 ORDER BY created_at ASC, id ASC
                 LIMIT $5
@@ -767,18 +801,7 @@ impl KeyStore {
             });
         };
         let rows = if let Some((created_at, id)) = after {
-            sqlx::query(
-                r#"
-                SELECT id, created_at, request_user_id, result_status, request_kind_key,
-                       request_kind_label, request_kind_detail, path, request_body, response_body
-                FROM observability.request_logs
-                WHERE created_at >= $1
-                  AND (created_at > $2 OR (created_at = $3 AND id > $4))
-                  AND (created_at < $5 OR (created_at = $6 AND id <= $7))
-                  AND (request_body IS NOT NULL OR response_body IS NOT NULL)
-                ORDER BY created_at ASC, id ASC
-                "#,
-            )
+            sqlx::query(REQUEST_LOG_BODY_GC_CANDIDATES_FROM_CURSOR_SQL)
             .bind(row_retention_threshold)
             .bind(created_at)
             .bind(created_at)
@@ -789,17 +812,7 @@ impl KeyStore {
             .fetch_all(self.pg()?)
             .await?
         } else {
-            sqlx::query(
-                r#"
-                SELECT id, created_at, request_user_id, result_status, request_kind_key,
-                       request_kind_label, request_kind_detail, path, request_body, response_body
-                FROM observability.request_logs
-                WHERE created_at >= $1
-                  AND (created_at < $2 OR (created_at = $3 AND id <= $4))
-                  AND (request_body IS NOT NULL OR response_body IS NOT NULL)
-                ORDER BY created_at ASC, id ASC
-                "#,
-            )
+            sqlx::query(REQUEST_LOG_BODY_GC_CANDIDATES_FROM_START_SQL)
             .bind(row_retention_threshold)
             .bind(last_created_at)
             .bind(last_created_at)

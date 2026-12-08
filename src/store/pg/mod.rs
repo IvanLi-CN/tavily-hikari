@@ -9,6 +9,7 @@ pub(crate) mod errors;
 pub(crate) mod locks;
 mod runtime;
 mod schema;
+pub(crate) mod slow_query;
 
 pub use config::{PgConfigError, PgStartupPlan};
 pub use runtime::PgStore;

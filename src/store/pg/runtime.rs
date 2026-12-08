@@ -15,6 +15,7 @@ use tracing::info;
 use super::{
     config::{PgConfig, PgConfigError},
     schema::{self, PgSchemaError},
+    slow_query::configure_slow_statement_logging,
 };
 
 /// Embedded baseline schema; the path is relative to `CARGO_MANIFEST_DIR`.
@@ -92,6 +93,7 @@ impl PgStore {
     pub async fn connect_with(config: PgConfig) -> Result<Self, PgConnectError> {
         let options =
             PgConnectOptions::from_str(config.database_url()).map_err(PgConnectError::Options)?;
+        let options = configure_slow_statement_logging(options);
         let started = Instant::now();
 
         // One direct connection proves reachability and surfaces the real cause (DNS, TLS,

@@ -282,15 +282,7 @@ impl KeyStore {
                   AND build_projection_revision = $4 AND build_phase = 'aggregating'
                   AND build_partition_key = $5
                   AND build_partition_finalize_fragment_position = $6
-                  AND build_partition_events_json = $7
-                  AND build_source_recent_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
-                        FROM observability.dashboard_alert_projection_state
-                  )
-                  AND build_source_history_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
-                        FROM observability.dashboard_alert_projection_history_state
-                  )"#,
+                  AND build_partition_events_json = $7"#,
         )
         .bind(progress_json)
         .bind(next_fragment_position)
