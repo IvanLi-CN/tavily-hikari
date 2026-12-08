@@ -203,18 +203,13 @@ impl KeyStore {
                 .map(|groups| (groups, snapshot));
         }
 
-        // A staged snapshot is valid only for the projection fence captured
-        // before its first source slice. Publishing it after either lane moves
-        // would mix an old Groups payload with newer Catalog/Events data.
-        if state.build_generation > 0 && state.build_source_fence != current_fence {
-            self.discard_admin_alert_canonical_groups_build(&state)
-                .await?;
-            return Err(ProxyError::Deferred {
-                operation: "admin_alerts_cache_warm",
-                reason: "groups_source_fence_changed".to_string(),
-            });
-        }
-
+        // A staged snapshot keeps the fence captured when the build started. The
+        // projection advances its generation on every committed slice, so resetting
+        // the build here would restart it under any steady traffic and never let it
+        // reach `copying`. The warm controller still re-reads both lanes before it
+        // publishes the cache and defers that publish when either lane moved; the
+        // build itself is allowed to finish so its fenced rows stay consistent with
+        // the revision recorded at build start.
         let snapshot = if state.build_generation > 0 {
             AdminAlertsCanonicalSnapshot {
                 build_generation: state.build_generation,
@@ -227,7 +222,7 @@ impl KeyStore {
         self.advance_admin_alert_canonical_groups_build(snapshot).await?;
         let state = self.load_admin_alert_canonical_groups_state().await?;
         if state.build_generation > 0 {
-                        return Err(ProxyError::Deferred {
+            return Err(ProxyError::Deferred {
                 operation: "admin_alerts_cache_warm",
                 reason: "groups_build_in_progress".to_string(),
             });
@@ -281,7 +276,22 @@ impl KeyStore {
         match state.build_phase.as_str() {
             "clearing" => self.clear_admin_alert_canonical_groups_build_slot(snapshot).await,
             "copying" => self.copy_admin_alert_canonical_groups_snapshot_slice(snapshot, state).await,
-            "aggregating" => self.aggregate_admin_alert_canonical_groups_partition(snapshot, state).await,
+            // A selected partition is captured and then reduced one fragment per slice. Only
+            // an empty partition key asks for the next partition; re-selecting a partition that
+            // is already in flight fails its `build_partition_key = ''` CAS and would defer the
+            // build forever.
+            "aggregating" => {
+                if state.build_partition_key.is_empty() {
+                    self.aggregate_admin_alert_canonical_groups_partition(snapshot, state)
+                        .await
+                } else if !state.build_partition_source_complete {
+                    self.capture_admin_alert_canonical_groups_partition_slice(snapshot, state)
+                        .await
+                } else {
+                    self.finalize_admin_alert_canonical_groups_partition(snapshot, state)
+                        .await
+                }
+            }
             _ => Err(ProxyError::Other("unknown canonical alert Groups build phase".to_string())),
         }
     }
@@ -312,6 +322,26 @@ impl KeyStore {
     ) -> Result<(), ProxyError> {
         self
             .select_admin_alert_canonical_groups_partition_pg(snapshot, state)
+            .await
+    }
+
+    async fn capture_admin_alert_canonical_groups_partition_slice(
+        &self,
+        snapshot: AdminAlertsCanonicalSnapshot,
+        state: AdminAlertCanonicalGroupsState,
+    ) -> Result<(), ProxyError> {
+        self
+            .capture_admin_alert_canonical_groups_partition_slice_pg(snapshot, state)
+            .await
+    }
+
+    async fn finalize_admin_alert_canonical_groups_partition(
+        &self,
+        snapshot: AdminAlertsCanonicalSnapshot,
+        state: AdminAlertCanonicalGroupsState,
+    ) -> Result<(), ProxyError> {
+        self
+            .finalize_admin_alert_canonical_groups_partition_pg(snapshot, state)
             .await
     }
 

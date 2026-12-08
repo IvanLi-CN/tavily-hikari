@@ -808,7 +808,7 @@ impl KeyStore {
         chunks: Vec<String>,
         accepted_group: Option<AlertGroupRecord>,
         write_position: i64,
-        _finish_partition: bool,
+        finish_partition: bool,
         stage_complete: bool,
     ) -> Result<(), ProxyError> {
         let partition = state.build_partition_key.clone();
@@ -897,24 +897,26 @@ impl KeyStore {
             .execute(&mut *tx)
             .await?;
         }
-        let changed = if partial {
+        let changed = if finish_partition {
+            // The reducer consumed every fragment and emitted every mother. Publish the
+            // partition boundary and hand the next partition back to the selector.
             sqlx::query(
                 r#"UPDATE observability.admin_alert_canonical_groups_state
-                      SET build_partition_events_json = $1
-                    WHERE singleton = 1 AND build_generation = $2
-                      AND build_projection_revision = $3 AND build_phase = 'aggregating'
-                      AND build_partition_key = $4
-                      AND build_partition_events_json = $5
-                      AND build_source_recent_generation = (
-                          SELECT COALESCE(SUM(generation), 0)::BIGINT
-                            FROM observability.dashboard_alert_projection_state
-                      )
-                      AND build_source_history_generation = (
-                          SELECT COALESCE(SUM(generation), 0)::BIGINT
-                            FROM observability.dashboard_alert_projection_history_state
-                      )"#,
+                      SET build_partition_key = '', build_partition_after_key = $1,
+                          build_partition_cursor_occurred_at = -9223372036854775808,
+                          build_partition_cursor_row_sort_id = '',
+                          build_partition_events_json = '[]',
+                          build_partition_source_complete = 0,
+                          build_partition_fragment_next_position = 1,
+                          build_partition_finalize_fragment_position = 1,
+                          build_next_position = $2
+                    WHERE singleton = 1 AND build_generation = $3
+                      AND build_projection_revision = $4 AND build_phase = 'aggregating'
+                      AND build_partition_key = $5
+                      AND build_partition_events_json = $6"#,
             )
-            .bind(&next_progress_json)
+            .bind(&partition)
+            .bind(progress.output_position)
             .bind(snapshot.build_generation)
             .bind(snapshot.projection_revision)
             .bind(&partition)
@@ -928,17 +930,9 @@ impl KeyStore {
                     WHERE singleton = 1 AND build_generation = $2
                       AND build_projection_revision = $3 AND build_phase = 'aggregating'
                       AND build_partition_key = $4
-                      AND build_partition_events_json = $5
-                      AND build_source_recent_generation = (
-                          SELECT COALESCE(SUM(generation), 0)::BIGINT
-                            FROM observability.dashboard_alert_projection_state
-                      )
-                      AND build_source_history_generation = (
-                          SELECT COALESCE(SUM(generation), 0)::BIGINT
-                            FROM observability.dashboard_alert_projection_history_state
-                      )"#,
+                      AND build_partition_events_json = $5"#,
             )
-            .bind(next_progress_json)
+            .bind(&next_progress_json)
             .bind(snapshot.build_generation)
             .bind(snapshot.projection_revision)
             .bind(&partition)

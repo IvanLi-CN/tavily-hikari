@@ -88,8 +88,9 @@ impl KeyStore {
     ) -> Result<AdminAlertsCanonicalSnapshot, ProxyError> {
         self.ensure_admin_alerts_cache_warm_write_admitted()?;
         let mut tx = self.begin_pg_write().await?;
-        let (revision, recent, history, active, building) = sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
-            r#"SELECT
+        let (revision, recent, history, active, building) =
+            sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
+                r#"SELECT
                    (SELECT revision FROM observability.dashboard_alert_projection_revision_state
                      WHERE singleton = 1),
                    (SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
@@ -99,17 +100,18 @@ impl KeyStore {
                    active_generation,
                    build_generation
               FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1"#,
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if building > 0 {
-            let (projection_revision, recent_fence, history_fence) = sqlx::query_as::<_, (i64, i64, i64)>(
-                "SELECT build_projection_revision, build_source_recent_generation, \
-                        build_source_history_generation \
-                   FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
             )
             .fetch_one(&mut *tx)
             .await?;
+        if building > 0 {
+            let (projection_revision, recent_fence, history_fence) =
+                sqlx::query_as::<_, (i64, i64, i64)>(
+                    "SELECT build_projection_revision, build_source_recent_generation, \
+                        build_source_history_generation \
+                   FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+                )
+                .fetch_one(&mut *tx)
+                .await?;
             tx.commit().await.map_err(ProxyError::Database)?;
             return Ok(AdminAlertsCanonicalSnapshot {
                 build_generation: building,
@@ -203,11 +205,17 @@ impl KeyStore {
                 reason: "groups_build_replaced".to_string(),
             });
         }
-                Ok(())
+        Ok(())
     }
 
-    /// Mirrors `clear_admin_alert_canonical_groups_build_slot`: delete at most 25 rows per table
-    /// per slice, then either report progress or advance the phase to `copying`.
+    /// Clears the replaced generation before the copy phase starts.
+    ///
+    /// A replaced build can leave a large backlog: production observed 91k rows in
+    /// `admin_alert_canonical_group_events` that the previous 25-row statements needed hours to
+    /// drain. One warm slice now deletes in statements of `CLEAR_BATCH_ROWS` and keeps going until
+    /// the backlog is empty, the row budget is spent, or the time budget expires. Every batch is
+    /// its own short transaction, and the phase only advances to `copying` in the batch that finds
+    /// nothing left to delete.
     async fn clear_admin_alert_canonical_groups_build_slot_pg(
         &self,
         snapshot: AdminAlertsCanonicalSnapshot,
@@ -228,51 +236,45 @@ impl KeyStore {
             "admin_alert_canonical_catalog_payload_items",
             "admin_alert_canonical_catalog_payload_items_v2",
         ];
-        let mut tx = self.begin_pg_write().await?;
-        let still_current: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM observability.admin_alert_canonical_groups_state \
-             WHERE singleton = 1 AND build_generation = $1 \
-               AND build_projection_revision = $2 AND build_phase = 'clearing')",
-        )
-        .bind(snapshot.build_generation)
-        .bind(snapshot.projection_revision)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !still_current {
-            tx.rollback().await.ok();
-            return Err(ProxyError::Deferred {
-                operation: "admin_alerts_cache_warm",
-                reason: "groups_build_replaced".to_string(),
-            });
-        }
-        for table in CLEAR_TABLES {
-            let delete = format!(
-                "DELETE FROM observability.{table} WHERE ctid IN ( \
-                 SELECT ctid FROM observability.{table} \
-                  WHERE build_generation = $1 LIMIT 25)"
-            );
-            sqlx::query(&delete)
-                .bind(snapshot.build_generation)
-                .execute(&mut *tx)
-                .await?;
-        }
-        let mut remaining = false;
-        for table in CLEAR_TABLES {
-            let exists = format!(
-                "SELECT EXISTS(SELECT 1 FROM observability.{table} WHERE build_generation = $1)"
-            );
-            if sqlx::query_scalar::<_, bool>(&exists)
-                .bind(snapshot.build_generation)
-                .fetch_one(&mut *tx)
-                .await?
-            {
-                remaining = true;
-                break;
+        const CLEAR_BATCH_ROWS: i64 = 5_000;
+        const CLEAR_SLICE_ROWS: i64 = 100_000;
+        const CLEAR_SLICE_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let mut cleared_rows = 0_i64;
+        loop {
+            let mut tx = self.begin_pg_write().await?;
+            let still_current: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM observability.admin_alert_canonical_groups_state \
+                 WHERE singleton = 1 AND build_generation = $1 \
+                   AND build_projection_revision = $2 AND build_phase = 'clearing')",
+            )
+            .bind(snapshot.build_generation)
+            .bind(snapshot.projection_revision)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !still_current {
+                tx.rollback().await.ok();
+                return Err(ProxyError::Deferred {
+                    operation: "admin_alerts_cache_warm",
+                    reason: "groups_build_replaced".to_string(),
+                });
             }
-        }
-        if !remaining {
-            let changed = sqlx::query(
-                r#"UPDATE observability.admin_alert_canonical_groups_state
+            let mut batch_rows = 0_i64;
+            for table in CLEAR_TABLES {
+                let delete = format!(
+                    "DELETE FROM observability.{table} WHERE ctid IN ( \
+                     SELECT ctid FROM observability.{table} \
+                      WHERE build_generation = $1 LIMIT {CLEAR_BATCH_ROWS})"
+                );
+                batch_rows += sqlx::query(&delete)
+                    .bind(snapshot.build_generation)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected() as i64;
+            }
+            if batch_rows == 0 {
+                let changed = sqlx::query(
+                    r#"UPDATE observability.admin_alert_canonical_groups_state
                       SET build_phase = 'copying',
                           build_cursor_source_rowid = 0,
                           build_partition_key = '', build_partition_after_key = '',
@@ -288,32 +290,40 @@ impl KeyStore {
                           payload_read_json = ''
                     WHERE singleton = 1 AND build_generation = $1
                       AND build_projection_revision = $2 AND build_phase = 'clearing'"#,
-            )
-            .bind(snapshot.build_generation)
-            .bind(snapshot.projection_revision)
-            .execute(&mut *tx)
-            .await?;
-            if changed.rows_affected() != 1 {
-                tx.rollback().await.ok();
-                return Err(ProxyError::Deferred {
-                    operation: "admin_alerts_cache_warm",
-                    reason: "groups_build_replaced".to_string(),
-                });
-            }
-            sqlx::query(
-                r#"UPDATE observability.admin_alert_canonical_catalog_state
+                )
+                .bind(snapshot.build_generation)
+                .bind(snapshot.projection_revision)
+                .execute(&mut *tx)
+                .await?;
+                if changed.rows_affected() != 1 {
+                    tx.rollback().await.ok();
+                    return Err(ProxyError::Deferred {
+                        operation: "admin_alerts_cache_warm",
+                        reason: "groups_build_replaced".to_string(),
+                    });
+                }
+                sqlx::query(
+                    r#"UPDATE observability.admin_alert_canonical_catalog_state
                       SET build_generation = $1,
                           cursor_occurred_at = -9223372036854775808,
                           cursor_row_sort_id = '', source_complete = 0
                     WHERE singleton = 1"#,
-            )
-            .bind(snapshot.build_generation)
-            .execute(&mut *tx)
-            .await?;
+                )
+                .bind(snapshot.build_generation)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await.map_err(ProxyError::Database)?;
+                self.record_admin_alerts_warm_slice();
+                return Ok(());
+            } else {
+                tx.commit().await.map_err(ProxyError::Database)?;
+                cleared_rows += batch_rows;
+                if cleared_rows >= CLEAR_SLICE_ROWS || started.elapsed() >= CLEAR_SLICE_TIME {
+                    self.record_admin_alerts_warm_slice();
+                    return Ok(());
+                }
+            }
         }
-        tx.commit().await.map_err(ProxyError::Database)?;
-        self.record_admin_alerts_warm_slice();
-                Ok(())
     }
 }
 
@@ -363,8 +373,9 @@ impl KeyStore {
                 let projection = Self::decode_default_alert_event_projection_row_pg(row)?;
                 let payload_json = serialize_alert_event_projection_payload(projection.clone())?;
                 let event = Self::build_alert_event_from_projection(projection);
-                let partition_key =
-                    event.as_ref().map_or_else(String::new, canonical_alert_group_partition_key);
+                let partition_key = event
+                    .as_ref()
+                    .map_or_else(String::new, canonical_alert_group_partition_key);
                 let row_sort_id = event
                     .as_ref()
                     .map(|event| event.id.clone())
@@ -472,15 +483,7 @@ impl KeyStore {
                     WHERE singleton = 1 AND build_generation = $4
                       AND build_projection_revision = $5
                       AND build_cursor_occurred_at = $6
-                      AND build_cursor_row_sort_id = $7
-                      AND build_source_recent_generation = (
-                          SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
-                            FROM observability.dashboard_alert_projection_state
-                      )
-                      AND build_source_history_generation = (
-                          SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
-                            FROM observability.dashboard_alert_projection_history_state
-                      )"#,
+                      AND build_cursor_row_sort_id = $7"#,
             )
             .bind(committed_cursor.0)
             .bind(&committed_cursor.1)
@@ -502,7 +505,7 @@ impl KeyStore {
             tx.commit().await.map_err(ProxyError::Database)?;
             expected_cursor = chunk_cursor;
             self.record_admin_alerts_warm_slice();
-                    }
+        }
         Ok(())
     }
 }
@@ -609,15 +612,7 @@ impl KeyStore {
                   AND build_projection_revision = $6 AND build_phase = 'aggregating'
                   AND build_partition_key = $7
                   AND build_partition_cursor_occurred_at = $8
-                  AND build_partition_cursor_row_sort_id = $9
-                  AND build_source_recent_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
-                        FROM observability.dashboard_alert_projection_state
-                  )
-                  AND build_source_history_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
-                        FROM observability.dashboard_alert_projection_history_state
-                  )"#,
+                  AND build_partition_cursor_row_sort_id = $9"#,
         )
         .bind(next_cursor.0)
         .bind(&next_cursor.1)
@@ -640,7 +635,7 @@ impl KeyStore {
         }
         tx.commit().await.map_err(ProxyError::Database)?;
         self.record_admin_alerts_warm_slice();
-                Ok(())
+        Ok(())
     }
 
     /// PostgreSQL twin of the compat branch of
@@ -651,6 +646,16 @@ impl KeyStore {
         snapshot: AdminAlertsCanonicalSnapshot,
         state: AdminAlertCanonicalGroupsState,
     ) -> Result<(), ProxyError> {
+        // A semantic partition keeps its reducer progress in `build_partition_events_json`.
+        // Classification can consume the last fragment before the output phase runs, so the
+        // absence of a fragment does not mean the partition is ready for the compat publish.
+        if serde_json::from_str::<SemanticReductionProgress>(&state.build_partition_events_json)
+            .is_ok()
+        {
+            return self
+                .finalize_admin_alert_canonical_semantic_partition(snapshot, state)
+                .await;
+        }
         let Some((fragment_position, events)) = self
             .read_admin_alert_canonical_groups_partition_fragment_pg(
                 snapshot,
@@ -682,18 +687,18 @@ impl KeyStore {
             ));
         };
         let next = CompatGroupReductionState {
-            event_count: current
-                .as_ref()
-                .map_or(events.len() as i64, |reduction| {
-                    reduction.event_count + events.len() as i64
-                }),
+            event_count: current.as_ref().map_or(events.len() as i64, |reduction| {
+                reduction.event_count + events.len() as i64
+            }),
             first_seen: current
                 .as_ref()
                 .map_or_else(|| events[0].occurred_at, |reduction| reduction.first_seen),
             latest_event,
         };
         let reduction_json = serde_json::to_string(&next).map_err(|error| {
-            ProxyError::Other(format!("serialize canonical compat reduction state: {error}"))
+            ProxyError::Other(format!(
+                "serialize canonical compat reduction state: {error}"
+            ))
         })?;
         self.ensure_admin_alerts_cache_warm_write_admitted()?;
         let mut tx = self.begin_pg_write().await?;
@@ -704,15 +709,7 @@ impl KeyStore {
                 WHERE singleton = 1 AND build_generation = $3
                   AND build_projection_revision = $4 AND build_phase = 'aggregating'
                   AND build_partition_key = $5
-                  AND build_partition_finalize_fragment_position = $6
-                  AND build_source_recent_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
-                        FROM observability.dashboard_alert_projection_state
-                  )
-                  AND build_source_history_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
-                        FROM observability.dashboard_alert_projection_history_state
-                  )"#,
+                  AND build_partition_finalize_fragment_position = $6"#,
         )
         .bind(reduction_json)
         .bind(fragment_position + 1)
@@ -732,7 +729,7 @@ impl KeyStore {
         }
         tx.commit().await.map_err(ProxyError::Database)?;
         self.record_admin_alerts_warm_slice();
-                Ok(())
+        Ok(())
     }
 }
 
@@ -996,10 +993,8 @@ impl KeyStore {
         if let Ok(events) = serde_json::from_str::<Vec<AlertEventRecord>>(&events_json) {
             return Ok(Some((position, events)));
         }
-        let marker =
-            serde_json::from_str::<CanonicalAlertOversizedEventMarker>(&events_json).map_err(
-                |_| ProxyError::Other("invalid canonical alert group fragment".to_string()),
-            )?;
+        let marker = serde_json::from_str::<CanonicalAlertOversizedEventMarker>(&events_json)
+            .map_err(|_| ProxyError::Other("invalid canonical alert group fragment".to_string()))?;
         if marker.chunk_count <= 0 {
             return Err(ProxyError::Other(
                 "canonical oversized alert event has no chunks".to_string(),
@@ -1028,10 +1023,8 @@ impl KeyStore {
         let reduction =
             serde_json::from_str::<CompatGroupReductionState>(&state.build_partition_events_json)
                 .map_err(|_| {
-                    ProxyError::Other(
-                        "canonical compat reduction state is unavailable".to_string(),
-                    )
-                })?;
+                ProxyError::Other("canonical compat reduction state is unavailable".to_string())
+            })?;
         let mut group = build_compat_group_record(std::slice::from_ref(&reduction.latest_event))
             .ok_or_else(|| {
                 ProxyError::Other("canonical compat reduction has no latest event".to_string())
@@ -1094,15 +1087,7 @@ impl KeyStore {
                 WHERE singleton = 1 AND build_generation = $3
                   AND build_projection_revision = $4 AND build_phase = 'aggregating'
                   AND build_partition_key = $5
-                  AND build_partition_finalize_fragment_position = $6
-                  AND build_source_recent_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
-                        FROM observability.dashboard_alert_projection_state
-                  )
-                  AND build_source_history_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
-                        FROM observability.dashboard_alert_projection_history_state
-                  )"#,
+                  AND build_partition_finalize_fragment_position = $6"#,
         )
         .bind(&state.build_partition_key)
         .bind(position + 1)
@@ -1122,7 +1107,7 @@ impl KeyStore {
         }
         tx.commit().await.map_err(ProxyError::Database)?;
         self.record_admin_alerts_warm_slice();
-                Ok(())
+        Ok(())
     }
 
     async fn select_admin_alert_canonical_groups_partition_pg(
@@ -1179,7 +1164,7 @@ impl KeyStore {
         }
         tx.commit().await.map_err(ProxyError::Database)?;
         self.record_admin_alerts_warm_slice();
-                Ok(())
+        Ok(())
     }
 }
 
@@ -1212,15 +1197,7 @@ impl KeyStore {
                       payload_read_chunk_position = 0,
                       payload_read_json = ''
                 WHERE singleton = 1 AND build_generation = $6
-                  AND build_projection_revision = $7
-                  AND build_source_recent_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
-                        FROM observability.dashboard_alert_projection_state
-                  )
-                  AND build_source_history_generation = (
-                      SELECT CAST(COALESCE(SUM(generation), 0)::BIGINT AS BIGINT)
-                        FROM observability.dashboard_alert_projection_history_state
-                  )"#,
+                  AND build_projection_revision = $7"#,
         )
         .bind(snapshot.build_generation)
         .bind(row_count)
@@ -1240,7 +1217,7 @@ impl KeyStore {
             });
         }
         tx.commit().await.map_err(ProxyError::Database)?;
-                Ok(())
+        Ok(())
     }
 
     async fn checkpoint_admin_alert_canonical_group_payload_assembly_pg(
@@ -1733,196 +1710,251 @@ impl KeyStore {
         &self,
     ) -> Result<bool, ProxyError> {
         self.ensure_admin_alerts_cache_warm_reclaimer_write_admitted()?;
+        const RECLAIM_BATCH_ROWS: i64 = 5_000;
+        const RECLAIM_SLICE_ROWS: i64 = 100_000;
+        const RECLAIM_SLICE_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let mut reclaimed_rows = 0_i64;
+        loop {
+            let (batch_rows, has_more) = self
+                .reclaim_admin_alert_canonical_groups_generation_batch_pg(RECLAIM_BATCH_ROWS)
+                .await?;
+            reclaimed_rows += batch_rows;
+            if !has_more
+                || reclaimed_rows >= RECLAIM_SLICE_ROWS
+                || started.elapsed() >= RECLAIM_SLICE_TIME
+            {
+                return Ok(has_more);
+            }
+        }
+    }
+
+    /// One short reclaimer transaction: at most `batch_rows` rows per table.
+    ///
+    /// Returns the rows it deleted and whether more retired rows remain. Every statement excludes
+    /// the active generation and the in-progress build generation, so a publish that lands
+    /// mid-drain keeps its rows; only the active generation's rows beyond its published
+    /// `active_row_count` are stale enough to remove.
+    async fn reclaim_admin_alert_canonical_groups_generation_batch_pg(
+        &self,
+        batch_rows: i64,
+    ) -> Result<(i64, bool), ProxyError> {
         let mut tx = self.begin_pg_write().await?;
-                    let (active_generation, active_row_count, build_generation) = sqlx::query_as::<_, (i64, i64, i64)>(
-                        "SELECT active_generation, active_row_count, build_generation \
+        let (active_generation, active_row_count, build_generation) =
+            sqlx::query_as::<_, (i64, i64, i64)>(
+                "SELECT active_generation, active_row_count, build_generation \
                          FROM observability.admin_alert_canonical_groups_state \
                          WHERE singleton = 1",
-                    )
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .unwrap_or_default();
-                    let cleanup_events = sqlx::query(
-                        r#"DELETE FROM observability.admin_alert_canonical_group_events
+            )
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or_default();
+        let cleanup_events = sqlx::query(
+            r#"DELETE FROM observability.admin_alert_canonical_group_events
                              WHERE ctid IN (
                                  SELECT ctid
                                    FROM observability.admin_alert_canonical_group_events
                                   WHERE build_generation <> $1 AND build_generation <> $2
                                   ORDER BY build_generation ASC, occurred_at ASC, row_sort_id ASC
-                                  LIMIT 25
+                                  LIMIT $3
                              )"#,
-                    )
-                    .bind(active_generation)
-                    .bind(build_generation)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                    let cleanup_overrides = sqlx::query(
-                        r#"DELETE FROM observability.admin_alert_canonical_group_overrides
+        )
+        .bind(active_generation)
+        .bind(build_generation)
+        .bind(batch_rows)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let cleanup_overrides = sqlx::query(
+            r#"DELETE FROM observability.admin_alert_canonical_group_overrides
                              WHERE ctid IN (
                                  SELECT ctid
                                    FROM observability.admin_alert_canonical_group_overrides
-                                  WHERE build_generation <> $1
+                                  WHERE build_generation <> $1 AND build_generation <> $2
                                   ORDER BY build_generation ASC, source_kind ASC, source_id ASC
-                                  LIMIT 25
+                                  LIMIT $3
                              )"#,
-                    )
-                    .bind(build_generation)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                    let cleanup_fragments = sqlx::query(
-                        r#"DELETE FROM observability.admin_alert_canonical_group_fragments
+        )
+        .bind(active_generation)
+        .bind(build_generation)
+        .bind(batch_rows)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let cleanup_fragments = sqlx::query(
+            r#"DELETE FROM observability.admin_alert_canonical_group_fragments
                              WHERE ctid IN (
                                  SELECT ctid
                                    FROM observability.admin_alert_canonical_group_fragments
                                   WHERE build_generation <> $1 AND build_generation <> $2
                                   ORDER BY build_generation ASC, partition_key ASC, position ASC
-                                  LIMIT 25
+                                  LIMIT $3
                              )"#,
-                    )
-                    .bind(active_generation)
-                    .bind(build_generation)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                    let cleanup_reduction_events = sqlx::query(
+        )
+        .bind(active_generation)
+        .bind(build_generation)
+        .bind(batch_rows)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let cleanup_reduction_events = sqlx::query(
                         r#"DELETE FROM observability.admin_alert_canonical_group_reduction_events
                              WHERE ctid IN (
                                  SELECT ctid
                                    FROM observability.admin_alert_canonical_group_reduction_events
                                   WHERE build_generation <> $1 AND build_generation <> $2
                                   ORDER BY build_generation ASC, partition_key ASC, event_position ASC
-                                  LIMIT 25
+                                  LIMIT $3
                              )"#,
                     )
                     .bind(active_generation)
                     .bind(build_generation)
+                    .bind(batch_rows)
                     .execute(&mut *tx)
                     .await?
                     .rows_affected();
-                    let cleanup_reduction_children = sqlx::query(
+        let cleanup_reduction_children = sqlx::query(
                         r#"DELETE FROM observability.admin_alert_canonical_group_reduction_children
                              WHERE ctid IN (
                                  SELECT ctid
                                    FROM observability.admin_alert_canonical_group_reduction_children
                                   WHERE build_generation <> $1 AND build_generation <> $2
                                   ORDER BY build_generation ASC, partition_key ASC, child_ordinal ASC
-                                  LIMIT 25
+                                  LIMIT $3
                              )"#,
                     )
                     .bind(active_generation)
                     .bind(build_generation)
+                    .bind(batch_rows)
                     .execute(&mut *tx)
                     .await?
                     .rows_affected();
-                    let cleanup_reduction_mothers = sqlx::query(
+        let cleanup_reduction_mothers = sqlx::query(
                         r#"DELETE FROM observability.admin_alert_canonical_group_reduction_mothers
                              WHERE ctid IN (
                                  SELECT ctid
                                    FROM observability.admin_alert_canonical_group_reduction_mothers
                                   WHERE build_generation <> $1 AND build_generation <> $2
                                   ORDER BY build_generation ASC, partition_key ASC, mother_ordinal ASC
-                                  LIMIT 25
+                                  LIMIT $3
                              )"#,
                     )
                     .bind(active_generation)
                     .bind(build_generation)
+                    .bind(batch_rows)
                     .execute(&mut *tx)
                     .await?
                     .rows_affected();
-                    let cleanup_group_payload_chunks = sqlx::query(
-                        r#"DELETE FROM observability.admin_alert_canonical_group_payload_chunks
+        let cleanup_group_payload_chunks = sqlx::query(
+            r#"DELETE FROM observability.admin_alert_canonical_group_payload_chunks
                              WHERE ctid IN (
                                  SELECT ctid
                                    FROM observability.admin_alert_canonical_group_payload_chunks
                                   WHERE build_generation <> $1 AND build_generation <> $2
                                   ORDER BY build_generation ASC, position ASC, chunk_position ASC
-                                  LIMIT 25
+                                  LIMIT $3
                              )"#,
-                    )
-                    .bind(active_generation)
-                    .bind(build_generation)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                    let cleanup_group_payload_read_chunks = sqlx::query(
+        )
+        .bind(active_generation)
+        .bind(build_generation)
+        .bind(batch_rows)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let cleanup_group_payload_read_chunks = sqlx::query(
                         r#"DELETE FROM observability.admin_alert_canonical_group_payload_read_chunks_v2
                              WHERE ctid IN (
                                  SELECT ctid
                                    FROM observability.admin_alert_canonical_group_payload_read_chunks_v2
                                   WHERE build_generation <> $1 AND build_generation <> $2
                                   ORDER BY build_generation ASC, position ASC, chunk_position ASC
-                                  LIMIT 25
+                                  LIMIT $3
                              )"#,
                     )
                     .bind(active_generation)
                     .bind(build_generation)
+                    .bind(batch_rows)
                     .execute(&mut *tx)
                     .await?
                     .rows_affected();
-                    let cleanup_catalog = sqlx::query(
-                        r#"DELETE FROM observability.admin_alert_canonical_catalog_facets
+        let cleanup_catalog = sqlx::query(
+            r#"DELETE FROM observability.admin_alert_canonical_catalog_facets
                              WHERE ctid IN (
                                  SELECT ctid
                                    FROM observability.admin_alert_canonical_catalog_facets
                                   WHERE build_generation <> $1 AND build_generation <> $2
                                   ORDER BY build_generation ASC, facet_kind ASC, facet_value ASC
-                                  LIMIT 25
+                                  LIMIT $3
                              )"#,
-                    )
-                    .bind(active_generation)
-                    .bind(build_generation)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                    let cleanup_catalog_payloads = sqlx::query(
-                        r#"DELETE FROM observability.admin_alert_canonical_catalog_payloads
+        )
+        .bind(active_generation)
+        .bind(build_generation)
+        .bind(batch_rows)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let cleanup_catalog_payloads = sqlx::query(
+            r#"DELETE FROM observability.admin_alert_canonical_catalog_payloads
                              WHERE ctid IN (
                                  SELECT ctid
                                    FROM observability.admin_alert_canonical_catalog_payloads
                                   WHERE build_generation <> $1 AND build_generation <> $2
                                   ORDER BY build_generation ASC, facet_kind ASC
-                                  LIMIT 25
+                                  LIMIT $3
                              )"#,
-                    )
-                    .bind(active_generation)
-                    .bind(build_generation)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                    let cleanup_catalog_payload_items = sqlx::query(
-                        r#"DELETE FROM observability.admin_alert_canonical_catalog_payload_items
+        )
+        .bind(active_generation)
+        .bind(build_generation)
+        .bind(batch_rows)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let cleanup_catalog_payload_items = sqlx::query(
+            r#"DELETE FROM observability.admin_alert_canonical_catalog_payload_items
                              WHERE ctid IN (
                                  SELECT ctid
                                    FROM observability.admin_alert_canonical_catalog_payload_items
                                   WHERE build_generation <> $1 AND build_generation <> $2
                                   ORDER BY build_generation ASC, facet_kind ASC, facet_value ASC
-                                  LIMIT 25
+                                  LIMIT $3
                              )"#,
-                    )
-                    .bind(active_generation)
-                    .bind(build_generation)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                    let cleanup_catalog_payload_items_v2 = sqlx::query(
-                        r#"DELETE FROM observability.admin_alert_canonical_catalog_payload_items_v2
+        )
+        .bind(active_generation)
+        .bind(build_generation)
+        .bind(batch_rows)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let cleanup_catalog_payload_items_v2 = sqlx::query(
+            r#"DELETE FROM observability.admin_alert_canonical_catalog_payload_items_v2
                              WHERE ctid IN (
                                  SELECT ctid
                                    FROM observability.admin_alert_canonical_catalog_payload_items_v2
                                   WHERE build_generation <> $1 AND build_generation <> $2
                                   ORDER BY build_generation ASC, facet_kind ASC, facet_value ASC,
                                            facet_label ASC
-                                  LIMIT 25
+                                  LIMIT $3
                              )"#,
-                    )
-                    .bind(active_generation)
-                    .bind(build_generation)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                    let cleanup_remaining = cleanup_events > 0
+        )
+        .bind(active_generation)
+        .bind(build_generation)
+        .bind(batch_rows)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let cleanup_rows = cleanup_events
+            + cleanup_overrides
+            + cleanup_fragments
+            + cleanup_reduction_events
+            + cleanup_reduction_children
+            + cleanup_reduction_mothers
+            + cleanup_group_payload_chunks
+            + cleanup_group_payload_read_chunks
+            + cleanup_catalog
+            + cleanup_catalog_payloads
+            + cleanup_catalog_payload_items
+            + cleanup_catalog_payload_items_v2;
+        let cleanup_remaining = cleanup_events > 0
                         || cleanup_overrides > 0
                         || cleanup_fragments > 0
                         || cleanup_reduction_events > 0
@@ -1944,8 +1976,9 @@ impl KeyStore {
                         .await?
                         || sqlx::query_scalar::<_, bool>(
                             "SELECT EXISTS(SELECT 1 FROM observability.admin_alert_canonical_group_overrides \
-                             WHERE build_generation <> $1)",
+                             WHERE build_generation <> $1 AND build_generation <> $2)",
                         )
+                        .bind(active_generation)
                         .bind(build_generation)
                         .fetch_one(&mut *tx)
                         .await?
@@ -2021,75 +2054,82 @@ impl KeyStore {
                         .bind(build_generation)
                         .fetch_one(&mut *tx)
                         .await?;
-                    let reusable_slot_active = matches!(active_generation, 1 | 2);
-                    let reclaimed = if reusable_slot_active {
-                        let legacy_deleted = sqlx::query(
-                            r#"DELETE FROM observability.admin_alert_canonical_groups
+        let reusable_slot_active = matches!(active_generation, 1 | 2);
+        let mut group_rows = 0_u64;
+        let reclaimed = if reusable_slot_active {
+            let legacy_deleted = sqlx::query(
+                r#"DELETE FROM observability.admin_alert_canonical_groups
                                  WHERE ctid IN (
                                      SELECT ctid
                                       FROM observability.admin_alert_canonical_groups
                                       WHERE build_generation > 2 AND build_generation <> $1
                                       ORDER BY build_generation ASC, position ASC
-                                      LIMIT 25
+                                      LIMIT $2
                                  )"#,
-                        )
-                        .bind(build_generation)
-                        .execute(&mut *tx)
-                        .await?
-                        .rows_affected();
-                        if legacy_deleted == 0 {
-                            let inactive_generation = if active_generation == 1 { 2 } else { 1 };
-                            let inactive_deleted = sqlx::query(
-                                r#"DELETE FROM observability.admin_alert_canonical_groups
+            )
+            .bind(build_generation)
+            .bind(batch_rows)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            group_rows += legacy_deleted;
+            if legacy_deleted == 0 {
+                let inactive_generation = if active_generation == 1 { 2 } else { 1 };
+                let inactive_deleted = sqlx::query(
+                    r#"DELETE FROM observability.admin_alert_canonical_groups
                                      WHERE ctid IN (
                                          SELECT ctid
                                           FROM observability.admin_alert_canonical_groups
                                           WHERE build_generation = $1 AND build_generation <> $2
                                           ORDER BY position ASC
-                                          LIMIT 25
+                                          LIMIT $3
                                      )"#,
-                            )
-                            .bind(inactive_generation)
-                            .bind(build_generation)
-                            .execute(&mut *tx)
-                            .await?
-                            .rows_affected();
-                            if inactive_deleted == 0 {
-                                sqlx::query(
-                                    r#"DELETE FROM observability.admin_alert_canonical_groups
+                )
+                .bind(inactive_generation)
+                .bind(build_generation)
+                .bind(batch_rows)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                group_rows += inactive_deleted;
+                if inactive_deleted == 0 {
+                    group_rows += sqlx::query(
+                        r#"DELETE FROM observability.admin_alert_canonical_groups
                                          WHERE ctid IN (
                                              SELECT ctid
                                                FROM observability.admin_alert_canonical_groups
                                               WHERE build_generation = $1 AND build_generation <> $2
                                                 AND position > $3
                                               ORDER BY position ASC
-                                              LIMIT 25
+                                              LIMIT $4
                                          )"#,
-                                )
-                                .bind(active_generation)
-                                .bind(build_generation)
-                                .bind(active_row_count)
-                                .execute(&mut *tx)
-                                .await?;
-                            }
-                        }
-                        let inactive_generation = if active_generation == 1 { 2 } else { 1 };
-                        let legacy_remaining = sqlx::query_scalar::<_, bool>(
-                            "SELECT EXISTS(SELECT 1 FROM observability.admin_alert_canonical_groups \
+                    )
+                    .bind(active_generation)
+                    .bind(build_generation)
+                    .bind(active_row_count)
+                    .bind(batch_rows)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                }
+            }
+            let inactive_generation = if active_generation == 1 { 2 } else { 1 };
+            let legacy_remaining = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM observability.admin_alert_canonical_groups \
                              WHERE build_generation > 2 AND build_generation <> $1)",
-                        )
-                        .bind(build_generation)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                        let inactive_remaining = sqlx::query_scalar::<_, bool>(
-                            "SELECT EXISTS(SELECT 1 FROM observability.admin_alert_canonical_groups \
+            )
+            .bind(build_generation)
+            .fetch_one(&mut *tx)
+            .await?;
+            let inactive_remaining = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM observability.admin_alert_canonical_groups \
                              WHERE build_generation = $1 AND build_generation <> $2)",
-                        )
-                        .bind(inactive_generation)
-                        .bind(build_generation)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                        let active_tail_remaining = sqlx::query_scalar::<_, bool>(
+            )
+            .bind(inactive_generation)
+            .bind(build_generation)
+            .fetch_one(&mut *tx)
+            .await?;
+            let active_tail_remaining = sqlx::query_scalar::<_, bool>(
                             "SELECT EXISTS(SELECT 1 FROM observability.admin_alert_canonical_groups \
                              WHERE build_generation = $1 AND build_generation <> $2 AND position > $3)",
                         )
@@ -2098,64 +2138,63 @@ impl KeyStore {
                         .bind(active_row_count)
                         .fetch_one(&mut *tx)
                         .await?;
-                        legacy_remaining
-                            || inactive_remaining
-                            || active_tail_remaining
-                            || cleanup_remaining
-                    } else {
-                        let retired_before_active = sqlx::query(
-                            r#"DELETE FROM observability.admin_alert_canonical_groups
+            legacy_remaining || inactive_remaining || active_tail_remaining || cleanup_remaining
+        } else {
+            let retired_before_active = sqlx::query(
+                r#"DELETE FROM observability.admin_alert_canonical_groups
                                  WHERE ctid IN (
                                      SELECT ctid
                                       FROM observability.admin_alert_canonical_groups
                                       WHERE build_generation < $1 AND build_generation <> $2
                                       ORDER BY build_generation ASC, position ASC
-                                      LIMIT 25
+                                      LIMIT $3
                                  )"#,
-                        )
-                        .bind(active_generation)
-                        .bind(build_generation)
-                        .execute(&mut *tx)
-                        .await?
-                        .rows_affected();
-                        if retired_before_active == 0 {
-                            sqlx::query(
-                                r#"DELETE FROM observability.admin_alert_canonical_groups
+            )
+            .bind(active_generation)
+            .bind(build_generation)
+            .bind(batch_rows)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            group_rows += retired_before_active;
+            if retired_before_active == 0 {
+                group_rows += sqlx::query(
+                    r#"DELETE FROM observability.admin_alert_canonical_groups
                                      WHERE ctid IN (
                                          SELECT ctid
                                            FROM observability.admin_alert_canonical_groups
                                           WHERE build_generation > $1 AND build_generation <> $2
                                           ORDER BY build_generation ASC, position ASC
-                                          LIMIT 25
+                                          LIMIT $3
                                      )"#,
-                            )
-                            .bind(active_generation)
-                            .bind(build_generation)
-                            .execute(&mut *tx)
-                            .await?;
-                        }
-                        let retired_before_remaining = sqlx::query_scalar::<_, bool>(
-                            "SELECT EXISTS(SELECT 1 FROM observability.admin_alert_canonical_groups \
+                )
+                .bind(active_generation)
+                .bind(build_generation)
+                .bind(batch_rows)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            }
+            let retired_before_remaining = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM observability.admin_alert_canonical_groups \
                              WHERE build_generation < $1 AND build_generation <> $2)",
-                        )
-                        .bind(active_generation)
-                        .bind(build_generation)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                        let retired_after_remaining = sqlx::query_scalar::<_, bool>(
-                            "SELECT EXISTS(SELECT 1 FROM observability.admin_alert_canonical_groups \
+            )
+            .bind(active_generation)
+            .bind(build_generation)
+            .fetch_one(&mut *tx)
+            .await?;
+            let retired_after_remaining = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM observability.admin_alert_canonical_groups \
                              WHERE build_generation > $1 AND build_generation <> $2)",
-                        )
-                        .bind(active_generation)
-                        .bind(build_generation)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                        retired_before_remaining
-                            || retired_after_remaining
-                            || cleanup_remaining
-                    };
+            )
+            .bind(active_generation)
+            .bind(build_generation)
+            .fetch_one(&mut *tx)
+            .await?;
+            retired_before_remaining || retired_after_remaining || cleanup_remaining
+        };
         tx.commit().await.map_err(ProxyError::Database)?;
-        Ok(reclaimed)
+        Ok(((cleanup_rows + group_rows) as i64, reclaimed))
     }
 }
 
