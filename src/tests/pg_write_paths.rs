@@ -3,10 +3,10 @@
 //! Every sequence runs once against a proxy whose store is attached to the shared
 //! `TAVILY_TEST_PG_URL` database, and the recorded trace is asserted against literal values.
 //!
-//! Set `TAVILY_TEST_PG_URL` (for example
-//! `postgres://user:pass@127.0.0.1:5432/dbname`) to exercise these contracts. When the
-//! variable is unset — or blank — each test prints one skip line and passes, so local runs
-//! and PostgreSQL-less CI stay green.
+//! Set `TAVILY_TEST_PG_URL` to the test database provided by the execution environment to
+//! exercise these contracts. When the variable is unset — or blank — each test prints one skip
+//! line and passes, so runs without a provided test database stay green. Do not start a
+//! PostgreSQL server on the host for these tests.
 //!
 //! Row identifiers are prefixed with `nanoid!()` so parallel tests can share one database.
 //! Each store applies its own bootstrap/migrations; nothing here writes DDL.
