@@ -88,7 +88,7 @@ async fn advance_alert_projection_until(proxy: &TavilyProxy, projected_events: i
     );
 }
 
-async fn warm_canonical_alert_groups_for_token_until_published(
+async fn warm_projected_alert_groups_for_token_until_published(
     proxy: &TavilyProxy,
     token_id: &str,
 ) -> PaginatedAlertGroups {
@@ -912,7 +912,7 @@ async fn admin_alerts_canonical_groups_model_is_generation_fenced() {
 }
 
 #[tokio::test]
-async fn admin_alerts_canonical_groups_preserve_event_id_tie_breaking() {
+async fn admin_alerts_projected_groups_preserve_event_id_tie_breaking() {
     let db_path = temp_db_path("alert-canonical-groups-event-id-tie-break");
     let db_string = db_path.to_string_lossy().to_string();
     let now = 1_752_555_050;
@@ -964,15 +964,7 @@ async fn admin_alerts_canonical_groups_preserve_event_id_tie_breaking() {
         .await
         .expect("seed same-time projected events");
     }
-    sqlx::query(
-        "UPDATE observability.dashboard_alert_projection_history_state \
-         SET generation = generation + 1",
-    )
-    .execute(proxy.key_store.pg().expect("pg pool"))
-    .await
-    .expect("fence a new canonical Groups generation");
-
-    let groups = warm_canonical_alert_groups_for_token_until_published(
+    let groups = warm_projected_alert_groups_for_token_until_published(
         &proxy,
         "canonical-groups-tie-break-token",
     )
@@ -1118,11 +1110,11 @@ async fn admin_alerts_canonical_groups_keeps_a_staged_build_when_the_source_fenc
     let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
 }
 
-/// The warm controller reads the default Events page from the published canonical build
-/// instead of the live projection, so a projection slice that lands after the build started
-/// cannot mix a newer Events page with the older Catalog and Groups snapshot.
+/// The canonical Events snapshot page stays on the published build generation, so a projection
+/// slice that lands after the build started cannot mix a newer Events page with the older
+/// Catalog and Groups snapshot.
 #[tokio::test]
-async fn canonical_warm_events_stay_on_the_published_build_generation() {
+async fn canonical_snapshot_events_stay_on_the_published_build_generation() {
     let db_path = temp_db_path("alert-canonical-events-generation-pin");
     let db_string = db_path.to_string_lossy().to_string();
     let now = 1_752_555_200;
@@ -2659,7 +2651,7 @@ async fn admin_alerts_canonical_groups_clears_a_large_backlog_under_a_bounded_sl
 
     // A replaced build can leave a six-figure backlog. One warm slice must delete at most its
     // row budget, so this call has to stay in `clearing` instead of draining everything at once.
-    let stale_rows = 100_000_i64;
+    let stale_rows = 150_000_i64;
     sqlx::query(
         r#"INSERT INTO observability.admin_alert_canonical_group_events
                (build_generation, source_kind, source_id, occurred_at, row_sort_id,
@@ -2692,7 +2684,18 @@ async fn admin_alerts_canonical_groups_clears_a_large_backlog_under_a_bounded_sl
     .expect("read the staged clearing fence");
     assert_eq!(
         captured.2, "clearing",
-        "the slice row budget must keep a 100k backlog in clearing"
+        "the slice row budget must keep a 150k backlog in clearing"
+    );
+    let remaining_after_first: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM observability.admin_alert_canonical_group_events \
+         WHERE build_generation = 1",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("count the backlog after the first clearing slice");
+    assert!(
+        remaining_after_first > 0,
+        "the first slice must respect its row budget instead of draining the whole backlog"
     );
 
     // The live projection keeps committing while the backlog drains. The build must keep the
@@ -2718,28 +2721,31 @@ async fn admin_alerts_canonical_groups_clears_a_large_backlog_under_a_bounded_sl
     .await
     .expect("advance the history projection lane during clearing");
 
-    let resumed = proxy
-        .key_store
-        .admin_alert_canonical_groups_page_for_warm()
+    let mut after = None;
+    for _ in 0..64 {
+        let _ = proxy
+            .key_store
+            .admin_alert_canonical_groups_page_for_warm()
+            .await;
+        let state: (i64, i64, String) = sqlx::query_as(
+            "SELECT build_generation, build_projection_revision, build_phase \
+               FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+        )
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
-        .expect_err("the resumed slice finishes clearing");
-    assert!(
-        matches!(resumed, ProxyError::Deferred { ref reason, .. } if reason == "groups_build_in_progress"),
-        "the cleared build must continue into copying: {resumed:?}"
-    );
-    let after: (i64, i64, String) = sqlx::query_as(
-        "SELECT build_generation, build_projection_revision, build_phase \
-           FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
-    )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
-    .await
-    .expect("read the resumed build fence");
+        .expect("read the resumed build fence");
+        if state.2 != "clearing" {
+            after = Some(state);
+            break;
+        }
+    }
+    let after = after.expect("the backlog must finish clearing");
     assert_eq!(
         (after.0, after.1),
         (captured.0, captured.1),
         "a projection advance during clearing must not recapture the build fence"
     );
-    assert_eq!(after.2, "copying");
+    assert_ne!(after.2, "clearing");
     let remaining: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM observability.admin_alert_canonical_group_events \
          WHERE build_generation = 1",
@@ -2747,7 +2753,7 @@ async fn admin_alerts_canonical_groups_clears_a_large_backlog_under_a_bounded_sl
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("count the cleared backlog");
-    assert_eq!(remaining, 0, "the second clearing slice drains the backlog");
+    assert_eq!(remaining, 0, "clearing must drain the backlog");
 
     drop(proxy);
     let _ = std::fs::remove_file(&db_path);

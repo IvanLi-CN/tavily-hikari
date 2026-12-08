@@ -293,47 +293,78 @@ fn push_char(normalized: &mut String, pending_space: &mut bool, ch: char) {
     normalized.push(ch);
 }
 
-/// Length of an escape-string prefix (`E` or `U&`) immediately followed by its opening quote.
+/// Advances `cursor` over whitespace.
+fn skip_whitespace(input: &str, cursor: &mut usize) {
+    while let Some(ch) = input[*cursor..].chars().next() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        *cursor += ch.len_utf8();
+    }
+}
+
+/// Length of an escape-string prefix (`E` or `U&`) before its opening quote.
 ///
-/// The prefix only counts at a token boundary; `nameE'...'` is an identifier followed by a plain
-/// string constant, not an escape string.
+/// `sqlformat` separates the prefix from its quote and the `&` with spaces, so `e '...'` and
+/// `U & '...'` must be recognized in addition to the raw `E'...'` and `U&'...'` forms. The prefix
+/// only counts at a token boundary; `nameE'...'` is an identifier followed by a plain string
+/// constant, not an escape string.
 fn escape_literal_prefix_len(sql: &str, index: usize) -> Option<usize> {
     if preceded_by_identifier_char(sql, index) {
         return None;
     }
     let rest = &sql[index..];
-    if rest.starts_with("E'") || rest.starts_with("e'") {
-        Some(1)
-    } else if rest.starts_with("U&'") || rest.starts_with("u&'") {
-        Some(2)
-    } else {
-        None
+    let first = rest.chars().next()?;
+    let mut cursor = first.len_utf8();
+    match first {
+        'E' | 'e' => {}
+        'U' | 'u' => {
+            skip_whitespace(rest, &mut cursor);
+            if !rest[cursor..].starts_with('&') {
+                return None;
+            }
+            cursor += 1;
+        }
+        _ => return None,
     }
+    skip_whitespace(rest, &mut cursor);
+    rest[cursor..].starts_with('\'').then_some(cursor)
 }
 
 /// Returns the delimiter that opens a dollar-quoted literal at `index`, if one starts there.
 ///
-/// `$$` and `$tag$` are literals; `$1` and a bare `$` are not. A tag follows unquoted-identifier
-/// rules and cannot contain `$`, so the next `$` closes the tag.
+/// `$$` and `$tag$` are literals; `$1` and a bare `$` are not. `sqlformat` separates the `$`
+/// operator from its tag and closing `$` with spaces, so `$ $` and `$ tag $` must be recognized
+/// alongside the raw forms. A tag follows unquoted-identifier rules and cannot contain `$`, so
+/// the next `$` closes the tag.
 fn dollar_quote_delimiter(sql: &str, index: usize) -> Option<&str> {
     if preceded_by_identifier_char(sql, index) {
         return None;
     }
     let rest = sql[index..].strip_prefix('$')?;
-    let tag_len = rest.find('$')?;
-    let tag = &rest[..tag_len];
-    if tag.is_empty() {
-        return Some(&sql[index..index + 2]);
+    let mut cursor = 0;
+    skip_whitespace(rest, &mut cursor);
+    if rest[cursor..].starts_with('$') {
+        return Some(&sql[index..index + 1 + cursor + 1]);
     }
-    let mut tag_chars = tag.chars();
-    let first = tag_chars.next()?;
+    let first = rest[cursor..].chars().next()?;
     if !(first.is_alphabetic() || first == '_') {
         return None;
     }
-    if !tag_chars.all(|ch| ch.is_alphanumeric() || ch == '_') {
-        return None;
+    cursor += first.len_utf8();
+    while let Some(ch) = rest[cursor..].chars().next() {
+        if ch.is_alphanumeric() || ch == '_' {
+            cursor += ch.len_utf8();
+        } else {
+            break;
+        }
     }
-    Some(&sql[index..index + 2 + tag_len])
+    skip_whitespace(rest, &mut cursor);
+    if rest[cursor..].starts_with('$') {
+        Some(&sql[index..index + 1 + cursor + 1])
+    } else {
+        None
+    }
 }
 
 /// Whether the character before `index` continues an unquoted identifier.
@@ -603,5 +634,40 @@ mod tests {
         assert!(!fingerprint.preview.contains('\n'));
         assert!(fingerprint.preview.ends_with('…'));
         assert!(!fingerprint.preview.contains("secret"));
+    }
+
+    #[test]
+    fn sqlformat_reformatted_dollar_quotes_are_redacted() {
+        let fingerprint = fingerprint_statement(
+            "SELECT $ $ top secret $ $, $ body $ it's \"secret\" with $ inner $ tags $ body $ \
+             FROM request_logs WHERE token_id = $ 1",
+        );
+
+        assert_eq!(fingerprint.operation, "SELECT");
+        assert_eq!(
+            fingerprint.preview,
+            "SELECT ?, ? FROM request_logs WHERE token_id = $ 1"
+        );
+        assert!(!fingerprint.preview.contains("secret"));
+        assert!(!fingerprint.preview.contains("tags"));
+    }
+
+    #[test]
+    fn sqlformat_reformatted_lowercase_escape_strings_are_redacted() {
+        let fingerprint = fingerprint_statement(
+            r"SELECT e 'it\'s a secret', E 'back\\slash secret' FROM request_logs",
+        );
+
+        assert_eq!(fingerprint.preview, "SELECT ?, ? FROM request_logs");
+        assert!(!fingerprint.preview.contains("secret"));
+    }
+
+    #[test]
+    fn sqlformat_reformatted_literal_values_do_not_change_the_fingerprint() {
+        let first = fingerprint_statement("SELECT $ $ alpha secret $ $ FROM request_logs");
+        let second = fingerprint_statement("SELECT $ $ beta secret $ $ FROM request_logs");
+
+        assert_eq!(first.hash, second.hash);
+        assert_eq!(first.preview, second.preview);
     }
 }

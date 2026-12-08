@@ -11,6 +11,10 @@
 --
 -- Idempotent so a database that already carries the index (applied by hand during a cutover)
 -- migrates cleanly.
+--
+-- NOTE: sqlx applies migrations inside a transaction, so this build is non-concurrent. On a
+-- populated database, pre-build the index with CREATE INDEX CONCURRENTLY outside the migrator;
+-- the IF NOT EXISTS below then skips the blocking build during startup.
 
 CREATE INDEX IF NOT EXISTS idx_request_logs_body_gc_scan
     ON observability.request_logs (created_at, id)

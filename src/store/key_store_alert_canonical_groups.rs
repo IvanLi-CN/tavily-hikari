@@ -206,10 +206,11 @@ impl KeyStore {
         // A staged snapshot keeps the fence captured when the build started. The
         // projection advances its generation on every committed slice, so resetting
         // the build here would restart it under any steady traffic and never let it
-        // reach `copying`. The warm controller still re-reads both lanes before it
-        // publishes the cache and defers that publish when either lane moved; the
-        // build itself is allowed to finish so its fenced rows stay consistent with
-        // the revision recorded at build start.
+        // reach `copying`. The warm controller records the live fence when it
+        // publishes the triple; readers serve this snapshot as stale until a later
+        // warm publishes a triple built from a newer fence. The build itself is
+        // allowed to finish so its fenced rows stay consistent with the revision
+        // recorded at build start.
         let snapshot = if state.build_generation > 0 {
             AdminAlertsCanonicalSnapshot {
                 build_generation: state.build_generation,

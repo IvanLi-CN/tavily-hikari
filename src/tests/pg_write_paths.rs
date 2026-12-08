@@ -1873,6 +1873,35 @@ async fn request_log_gc_existence_probes_use_index_scans() {
         .await
         .expect("analyze request logs");
 
+    // The rollup probes below explain against a different table. Seed and analyze it in the
+    // same transaction so the plan does not depend on rows another suite left in the shared
+    // database.
+    sqlx::query(
+        r#"
+        WITH RECURSIVE candidates(id) AS (
+            VALUES(1)
+            UNION ALL
+            SELECT id + 1 FROM candidates WHERE id < 2048
+        )
+        INSERT INTO observability.request_log_catalog_rollups (
+            bucket_start, request_kind_key, request_kind_label, result_bucket,
+            key_effect_code, binding_effect_code, selection_effect_code,
+            auth_token_id, api_key_id, operational_class, request_count, updated_at
+        )
+        SELECT $1 + id, 'gc', 'GC', 'success', 'none', 'none', 'none',
+               'gc-token', 'gc-key', 'normal', 1, $1
+        FROM candidates
+        "#,
+    )
+    .bind(seed_floor)
+    .execute(&mut *tx)
+    .await
+    .expect("seed request log catalog rollups");
+    sqlx::query("ANALYZE observability.request_log_catalog_rollups")
+        .execute(&mut *tx)
+        .await
+        .expect("analyze request log catalog rollups");
+
     let suffix = nanoid!(
         8,
         &[

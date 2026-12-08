@@ -515,7 +515,8 @@ enum AdminAlertsReadCacheValue {
 /// The warm controller reads Catalog, Events, and Groups from one published build and writes
 /// this token with all three entries. It records the fence the build captured, not the live
 /// projection fence: a build that finishes after the projection advanced still publishes, and
-/// readers serve it as stale until the next warm replaces it.
+/// readers serve it as stale until the next warm replaces it. The live fence is read immediately
+/// before publish so a resumed build can be distinguished from one that still covers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AdminAlertsCanonicalToken {
     /// In-memory projection generation captured when the warm attempt started.
@@ -524,6 +525,16 @@ struct AdminAlertsCanonicalToken {
     build_generation: i64,
     /// `SUM(generation)` of both projection lanes captured by that build.
     source_fence: (i64, i64),
+    /// `SUM(generation)` of both projection lanes read immediately before publish.
+    live_fence: (i64, i64),
+}
+
+/// Whether a cached canonical triple still covers the live projection.
+///
+/// A resumed build can finish with a fence older than the live projection. Such a triple is still
+/// published, but readers must serve it as stale until a later warm publishes a newer one.
+fn canonical_token_covers_live_fence(token: Option<&AdminAlertsCanonicalToken>) -> bool {
+    token.is_none_or(|token| token.source_fence == token.live_fence)
 }
 
 #[derive(Debug, Clone)]
@@ -942,12 +953,17 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                         .proxy
                         .finish_admin_alerts_cache_warm_liveness_stage();
                 }
+                let live_fence = state
+                    .proxy
+                    .admin_alerts_canonical_warm_projection_fence()
+                    .await?;
                 publish_admin_alerts_canonical(
                     state.as_ref(),
                     AdminAlertsCanonicalToken {
                         generation,
                         build_generation,
                         source_fence: (recent_generation, history_generation),
+                        live_fence,
                     },
                     catalog,
                     events,

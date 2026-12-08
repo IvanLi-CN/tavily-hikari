@@ -14,6 +14,9 @@
 -- Both indexes are replaced in place, so no duplicate index maintenance remains. `IF EXISTS` and
 -- `IF NOT EXISTS` keep the migration safe for databases where the cutover applied the covering
 -- definitions by hand.
+--
+-- This migration is not additive: the DROP runs before IF NOT EXISTS can observe an existing
+-- index, so a database that pre-applied the covering definitions still pays both rebuilds.
 
 DROP INDEX IF EXISTS core.idx_api_key_quota_sync_samples_captured;
 CREATE INDEX IF NOT EXISTS idx_api_key_quota_sync_samples_captured

@@ -1,7 +1,8 @@
 use super::{
     ADMIN_ALERTS_PREWARM_MIN_INTERVAL, AdminAlertsCanonicalToken, AdminAlertsReadCacheValue,
     AlertCatalog, DashboardOverviewCacheState, PaginatedAlertEvents, PaginatedAlertGroups,
-    default_admin_alert_cache_key, publish_admin_alerts_canonical_into_cache,
+    canonical_token_covers_live_fence, default_admin_alert_cache_key,
+    publish_admin_alerts_canonical_into_cache,
 };
 
 fn empty_catalog() -> AlertCatalog {
@@ -182,6 +183,21 @@ fn canonical_token(
         generation,
         build_generation,
         source_fence,
+        live_fence: source_fence,
+    }
+}
+
+fn canonical_token_with_live_fence(
+    generation: u64,
+    build_generation: i64,
+    source_fence: (i64, i64),
+    live_fence: (i64, i64),
+) -> AdminAlertsCanonicalToken {
+    AdminAlertsCanonicalToken {
+        generation,
+        build_generation,
+        source_fence,
+        live_fence,
     }
 }
 
@@ -211,7 +227,8 @@ fn canonical_publish_accepts_a_durably_fenced_snapshot_after_projection_advance(
         ..Default::default()
     };
 
-    publish_canonical_triple(&mut cache, canonical_token(1, 1, (7, 9)), 123);
+    let token = canonical_token_with_live_fence(1, 1, (7, 9), (7, 10));
+    publish_canonical_triple(&mut cache, token, 123);
 
     assert_eq!(cache.admin_alerts.entries.len(), 3);
     assert!(
@@ -230,6 +247,20 @@ fn canonical_publish_accepts_a_durably_fenced_snapshot_after_projection_advance(
             .all(|entry| entry.generation != cache.alert_projection_generation),
         "a snapshot older than the live generation is served as stale, not discarded"
     );
+    assert!(
+        !canonical_token_covers_live_fence(Some(&token)),
+        "a build that finished behind the live fence must be served as stale"
+    );
+}
+
+#[test]
+fn canonical_token_only_covers_a_matching_live_fence() {
+    let fresh = canonical_token(1, 1, (7, 9));
+    assert!(canonical_token_covers_live_fence(Some(&fresh)));
+    assert!(canonical_token_covers_live_fence(None));
+
+    let stale = canonical_token_with_live_fence(1, 1, (7, 9), (7, 10));
+    assert!(!canonical_token_covers_live_fence(Some(&stale)));
 }
 
 #[test]
