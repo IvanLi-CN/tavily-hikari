@@ -7,7 +7,13 @@ use std::{
 
 use clap::ValueEnum;
 use tracing::Dispatch;
-use tracing_subscriber::{EnvFilter, fmt::MakeWriter};
+use tracing_subscriber::{
+    EnvFilter, Layer, Registry,
+    fmt::{MakeWriter, format::Format},
+    layer::SubscriberExt,
+};
+
+use crate::store::pg::slow_query::SlowStatementRecord;
 
 const DEFAULT_RUNTIME_LOG_FILTER: &str = "warn,tavily_hikari=info,sqlx::query=warn";
 
@@ -336,28 +342,30 @@ fn build_runtime_log_dispatch<W>(format: RuntimeLogFormat, filter: EnvFilter, wr
 where
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
-    match format {
-        RuntimeLogFormat::Json => Dispatch::new(
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_writer(writer)
-                .json()
-                .flatten_event(true)
-                .with_current_span(false)
-                .with_span_list(false)
-                .with_target(true)
-                .finish(),
-        ),
-        RuntimeLogFormat::Text => Dispatch::new(
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_writer(writer)
-                .compact()
-                .with_ansi(false)
-                .with_target(true)
-                .finish(),
-        ),
-    }
+    let format_layer: Box<dyn Layer<Registry> + Send + Sync> = match format {
+        RuntimeLogFormat::Json => tracing_subscriber::fmt::layer()
+            .with_writer(writer)
+            .event_format(SlowStatementRecord::json(
+                Format::default()
+                    .json()
+                    .flatten_event(true)
+                    .with_current_span(false)
+                    .with_span_list(false)
+                    .with_target(true),
+            ))
+            .with_ansi(false)
+            .with_filter(filter)
+            .boxed(),
+        RuntimeLogFormat::Text => tracing_subscriber::fmt::layer()
+            .with_writer(writer)
+            .event_format(SlowStatementRecord::text(
+                Format::default().compact().with_target(true),
+            ))
+            .with_ansi(false)
+            .with_filter(filter)
+            .boxed(),
+    };
+    Dispatch::new(tracing_subscriber::registry().with(format_layer))
 }
 
 fn install_log_tracer() {
@@ -547,6 +555,144 @@ mod tests {
             emit_statement,
         );
         assert!(debug_output.contains("sensitive_value"));
+    }
+
+    fn emit_slow_statement(summary: &str, statement: &str, rows_returned: u64) {
+        tracing::warn!(
+            target: "sqlx::query",
+            summary,
+            db.statement = statement,
+            rows_affected = 0_u64,
+            rows_returned,
+            elapsed = ?std::time::Duration::from_millis(1234),
+            elapsed_secs = 1.234_f64,
+            slow_threshold = ?std::time::Duration::from_secs(1),
+            "slow statement: execution time exceeded alert threshold"
+        );
+    }
+
+    fn slow_statement_payload(output: &str) -> Value {
+        let mut records = output
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|payload| {
+                payload["message"]
+                    .as_str()
+                    .is_some_and(|message| message.starts_with("slow statement"))
+            });
+        let payload = records
+            .next()
+            .unwrap_or_else(|| panic!("missing slow statement record; output: {output}"));
+        assert!(
+            records.next().is_none(),
+            "slow statement must stay one record; output: {output}"
+        );
+        payload
+    }
+
+    #[test]
+    fn slow_statement_records_carry_an_attributable_fingerprint() {
+        let output = capture_tracing_output(
+            RuntimeLogFormat::Json,
+            EnvFilter::new(DEFAULT_RUNTIME_LOG_FILTER),
+            || {
+                emit_slow_statement(
+                    "WITH alerts AS ( …",
+                    "\n\nWITH alerts AS (\n  SELECT token_id, path\n  FROM request_logs\n  WHERE path = '/api/search' AND token_id = $1\n)\nSELECT * FROM alerts\n",
+                    12,
+                );
+            },
+        );
+
+        let payload = slow_statement_payload(&output);
+        assert_eq!(payload["target"], "sqlx::query");
+        assert_eq!(payload["rows_returned"], 12);
+        assert_eq!(payload["elapsed_secs"].as_f64(), Some(1.234));
+        assert_eq!(payload["slow_threshold"], "1s");
+
+        let raw_statement = payload["db.statement"].as_str().expect("raw statement");
+        assert!(raw_statement.contains("FROM request_logs"));
+        assert_eq!(
+            payload["db.statement_bytes"].as_u64(),
+            Some(raw_statement.trim().len() as u64)
+        );
+
+        let hash = payload["db.statement_hash"]
+            .as_str()
+            .expect("statement hash");
+        assert_eq!(hash.len(), 16);
+        assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(payload["db.operation"], "SELECT");
+
+        let preview = payload["db.statement_preview"]
+            .as_str()
+            .expect("statement preview");
+        assert!(preview.starts_with("WITH alerts AS ( SELECT"));
+        assert!(!preview.contains("/api/search"));
+        assert!(!preview.contains('\n'));
+    }
+
+    #[test]
+    fn slow_statement_fingerprint_falls_back_to_the_summary() {
+        let output = capture_tracing_output(
+            RuntimeLogFormat::Json,
+            EnvFilter::new(DEFAULT_RUNTIME_LOG_FILTER),
+            || emit_slow_statement("SELECT 1", "", 1),
+        );
+
+        let payload = slow_statement_payload(&output);
+        assert_eq!(payload["db.statement"], "");
+        assert_eq!(payload["db.operation"], "SELECT");
+        assert_eq!(payload["db.statement_preview"], "SELECT 1");
+        assert_eq!(payload["db.statement_bytes"].as_u64(), Some(8));
+        assert_eq!(
+            payload["db.statement_hash"].as_str().map(str::len),
+            Some(16)
+        );
+    }
+
+    #[test]
+    fn ordinary_statement_records_are_not_decorated() {
+        let output =
+            capture_tracing_output(RuntimeLogFormat::Json, EnvFilter::new("debug"), || {
+                tracing::debug!(
+                    target: "sqlx::query",
+                    summary = "SELECT 1",
+                    db.statement = "",
+                    rows_returned = 1_u64,
+                    elapsed_secs = 0.001_f64,
+                    "query"
+                );
+            });
+
+        let payload: Value = output
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|payload| payload["summary"] == "SELECT 1")
+            .unwrap_or_else(|| panic!("missing statement record; output: {output}"));
+        assert!(payload.get("db.operation").is_none());
+        assert!(payload.get("db.statement_hash").is_none());
+    }
+
+    #[test]
+    fn text_slow_statement_records_carry_the_fingerprint() {
+        let output = capture_tracing_output(
+            RuntimeLogFormat::Text,
+            EnvFilter::new(DEFAULT_RUNTIME_LOG_FILTER),
+            || emit_slow_statement("SELECT 1", "", 1),
+        );
+
+        assert!(
+            output.contains("slow statement: execution time exceeded alert threshold"),
+            "output: {output}"
+        );
+        assert!(output.contains("db.operation=SELECT"), "output: {output}");
+        assert!(output.contains("db.statement_hash="), "output: {output}");
+        assert!(output.contains("db.statement_bytes=8"), "output: {output}");
+        assert!(
+            output.contains("db.statement_preview=SELECT 1"),
+            "output: {output}"
+        );
     }
 
     #[test]
