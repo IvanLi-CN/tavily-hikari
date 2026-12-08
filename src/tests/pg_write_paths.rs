@@ -1781,3 +1781,188 @@ async fn canonical_groups_build_runs_on_postgres() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Request-log GC existence probes
+// ---------------------------------------------------------------------------
+
+/// Explain a prepared statement under a forced generic plan: that is the plan shape the
+/// running service reuses once PostgreSQL stops re-planning with custom parameters.
+async fn explain_generic_probe_plan(
+    conn: &mut sqlx::PgConnection,
+    prepare_sql: &str,
+    execute_sql: &str,
+) -> String {
+    sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+        .execute(&mut *conn)
+        .await
+        .expect("force generic plan mode");
+    sqlx::query(prepare_sql)
+        .execute(&mut *conn)
+        .await
+        .unwrap_or_else(|err| panic!("prepare probe plan `{prepare_sql}`: {err}"));
+    sqlx::query_scalar::<_, String>(execute_sql)
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap_or_else(|err| panic!("explain probe plan `{execute_sql}`: {err}"))
+        .join("\n")
+}
+
+fn assert_index_plan(plan: &str, index: &str, probe: &str) {
+    assert!(
+        !plan.contains("Seq Scan"),
+        "request-log GC probe `{probe}` must not scan sequentially, got plan:\n{plan}"
+    );
+    assert!(
+        plan.contains(index),
+        "request-log GC probe `{probe}` must use {index}, got plan:\n{plan}"
+    );
+}
+
+/// The body-candidate page must be bounded by the cursor range and return rows in index order:
+/// a `Sort` node means the scan fell back to the whole retained window.
+fn assert_keyset_page_plan(plan: &str, probe: &str) {
+    assert!(
+        !plan.contains("Seq Scan"),
+        "request-log body GC page `{probe}` must not scan sequentially, got plan:\n{plan}"
+    );
+    assert!(
+        !plan.contains("Sort"),
+        "request-log body GC page `{probe}` must return index order without sorting, got plan:\n{plan}"
+    );
+    assert!(
+        plan.contains("idx_request_logs_body_gc_scan"),
+        "request-log body GC page `{probe}` must use idx_request_logs_body_gc_scan, got plan:\n{plan}"
+    );
+}
+
+#[tokio::test]
+async fn request_log_gc_existence_probes_use_index_scans() {
+    let Some(proxy) = open_pg_proxy_or_skip("request-log-gc-probe-plan", unique_epoch()).await
+    else {
+        return;
+    };
+    let pool = proxy.key_store.pg().expect("postgres pool");
+    let seed_floor = unique_epoch();
+    // Seed and analyze inside the probe transaction: the plans below only need a populated
+    // table, and rolling the rows back keeps repeated runs from growing the shared database.
+    let mut tx = pool.begin().await.expect("postgres transaction");
+    sqlx::query(
+        r#"
+        WITH RECURSIVE candidates(id) AS (
+            VALUES(1)
+            UNION ALL
+            SELECT id + 1 FROM candidates WHERE id < 2048
+        )
+        INSERT INTO observability.request_logs (
+            method, path, result_status, visibility, request_body, created_at
+        )
+        SELECT 'POST', '/api/tavily/search', 'success', $1,
+               CASE WHEN id % 2 = 0 THEN '{"query":"gc"}'::bytea END,
+               $2 + id
+        FROM candidates
+        "#,
+    )
+    .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
+    .bind(seed_floor)
+    .execute(&mut *tx)
+    .await
+    .expect("seed request logs");
+    sqlx::query("ANALYZE observability.request_logs")
+        .execute(&mut *tx)
+        .await
+        .expect("analyze request logs");
+
+    let suffix = nanoid!(
+        8,
+        &[
+            '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+        ]
+    );
+
+    let request_logs_probe = format!("request_log_gc_probe_{suffix}");
+    let plan = explain_generic_probe_plan(
+        &mut tx,
+        &format!("PREPARE {request_logs_probe}(bigint) AS {REQUEST_LOG_OLD_ROW_PROBE_SQL}"),
+        &format!("EXPLAIN (COSTS OFF) EXECUTE {request_logs_probe}(0::bigint)"),
+    )
+    .await;
+    assert_index_plan(
+        &plan,
+        "idx_request_logs_time",
+        REQUEST_LOG_OLD_ROW_PROBE_SQL,
+    );
+
+    let request_logs_day_probe = format!("request_log_gc_day_probe_{suffix}");
+    let plan = explain_generic_probe_plan(
+        &mut tx,
+        &format!("PREPARE {request_logs_day_probe}(bigint, bigint, bigint) AS {REQUEST_LOG_OLD_ROW_PROBE_DAY_SQL}"),
+        &format!(
+            "EXPLAIN (COSTS OFF) EXECUTE {request_logs_day_probe}(0::bigint, 0::bigint, 0::bigint)"
+        ),
+    )
+    .await;
+    assert_index_plan(
+        &plan,
+        "idx_request_logs_time",
+        REQUEST_LOG_OLD_ROW_PROBE_DAY_SQL,
+    );
+
+    let rollup_probe = format!("request_log_gc_rollup_probe_{suffix}");
+    let plan = explain_generic_probe_plan(
+        &mut tx,
+        &format!("PREPARE {rollup_probe}(bigint) AS {REQUEST_LOG_OLD_ROLLUP_PROBE_SQL}"),
+        &format!("EXPLAIN (COSTS OFF) EXECUTE {rollup_probe}(0::bigint)"),
+    )
+    .await;
+    assert_index_plan(
+        &plan,
+        "request_log_catalog_rollups_pkey",
+        REQUEST_LOG_OLD_ROLLUP_PROBE_SQL,
+    );
+
+    let rollup_day_probe = format!("request_log_gc_rollup_day_probe_{suffix}");
+    let plan = explain_generic_probe_plan(
+        &mut tx,
+        &format!("PREPARE {rollup_day_probe}(bigint, bigint, bigint) AS {REQUEST_LOG_OLD_ROLLUP_PROBE_DAY_SQL}"),
+        &format!("EXPLAIN (COSTS OFF) EXECUTE {rollup_day_probe}(0::bigint, 0::bigint, 0::bigint)"),
+    )
+    .await;
+    assert_index_plan(
+        &plan,
+        "request_log_catalog_rollups_pkey",
+        REQUEST_LOG_OLD_ROLLUP_PROBE_DAY_SQL,
+    );
+
+    let body_page_probe = format!("request_log_gc_body_page_{suffix}");
+    let cursor_created_at = seed_floor + 1024;
+    let window_end_created_at = seed_floor + 2048;
+    let plan = explain_generic_probe_plan(
+        &mut tx,
+        &format!(
+            "PREPARE {body_page_probe}(bigint, bigint, bigint, bigint, bigint, bigint, bigint) AS {REQUEST_LOG_BODY_GC_CANDIDATES_FROM_CURSOR_SQL}"
+        ),
+        &format!(
+            "EXPLAIN (COSTS OFF) EXECUTE {body_page_probe}({}::bigint, {cursor_created_at}::bigint, {cursor_created_at}::bigint, 1024::bigint, {window_end_created_at}::bigint, {window_end_created_at}::bigint, 2048::bigint)",
+            seed_floor - 100
+        ),
+    )
+    .await;
+    assert_keyset_page_plan(&plan, REQUEST_LOG_BODY_GC_CANDIDATES_FROM_CURSOR_SQL);
+
+    let body_start_probe = format!("request_log_gc_body_start_{suffix}");
+    let plan = explain_generic_probe_plan(
+        &mut tx,
+        &format!(
+            "PREPARE {body_start_probe}(bigint, bigint, bigint, bigint) AS {REQUEST_LOG_BODY_GC_CANDIDATES_FROM_START_SQL}"
+        ),
+        &format!(
+            "EXPLAIN (COSTS OFF) EXECUTE {body_start_probe}({}::bigint, {window_end_created_at}::bigint, {window_end_created_at}::bigint, 2048::bigint)",
+            seed_floor - 100
+        ),
+    )
+    .await;
+    assert_keyset_page_plan(&plan, REQUEST_LOG_BODY_GC_CANDIDATES_FROM_START_SQL);
+
+    tx.rollback().await.expect("rollback probe transaction");
+}
