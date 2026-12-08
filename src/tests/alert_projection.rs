@@ -1674,7 +1674,6 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
     .await
     .expect("read the source-complete aggregate checkpoint");
     assert_eq!(source_complete, (1, "[]".to_string()));
-
     for _ in 0..160 {
         let _ = proxy
             .key_store
@@ -1790,7 +1789,6 @@ async fn admin_alerts_canonical_groups_compat_partition_publishes_non_semantic_g
         serde_json::from_str(&payload_json).expect("parse projected event payload");
     payload["alert_type"] = serde_json::json!("upstream_error");
     let payload_json = serde_json::to_string(&payload).expect("serialize projected event payload");
-
     let source_fence = proxy
         .admin_alerts_canonical_warm_projection_fence()
         .await
