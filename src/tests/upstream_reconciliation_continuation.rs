@@ -374,3 +374,381 @@ async fn reconciliation_disabled_gate_preserves_work_without_representative_chur
 
     let _ = std::fs::remove_file(db_path);
 }
+
+/// Seeds the aggregated usage row whose insert trigger creates the matching work row.
+async fn seed_wake_usage(
+    pool: &sqlx::PgPool,
+    token_id: &str,
+    key_id: &str,
+    period_code: &str,
+    period_end: i64,
+) {
+    sqlx::query(
+        r#"
+        INSERT INTO upstream_reconciliation_usage (
+            token_id, key_id, period_code, project_id, billing_subject, period_start,
+            period_end, request_count, first_used_at, last_used_at, updated_at, settlement_mode
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')
+        "#,
+    )
+    .bind(token_id)
+    .bind(key_id)
+    .bind(period_code)
+    .bind(format!("project:{token_id}"))
+    .bind(format!("token:{token_id}"))
+    .bind(period_end - 3_000)
+    .bind(period_end)
+    .bind(period_end - 3_100)
+    .bind(period_end - 1)
+    .bind(period_end - 1)
+    .execute(pool)
+    .await
+    .expect("seed wake usage");
+}
+
+/// Pins the work row the wake read projects: retry time and generation fence.
+async fn seed_wake_work(
+    pool: &sqlx::PgPool,
+    token_id: &str,
+    period_code: &str,
+    period_end: i64,
+    next_attempt_at: i64,
+    work_generation: i64,
+    completed_generation: i64,
+) {
+    sqlx::query(
+        r#"
+        INSERT INTO upstream_reconciliation_work (
+            token_id, period_code, project_id, billing_subject, settlement_mode, period_start,
+            period_end, scheduling_key_id, updated_at, work_generation, completed_generation,
+            next_attempt_at
+        ) VALUES ($1, $2, $3, $4, 'shadow', $5, $6, $7, $8, $9, $10, $11)
+        ON CONFLICT (token_id, period_code) DO UPDATE SET
+            period_end = EXCLUDED.period_end,
+            next_attempt_at = EXCLUDED.next_attempt_at,
+            work_generation = EXCLUDED.work_generation,
+            completed_generation = EXCLUDED.completed_generation
+        "#,
+    )
+    .bind(token_id)
+    .bind(period_code)
+    .bind(format!("project:{token_id}"))
+    .bind(format!("token:{token_id}"))
+    .bind(period_end - 3_000)
+    .bind(period_end)
+    .bind(format!("scheduling:{token_id}"))
+    .bind(period_end - 1)
+    .bind(work_generation)
+    .bind(completed_generation)
+    .bind(next_attempt_at)
+    .execute(pool)
+    .await
+    .expect("seed wake work row");
+}
+
+async fn seed_wake_settlement(
+    pool: &sqlx::PgPool,
+    token_id: &str,
+    period_code: &str,
+    period_end: i64,
+    status: &str,
+    next_attempt_at: Option<i64>,
+) {
+    sqlx::query(
+        r#"
+        INSERT INTO upstream_reconciliation_settlements (
+            settlement_key, token_id, period_code, project_id, billing_subject, period_start,
+            period_end, status, next_attempt_at, attempt_count, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, $10)
+        ON CONFLICT (settlement_key) DO UPDATE SET
+            status = EXCLUDED.status,
+            next_attempt_at = EXCLUDED.next_attempt_at
+        "#,
+    )
+    .bind(format!("v1:{token_id}:{period_code}"))
+    .bind(token_id)
+    .bind(period_code)
+    .bind(format!("project:{token_id}"))
+    .bind(format!("token:{token_id}"))
+    .bind(period_end - 3_000)
+    .bind(period_end)
+    .bind(status)
+    .bind(next_attempt_at)
+    .bind(period_end - 1)
+    .execute(pool)
+    .await
+    .expect("seed wake settlement");
+}
+
+async fn seed_wake_backoff(pool: &sqlx::PgPool, key_id: &str, cooldown_until: i64, now: i64) {
+    sqlx::query(
+        r#"
+        INSERT INTO api_key_transient_backoffs (
+            key_id, scope, cooldown_until, retry_after_secs, reason_code,
+            source_request_log_id, created_at, updated_at
+        ) VALUES ($1, 'period_reconciliation', $2, 300, 'upstream429', NULL, $3, $3)
+        "#,
+    )
+    .bind(key_id)
+    .bind(cooldown_until)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("seed wake backoff");
+}
+
+async fn seed_wake_research(
+    pool: &sqlx::PgPool,
+    request_id: &str,
+    token_id: &str,
+    key_id: &str,
+    period_code: &str,
+    created_at: i64,
+    terminal_at: Option<i64>,
+) {
+    sqlx::query(
+        r#"
+        INSERT INTO upstream_reconciliation_research (
+            request_id, token_id, key_id, period_code, created_at, terminal_at, next_poll_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, 0, $5)
+        "#,
+    )
+    .bind(request_id)
+    .bind(token_id)
+    .bind(key_id)
+    .bind(period_code)
+    .bind(created_at)
+    .bind(terminal_at)
+    .execute(pool)
+    .await
+    .expect("seed wake research");
+}
+
+/// Pins the wake time the continuation read model reports for a mixed backlog.
+///
+/// The pre-aggregated key cooldown must beat the settlement retry and the work retry for the
+/// earliest row, every exclusion must hold (completed generation, pending Research), and the
+/// status-gated settlement retry must decide once that row settles.
+#[tokio::test]
+async fn reconciliation_wake_time_aggregates_key_cooldowns_once() {
+    let db_path = reconciliation_test_db_path();
+    let db_string = db_path.to_string_lossy().to_string();
+    let now = local_ts(2026, 7, 15, 12, 0);
+    let (backend_time, _) = BackendTime::manual_from_ts(now);
+    let proxy = TavilyProxy::with_options_and_time(
+        vec![
+            "tvly-wake-decider-slow",
+            "tvly-wake-decider-fast",
+            "tvly-wake-sibling",
+            "tvly-wake-plain",
+        ],
+        "http://127.0.0.1:9",
+        &db_string,
+        TavilyProxyOptions::from_database_path(&db_string),
+        backend_time,
+    )
+    .await
+    .expect("create proxy");
+    let pool = proxy.key_store.pg().expect("pg pool");
+    let key_slow = proxy
+        .add_or_undelete_key("tvly-wake-decider-slow")
+        .await
+        .expect("create slow cooldown key");
+    let key_fast = proxy
+        .add_or_undelete_key("tvly-wake-decider-fast")
+        .await
+        .expect("create fast cooldown key");
+    let key_sibling = proxy
+        .add_or_undelete_key("tvly-wake-sibling")
+        .await
+        .expect("create sibling cooldown key");
+    let key_plain = proxy
+        .add_or_undelete_key("tvly-wake-plain")
+        .await
+        .expect("create uncooldowned key");
+
+    // The legacy source projection is complete; only the durable work rows decide the wake.
+    sqlx::query(
+        "UPDATE upstream_reconciliation_projection_state SET completed = 1, next_retry_at = 0 WHERE id = 'local'",
+    )
+    .execute(pool)
+    .await
+    .expect("complete the legacy source projection");
+
+    let period = "2026-07-15/S1";
+    // Earliest row: the matching key cooldown (now + 400) beats the settlement retry
+    // (now + 200) and the work retry (now + 100); the slower sibling key must not mask it.
+    seed_wake_usage(pool, "wake-decider", &key_slow, period, now - 4_000).await;
+    seed_wake_usage(pool, "wake-decider", &key_fast, period, now - 4_000).await;
+    seed_wake_work(pool, "wake-decider", period, now - 4_000, now + 100, 1, 0).await;
+    seed_wake_settlement(
+        pool,
+        "wake-decider",
+        period,
+        now - 4_000,
+        "pending",
+        Some(now + 200),
+    )
+    .await;
+    seed_wake_backoff(pool, &key_slow, now + 900, now).await;
+    seed_wake_backoff(pool, &key_fast, now + 400, now).await;
+
+    // A second token keeps its own cooldown: now + 700, later than the decider.
+    seed_wake_usage(pool, "wake-sibling", &key_sibling, period, now - 4_000).await;
+    seed_wake_work(pool, "wake-sibling", period, now - 4_000, now + 500, 1, 0).await;
+    seed_wake_backoff(pool, &key_sibling, now + 700, now).await;
+
+    // Rate-limited and waiting settlements retry; the settled row must ignore its stale retry.
+    seed_wake_usage(pool, "wake-rate-limited", &key_plain, period, now - 4_000).await;
+    seed_wake_work(pool, "wake-rate-limited", period, now - 4_000, 0, 1, 0).await;
+    seed_wake_settlement(
+        pool,
+        "wake-rate-limited",
+        period,
+        now - 4_000,
+        "rate_limited",
+        Some(now + 450),
+    )
+    .await;
+    seed_wake_usage(pool, "wake-waiting", &key_plain, period, now - 4_000).await;
+    seed_wake_work(pool, "wake-waiting", period, now - 4_000, 0, 1, 0).await;
+    seed_wake_settlement(
+        pool,
+        "wake-waiting",
+        period,
+        now - 4_000,
+        "waiting",
+        Some(now + 500),
+    )
+    .await;
+    seed_wake_usage(pool, "wake-settled", &key_plain, period, now - 4_000).await;
+    seed_wake_work(pool, "wake-settled", period, now - 4_000, now + 600, 1, 0).await;
+    seed_wake_settlement(
+        pool,
+        "wake-settled",
+        period,
+        now - 4_000,
+        "settled",
+        Some(now + 30),
+    )
+    .await;
+
+    // Pending Research keeps a recent period out of the wake; terminal Research does not.
+    seed_wake_usage(pool, "wake-research-pending", &key_plain, period, now - 100).await;
+    seed_wake_work(
+        pool,
+        "wake-research-pending",
+        period,
+        now - 100,
+        now + 150,
+        1,
+        0,
+    )
+    .await;
+    seed_wake_research(
+        pool,
+        "wake-research-pending-request",
+        "wake-research-pending",
+        &key_plain,
+        period,
+        now - 60,
+        None,
+    )
+    .await;
+    seed_wake_usage(
+        pool,
+        "wake-research-terminal",
+        &key_plain,
+        period,
+        now - 100,
+    )
+    .await;
+    seed_wake_work(
+        pool,
+        "wake-research-terminal",
+        period,
+        now - 100,
+        now + 700,
+        1,
+        0,
+    )
+    .await;
+    seed_wake_research(
+        pool,
+        "wake-research-terminal-request",
+        "wake-research-terminal",
+        &key_plain,
+        period,
+        now - 60,
+        Some(now - 30),
+    )
+    .await;
+
+    // A recent period without pending Research is included through `period_end + 600`.
+    seed_wake_usage(pool, "wake-period-end", &key_plain, period, now - 50).await;
+    seed_wake_work(pool, "wake-period-end", period, now - 50, 0, 1, 0).await;
+
+    // A completed generation must not wake the worker even with the earliest retry.
+    seed_wake_usage(pool, "wake-completed", &key_plain, period, now - 4_000).await;
+    seed_wake_work(pool, "wake-completed", period, now - 4_000, now + 20, 3, 3).await;
+
+    assert_eq!(
+        proxy
+            .key_store
+            .upstream_reconciliation_continuation_at()
+            .await
+            .expect("read aggregated wake time"),
+        Some(now + 400),
+        "the earliest matching key cooldown must decide the wake"
+    );
+
+    // Once the decider settles, the rate-limited settlement retry decides.
+    sqlx::query(
+        "UPDATE upstream_reconciliation_work SET completed_generation = work_generation WHERE token_id = 'wake-decider'",
+    )
+    .execute(pool)
+    .await
+    .expect("settle the decider work row");
+    assert_eq!(
+        proxy
+            .key_store
+            .upstream_reconciliation_continuation_at()
+            .await
+            .expect("read wake time after the decider settles"),
+        Some(now + 450),
+        "the status-gated settlement retry must decide the next wake"
+    );
+
+    // A cooldown belongs to the work identity whose usage names the key. The same token's later
+    // period has no usage row for the cooling key, so it keeps its own retry instead of inheriting
+    // the key-wide cooldown.
+    seed_wake_work(
+        pool,
+        "wake-decider",
+        "2026-07-15/S2",
+        now - 4_000,
+        now + 50,
+        1,
+        0,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE upstream_reconciliation_work SET completed_generation = work_generation \
+         WHERE NOT (token_id = 'wake-decider' AND period_code = '2026-07-15/S2')",
+    )
+    .execute(pool)
+    .await
+    .expect("complete every work row except the period-mismatch case");
+    assert_eq!(
+        proxy
+            .key_store
+            .upstream_reconciliation_continuation_at()
+            .await
+            .expect("read wake time for the period-mismatch case"),
+        Some(now + 50),
+        "a key cooldown must not leak into a period whose usage does not include the key"
+    );
+
+    drop(proxy);
+    let _ = std::fs::remove_file(db_path);
+}

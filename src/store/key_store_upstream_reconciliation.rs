@@ -595,28 +595,32 @@ impl KeyStore {
         let mut session = self.begin_pg_read_session().await?;
         let work_at: Option<i64> = sqlx::query_scalar(
             r#"
+            WITH period_key_cooldowns AS (
+                -- Pre-aggregate the key-scoped cooldown per work identity. Resolving it inside
+                -- the row projection ran this probe once per candidate row (40k+ executions per
+                -- wake read at production size). The join below is evaluated once for the keys
+                -- that are actually cooling down.
+                SELECT u.token_id, u.period_code, MIN(b.cooldown_until) AS cooldown_until
+                FROM core.api_key_transient_backoffs b
+                JOIN core.upstream_reconciliation_usage u
+                  ON u.key_id = b.key_id
+                WHERE b.scope = 'period_reconciliation'
+                  AND b.cooldown_until > $1
+                GROUP BY u.token_id, u.period_code
+            )
             SELECT MIN(GREATEST(
                 w.next_attempt_at,
                 w.period_end + 600,
                 CASE WHEN s.status IN ('pending', 'waiting', 'rate_limited')
                      THEN COALESCE(s.next_attempt_at, 0) ELSE 0 END,
-                COALESCE((
-                    SELECT MIN(b.cooldown_until)
-                    FROM core.api_key_transient_backoffs b
-                    WHERE b.scope = 'period_reconciliation'
-                      AND b.cooldown_until > $1
-                      AND EXISTS (
-                          SELECT 1
-                          FROM core.upstream_reconciliation_usage u
-                          WHERE u.token_id = w.token_id
-                            AND u.period_code = w.period_code
-                            AND u.key_id = b.key_id
-                      )
-                ), 0)
+                COALESCE(c.cooldown_until, 0)
             ))::bigint
             FROM core.upstream_reconciliation_work w
             LEFT JOIN core.upstream_reconciliation_settlements s
               ON s.settlement_key = 'v1:' || w.token_id || ':' || w.period_code
+            LEFT JOIN period_key_cooldowns c
+              ON c.token_id = w.token_id
+             AND c.period_code = w.period_code
             WHERE w.work_generation > w.completed_generation
               AND (
                   w.period_end + 86400 <= $2
