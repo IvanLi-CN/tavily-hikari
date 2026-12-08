@@ -12,7 +12,8 @@
 //! dispatch, so an event emitted from a layer is delivered to `Dispatch::none` and lost.
 //!
 //! Only the query text reaches this module; `sqlx` never formats bind values into it, and the
-//! preview replaces string literals with `?`.
+//! preview replaces single-quoted, escape (`E'...'`, `U&'...'`) and dollar-quoted (`$$...$$`,
+//! `$tag$...$tag$`) literals with `?`.
 
 use std::{fmt, fmt::Write as _, time::Duration};
 
@@ -226,59 +227,182 @@ impl tracing::field::Visit for SlowStatementText {
 /// Collapses whitespace, drops SQL comments and replaces string literals with `?`.
 fn normalize_statement(sql: &str) -> String {
     let mut normalized = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
     let mut pending_space = false;
-    let mut in_string = false;
-    while let Some(ch) = chars.next() {
-        if in_string {
-            if ch == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    chars.next();
-                } else {
-                    in_string = false;
-                }
-            }
+    let mut index = 0;
+    while index < sql.len() {
+        if let Some(prefix_len) = escape_literal_prefix_len(sql, index) {
+            push_redaction(&mut normalized, &mut pending_space);
+            index = skip_quoted(sql, index + prefix_len + 1, true);
             continue;
         }
+        let ch = sql[index..]
+            .chars()
+            .next()
+            .expect("index is a char boundary");
         match ch {
             '\'' => {
-                if pending_space && !normalized.is_empty() {
-                    normalized.push(' ');
-                }
-                pending_space = false;
-                normalized.push('?');
-                in_string = true;
+                push_redaction(&mut normalized, &mut pending_space);
+                index = skip_quoted(sql, index + 1, false);
             }
-            '-' if chars.peek() == Some(&'-') => {
-                for next in chars.by_ref() {
-                    if next == '\n' {
-                        break;
-                    }
+            '$' => {
+                if let Some(delimiter) = dollar_quote_delimiter(sql, index) {
+                    push_redaction(&mut normalized, &mut pending_space);
+                    index = skip_dollar_quoted(sql, index, delimiter);
+                } else {
+                    push_char(&mut normalized, &mut pending_space, ch);
+                    index += ch.len_utf8();
                 }
-                pending_space = true;
             }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut previous = '\0';
-                for next in chars.by_ref() {
-                    if previous == '*' && next == '/' {
-                        break;
-                    }
-                    previous = next;
+            '-' if sql[index..].starts_with("--") => {
+                index += 2;
+                while index < sql.len() && !sql[index..].starts_with('\n') {
+                    index += next_char_len(sql, index);
                 }
                 pending_space = true;
             }
-            ch if ch.is_whitespace() => pending_space = true,
+            '/' if sql[index..].starts_with("/*") => {
+                index = skip_block_comment(sql, index);
+                pending_space = true;
+            }
+            ch if ch.is_whitespace() => {
+                pending_space = true;
+                index += ch.len_utf8();
+            }
             ch => {
-                if pending_space && !normalized.is_empty() {
-                    normalized.push(' ');
-                }
-                pending_space = false;
-                normalized.push(ch);
+                push_char(&mut normalized, &mut pending_space, ch);
+                index += ch.len_utf8();
             }
         }
     }
     normalized
+}
+
+fn push_redaction(normalized: &mut String, pending_space: &mut bool) {
+    if *pending_space && !normalized.is_empty() {
+        normalized.push(' ');
+    }
+    *pending_space = false;
+    normalized.push('?');
+}
+
+fn push_char(normalized: &mut String, pending_space: &mut bool, ch: char) {
+    if *pending_space && !normalized.is_empty() {
+        normalized.push(' ');
+    }
+    *pending_space = false;
+    normalized.push(ch);
+}
+
+/// Length of an escape-string prefix (`E` or `U&`) immediately followed by its opening quote.
+///
+/// The prefix only counts at a token boundary; `nameE'...'` is an identifier followed by a plain
+/// string constant, not an escape string.
+fn escape_literal_prefix_len(sql: &str, index: usize) -> Option<usize> {
+    if preceded_by_identifier_char(sql, index) {
+        return None;
+    }
+    let rest = &sql[index..];
+    if rest.starts_with("E'") || rest.starts_with("e'") {
+        Some(1)
+    } else if rest.starts_with("U&'") || rest.starts_with("u&'") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// Returns the delimiter that opens a dollar-quoted literal at `index`, if one starts there.
+///
+/// `$$` and `$tag$` are literals; `$1` and a bare `$` are not. A tag follows unquoted-identifier
+/// rules and cannot contain `$`, so the next `$` closes the tag.
+fn dollar_quote_delimiter(sql: &str, index: usize) -> Option<&str> {
+    if preceded_by_identifier_char(sql, index) {
+        return None;
+    }
+    let rest = sql[index..].strip_prefix('$')?;
+    let tag_len = rest.find('$')?;
+    let tag = &rest[..tag_len];
+    if tag.is_empty() {
+        return Some(&sql[index..index + 2]);
+    }
+    let mut tag_chars = tag.chars();
+    let first = tag_chars.next()?;
+    if !(first.is_alphabetic() || first == '_') {
+        return None;
+    }
+    if !tag_chars.all(|ch| ch.is_alphanumeric() || ch == '_') {
+        return None;
+    }
+    Some(&sql[index..index + 2 + tag_len])
+}
+
+/// Whether the character before `index` continues an unquoted identifier.
+///
+/// Both escape strings and dollar quotes must start at a token boundary; `foo$tag$` and
+/// `nameE'...'` are identifiers followed by another token, not literal openings.
+fn preceded_by_identifier_char(sql: &str, index: usize) -> bool {
+    sql[..index]
+        .chars()
+        .next_back()
+        .is_some_and(|previous| previous.is_alphanumeric() || previous == '_' || previous == '$')
+}
+
+/// Skips a quoted literal body that starts after its opening quote.
+///
+/// Doubled quotes always escape; backslash escapes are only active for `E'...'`/`U&'...'`.
+/// An unterminated literal consumes the rest of the statement so its content is never previewed.
+fn skip_quoted(sql: &str, mut index: usize, backslash_escapes: bool) -> usize {
+    while index < sql.len() {
+        match sql.as_bytes()[index] {
+            b'\\' if backslash_escapes => {
+                index += 1;
+                if index < sql.len() {
+                    index += next_char_len(sql, index);
+                }
+            }
+            b'\'' => {
+                if sql.as_bytes().get(index + 1) == Some(&b'\'') {
+                    index += 2;
+                } else {
+                    return index + 1;
+                }
+            }
+            _ => index += next_char_len(sql, index),
+        }
+    }
+    sql.len()
+}
+
+fn skip_dollar_quoted(sql: &str, index: usize, delimiter: &str) -> usize {
+    let body_start = index + delimiter.len();
+    sql[body_start..]
+        .find(delimiter)
+        .map_or(sql.len(), |offset| body_start + offset + delimiter.len())
+}
+
+/// Skips a block comment; PostgreSQL block comments nest.
+fn skip_block_comment(sql: &str, index: usize) -> usize {
+    let mut index = index + 2;
+    let mut depth = 1_usize;
+    while index < sql.len() {
+        if sql[index..].starts_with("/*") {
+            depth += 1;
+            index += 2;
+        } else if sql[index..].starts_with("*/") {
+            depth -= 1;
+            index += 2;
+            if depth == 0 {
+                return index;
+            }
+        } else {
+            index += next_char_len(sql, index);
+        }
+    }
+    sql.len()
+}
+
+fn next_char_len(sql: &str, index: usize) -> usize {
+    sql[index..].chars().next().map_or(1, char::len_utf8)
 }
 
 /// Leading keyword, or the top-level verb that follows a `WITH` clause.
@@ -334,7 +458,7 @@ fn is_query_verb(word: &str) -> bool {
 }
 
 fn preview_statement(normalized: &str) -> String {
-    match normalized.char_indices().nth(PREVIEW_LIMIT) {
+    match normalized.char_indices().nth(PREVIEW_LIMIT - 1) {
         Some((index, _)) => {
             let mut preview = normalized[..index].to_owned();
             preview.push('…');
@@ -397,6 +521,87 @@ mod tests {
 
         assert!(!fingerprint.preview.contains("very long"));
         assert!(fingerprint.preview.ends_with('…'));
-        assert!(fingerprint.preview.chars().count() <= 161);
+        assert!(fingerprint.preview.chars().count() <= 160);
+    }
+
+    #[test]
+    fn ordinary_single_quoted_literals_remain_redacted() {
+        let fingerprint =
+            fingerprint_statement("SELECT 'plain secret', 'it''s doubled' FROM request_logs");
+
+        assert_eq!(fingerprint.preview, "SELECT ?, ? FROM request_logs");
+        assert!(!fingerprint.preview.contains("secret"));
+    }
+
+    #[test]
+    fn dollar_quoted_literals_are_redacted() {
+        let fingerprint = fingerprint_statement(
+            "SELECT $$top secret$$, $body$it's \"secret\" with $inner$ tags$body$ \
+             FROM request_logs WHERE token_id = $1",
+        );
+
+        assert_eq!(fingerprint.operation, "SELECT");
+        assert_eq!(
+            fingerprint.preview,
+            "SELECT ?, ? FROM request_logs WHERE token_id = $1"
+        );
+        assert!(!fingerprint.preview.contains("secret"));
+    }
+
+    #[test]
+    fn nested_tagged_dollar_quotes_do_not_end_the_outer_literal() {
+        let fingerprint =
+            fingerprint_statement("SELECT $outer$secret $$ still secret$outer$ AS value");
+
+        assert_eq!(fingerprint.preview, "SELECT ? AS value");
+        assert!(!fingerprint.preview.contains("secret"));
+    }
+
+    #[test]
+    fn escape_string_literals_are_redacted() {
+        let fingerprint = fingerprint_statement(
+            r"SELECT E'it\'s a secret', E'back\\slash secret', 'plain secret' FROM request_logs",
+        );
+
+        assert_eq!(fingerprint.preview, "SELECT ?, ?, ? FROM request_logs");
+        assert!(!fingerprint.preview.contains("secret"));
+    }
+
+    #[test]
+    fn unicode_escape_string_literals_are_redacted() {
+        let fingerprint =
+            fingerprint_statement(r"SELECT U&'d\0061t\+000061 secret' FROM request_logs");
+
+        assert_eq!(fingerprint.preview, "SELECT ? FROM request_logs");
+        assert!(!fingerprint.preview.contains("secret"));
+    }
+
+    #[test]
+    fn hash_is_stable_across_dollar_and_escape_literal_values() {
+        let first = fingerprint_statement(
+            "SELECT $$alpha$$, $tag$beta$tag$, E'gamma\\'s' FROM request_logs WHERE id = $1",
+        );
+        let second = fingerprint_statement(
+            "SELECT $$delta$$, $tag$epsilon$tag$, E'zeta\\\\' FROM request_logs WHERE id = $1",
+        );
+
+        assert_eq!(first.hash, second.hash);
+        assert_eq!(first.preview, second.preview);
+    }
+
+    #[test]
+    fn preview_stays_single_line_and_bounded_with_literal_forms() {
+        let columns = (0..40)
+            .map(|index| format!("column_name_{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let fingerprint = fingerprint_statement(&format!(
+            "SELECT $$secret\nvalue$$, E'secret\\nvalue', 'secret', {columns} FROM request_logs"
+        ));
+
+        assert!(fingerprint.preview.chars().count() <= 160);
+        assert!(!fingerprint.preview.contains('\n'));
+        assert!(fingerprint.preview.ends_with('…'));
+        assert!(!fingerprint.preview.contains("secret"));
     }
 }
