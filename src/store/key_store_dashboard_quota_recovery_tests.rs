@@ -1,6 +1,7 @@
 use tempfile::{TempDir, tempdir};
 
 const DASHBOARD_QUOTA_RECOVERY_TEST_KEY_ID: &str = "dashboard-quota-recovery-key";
+const DASHBOARD_QUOTA_RECOVERY_TEST_PRE_WINDOW_SECS: i64 = 24 * 60 * 60;
 
 async fn dashboard_quota_recovery_store() -> (TempDir, std::sync::Arc<KeyStore>, SummaryWindowBounds)
 {
@@ -93,6 +94,30 @@ async fn insert_dashboard_quota_recovery_key(store: &KeyStore, key_id: &str) {
     .expect("insert quota recovery key");
 }
 
+async fn insert_dashboard_quota_recovery_bulk_samples(
+    store: &KeyStore,
+    captured_at: i64,
+    count: i64,
+    starting_remaining: i64,
+) {
+    sqlx::query(
+        r#"
+        INSERT INTO api_key_quota_sync_samples (
+            key_id, quota_limit, quota_remaining, captured_at, source
+        )
+        SELECT $1, 1000, $2 - g, $3, 'test'
+        FROM generate_series(1, $4) AS g
+        "#,
+    )
+    .bind(DASHBOARD_QUOTA_RECOVERY_TEST_KEY_ID)
+    .bind(starting_remaining)
+    .bind(captured_at)
+    .bind(count)
+    .execute(store.pg().expect("pg pool"))
+    .await
+    .expect("insert bulk quota samples");
+}
+
 async fn seed_dashboard_quota_recovery_samples(store: &KeyStore, sample_count: i64) {
     insert_dashboard_quota_recovery_sample(store, 100, 1_000).await;
     for offset in 0..sample_count {
@@ -133,7 +158,7 @@ async fn dashboard_quota_recovery_resumes_a_private_draft_after_native_deadline(
 async fn dashboard_quota_recovery_resumes_after_one_backend_second() {
     let (backend_time, _manual_time) = BackendTime::manual_from_ts(1_700_000_000);
     let (_temp_dir, store, bounds) = dashboard_quota_recovery_store_with_time(backend_time).await;
-    seed_dashboard_quota_recovery_samples(&store, 31).await;
+    insert_dashboard_quota_recovery_bulk_samples(&store, 500, 1_025, 2_000).await;
     let select_trace = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let recovery_store = std::sync::Arc::clone(&store);
     let recovery_trace = std::sync::Arc::clone(&select_trace);
@@ -155,7 +180,7 @@ async fn dashboard_quota_recovery_resumes_after_one_backend_second() {
         started_at.elapsed() >= Duration::from_millis(900),
         "recovery must yield for the one-second resume delay",
     );
-    assert_eq!(recovered.snapshot.month.upstream_actual_credits, 31);
+    assert_eq!(recovered.snapshot.month.upstream_actual_credits, 1_024);
     let select_trace = select_trace.lock().expect("quota recovery select trace");
     assert!(select_trace.len() >= 2, "recovery must use more than one round");
     assert!(select_trace.iter().all(|count| *count <= 8));
@@ -214,9 +239,9 @@ async fn dashboard_quota_source_probe_defers_after_future_page_budget() {
 }
 
 #[tokio::test]
-async fn dashboard_quota_recovery_paginates_an_exact_multi_page_window() {
+async fn dashboard_quota_recovery_paginates_and_excludes_samples_after_today_end() {
     let (_temp_dir, store, bounds) = dashboard_quota_recovery_store().await;
-    seed_dashboard_quota_recovery_samples(&store, 65).await;
+    insert_dashboard_quota_recovery_bulk_samples(&store, 500, 1_025, 2_000).await;
     for offset in 0..33 {
         insert_dashboard_quota_recovery_sample(&store, 1_000 + offset, 934 - offset).await;
     }
@@ -226,9 +251,11 @@ async fn dashboard_quota_recovery_paginates_an_exact_multi_page_window() {
         .await
         .expect("recover every bounded quota page");
 
-    assert_eq!(model.watermark.source_id, 66);
-    assert_eq!(model.snapshot.month.upstream_actual_credits, 65);
-    assert_eq!(model.snapshot.month.latest_sync_at, Some(564));
+    assert_eq!(model.watermark.source_id, 1_025);
+    assert_eq!(model.watermark.source_captured_at, 500);
+    assert_eq!(model.watermark.source_count, 1_025);
+    assert_eq!(model.snapshot.month.upstream_actual_credits, 1_024);
+    assert_eq!(model.snapshot.month.latest_sync_at, Some(500));
     assert_eq!(model.snapshot.month.sampled_key_count, 1);
     assert_eq!(model.snapshot.month.stale_key_count, 3);
 }
@@ -249,7 +276,7 @@ async fn dashboard_quota_recovery_uses_history_only_for_missing_pre_window_basel
     // the indexed historical fallback before deciding whether it is empty.
     let historical_at = bounds
         .yesterday_start
-        .saturating_sub(DASHBOARD_QUOTA_RECOVERY_PRE_WINDOW_SECS)
+        .saturating_sub(DASHBOARD_QUOTA_RECOVERY_TEST_PRE_WINDOW_SECS)
         .saturating_sub(1);
     insert_dashboard_quota_recovery_sample_for_key(&store, key_b, historical_at, 2_000).await;
     insert_dashboard_quota_recovery_sample_for_key(&store, key_b, 500, 1_950).await;
@@ -272,7 +299,7 @@ async fn dashboard_quota_recovery_uses_history_only_for_missing_pre_window_basel
 }
 
 #[tokio::test]
-async fn dashboard_quota_recovery_resumes_a_multi_page_baseline_position() {
+async fn dashboard_quota_recovery_uses_the_latest_duplicate_pre_window_baseline() {
     let (_temp_dir, store, bounds) = dashboard_quota_recovery_store().await;
     for offset in 0..40_i64 {
         insert_dashboard_quota_recovery_sample(
@@ -619,5 +646,174 @@ fn assert_dashboard_quota_recovery_index_plan(plan: &str, index: &str, label: &s
     assert!(
         !plan.contains("USE TEMP B-TREE"),
         "{label} sorted outside its keyset index: {plan}"
+    );
+}
+
+#[tokio::test]
+async fn dashboard_quota_recovery_window_totals_and_watermark_are_preserved() {
+    let (_temp_dir, store, bounds) = dashboard_quota_recovery_store().await;
+    let key_b = "dashboard-quota-recovery-key-b";
+    let key_c = "dashboard-quota-recovery-key-c";
+    let key_d = "dashboard-quota-recovery-key-d";
+    let key_e = "dashboard-quota-recovery-key-e";
+    for key in [key_b, key_c, key_d, key_e] {
+        insert_dashboard_quota_recovery_key(&store, key).await;
+    }
+
+    // Key A: bounded predecessor plus samples in yesterday and today.
+    insert_dashboard_quota_recovery_sample(&store, -100, 1_000).await;
+    insert_dashboard_quota_recovery_sample(&store, 500, 990).await;
+    insert_dashboard_quota_recovery_sample(&store, 700, 980).await;
+    insert_dashboard_quota_recovery_sample(&store, 800, 970).await;
+    insert_dashboard_quota_recovery_sample(&store, 900, 960).await;
+
+    // Key B: a predecessor older than the 24h pre-window probe must still be used.
+    let historical_at = bounds
+        .yesterday_start
+        .saturating_sub(DASHBOARD_QUOTA_RECOVERY_TEST_PRE_WINDOW_SECS)
+        .saturating_sub(1);
+    insert_dashboard_quota_recovery_sample_for_key(&store, key_b, historical_at, 2_000).await;
+    insert_dashboard_quota_recovery_sample_for_key(&store, key_b, 600, 1_990).await;
+    insert_dashboard_quota_recovery_sample_for_key(&store, key_b, 800, 1_980).await;
+
+    // Key C: no predecessor; it contributes no charge but still counts as sampled.
+    insert_dashboard_quota_recovery_sample_for_key(&store, key_c, 850, 500).await;
+
+    // Key D: the sample at `today_end` is outside every window.
+    insert_dashboard_quota_recovery_sample_for_key(&store, key_d, 950, 100).await;
+    insert_dashboard_quota_recovery_sample_for_key(&store, key_d, 1_000, 50).await;
+
+    // Key E: duplicate timestamps fold into one chronological group.
+    insert_dashboard_quota_recovery_sample_for_key(&store, key_e, -100, 1_000).await;
+    insert_dashboard_quota_recovery_sample_for_key(&store, key_e, 900, 990).await;
+    insert_dashboard_quota_recovery_sample_for_key(&store, key_e, 900, 985).await;
+
+    let model = store
+        .fetch_dashboard_quota_charge_read_model(bounds, 3)
+        .await
+        .expect("recover the windowed quota model");
+
+    assert!(model.has_same_windows(bounds));
+    assert_eq!(model.snapshot.month.upstream_actual_credits, 75);
+    assert_eq!(model.snapshot.today.upstream_actual_credits, 45);
+    assert_eq!(model.snapshot.yesterday.upstream_actual_credits, 30);
+    assert_eq!(model.snapshot.month.sampled_key_count, 5);
+    assert_eq!(model.snapshot.today.sampled_key_count, 5);
+    assert_eq!(model.snapshot.yesterday.sampled_key_count, 2);
+    assert_eq!(model.snapshot.month.latest_sync_at, Some(950));
+    assert_eq!(model.snapshot.today.latest_sync_at, Some(950));
+    assert_eq!(model.snapshot.yesterday.latest_sync_at, Some(700));
+    assert_eq!(model.snapshot.month.stale_key_count, 3);
+    assert_eq!(model.watermark.source_captured_at, 950);
+    assert_eq!(
+        model.watermark,
+        store
+            .fetch_dashboard_quota_sample_watermark(bounds.today_end)
+            .await
+            .expect("read the source watermark"),
+    );
+}
+
+#[tokio::test]
+async fn dashboard_quota_recovery_cold_path_uses_bounded_selects() {
+    let (_temp_dir, store, bounds) = dashboard_quota_recovery_store().await;
+    insert_dashboard_quota_recovery_bulk_samples(&store, 500, 1_025, 2_000).await;
+    let select_trace = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let model = with_dashboard_quota_recovery_select_trace(
+        std::sync::Arc::clone(&select_trace),
+        store.fetch_dashboard_quota_charge_read_model(bounds, 0),
+    )
+    .await
+    .expect("recover a multi-page window with batched baselines");
+
+    assert_eq!(model.snapshot.month.upstream_actual_credits, 1_024);
+    assert_eq!(model.snapshot.month.sampled_key_count, 1);
+    assert_eq!(model.watermark.source_id, 1_025);
+    assert_eq!(model.watermark.source_captured_at, 500);
+    let select_trace = select_trace.lock().expect("quota recovery select trace");
+    assert!(
+        select_trace.iter().all(|count| *count <= 8),
+        "every recovery round must start at most eight SELECTs: {select_trace:?}",
+    );
+    assert!(
+        select_trace.iter().sum::<usize>() <= 16,
+        "cold recovery must batch pages and baselines instead of probing each Key: {select_trace:?}",
+    );
+    assert!(
+        select_trace.len() <= 4,
+        "cold recovery must not spend a round per page: {select_trace:?}",
+    );
+}
+
+async fn seed_dashboard_quota_recovery_production_shape(store: &KeyStore) -> i64 {
+    const KEY_COUNT: i64 = 491;
+    const SAMPLE_COUNT: i64 = 25;
+    sqlx::query(
+        r#"
+        INSERT INTO api_keys (id, api_key, status, created_at, status_changed_at)
+        SELECT 'bench-key-' || g, 'tvly-bench-key-' || g, 'active', 0, 0
+        FROM generate_series(1, $1) AS g
+        "#,
+    )
+    .bind(KEY_COUNT)
+    .execute(store.pg().expect("pg pool"))
+    .await
+    .expect("seed bench keys");
+    sqlx::query(
+        r#"
+        INSERT INTO api_key_quota_sync_samples (
+            key_id, quota_limit, quota_remaining, captured_at, source
+        )
+        SELECT 'bench-key-' || k, 1000, 1000, -100, 'test'
+        FROM generate_series(1, $1) AS k
+        "#,
+    )
+    .bind(KEY_COUNT)
+    .execute(store.pg().expect("pg pool"))
+    .await
+    .expect("seed bench baselines");
+    sqlx::query(
+        r#"
+        INSERT INTO api_key_quota_sync_samples (
+            key_id, quota_limit, quota_remaining, captured_at, source
+        )
+        SELECT 'bench-key-' || k, 1000, 1000 - s, 500 + (s * 19) + (k % 19), 'test'
+        FROM generate_series(1, $1) AS k, generate_series(1, $2) AS s
+        "#,
+    )
+    .bind(KEY_COUNT)
+    .bind(SAMPLE_COUNT)
+    .execute(store.pg().expect("pg pool"))
+    .await
+    .expect("seed bench samples");
+    KEY_COUNT * (SAMPLE_COUNT + 1)
+}
+
+#[tokio::test]
+#[ignore = "manual cold-path measurement"]
+async fn measure_dashboard_quota_recovery_cold_path() {
+    let (_temp_dir, store, bounds) = dashboard_quota_recovery_store().await;
+    let seeded = seed_dashboard_quota_recovery_production_shape(&store).await;
+    let select_trace = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let started_at = tokio::time::Instant::now();
+    let model = with_dashboard_quota_recovery_select_trace(
+        std::sync::Arc::clone(&select_trace),
+        store.fetch_dashboard_quota_charge_read_model(bounds, 0),
+    )
+    .await
+    .expect("recover the production-shaped quota window");
+    let elapsed = started_at.elapsed();
+    let select_trace = select_trace.lock().expect("quota recovery select trace");
+    assert_eq!(model.snapshot.month.sampled_key_count, 491);
+    assert_eq!(model.snapshot.month.upstream_actual_credits, 491 * 25);
+    assert_eq!(model.watermark.source_id, seeded);
+    std::eprintln!(
+        "cold_path seeded={seeded} rounds={} selects={} elapsed={:?} month_credits={} sampled_keys={} watermark={:?}",
+        select_trace.len(),
+        select_trace.iter().sum::<usize>(),
+        elapsed,
+        model.snapshot.month.upstream_actual_credits,
+        model.snapshot.month.sampled_key_count,
+        model.watermark,
     );
 }

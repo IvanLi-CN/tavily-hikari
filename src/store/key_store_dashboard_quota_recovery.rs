@@ -15,25 +15,8 @@ struct DashboardQuotaRecoveryDraft {
 struct DashboardQuotaRecoveryPageDraft {
     samples: Vec<DashboardQuotaSample>,
     baseline_keys: Vec<String>,
-    next_baseline_index: usize,
-    baselines: Vec<(String, Option<DashboardQuotaSample>)>,
-    baseline_query: Option<DashboardQuotaRecoveryBaselineDraft>,
-}
-
-#[derive(Debug)]
-struct DashboardQuotaRecoveryBaselineDraft {
-    key_id: String,
-    phase: DashboardQuotaRecoveryBaselinePhase,
-    captured_at: Option<i64>,
-    after_id: i64,
-    latest_sample: Option<DashboardQuotaSample>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DashboardQuotaRecoveryBaselinePhase {
-    PreWindowTimestamp,
-    HistoricalTimestamp,
-    Samples,
+    /// `None` until the batched predecessor probe for this page has run.
+    baselines: Option<Vec<(String, Option<DashboardQuotaSample>)>>,
 }
 
 #[derive(Debug)]
@@ -67,13 +50,6 @@ impl DashboardQuotaRecoveryRoundBudget {
 
 enum DashboardQuotaRecoveryQuery<T> {
     Complete(T),
-    Continue,
-    Deferred,
-}
-
-enum DashboardQuotaRecoveryBaselineStep {
-    Complete(Option<DashboardQuotaSample>),
-    Advance,
     Continue,
     Deferred,
 }
@@ -371,79 +347,51 @@ impl KeyStore {
                 draft.current_page = Some(DashboardQuotaRecoveryPageDraft {
                     samples,
                     baseline_keys,
-                    next_baseline_index: 0,
-                    baselines: Vec::new(),
-                    baseline_query: None,
+                    baselines: None,
                 });
             }
 
-            let needs_baseline = draft
+            let baselines_pending = draft
                 .current_page
                 .as_ref()
-                .is_some_and(|page| page.next_baseline_index < page.baseline_keys.len());
-            if needs_baseline {
-                if draft
+                .is_some_and(|page| page.baselines.is_none());
+            if baselines_pending {
+                let baseline_keys = draft
                     .current_page
                     .as_ref()
-                    .is_some_and(|page| page.baseline_query.is_none())
-                {
-                    let page = draft
-                        .current_page
-                        .as_mut()
-                        .expect("quota recovery page is present");
-                    let key_id = page.baseline_keys[page.next_baseline_index].clone();
-                    page.baseline_query = Some(DashboardQuotaRecoveryBaselineDraft {
-                        key_id,
-                        phase: DashboardQuotaRecoveryBaselinePhase::PreWindowTimestamp,
-                        captured_at: None,
-                        after_id: 0,
-                        latest_sample: None,
-                    });
-                }
-
-                let baseline_step = {
-                    let page = draft
-                        .current_page
-                        .as_mut()
-                        .expect("quota recovery page is present");
-                    let baseline = page
-                        .baseline_query
-                        .as_mut()
-                        .expect("quota recovery baseline query is present");
-                    self.fetch_dashboard_quota_recovery_baseline_step(
-                        sample_window_start,
-                        draft.target_source_id,
-                        baseline,
-                        budget,
-                    )
-                    .await?
+                    .expect("quota recovery page is present")
+                    .baseline_keys
+                    .clone();
+                let baselines = if baseline_keys.is_empty() {
+                    Vec::new()
+                } else {
+                    match self
+                        .fetch_dashboard_quota_recovery_baselines_for_recovery(
+                            sample_window_start,
+                            draft.target_source_id,
+                            baseline_keys,
+                            budget,
+                        )
+                        .await?
+                    {
+                        DashboardQuotaRecoveryQuery::Complete(baselines) => baselines,
+                        DashboardQuotaRecoveryQuery::Continue => {
+                            return Ok(DashboardQuotaRecoveryRoundResult::status(
+                                DashboardQuotaRecoveryRoundStatus::Continue,
+                            ));
+                        }
+                        DashboardQuotaRecoveryQuery::Deferred => {
+                            return Ok(DashboardQuotaRecoveryRoundResult::status(
+                                DashboardQuotaRecoveryRoundStatus::Deferred,
+                            ));
+                        }
+                    }
                 };
-                match baseline_step {
-                    DashboardQuotaRecoveryBaselineStep::Complete(baseline) => {
-                        let page = draft
-                            .current_page
-                            .as_mut()
-                            .expect("quota recovery page is present");
-                        let baseline_query = page
-                            .baseline_query
-                            .take()
-                            .expect("quota recovery baseline query is present");
-                        page.baselines.push((baseline_query.key_id, baseline));
-                        page.next_baseline_index = page.next_baseline_index.saturating_add(1);
-                    }
-                    DashboardQuotaRecoveryBaselineStep::Advance => continue,
-                    DashboardQuotaRecoveryBaselineStep::Continue => {
-                        return Ok(DashboardQuotaRecoveryRoundResult::status(
-                            DashboardQuotaRecoveryRoundStatus::Continue,
-                        ));
-                    }
-                    DashboardQuotaRecoveryBaselineStep::Deferred => {
-                        return Ok(DashboardQuotaRecoveryRoundResult::status(
-                            DashboardQuotaRecoveryRoundStatus::Deferred,
-                        ));
-                    }
-                }
-                continue;
+                draft
+                    .current_page
+                    .as_mut()
+                    .expect("quota recovery page is present")
+                    .baselines = Some(baselines);
             }
 
             let page = draft
@@ -457,7 +405,12 @@ impl KeyStore {
             if page_is_terminal {
                 draft.terminal_page_staged = true;
             }
-            draft.model.stage_recovery_page_desc(&page.baselines, &page.samples);
+            let baselines = page
+                .baselines
+                .expect("quota recovery page baselines are loaded");
+            draft
+                .model
+                .stage_recovery_page_desc(&baselines, &page.samples);
             #[cfg(debug_assertions)]
             self.wait_for_dashboard_overview_read_pause_if_installed().await;
 
@@ -740,136 +693,75 @@ impl KeyStore {
             .map_err(ProxyError::Database)
     }
 
-    async fn fetch_dashboard_quota_recovery_baseline_step(
+    /// Resolves the newest predecessor sample for every Key that entered the window on this
+    /// page. One set-based probe replaces the previous three-per-Key timestamp/sample walks;
+    /// the covering `(key_id, captured_at DESC, id DESC)` index makes each lateral lookup
+    /// index-only.
+    async fn fetch_dashboard_quota_recovery_baselines_for_recovery(
         &self,
         sample_window_start: i64,
         target_source_id: i64,
-        baseline: &mut DashboardQuotaRecoveryBaselineDraft,
+        key_ids: Vec<String>,
         budget: &mut DashboardQuotaRecoveryRoundBudget,
-    ) -> Result<DashboardQuotaRecoveryBaselineStep, ProxyError> {
-        self.fetch_dashboard_quota_recovery_baseline_step_pg(sample_window_start, target_source_id, baseline, budget).await
-    }
-
-    async fn fetch_dashboard_quota_recovery_baseline_step_pg(
-        &self,
-        sample_window_start: i64,
-        target_source_id: i64,
-        baseline: &mut DashboardQuotaRecoveryBaselineDraft,
-        budget: &mut DashboardQuotaRecoveryRoundBudget,
-    ) -> Result<DashboardQuotaRecoveryBaselineStep, ProxyError> {
-        match baseline.phase {
-            DashboardQuotaRecoveryBaselinePhase::PreWindowTimestamp
-            | DashboardQuotaRecoveryBaselinePhase::HistoricalTimestamp => {
-                if !budget.start_select() {
-                    return Ok(DashboardQuotaRecoveryBaselineStep::Continue);
-                }
-                let lower_bound = match baseline.phase {
-                    DashboardQuotaRecoveryBaselinePhase::PreWindowTimestamp => sample_window_start
-                        .saturating_sub(DASHBOARD_QUOTA_RECOVERY_PRE_WINDOW_SECS),
-                    DashboardQuotaRecoveryBaselinePhase::HistoricalTimestamp => i64::MIN,
-                    DashboardQuotaRecoveryBaselinePhase::Samples => unreachable!(),
-                };
-                let query_result = sqlx::query_scalar::<_, i64>(
-                    r#"
-                    SELECT captured_at
-                    FROM core.api_key_quota_sync_samples
-                    WHERE key_id = $1
-                      AND captured_at >= $2
-                      AND captured_at < $3
-                      AND id <= $4
-                    ORDER BY captured_at DESC
-                    LIMIT $5
-                    "#,
-                )
-                .bind(&baseline.key_id)
-                .bind(lower_bound)
-                .bind(sample_window_start)
-                .bind(target_source_id)
-                .bind(1_i64)
-                .fetch_optional(self.pg()?)
-                .await;
-                let captured_at = query_result.map_err(ProxyError::Database);
-                let captured_at = match captured_at {
-                    Ok(captured_at) => captured_at,
-                    Err(error) if dashboard_quota_read_was_deferred(&error) => {
-                        return Ok(DashboardQuotaRecoveryBaselineStep::Deferred);
-                    }
-                    Err(error) => return Err(error),
-                };
-                if let Some(captured_at) = captured_at {
-                    baseline.captured_at = Some(captured_at);
-                    baseline.after_id = 0;
-                    baseline.phase = DashboardQuotaRecoveryBaselinePhase::Samples;
-                    return Ok(DashboardQuotaRecoveryBaselineStep::Advance);
-                }
-                if baseline.phase == DashboardQuotaRecoveryBaselinePhase::PreWindowTimestamp {
-                    baseline.phase = DashboardQuotaRecoveryBaselinePhase::HistoricalTimestamp;
-                    return Ok(DashboardQuotaRecoveryBaselineStep::Advance);
-                }
-                Ok(DashboardQuotaRecoveryBaselineStep::Complete(
-                    baseline.latest_sample.take(),
-                ))
-            }
-            DashboardQuotaRecoveryBaselinePhase::Samples => {
-                if !budget.start_select() {
-                    return Ok(DashboardQuotaRecoveryBaselineStep::Continue);
-                }
-                let captured_at = baseline
-                    .captured_at
-                    .expect("sample baseline phase has a timestamp");
-                let query_result = sqlx::query(
-                    r#"
-                    SELECT id, key_id, quota_remaining, captured_at
-                    FROM core.api_key_quota_sync_samples
-                    WHERE key_id = $1
-                      AND captured_at = $2
-                      AND id > $3
-                      AND id <= $4
-                    ORDER BY id ASC
-                    LIMIT $5
-                    "#,
-                )
-                .bind(&baseline.key_id)
-                .bind(captured_at)
-                .bind(baseline.after_id)
-                .bind(target_source_id)
-                .bind(DASHBOARD_QUOTA_RECOVERY_PAGE_SIZE)
-                .fetch_all(self.pg()?)
-                .await;
-                let rows = match query_result.map_err(ProxyError::Database) {
-                    Ok(rows) => rows,
-                    Err(error) if dashboard_quota_read_was_deferred(&error) => {
-                        return Ok(DashboardQuotaRecoveryBaselineStep::Deferred);
-                    }
-                    Err(error) => return Err(error),
-                };
-                let samples = rows
-                    .into_iter()
-                    .map(|row| {
-                        Ok::<_, sqlx::Error>(DashboardQuotaSample {
-                            id: row.try_get("id")?,
-                            key_id: row.try_get("key_id")?,
-                            quota_remaining: row.try_get("quota_remaining")?,
-                            captured_at: row.try_get("captured_at")?,
-                            previous_quota_remaining: None,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let Some(last_sample) = samples.last().cloned() else {
-                    return Ok(DashboardQuotaRecoveryBaselineStep::Complete(
-                        baseline.latest_sample.take(),
-                    ));
-                };
-                baseline.after_id = last_sample.id;
-                baseline.latest_sample = Some(last_sample);
-                if samples.len() < DASHBOARD_QUOTA_RECOVERY_PAGE_SIZE as usize {
-                    return Ok(DashboardQuotaRecoveryBaselineStep::Complete(
-                        baseline.latest_sample.take(),
-                    ));
-                }
-                Ok(DashboardQuotaRecoveryBaselineStep::Advance)
-            }
+    ) -> Result<
+        DashboardQuotaRecoveryQuery<Vec<(String, Option<DashboardQuotaSample>)>>,
+        ProxyError,
+    > {
+        if !budget.start_select() {
+            return Ok(DashboardQuotaRecoveryQuery::Continue);
         }
+        let query_result = sqlx::query(
+            r#"
+            SELECT requested.key_id AS requested_key_id,
+                   baseline.id AS baseline_id,
+                   baseline.key_id AS baseline_key_id,
+                   baseline.quota_remaining AS baseline_quota_remaining,
+                   baseline.captured_at AS baseline_captured_at
+            FROM unnest($1::text[]) WITH ORDINALITY AS requested(key_id, ord)
+            LEFT JOIN LATERAL (
+                SELECT candidate.id, candidate.key_id, candidate.quota_remaining,
+                       candidate.captured_at
+                FROM core.api_key_quota_sync_samples candidate
+                WHERE candidate.key_id = requested.key_id
+                  AND candidate.captured_at < $2
+                  AND candidate.id <= $3
+                ORDER BY candidate.captured_at DESC, candidate.id DESC
+                LIMIT 1
+            ) baseline ON true
+            ORDER BY requested.ord
+            "#,
+        )
+        .bind(key_ids)
+        .bind(sample_window_start)
+        .bind(target_source_id)
+        .fetch_all(self.pg()?)
+        .await;
+        let rows = match query_result.map_err(ProxyError::Database) {
+            Ok(rows) => rows,
+            Err(error) if dashboard_quota_read_was_deferred(&error) => {
+                return Ok(DashboardQuotaRecoveryQuery::Deferred);
+            }
+            Err(error) => return Err(error),
+        };
+        rows.into_iter()
+            .map(|row| {
+                let requested_key_id: String = row.try_get("requested_key_id")?;
+                let baseline_id: Option<i64> = row.try_get("baseline_id")?;
+                let baseline = match baseline_id {
+                    Some(id) => Some(DashboardQuotaSample {
+                        id,
+                        key_id: row.try_get("baseline_key_id")?,
+                        quota_remaining: row.try_get("baseline_quota_remaining")?,
+                        captured_at: row.try_get("baseline_captured_at")?,
+                        previous_quota_remaining: None,
+                    }),
+                    None => None,
+                };
+                Ok((requested_key_id, baseline))
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map(DashboardQuotaRecoveryQuery::Complete)
+            .map_err(ProxyError::Database)
     }
 }
 
