@@ -1118,6 +1118,83 @@ async fn admin_alerts_canonical_groups_keeps_a_staged_build_when_the_source_fenc
     let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
 }
 
+/// The warm controller reads the default Events page from the published canonical build
+/// instead of the live projection, so a projection slice that lands after the build started
+/// cannot mix a newer Events page with the older Catalog and Groups snapshot.
+#[tokio::test]
+async fn canonical_warm_events_stay_on_the_published_build_generation() {
+    let db_path = temp_db_path("alert-canonical-events-generation-pin");
+    let db_string = db_path.to_string_lossy().to_string();
+    let now = 1_752_555_200;
+    let (backend_time, _) = BackendTime::manual_from_ts(now);
+    let proxy = TavilyProxy::with_options_and_time(
+        vec!["tvly-alert-canonical-events-generation-pin".to_string()],
+        DEFAULT_UPSTREAM,
+        &db_string,
+        TavilyProxyOptions::from_database_path(&db_string),
+        backend_time,
+    )
+    .await
+    .expect("create proxy");
+
+    insert_projected_rate_limit_alert(&proxy, "canonical-events-pin-old", now).await;
+    advance_alert_projection_until(&proxy, 1).await;
+    let published = warm_canonical_alert_groups_until_published(&proxy).await;
+    assert_eq!(published.total, 1);
+    let build_generation: i64 = sqlx::query_scalar(
+        "SELECT active_generation FROM observability.admin_alert_canonical_groups_state \
+          WHERE singleton = 1",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read the published canonical generation");
+    let pinned_before = proxy
+        .key_store
+        .fetch_admin_alert_events_page_for_canonical_snapshot(build_generation, 1, 20)
+        .await
+        .expect("read the canonical Events page");
+    assert_eq!(pinned_before.total, 1);
+
+    insert_projected_rate_limit_alert(&proxy, "canonical-events-pin-new", now + 1).await;
+    advance_alert_projection_until(&proxy, 2).await;
+
+    let live = proxy
+        .key_store
+        .fetch_default_projected_alert_events_page()
+        .await
+        .expect("read the live projection page");
+    assert_eq!(
+        live.total, 2,
+        "the live projection advanced past the published build"
+    );
+    let pinned_after = proxy
+        .key_store
+        .fetch_admin_alert_events_page_for_canonical_snapshot(build_generation, 1, 20)
+        .await
+        .expect("read the pinned canonical Events page");
+    assert_eq!(
+        pinned_after.total, 1,
+        "the warm Events value must stay on the published canonical build"
+    );
+    assert_eq!(
+        pinned_after
+            .items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>(),
+        pinned_before
+            .items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>()
+    );
+
+    drop(proxy);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+}
+
 #[tokio::test]
 async fn admin_alerts_canonical_groups_resets_legacy_rowid_cursor_before_resume() {
     let db_path = temp_db_path("alert-canonical-groups-legacy-cursor");

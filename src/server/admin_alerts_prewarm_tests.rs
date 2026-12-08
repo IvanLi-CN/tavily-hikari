@@ -1,7 +1,7 @@
 use super::{
-    ADMIN_ALERTS_PREWARM_MIN_INTERVAL, AdminAlertsReadCacheValue, AlertCatalog,
-    DashboardOverviewCacheState, PaginatedAlertEvents, PaginatedAlertGroups,
-    publish_admin_alerts_canonical_into_cache,
+    ADMIN_ALERTS_PREWARM_MIN_INTERVAL, AdminAlertsCanonicalToken, AdminAlertsReadCacheValue,
+    AlertCatalog, DashboardOverviewCacheState, PaginatedAlertEvents, PaginatedAlertGroups,
+    default_admin_alert_cache_key, publish_admin_alerts_canonical_into_cache,
 };
 
 fn empty_catalog() -> AlertCatalog {
@@ -173,43 +173,129 @@ async fn cancelled_admin_alerts_flight_releases_its_owner() {
     assert!(!cache.lock().await.admin_alerts_prewarm_in_flight);
 }
 
+fn canonical_token(
+    generation: u64,
+    build_generation: i64,
+    source_fence: (i64, i64),
+) -> AdminAlertsCanonicalToken {
+    AdminAlertsCanonicalToken {
+        generation,
+        build_generation,
+        source_fence,
+    }
+}
+
+fn publish_canonical_triple(
+    cache: &mut DashboardOverviewCacheState,
+    token: AdminAlertsCanonicalToken,
+    observed_at: i64,
+) {
+    publish_admin_alerts_canonical_into_cache(
+        cache,
+        token,
+        observed_at,
+        tokio::time::Instant::now(),
+        empty_catalog(),
+        empty_events(),
+        empty_groups(),
+    );
+}
+
 #[test]
-fn canonical_publish_rejects_a_snapshot_after_projection_advance() {
+fn canonical_publish_accepts_a_durably_fenced_snapshot_after_projection_advance() {
+    // The build captured generation 1, then one projection slice advanced the live
+    // counter to 2 before the publish. The durable snapshot is still consistent, so
+    // the publish must go through instead of deferring forever under steady traffic.
     let mut cache = DashboardOverviewCacheState {
         alert_projection_generation: 2,
         ..Default::default()
     };
 
-    assert!(!publish_admin_alerts_canonical_into_cache(
-        &mut cache,
-        1,
-        123,
-        tokio::time::Instant::now(),
-        empty_catalog(),
-        empty_events(),
-        empty_groups(),
-    ));
-    assert!(cache.admin_alerts.entries.is_empty(), "a stale build must not publish any key");
-    assert!(
-        publish_admin_alerts_canonical_into_cache(
-            &mut cache,
-            2,
-            124,
-            tokio::time::Instant::now(),
-            empty_catalog(),
-            empty_events(),
-            empty_groups(),
-        ),
-        "only a snapshot that matches the current projection generation may publish"
-    );
+    publish_canonical_triple(&mut cache, canonical_token(1, 1, (7, 9)), 123);
+
     assert_eq!(cache.admin_alerts.entries.len(), 3);
+    assert!(
+        cache
+            .admin_alerts
+            .entries
+            .iter()
+            .all(|entry| entry.generation == 1 && entry.canonical),
+        "the published triple keeps the generation captured by the build"
+    );
+    assert!(
+        cache
+            .admin_alerts
+            .entries
+            .iter()
+            .all(|entry| entry.generation != cache.alert_projection_generation),
+        "a snapshot older than the live generation is served as stale, not discarded"
+    );
+}
+
+#[test]
+fn canonical_publish_writes_one_generation_consistent_triple() {
+    let mut cache = DashboardOverviewCacheState {
+        alert_projection_generation: 4,
+        ..Default::default()
+    };
+    let token = canonical_token(3, 2, (11, 13));
+
+    publish_canonical_triple(&mut cache, token, 200);
+
+    assert_eq!(cache.admin_alerts.entries.len(), 3);
+    assert!(
+        cache
+            .admin_alerts
+            .entries
+            .iter()
+            .all(|entry| entry.generation == 3
+                && entry.canonical
+                && entry.canonical_token == Some(token)
+                && entry.observed_at == 200),
+        "Catalog, Events, and Groups must share one captured generation and fence"
+    );
+    let keys: Vec<&str> = cache
+        .admin_alerts
+        .entries
+        .iter()
+        .map(|entry| entry.key.as_str())
+        .collect();
+    let events_key = default_admin_alert_cache_key("events");
+    let groups_key = default_admin_alert_cache_key("groups");
+    assert!(keys.contains(&"catalog"));
+    assert!(keys.contains(&events_key.as_str()));
+    assert!(keys.contains(&groups_key.as_str()));
     assert!(cache
         .admin_alerts
         .entries
         .iter()
-        .all(|entry| entry.generation == 2 && entry.canonical));
-    assert!(matches!(
-        cache.admin_alerts.entries[0].value,
-        AdminAlertsReadCacheValue::Groups(_)
-    ));
+        .any(|entry| matches!(&entry.value, AdminAlertsReadCacheValue::Groups(_))));
+}
+
+#[test]
+fn the_next_warm_replaces_the_durably_fenced_triple() {
+    let mut cache = DashboardOverviewCacheState {
+        alert_projection_generation: 2,
+        ..Default::default()
+    };
+    publish_canonical_triple(&mut cache, canonical_token(1, 1, (3, 4)), 100);
+
+    let replacement = canonical_token(2, 2, (8, 9));
+    publish_canonical_triple(&mut cache, replacement, 200);
+
+    assert_eq!(
+        cache.admin_alerts.entries.len(),
+        3,
+        "the replacement must overwrite the three canonical keys instead of appending"
+    );
+    assert!(
+        cache
+            .admin_alerts
+            .entries
+            .iter()
+            .all(|entry| entry.generation == 2
+                && entry.canonical_token == Some(replacement)
+                && entry.observed_at == 200),
+        "the next warm publishes a newer captured generation and fence"
+    );
 }

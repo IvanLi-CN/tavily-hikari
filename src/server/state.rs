@@ -116,7 +116,7 @@ struct DashboardOverviewCacheState {
     #[cfg(test)]
     admin_alerts_warm_after_groups_pause: Option<AdminAlertsWarmPause>,
     #[cfg(test)]
-    admin_alerts_warm_before_projection_fence_pause: Option<AdminAlertsWarmPause>,
+    admin_alerts_warm_before_canonical_publish_pause: Option<AdminAlertsWarmPause>,
     admin_privacy_status: AdminPrivacyStatusController,
     public_blog_runtime: PublicBlogRuntimeCache,
     #[cfg(test)]
@@ -163,7 +163,7 @@ impl Default for DashboardOverviewCacheState {
             #[cfg(test)]
             admin_alerts_warm_after_groups_pause: None,
             #[cfg(test)]
-            admin_alerts_warm_before_projection_fence_pause: None,
+            admin_alerts_warm_before_canonical_publish_pause: None,
             admin_privacy_status: AdminPrivacyStatusController::default(),
             public_blog_runtime: PublicBlogRuntimeCache::default(),
             #[cfg(test)]
@@ -240,7 +240,6 @@ fn admin_alerts_warm_error_reason(error: &tavily_hikari::ProxyError) -> &'static
         "pool_pressure" => "pool_pressure",
         "recent_contention" => "recent_contention",
         "projection_fence_changed" => "projection_fence_changed",
-        "projection_generation_changed" => "projection_generation_changed",
         "read_budget" => "read_budget",
         _ => "deferred",
     }
@@ -511,12 +510,29 @@ enum AdminAlertsReadCacheValue {
     Groups(PaginatedAlertGroups),
 }
 
+/// Durable identity of the canonical Groups build that produced a cached triple.
+///
+/// The warm controller reads Catalog, Events, and Groups from one published build and writes
+/// this token with all three entries. It records the fence the build captured, not the live
+/// projection fence: a build that finishes after the projection advanced still publishes, and
+/// readers serve it as stale until the next warm replaces it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdminAlertsCanonicalToken {
+    /// In-memory projection generation captured when the warm attempt started.
+    generation: u64,
+    /// Durable canonical Groups build slot that produced the triple.
+    build_generation: i64,
+    /// `SUM(generation)` of both projection lanes captured by that build.
+    source_fence: (i64, i64),
+}
+
 #[derive(Debug, Clone)]
 struct AdminAlertsReadCacheEntry {
     key: String,
     value: AdminAlertsReadCacheValue,
     generation: u64,
     canonical: bool,
+    canonical_token: Option<AdminAlertsCanonicalToken>,
     observed_at: i64,
     stored_at: tokio::time::Instant,
 }
@@ -584,14 +600,26 @@ async fn admin_alerts_last_good(
 async fn admin_alerts_canonical_last_good(
     state: &AppState,
     key: &str,
-) -> Option<(AdminAlertsReadCacheValue, i64, u64, u64)> {
+) -> Option<(
+    AdminAlertsReadCacheValue,
+    i64,
+    u64,
+    u64,
+    Option<AdminAlertsCanonicalToken>,
+)> {
     let cache = dashboard_overview_cache_for_state(state);
     let mut cache = cache.lock().await;
     let position = cache.admin_alerts.entries.iter().position(|entry| {
         entry.key == key && entry.canonical && entry.stored_at.elapsed() <= ADMIN_ALERTS_CACHE_TTL
     })?;
     let entry = cache.admin_alerts.entries.remove(position)?;
-    let result = (entry.value.clone(), entry.observed_at, entry.generation, cache.alert_projection_generation);
+    let result = (
+        entry.value.clone(),
+        entry.observed_at,
+        entry.generation,
+        cache.alert_projection_generation,
+        entry.canonical_token,
+    );
     cache.admin_alerts.entries.push_front(entry);
     Some(result)
 }
@@ -632,6 +660,7 @@ async fn record_admin_alerts_last_good_at_generation(
         value,
         generation,
         canonical,
+        canonical_token: None,
         observed_at: state.proxy.backend_time().now_ts(),
         stored_at: tokio::time::Instant::now(),
     });
@@ -669,16 +698,16 @@ pub(crate) async fn expire_admin_alerts_canonical_last_good_for_test(
 
 async fn publish_admin_alerts_canonical(
     state: &AppState,
-    generation: u64,
+    token: AdminAlertsCanonicalToken,
     catalog: AlertCatalog,
     events: PaginatedAlertEvents,
     groups: PaginatedAlertGroups,
-) -> bool {
+) {
     let cache = dashboard_overview_cache_for_state(state);
     let mut cache = cache.lock().await;
     publish_admin_alerts_canonical_into_cache(
         &mut cache,
-        generation,
+        token,
         state.proxy.backend_time().now_ts(),
         tokio::time::Instant::now(),
         catalog,
@@ -689,20 +718,18 @@ async fn publish_admin_alerts_canonical(
 
 fn publish_admin_alerts_canonical_into_cache(
     cache: &mut DashboardOverviewCacheState,
-    generation: u64,
+    token: AdminAlertsCanonicalToken,
     observed_at: i64,
     stored_at: tokio::time::Instant,
     catalog: AlertCatalog,
     events: PaginatedAlertEvents,
     groups: PaginatedAlertGroups,
-) -> bool {
-    // The controller validates the durable projection fence before this
-    // atomic cache publish. The in-memory generation must still match that
-    // attempt too; otherwise a concurrent projection update would mix a
-    // newly-read Events page with an older Catalog/Groups snapshot.
-    if cache.alert_projection_generation != generation {
-        return false;
-    }
+) {
+    // The controller reads all three values from one published canonical build, so a
+    // projection advance during that build cannot mix their generations. The captured
+    // generation is recorded with the triple instead of being compared with the live
+    // counter: a durably fenced snapshot that finishes after the projection advanced
+    // still publishes, and readers serve it as stale until the next warm replaces it.
     for (key, value) in [
         ("catalog".to_string(), AdminAlertsReadCacheValue::Catalog(catalog)),
         (
@@ -718,8 +745,9 @@ fn publish_admin_alerts_canonical_into_cache(
         cache.admin_alerts.entries.push_front(AdminAlertsReadCacheEntry {
             key,
             value,
-            generation,
+            generation: token.generation,
             canonical: true,
+            canonical_token: Some(token),
             observed_at,
             stored_at,
         });
@@ -736,7 +764,6 @@ fn publish_admin_alerts_canonical_into_cache(
             break;
         }
     }
-    true
 }
 
 fn default_admin_alert_cache_key(kind: &str) -> String {
@@ -895,7 +922,7 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                 }
                 let events_result = state
                     .proxy
-                    .admin_default_projected_alert_events_page_for_canonical_warm()
+                    .admin_alert_events_page_for_canonical_snapshot(build_generation, 1, 20)
                     .await;
                 let events = events_result?;
                 cache
@@ -905,19 +932,8 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                 if let Some(reason) = state.proxy.admin_alerts_cache_warm_defer_reason() {
                     return Err(admin_alerts_warm_deferred(reason));
                 }
-                if state
-                    .proxy
-                    .admin_alerts_canonical_warm_projection_fence()
-                    .await?
-                    != (recent_generation, history_generation)
-                {
-                    return Err(tavily_hikari::ProxyError::Deferred {
-                        operation: "admin_alerts_warm",
-                        reason: "groups_source_fence_changed".to_string(),
-                    });
-                }
                 #[cfg(test)]
-                pause_admin_alerts_warm_before_projection_fence_for_test(state.as_ref()).await;
+                pause_admin_alerts_warm_before_canonical_publish_for_test(state.as_ref()).await;
                 if let Some(reason) = state.proxy.admin_alerts_cache_warm_defer_reason() {
                     return Err(admin_alerts_warm_deferred(reason));
                 }
@@ -926,21 +942,18 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                         .proxy
                         .finish_admin_alerts_cache_warm_liveness_stage();
                 }
-                if !publish_admin_alerts_canonical(
+                publish_admin_alerts_canonical(
                     state.as_ref(),
-                    generation,
+                    AdminAlertsCanonicalToken {
+                        generation,
+                        build_generation,
+                        source_fence: (recent_generation, history_generation),
+                    },
                     catalog,
                     events,
                     groups,
                 )
-                .await
-                {
-                    state.proxy.record_admin_alerts_warm_generation_discard();
-                    return Err(tavily_hikari::ProxyError::Deferred {
-                        operation: "admin_alerts_warm",
-                        reason: "projection_generation_changed".to_string(),
-                    });
-                }
+                .await;
                 Ok::<(), tavily_hikari::ProxyError>(())
             }
             .await;
@@ -998,27 +1011,6 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                 }
                 Err(tavily_hikari::ProxyError::Deferred { reason, .. })
                     if reason == "groups_build_replaced" =>
-                {
-                    snapshot_cache_generation = None;
-                    state
-                        .proxy
-                        .set_admin_alerts_cache_warm_liveness(false);
-                    if liveness_slot
-                        && wait_for_admin_alerts_shutdown_or(
-                            &cache,
-                            &shutdown_notify,
-                            std::time::Duration::from_secs(5),
-                        )
-                        .await
-                    {
-                        cache.lock().await.finish_admin_alerts_prewarm_owner(owner);
-                        flight_guard.disarm();
-                        return;
-                    }
-                    tokio::task::yield_now().await;
-                }
-                Err(tavily_hikari::ProxyError::Deferred { reason, .. })
-                    if reason == "groups_source_fence_changed" =>
                 {
                     snapshot_cache_generation = None;
                     state
@@ -1290,14 +1282,14 @@ pub(crate) async fn install_admin_alerts_warm_after_groups_pause_for_test(
 
 #[allow(dead_code)]
 #[cfg(test)]
-pub(crate) async fn install_admin_alerts_warm_before_projection_fence_pause_for_test(
+pub(crate) async fn install_admin_alerts_warm_before_canonical_publish_pause_for_test(
     state: &AppState,
 ) -> AdminAlertsWarmPause {
     let pause = AdminAlertsWarmPause::new();
     dashboard_overview_cache_for_state(state)
         .lock()
         .await
-        .admin_alerts_warm_before_projection_fence_pause = Some(pause.clone());
+        .admin_alerts_warm_before_canonical_publish_pause = Some(pause.clone());
     pause
 }
 
@@ -1337,11 +1329,11 @@ async fn pause_admin_alerts_warm_after_groups_for_test(state: &AppState) {
 }
 
 #[cfg(test)]
-async fn pause_admin_alerts_warm_before_projection_fence_for_test(state: &AppState) {
+async fn pause_admin_alerts_warm_before_canonical_publish_for_test(state: &AppState) {
     let pause = dashboard_overview_cache_for_state(state)
         .lock()
         .await
-        .admin_alerts_warm_before_projection_fence_pause
+        .admin_alerts_warm_before_canonical_publish_pause
         .take();
     let Some(pause) = pause else {
         return;
