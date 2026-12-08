@@ -242,6 +242,18 @@ impl KeyStore {
         let started = std::time::Instant::now();
         let mut cleared_rows = 0_i64;
         loop {
+            if cleared_rows >= CLEAR_SLICE_ROWS
+                || (cleared_rows > 0 && started.elapsed() >= CLEAR_SLICE_TIME)
+            {
+                self.record_admin_alerts_warm_slice();
+                return Ok(());
+            }
+            let remaining = CLEAR_SLICE_ROWS - cleared_rows;
+            let batch_limit = CLEAR_BATCH_ROWS.min(remaining / CLEAR_TABLES.len() as i64);
+            if batch_limit <= 0 {
+                self.record_admin_alerts_warm_slice();
+                return Ok(());
+            }
             let mut tx = self.begin_pg_write().await?;
             let still_current: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM observability.admin_alert_canonical_groups_state \
@@ -264,7 +276,7 @@ impl KeyStore {
                 let delete = format!(
                     "DELETE FROM observability.{table} WHERE ctid IN ( \
                      SELECT ctid FROM observability.{table} \
-                      WHERE build_generation = $1 LIMIT {CLEAR_BATCH_ROWS})"
+                      WHERE build_generation = $1 LIMIT {batch_limit})"
                 );
                 batch_rows += sqlx::query(&delete)
                     .bind(snapshot.build_generation)
@@ -318,10 +330,6 @@ impl KeyStore {
             } else {
                 tx.commit().await.map_err(ProxyError::Database)?;
                 cleared_rows += batch_rows;
-                if cleared_rows >= CLEAR_SLICE_ROWS || started.elapsed() >= CLEAR_SLICE_TIME {
-                    self.record_admin_alerts_warm_slice();
-                    return Ok(());
-                }
             }
         }
     }
@@ -1713,18 +1721,28 @@ impl KeyStore {
         const RECLAIM_BATCH_ROWS: i64 = 5_000;
         const RECLAIM_SLICE_ROWS: i64 = 100_000;
         const RECLAIM_SLICE_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+        const RECLAIM_TABLES: i64 = 13;
         let started = std::time::Instant::now();
         let mut reclaimed_rows = 0_i64;
+        let mut has_more = true;
         loop {
-            let (batch_rows, has_more) = self
-                .reclaim_admin_alert_canonical_groups_generation_batch_pg(RECLAIM_BATCH_ROWS)
-                .await?;
-            reclaimed_rows += batch_rows;
-            if !has_more
-                || reclaimed_rows >= RECLAIM_SLICE_ROWS
-                || started.elapsed() >= RECLAIM_SLICE_TIME
+            let remaining = RECLAIM_SLICE_ROWS - reclaimed_rows;
+            if remaining <= 0
+                || (reclaimed_rows > 0 && started.elapsed() >= RECLAIM_SLICE_TIME)
             {
                 return Ok(has_more);
+            }
+            let batch_limit = RECLAIM_BATCH_ROWS.min(remaining / RECLAIM_TABLES);
+            if batch_limit <= 0 {
+                return Ok(has_more);
+            }
+            let (batch_rows, batch_has_more) = self
+                .reclaim_admin_alert_canonical_groups_generation_batch_pg(batch_limit)
+                .await?;
+            reclaimed_rows += batch_rows;
+            has_more = batch_has_more;
+            if !has_more {
+                return Ok(false);
             }
         }
     }

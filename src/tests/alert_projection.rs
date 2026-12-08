@@ -975,6 +975,18 @@ async fn admin_alerts_projected_groups_preserve_event_id_tie_breaking() {
         group.latest_event.id, "auth_token_log:2",
         "same-time events use the legacy AlertEventRecord.id tie-breaker"
     );
+    let canonical = warm_canonical_alert_groups_until_published(&proxy).await;
+    assert_eq!(canonical.total, 1);
+    assert_eq!(
+        canonical
+            .items
+            .first()
+            .expect("read the canonical group")
+            .latest_event
+            .id,
+        "auth_token_log:2",
+        "the canonical builder must use the same legacy id tie-breaker"
+    );
 
     drop(proxy);
     let _ = std::fs::remove_file(&db_path);
@@ -1149,6 +1161,27 @@ async fn canonical_snapshot_events_stay_on_the_published_build_generation() {
 
     insert_projected_rate_limit_alert(&proxy, "canonical-events-pin-new", now + 1).await;
     advance_alert_projection_until(&proxy, 2).await;
+
+    let staged = proxy
+        .key_store
+        .admin_alert_canonical_groups_page_for_warm()
+        .await;
+    assert!(
+        matches!(staged, Err(ProxyError::Deferred { ref reason, .. }) if reason == "groups_build_in_progress")
+            || staged.is_ok(),
+        "a replacement build must start: {staged:?}"
+    );
+    let staged_generation: i64 = sqlx::query_scalar(
+        "SELECT build_generation FROM observability.admin_alert_canonical_groups_state \
+          WHERE singleton = 1",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read the staged build generation");
+    assert!(
+        staged_generation > 0,
+        "a replacement build must be in progress"
+    );
 
     let live = proxy
         .key_store
@@ -1721,6 +1754,186 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
         0,
         "oversized inline history degrades to the existing paginated request-record path"
     );
+
+    drop(proxy);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+}
+
+#[tokio::test]
+async fn admin_alerts_canonical_groups_compat_partition_publishes_non_semantic_groups() {
+    let db_path = temp_db_path("alert-canonical-groups-compat-partition");
+    let db_string = db_path.to_string_lossy().to_string();
+    let now = 1_752_555_760;
+    let (backend_time, _) = BackendTime::manual_from_ts(now);
+    let proxy = TavilyProxy::with_options_and_time(
+        vec!["tvly-alert-canonical-groups-compat-partition".to_string()],
+        DEFAULT_UPSTREAM,
+        &db_string,
+        TavilyProxyOptions::from_database_path(&db_string),
+        backend_time,
+    )
+    .await
+    .expect("create proxy");
+
+    insert_projected_rate_limit_alert(&proxy, "canonical-groups-compat-token", now).await;
+    advance_alert_projection_until(&proxy, 1).await;
+    advance_alert_projection_until_full_coverage(&proxy).await;
+    let payload_json: String = sqlx::query_scalar(
+        "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read a valid projected event payload");
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&payload_json).expect("parse projected event payload");
+    payload["alert_type"] = serde_json::json!("upstream_error");
+    let payload_json = serde_json::to_string(&payload).expect("serialize projected event payload");
+
+    let source_fence = proxy
+        .admin_alerts_canonical_warm_projection_fence()
+        .await
+        .expect("read source fence");
+    sqlx::query(
+        r#"UPDATE observability.admin_alert_canonical_groups_state
+              SET active_generation = 1, active_row_count = 0,
+                  build_generation = 2, build_projection_revision = 1,
+                  build_source_recent_generation = $1, build_source_history_generation = $2,
+                  build_phase = 'aggregating', build_partition_key = 'partition',
+                  build_partition_after_key = '',
+                  build_partition_cursor_occurred_at = -9223372036854775808,
+                  build_partition_cursor_row_sort_id = '',
+                  build_partition_events_json = '[]', build_next_position = 1
+            WHERE singleton = 1"#,
+    )
+    .bind(source_fence.0)
+    .bind(source_fence.1)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("seed a resumable compat build");
+    for index in 0..501_i64 {
+        sqlx::query(
+            r#"INSERT INTO observability.admin_alert_canonical_group_events
+                   (build_generation, source_kind, source_id, occurred_at, row_sort_id,
+                    partition_key, payload_json)
+               VALUES (2, 'auth_token_log', $1, $2, $3, 'partition', $4)"#,
+        )
+        .bind(format!("compat-source-{index}"))
+        .bind(now + index)
+        .bind(format!("compat:{index:020}"))
+        .bind(&payload_json)
+        .execute(proxy.key_store.pg().expect("pg pool"))
+        .await
+        .expect("seed a compat partition event");
+    }
+
+    let first = proxy
+        .key_store
+        .admin_alert_canonical_groups_page_for_warm()
+        .await
+        .expect_err("the completed partition still needs a separate publish slice");
+    assert!(
+        matches!(
+            first,
+            ProxyError::Deferred { ref reason, .. } if reason == "groups_build_in_progress"
+        ),
+        "unexpected first compat aggregate result: {first:?}"
+    );
+    let first_cursor: i64 = sqlx::query_scalar(
+        "SELECT build_partition_cursor_occurred_at \
+           FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read the first compat aggregate checkpoint");
+    assert_eq!(first_cursor, now + 24);
+
+    let second = proxy
+        .key_store
+        .admin_alert_canonical_groups_page_for_warm()
+        .await
+        .expect_err("the next compat source slice must remain independently resumable");
+    assert!(matches!(
+        second,
+        ProxyError::Deferred { ref reason, .. } if reason == "groups_build_in_progress"
+    ));
+    let second_cursor: i64 = sqlx::query_scalar(
+        "SELECT build_partition_cursor_occurred_at \
+           FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read the second compat aggregate checkpoint");
+    assert_eq!(second_cursor, now + 49);
+
+    for _ in 0..32 {
+        let _ = proxy
+            .key_store
+            .admin_alert_canonical_groups_page_for_warm()
+            .await;
+        let complete: i64 = sqlx::query_scalar(
+            "SELECT build_partition_source_complete \
+               FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+        )
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
+        .await
+        .expect("read the compat source-complete checkpoint");
+        if complete != 0 {
+            break;
+        }
+    }
+    let source_complete: (i64, String) = sqlx::query_as(
+        "SELECT build_partition_source_complete, build_partition_events_json \
+           FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read the compat source-complete checkpoint");
+    assert_eq!(source_complete, (1, "[]".to_string()));
+
+    for _ in 0..160 {
+        let _ = proxy
+            .key_store
+            .admin_alert_canonical_groups_page_for_warm()
+            .await;
+        let partition_key: String = sqlx::query_scalar(
+            "SELECT build_partition_key \
+               FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+        )
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
+        .await
+        .expect("read the compat finalized partition state");
+        if partition_key.is_empty() {
+            break;
+        }
+    }
+    let finalized: (String, String, i64) = sqlx::query_as(
+        "SELECT build_partition_key, build_partition_events_json, build_next_position \
+           FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read the compat finalized partition state");
+    assert_eq!(finalized, ("".to_string(), "[]".to_string(), 2));
+
+    let groups = warm_canonical_alert_groups_until_published(&proxy).await;
+    assert_eq!(groups.total, 1, "the compat partition publishes one group");
+    let group = groups
+        .items
+        .first()
+        .expect("the completed compat partition has one group");
+    assert_eq!(group.event_count, 501);
+    assert_eq!(group.first_seen, now);
+    assert!(!group.latest_event.id.is_empty());
+    let active: (i64, i64) = sqlx::query_as(
+        "SELECT active_generation, active_row_count \
+           FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read the published compat generation");
+    assert_eq!(active, (2, 1));
 
     drop(proxy);
     let _ = std::fs::remove_file(&db_path);
@@ -2688,14 +2901,20 @@ async fn admin_alerts_canonical_groups_clears_a_large_backlog_under_a_bounded_sl
     );
     let remaining_after_first: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM observability.admin_alert_canonical_group_events \
-         WHERE build_generation = 1",
+         WHERE build_generation = $1",
     )
+    .bind(captured.0)
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("count the backlog after the first clearing slice");
     assert!(
         remaining_after_first > 0,
         "the first slice must respect its row budget instead of draining the whole backlog"
+    );
+    let first_slice_budget: i64 = 100_000;
+    assert!(
+        remaining_after_first >= stale_rows - first_slice_budget,
+        "the first slice must not delete more than its row budget"
     );
 
     // The live projection keeps committing while the backlog drains. The build must keep the
@@ -2748,8 +2967,9 @@ async fn admin_alerts_canonical_groups_clears_a_large_backlog_under_a_bounded_sl
     assert_ne!(after.2, "clearing");
     let remaining: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM observability.admin_alert_canonical_group_events \
-         WHERE build_generation = 1",
+         WHERE build_generation = $1",
     )
+    .bind(captured.0)
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
     .expect("count the cleared backlog");

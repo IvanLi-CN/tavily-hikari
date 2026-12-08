@@ -28,6 +28,9 @@ provided by the selected execution environment; do not start a PostgreSQL server
 part of a test run. When no execution environment provides one, report the missing validation
 instead of creating a host database.
 
+Fixture-specific preconditions (`--pg-url`, schema reset, `psql`) are documented in
+`scripts/pg-parity/README.md`.
+
 ## GitHub Actions Performance Recovery A/B
 
 `.github/workflows/performance-recovery.yml` is a manual-only A/B comparison gate on the GitHub-hosted

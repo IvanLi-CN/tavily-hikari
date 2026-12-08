@@ -272,10 +272,11 @@ async fn dashboard_quota_recovery_uses_history_only_for_missing_pre_window_basel
     insert_dashboard_quota_recovery_sample(&store, 499, 1_000).await;
     insert_dashboard_quota_recovery_sample(&store, 500, 990).await;
 
-    // Key B's predecessor predates the bounded probe, so recovery must use
+    // Key B's predecessor is outside the former 24h pre-window probe, so recovery must use
     // the indexed historical fallback before deciding whether it is empty.
     let historical_at = bounds
         .yesterday_start
+        .min(bounds.month_quota_charge_start)
         .saturating_sub(DASHBOARD_QUOTA_RECOVERY_TEST_PRE_WINDOW_SECS)
         .saturating_sub(1);
     insert_dashboard_quota_recovery_sample_for_key(&store, key_b, historical_at, 2_000).await;
@@ -667,9 +668,10 @@ async fn dashboard_quota_recovery_window_totals_and_watermark_are_preserved() {
     insert_dashboard_quota_recovery_sample(&store, 800, 970).await;
     insert_dashboard_quota_recovery_sample(&store, 900, 960).await;
 
-    // Key B: a predecessor older than the 24h pre-window probe must still be used.
+    // Key B: a predecessor outside the former 24h pre-window probe must still be used.
     let historical_at = bounds
         .yesterday_start
+        .min(bounds.month_quota_charge_start)
         .saturating_sub(DASHBOARD_QUOTA_RECOVERY_TEST_PRE_WINDOW_SECS)
         .saturating_sub(1);
     insert_dashboard_quota_recovery_sample_for_key(&store, key_b, historical_at, 2_000).await;

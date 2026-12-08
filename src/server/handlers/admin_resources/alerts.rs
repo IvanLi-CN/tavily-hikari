@@ -70,6 +70,7 @@ async fn get_alert_catalog(
             stale_reason,
             canonical_build_generation = ?canonical_token.map(|token| token.build_generation),
             canonical_source_fence = ?canonical_token.map(|token| token.source_fence),
+            canonical_live_fence = ?canonical_token.map(|token| token.live_fence),
             "served canonical Alerts catalog from prior projection generation"
         );
         return Ok(
@@ -192,6 +193,7 @@ async fn get_alert_events(
             stale_reason,
             canonical_build_generation = ?canonical_token.map(|token| token.build_generation),
             canonical_source_fence = ?canonical_token.map(|token| token.source_fence),
+            canonical_live_fence = ?canonical_token.map(|token| token.live_fence),
             "served canonical Alerts events from prior projection generation"
         );
         return Ok(
@@ -308,6 +310,7 @@ async fn get_alert_groups(
             stale_reason,
             canonical_build_generation = ?canonical_token.map(|token| token.build_generation),
             canonical_source_fence = ?canonical_token.map(|token| token.source_fence),
+            canonical_live_fence = ?canonical_token.map(|token| token.live_fence),
             "served canonical Alerts groups from prior projection generation"
         );
         return Ok(

@@ -634,12 +634,12 @@ async fn reconciliation_wake_time_aggregates_key_cooldowns_once() {
     .await;
 
     // Pending Research keeps a recent period out of the wake; terminal Research does not.
-    seed_wake_usage(pool, "wake-research-pending", &key_plain, period, now - 100).await;
+    seed_wake_usage(pool, "wake-research-pending", &key_plain, period, now - 350).await;
     seed_wake_work(
         pool,
         "wake-research-pending",
         period,
-        now - 100,
+        now - 350,
         now + 150,
         1,
         0,

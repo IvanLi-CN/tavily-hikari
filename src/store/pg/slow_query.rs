@@ -244,6 +244,30 @@ fn normalize_statement(sql: &str) -> String {
                 push_redaction(&mut normalized, &mut pending_space);
                 index = skip_quoted(sql, index + 1, false);
             }
+            '"' => {
+                push_char(&mut normalized, &mut pending_space, ch);
+                index += ch.len_utf8();
+                while index < sql.len() {
+                    let next = sql[index..]
+                        .chars()
+                        .next()
+                        .expect("index is a char boundary");
+                    if next == '"' {
+                        if sql[index + 1..].starts_with('"') {
+                            push_char(&mut normalized, &mut pending_space, '"');
+                            push_char(&mut normalized, &mut pending_space, '"');
+                            index += 2;
+                        } else {
+                            push_char(&mut normalized, &mut pending_space, '"');
+                            index += 1;
+                            break;
+                        }
+                    } else {
+                        push_char(&mut normalized, &mut pending_space, next);
+                        index += next.len_utf8();
+                    }
+                }
+            }
             '$' => {
                 if let Some(delimiter) = dollar_quote_delimiter(sql, index) {
                     push_redaction(&mut normalized, &mut pending_space);
@@ -605,6 +629,29 @@ mod tests {
 
         assert_eq!(fingerprint.preview, "SELECT ? FROM request_logs");
         assert!(!fingerprint.preview.contains("secret"));
+    }
+
+    #[test]
+    fn quoted_identifiers_with_apostrophes_do_not_open_literals() {
+        let fingerprint = fingerprint_statement("SELECT \"it's\", 'secret' FROM request_logs");
+
+        assert_eq!(fingerprint.preview, "SELECT \"it's\", ? FROM request_logs");
+        assert!(!fingerprint.preview.contains("secret"));
+
+        let first = fingerprint_statement("SELECT \"it's\", 'alpha' FROM request_logs");
+        let second = fingerprint_statement("SELECT \"it's\", 'beta' FROM request_logs");
+        assert_eq!(first.hash, second.hash);
+    }
+
+    #[test]
+    fn sqlformat_reformatted_unicode_escape_strings_are_redacted() {
+        let spaced =
+            fingerprint_statement("SELECT u & 'd\\0061t\\+000061 secret' FROM request_logs");
+        let raw = fingerprint_statement(r"SELECT U&'d\0061t\+000061 secret' FROM request_logs");
+
+        assert_eq!(spaced.preview, "SELECT ? FROM request_logs");
+        assert!(!spaced.preview.contains("secret"));
+        assert_eq!(spaced.hash, raw.hash);
     }
 
     #[test]

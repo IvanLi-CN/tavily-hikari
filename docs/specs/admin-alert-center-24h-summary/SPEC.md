@@ -28,8 +28,10 @@
   handler 外层 timeout 或 raw-pool fallback 重新引入无界等待。
 - 默认 catalog、events `1/20` 与 groups `1/20` 是 canonical keys，由 `AppState` 唯一拥有的
   background warm controller 以 `AdminAlertsCacheWarm` 短读片构建。三项必须来自同一完整
-  projection generation 才能一起发布；任一 defer、取消或 generation 变化都丢弃 staged
-  值并保留 last-good。warm admission 只要求一个 bounded read slot、前台速率不超过 `5 rps`
+  projection generation 才能一起发布；任一 defer 或取消都保留 last-good。构建保留启动时捕获的
+  projection revision 与 source fence，即使 projection 在 build 期间推进也继续完成；发布时记录
+  live fence，读取端在 build fence 落后于 live fence 时标记 stale，直到下一次 warm 发布更新的
+  三元组。warm admission 只要求一个 bounded read slot、前台速率不超过 `5 rps`
   且最近 `5s` 无 SQLite contention；不预热或保留第二条连接，前台 checkout/等待者会产生
   typed defer，失败按 `5s/5s/30s` 退避。若连续 `120s` 没有发布完整 canonical generation，controller
   每 `5s` 获得一次 liveness slot；partial slices 单独记录且不重置该锚点。一个 slot 最多覆盖一个 canonical 逻辑阶段及其 fenced 微事务，
@@ -41,8 +43,9 @@
   每个 warm slice 在开始时重新检查前台速率与 SQLite contention；任何已 aged 的
   reconciliation 调度例外也不适用于该 warm controller。它不得因别的维护工作获得 RPS
   例外而预热、扩张或占用前台保留连接。
-  默认 Events `1/20` 的 canonical slice 从 `dashboard_alert_projection_events` 的时间索引读取计数和
-  页面，并在 Rust 解码已物化的 `payload_json`。Catalog facet 从同代 immutable Groups event snapshot
+  默认 Events `1/20` 的 canonical slice 从已发布 canonical build generation 读取 Events 页面
+  （与 Catalog/Groups 同一 build），不在 warm 路径重新读取 live projection；计数与
+  `payload_json` 来自该 build 的 canonical rows。Catalog facet 从同代 immutable Groups event snapshot
   每次接受 `50` 行到本机 facet model，并以每次 `250` 行的持久化 output cursor 写入独立 output rows；重试不能重扫
   已接受 slice，也不能为每个 facet 运行 JSON CTE。snapshot 只从 complete output rows 组装 exact payload，不能因任意尺寸阈值
   永久 defer。Groups 的母组与子组摘要、计数和最新事件始终完整；仅当一个母组的嵌入 `childEvents` 历史超过一个有界 read fragment 时，
@@ -58,7 +61,8 @@
   statement 都独立受预算限制，且不得将增长中的 partition JSON 反复持久化。final reduction 从 immutable fragments
   重建未接受的单个 partition，并将每个 group 写为有界 payload chunks 和 metadata；只有同一短事务接受该 partition
   cursor 后才进入下一分区。build 期间 source
-  fence 改变时必须丢弃 staged generation 并重试，绝不将其作为 stale last-good 发布。staged rows、旧 event/override/group generation 仅以不阻塞发布的小批次后台
+  fence 改变时保留 staged generation 并完成；发布时记录 live fence，读取端把 build fence 落后于
+  live fence 的三元组标记为 stale，直到下一次 warm 发布更新的 generation。staged rows、旧 event/override/group generation 仅以不阻塞发布的小批次后台
   回收，且永远排除 active 与 in-flight build generation。model slot 在复用前同样只按小批次清空，绝不参与 HTTP。
   该模型不进入 HA outbox，筛选的非 canonical Groups 仍保留原有语义。
   Catalog staged output 的 facet identity 同时包含 value 与 label；v39 的本机派生表因此保留同一
