@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / ".github" / "scripts"))
 
 from release_policy import ContractError, load_contract, validate_contract  # noqa: E402
-from release_prepare import highest_final_tag  # noqa: E402
+from release_prepare import (  # noqa: E402
+    ReleaseError,
+    highest_final_tag,
+    publish_required_statuses,
+    wait_for_merge,
+)
 from release_state import (  # noqa: E402
     MemoryStateBackend,
     ReleaseStateStore,
@@ -138,6 +144,72 @@ class ReleaseContractTests(unittest.TestCase):
             set(data["release_gate"]["preparation_checks"]),
             set(data["required_checks"]),
         )
+
+
+class FakeStatusApi:
+    def __init__(self, statuses: list[dict] | None = None) -> None:
+        self.statuses = list(statuses or [])
+        self.posts: list[dict] = []
+
+    def request_json(
+        self, method: str, path: str, *, payload: dict | None = None, allow_404: bool = False
+    ) -> dict:
+        if method == "GET" and path.endswith("/status"):
+            return {"statuses": self.statuses}
+        if method == "POST" and "/statuses/" in path and payload is not None:
+            self.posts.append(payload)
+            return {"state": payload["state"], "context": payload["context"]}
+        raise AssertionError(f"unexpected request {method} {path}")
+
+
+class FakeMergeApi:
+    def __init__(self, main_sha: str) -> None:
+        self.main_sha = main_sha
+
+    def request_json(
+        self, method: str, path: str, *, payload: dict | None = None, allow_404: bool = False
+    ) -> dict:
+        if method == "GET" and path.endswith("/git/ref/heads/main"):
+            return {"object": {"sha": self.main_sha}}
+        raise AssertionError(f"unexpected request {method} {path}")
+
+
+class PreparationStatusTests(unittest.TestCase):
+    def test_publishes_required_status_contexts(self):
+        api = FakeStatusApi()
+        ctx = SimpleNamespace(api=api, repo="owner/repo")
+        checks = {
+            "A": {"html_url": "https://example.test/a"},
+            "B": {"html_url": "https://example.test/b"},
+        }
+        publish_required_statuses(ctx, "a" * 40, ["A", "B"], checks)
+        self.assertEqual([payload["context"] for payload in api.posts], ["A", "B"])
+        self.assertTrue(all(payload["state"] == "success" for payload in api.posts))
+        self.assertEqual(api.posts[0]["target_url"], "https://example.test/a")
+
+    def test_existing_success_is_idempotent(self):
+        api = FakeStatusApi([{"context": "A", "state": "success"}])
+        ctx = SimpleNamespace(api=api, repo="owner/repo")
+        checks = {
+            "A": {"html_url": "https://example.test/a"},
+            "B": {"html_url": "https://example.test/b"},
+        }
+        publish_required_statuses(ctx, "a" * 40, ["A", "B"], checks)
+        self.assertEqual([payload["context"] for payload in api.posts], ["B"])
+
+    def test_existing_failure_fails_closed(self):
+        api = FakeStatusApi([{"context": "A", "state": "failure"}])
+        ctx = SimpleNamespace(api=api, repo="owner/repo")
+        checks = {"A": {"html_url": "https://example.test/a"}}
+        with self.assertRaises(ReleaseError):
+            publish_required_statuses(ctx, "a" * 40, ["A"], checks)
+
+    def test_wait_for_merge_fails_when_main_moves(self):
+        api = FakeMergeApi("b" * 40)
+        ctx = SimpleNamespace(api=api, repo="owner/repo")
+        with self.assertRaises(ReleaseError) as raised:
+            wait_for_merge(ctx, 707, time.time() + 10, "a" * 40)
+        self.assertIn("main moved", str(raised.exception))
 
 
 class ReleaseStateTests(unittest.TestCase):

@@ -91,7 +91,10 @@ compare-and-swap ref 更新；并发写入冲突时重读并重新判断。
   required checks 由 controller 的 `workflow_dispatch` run 提供，避免 bot-created PR 的 approval
   状态阻塞 auto-merge。
 - 只有 SHA、workflow、branch、repository 全部匹配且 completed successful 的 checks 才被接受。
-- 所有 required checks 成功后，控制器通过 Checks API 发布幂等 informational
+- 所有 required checks 成功后，控制器先把它们的 exact contexts 以 commit status 发布到
+  preparation head，使 `GITHUB_TOKEN`-created PR 的 required-check rollup 可见；status 只在对应
+  check run 已成功时发布，失败仍 fail closed。
+- 随后通过 Checks API 发布幂等 informational
   `Release Preparation Witness`；witness 只作为控制器侧 attestation，不进入 branch protection 的
   required checks，不阻塞普通 PR，也不绕过审批、不隐藏失败 check、不放宽分支保护。
 - 合并前确认 `main` 未移动到其他 source；合并后确认 exact merge SHA、signed commit 与 `main`
@@ -137,7 +140,8 @@ compare-and-swap ref 更新；并发写入冲突时重读并重新判断。
 
 ## Owner prerequisites
 
-- `v*` tag namespace 受 update/deletion 保护；release workflow 负责创建 tag，遇到 tag 被其他 SHA 占用时 fail closed。
+- `v*` tag namespace 受 deletion 保护；release workflow 负责创建 tag，遇到任何已存在的 tag 时
+  fail closed，不移动或覆盖 tag。
 - `release-state` 分支允许 GitHub Actions 写入，并由 maintainer 审计。
 - `main` 分支保护要求 `.github/quality-gates.json` 声明的 checks、signed commits、PR-only、
   strict up-to-date、禁 force-push 与禁删除。
@@ -155,9 +159,9 @@ compare-and-swap ref 更新；并发写入冲突时重读并重新判断。
   `required_checks` 一致，strict、signed commits、PR-only、admins enforced、禁 force-push、禁
   deletion；`Release Preparation Witness` 是 informational controller check，不在 required checks
   中。
-- repository ruleset `Release tag immutability (v*)`：对 `refs/tags/v*` 禁止 update/deletion；
-  当前没有常驻 bypass actor，异常修复需先编辑 ruleset；release workflow 只创建 tag，不移动或
-  删除 tag。
+- repository ruleset `Release tag immutability (v*)`：对 `refs/tags/v*` 禁止 deletion；当前没有
+  常驻 bypass actor；release workflow 只创建 tag，遇到已存在 tag 时 fail closed，不移动或覆盖
+  tag；异常删除修复需先编辑 ruleset。
 - repository ruleset `Release state branch protection`：对 `refs/heads/release-state` 禁止
   deletion、non-fast-forward 与 merge commit；当前没有常驻 bypass actor，修复前需先编辑
   ruleset；Actions 的 fast-forward CAS 写入正常通过。
