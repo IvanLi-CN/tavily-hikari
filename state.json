@@ -215,6 +215,7 @@
       "channel": "rc",
       "claim_key": "tavily-hikari:0.92.0-rc.2",
       "created_at": "2026-12-09T10:36:12.064691Z",
+      "discard_reason": "preparation PR #709 became clean before auto-merge could be enabled; discard and re-dispatch after clean-status fix",
       "frozen_manifest_digest": null,
       "history": [
         {
@@ -226,6 +227,11 @@
           "actor": "github:IvanLi-CN",
           "at": "2026-12-09T10:36:21.071150Z",
           "event": "prepared"
+        },
+        {
+          "actor": "github:IvanLi-CN",
+          "at": "2026-12-09T10:55:48.310664Z",
+          "event": "discarded"
         }
       ],
       "merge_commit_verified": null,
@@ -241,14 +247,14 @@
       "reservation_id": "rel-0.92.0-rc.2-db125a07fb6f",
       "source_archive_digest": null,
       "source_sha": "db125a07fb6f5f72c80d5f3c9f554e6db8c357e9",
-      "state": "prepared",
+      "state": "discarded",
       "tag": "v0.92.0-rc.2",
       "target": "0.92.0-rc.2",
       "target_kind": "exact-rc",
-      "updated_at": "2026-12-09T10:36:21.071150Z",
+      "updated_at": "2026-12-09T10:55:48.310664Z",
       "witness_check_run_id": null
     }
   ],
-  "revision": 11,
+  "revision": 12,
   "schema_version": 1
 }
