@@ -25,6 +25,17 @@ jobs:
       - name: Validate quality gates contract
         run: python3 .github/scripts/check_quality_gates.py
 
+      - name: Validate manual release contract
+        run: python3 .github/scripts/release_policy.py
+
+      - name: Run release automation tests
+        run: |
+          python3 -m unittest \
+            tests.test_manual_release \
+            tests.test_release_workflow \
+            tests.test_release_failure_notifier \
+            tests.test_notify_release_workflow
+
       - name: Install observability validation dependencies
         run: python3 -m pip install --user PyYAML==6.0.2
 

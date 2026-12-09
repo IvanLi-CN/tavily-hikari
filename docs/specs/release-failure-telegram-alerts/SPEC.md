@@ -2,9 +2,9 @@
 
 ## Context and Scope
 
-The repository reports failed `Release` and releasable post-merge `CI Pipeline` runs through the
-repo-local notifier. The notification handoff is moving from the shared Telegram workflow to
-Oidrune's OIDC-authenticated reusable workflow.
+The repository reports failed `Release` and `Release Recovery` runs through the repo-local notifier.
+The notification handoff uses Oidrune's OIDC-authenticated reusable workflow. The manual release
+contract supersedes the former PR-label release-intent suppression.
 
 ### In scope
 
@@ -30,12 +30,13 @@ Oidrune's OIDC-authenticated reusable workflow.
   `oidc_audience` inputs.
 - `REQ-003`: Each Oidrune caller job MUST grant `id-token: write` and MUST NOT forward the legacy
   `SHOUTRRR_URL` Telegram secret.
-- `REQ-004`: The workflow MUST preserve the `Release` and `main` `CI Pipeline` `workflow_run`
-  filters, release-intent suppression, one-time transient Docker failed-job rerun, post-rerun
+- `REQ-004`: The workflow MUST preserve the `Release` and `Release Recovery` `workflow_run`
+  filters, reservation-identity context, one-time transient Docker failed-job rerun, post-rerun
   alert behavior, and the manual `workflow_dispatch` smoke path.
 - `REQ-005`: The caller MUST provide a complete summary containing the project name, status,
-  result, target SHA, run URL, and a smoke/failure title; the summary MUST include the resolved
-  details produced by the repo-local notifier and MUST NOT depend on Oidrune to add metadata.
+  result, target/source/merge SHA, run URL, reservation id, version, tag, channel, and recovery /
+  cancel commands; the summary MUST include the resolved details produced by the repo-local
+  notifier and MUST NOT depend on Oidrune to add metadata.
 - `REQ-006`: Local workflow contract tests MUST cover the pinned reusable workflow target,
   permission and secret boundaries, summary fields, event filters, and preserved notification
   semantics.

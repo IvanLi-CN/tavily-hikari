@@ -6,7 +6,17 @@ import re
 import unittest
 
 
-WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release.yml"
+RELEASE_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release.yml"
+RELEASE_PREPARE_PATH = (
+    Path(__file__).resolve().parents[1] / ".github" / "scripts" / "release_prepare.py"
+)
+PIPELINE_PATH = (
+    Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release-pipeline.yml"
+)
+RECOVERY_PATH = (
+    Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release-recovery.yml"
+)
+CANCEL_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release-cancel.yml"
 DOCKERFILE_PATH = Path(__file__).resolve().parents[1] / "Dockerfile"
 S2PG_SMOKE_PATH = (
     Path(__file__).resolve().parents[1] / ".github" / "scripts" / "release-s2pg-smoke.sh"
@@ -37,59 +47,146 @@ def dockerfile_stage(source: str, stage: str) -> str:
     return source[start:] if next_stage == -1 else source[start:next_stage]
 
 
-class ReleaseWorkflowContractTests(unittest.TestCase):
+class ManualReleaseWorkflowContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.source = WORKFLOW_PATH.read_text(encoding="utf-8")
-        github_release_start = cls.source.index("  github-release:\n")
-        cls.github_release = cls.source[github_release_start:]
+        cls.release = RELEASE_PATH.read_text(encoding="utf-8")
+        cls.pipeline = PIPELINE_PATH.read_text(encoding="utf-8")
+        cls.recovery = RECOVERY_PATH.read_text(encoding="utf-8")
 
-    def test_release_does_not_write_completion_comments_to_source_pr(self):
-        for obsolete in (
-            "Upsert PR release comment",
-            "actions/github-script",
-            "tavily-hikari-release-comment",
-            "issues.listComments",
-            "issues.updateComment",
-            "issues.createComment",
-            "release comment",
+    def test_release_is_target_only_manual_dispatch(self):
+        self.assertIn("  workflow_dispatch:\n", self.release)
+        self.assertIn("      target:\n", self.release)
+        self.assertIn("      required: true\n", self.release)
+        self.assertIn("python3 .github/scripts/release_prepare.py", self.release)
+        for forbidden in (
+            "head_sha",
+            "release-intent",
+            "type:patch",
+            "channel:stable",
+            "label-gate",
+            "workflow_run:",
         ):
-            self.assertNotIn(obsolete, self.github_release)
+            self.assertNotIn(forbidden, self.release)
 
-        self.assertNotIn("      issues: write\n", self.github_release)
-        self.assertNotIn("      pull-requests: write\n", self.github_release)
-        self.assertIn("      contents: write\n", self.github_release)
+    def test_release_calls_shared_pipeline_with_reservation_identity(self):
+        self.assertIn("uses: ./.github/workflows/release-pipeline.yml", self.release)
+        self.assertIn("reservation_id: ${{ needs.prepare.outputs.reservation_id }}", self.release)
+        self.assertIn("secrets: inherit", self.release)
 
-    def test_release_preparation_and_publication_contracts_remain(self):
-        for preserved in (
-            "      pr_number: ${{ steps.intent.outputs.pr_number }}",
-            "      pr_url: ${{ steps.intent.outputs.pr_url }}",
-            "            echo \"- pr: ${{ steps.intent.outputs.pr_number }} (${{ steps.intent.outputs.pr_url }})\"",
-            "      release_intent_label: ${{ steps.intent.outputs.release_intent_label }}",
-            "      - name: Create and push tag (if missing)",
-            "  docker-manifest:",
-            "  github-release:",
-            "      - name: Create/Update GitHub Release",
-            "      - name: Upload binary assets to GitHub Release",
-            "      - name: Upload CLI assets to GitHub Release",
-            "          gh release upload \"${RELEASE_TAG}\"",
+    def test_preparation_dispatches_workflows_before_waiting(self):
+        source = RELEASE_PREPARE_PATH.read_text(encoding="utf-8")
+        self.assertIn(
+            "existing_ids = dispatch_preparation_workflows(ctx, branch, workflow_names)",
+            source,
+        )
+        self.assertIn("wait_for_dispatched_runs(\n            ctx,\n            branch,", source)
+
+    def test_recovery_workflow_only_accepts_reservation_id(self):
+        self.assertIn("  workflow_dispatch:\n", self.recovery)
+        self.assertIn("      reservation_id:\n", self.recovery)
+        self.assertIn("uses: ./.github/workflows/release-pipeline.yml", self.recovery)
+        for forbidden in ("target:", "head_sha", "type:patch", "channel:stable"):
+            self.assertNotIn(forbidden, self.recovery)
+
+    def test_pipeline_is_workflow_call_with_manual_identity_jobs(self):
+        self.assertIn("  workflow_call:\n", self.pipeline)
+        self.assertIn("      reservation_id:\n", self.pipeline)
+        for job in (
+            "resolve",
+            "freeze",
+            "web-assets",
+            "docker-native",
+            "binary-native",
+            "binary-portable",
+            "docker-manifest",
+            "github-release",
         ):
-            self.assertIn(preserved, self.source)
+            self.assertTrue(job_block(self.pipeline, job))
 
-    def test_release_job_permissions_are_limited_to_publication(self):
-        match = re.search(r"  github-release:\n(?P<block>.*?)(?=\n  [a-z0-9-]+:\n|\Z)", self.source, re.S)
-        self.assertIsNotNone(match)
-        assert match is not None
-        block = match.group("block")
-        self.assertIn("    permissions:\n      contents: write", block)
-        self.assertNotIn("issues:", block)
-        self.assertNotIn("pull-requests:", block)
+    def test_pipeline_builds_from_frozen_inputs(self):
+        for job in ("web-assets", "docker-native", "binary-native", "binary-portable"):
+            block = job_block(self.pipeline, job)
+            self.assertIn("name: release-inputs", block, job)
+            self.assertIn("release-source.tar.gz", block, job)
+            self.assertIn("source_archive_sha256", block, job)
+
+    def test_portable_capability_is_detected_from_the_pipeline_contract(self):
+        self.assertIn("portable_release_contract=v1", self.pipeline)
+        freeze = job_block(self.pipeline, "freeze")
+        self.assertIn("release-pipeline.yml", freeze)
+
+    def test_pipeline_records_release_manifest_and_state_transitions(self):
+        block = job_block(self.pipeline, "github-release")
+        for expected in (
+            "release-manifest.json",
+            "release-source.tar.gz",
+            "release-artifacts.json",
+            "release-assets.json",
+            "Assert release assets are complete",
+            "release_pipeline.py publish",
+            "release_pipeline.py complete",
+            "gh release view",
+            "prerelease: ${{ env.RELEASE_CHANNEL == 'rc' }}",
+            "scripts/install-tvly-hikari.sh",
+            "scripts/tvly-hikari",
+            '"${cli_assets[@]}"',
+        ):
+            self.assertIn(expected, block)
+
+    def test_release_job_does_not_write_source_pr_comments(self):
+        block = job_block(self.pipeline, "github-release")
+        self.assertIn("      contents: write\n", block)
+        self.assertNotIn("pull-requests: write", block)
+        self.assertNotIn("issues: write", block)
+        for obsolete in ("Upsert PR release comment", "issues.createComment", "issues.updateComment"):
+            self.assertNotIn(obsolete, block)
+
+    def test_published_recovery_skips_rebuild_and_only_completes(self):
+        block = job_block(self.pipeline, "github-release")
+        for step in (
+            "Download frozen release inputs",
+            "Build release manifest and notes",
+            "Create/Update GitHub Release",
+            "Upload release assets",
+            "Publish release state",
+        ):
+            self.assertIn(
+                "if: ${{ needs.freeze.outputs.inputs_ready == 'true' }}",
+                step_block(block, step),
+                step,
+            )
+        self.assertNotIn(
+            "if: ${{ needs.freeze.outputs.inputs_ready == 'true' }}",
+            step_block(block, "Checkout release source"),
+        )
+        self.assertIn("needs.resolve.outputs.state == 'published'", block)
+        self.assertIn("needs.freeze.result == 'skipped'", block)
+        self.assertNotIn(
+            "needs.freeze.outputs.inputs_ready == 'true'",
+            step_block(block, "Complete release state"),
+        )
+
+    def test_release_workflows_add_no_tolerated_failure(self):
+        cancel = CANCEL_PATH.read_text(encoding="utf-8")
+        for source in (self.release, self.pipeline, self.recovery, cancel):
+            self.assertNotIn("continue-on-error", source)
+
+    def test_cancel_inputs_are_passed_through_environment(self):
+        cancel = CANCEL_PATH.read_text(encoding="utf-8")
+        self.assertIn("RESERVATION_ID: ${{ inputs.reservation_id }}", cancel)
+        self.assertIn("REASON: ${{ inputs.reason }}", cancel)
+        self.assertNotIn('--reason "${{ inputs.reason }}"', cancel)
+
+    def test_preparation_summary_passes_target_through_environment(self):
+        self.assertIn("TARGET: ${{ inputs.target }}", self.release)
+        self.assertNotIn('echo "- target: ${{ inputs.target }}"', self.release)
 
 
 class MigratorImageContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        cls.workflow = PIPELINE_PATH.read_text(encoding="utf-8")
         cls.dockerfile = DOCKERFILE_PATH.read_text(encoding="utf-8")
         cls.smoke = S2PG_SMOKE_PATH.read_text(encoding="utf-8")
 
@@ -107,16 +204,12 @@ class MigratorImageContractTests(unittest.TestCase):
         self.assertNotIn("org.opencontainers.image.version", migrate)
         self.assertNotIn("from=app-builder", migrate)
         self.assertNotIn("from=payload-normalizer", migrate)
-        # SQLite is linked statically through libsqlite3-sys/bundled, so the migrator
-        # runtime stage must not pull a SQLite client library in.
         self.assertNotIn("libsqlite3-0", migrate)
         self.assertNotIn("libsqlite3-dev", migrate)
         self.assertNotIn("pkg-config", migrate)
         self.assertIn("ca-certificates", migrate)
 
         stages = re.findall(r"^FROM \S+ AS (\w[\w.-]*)", self.dockerfile, re.M)
-        # The default target must stay the service image: compose, the release
-        # build and the version-layer acceptance all build without --target.
         self.assertEqual(stages[-1], "runtime")
         self.assertIn("migrate", stages)
 
@@ -134,14 +227,7 @@ class MigratorImageContractTests(unittest.TestCase):
         ):
             self.assertIn(f"      - name: {step}\n", block)
         self.assertIn("./.github/scripts/release-s2pg-smoke.sh", block)
-        self.assertIn(
-            '".github/scripts/release-s2pg-smoke.sh"',
-            block,
-            "backfill helper restore list must cover the migrator smoke",
-        )
-        self.assertIn(
-            "name: release-digest-s2pg-${{ matrix.arch }}", block
-        )
+        self.assertIn("name: release-digest-s2pg-${{ matrix.arch }}", block)
         self.assertIn("name: release-digest-${{ matrix.arch }}", block)
         self.assertIn(
             "DIGEST_FILE=${RUNNER_TEMP}/release-digests/${{ matrix.arch }}.txt",
@@ -154,7 +240,6 @@ class MigratorImageContractTests(unittest.TestCase):
 
     def test_docker_manifest_groups_digests_per_image(self):
         block = job_block(self.workflow, "docker-manifest")
-        self.assertNotIn("expected exactly 2 architecture digests", block)
         self.assertIn("expected 4 digests (2 images x 2 architectures)", block)
         self.assertIn(
             'create_manifest "server" "${REGISTRY}/${IMAGE_NAME_LOWER}" "" "${SERVER_TAGS}"',
@@ -167,14 +252,21 @@ class MigratorImageContractTests(unittest.TestCase):
         self.assertIn('validate_platforms "server" "${SERVER_TAGS}"', block)
         self.assertIn('validate_platforms "s2pg" "${MIGRATOR_TAGS}"', block)
         self.assertIn("for arch in amd64 arm64; do", block)
+        self.assertIn("release-manifest-digests.json", block)
 
         server_meta = step_block(block, "Extract metadata (tags, labels)")
-        self.assertIn("type=raw,value=latest", server_meta)
+        self.assertIn(
+            "type=raw,value=latest,enable=${{ needs.resolve.outputs.channel == 'stable' }}",
+            server_meta,
+        )
         self.assertIn("type=raw,value=v${{ env.APP_EFFECTIVE_VERSION }}", server_meta)
 
         migrator_meta = step_block(block, "Extract migrator metadata (version tag only)")
         self.assertIn("type=raw,value=v${{ env.APP_EFFECTIVE_VERSION }}", migrator_meta)
         self.assertNotIn("latest", migrator_meta)
+
+        digest_step = step_block(block, "Export multi-arch manifest digests")
+        self.assertIn("grep -E ':v[0-9]+\\.[0-9]+\\.[0-9]+", digest_step)
 
     def test_migrator_smoke_keeps_the_server_smoke_coverage(self):
         self.assertIn("set -Eeuo pipefail", self.smoke)
@@ -199,10 +291,6 @@ class MigratorImageContractTests(unittest.TestCase):
             "UPDATE core.meta SET value = 'tampered-by-release-smoke'", self.smoke
         )
         self.assertIn("verify rejected the mutated target", self.smoke)
-
-    def test_release_workflow_adds_no_tolerated_failure(self):
-        self.assertNotIn("continue-on-error", self.workflow)
-        self.assertNotIn("continue-on-error", self.smoke)
 
 
 if __name__ == "__main__":

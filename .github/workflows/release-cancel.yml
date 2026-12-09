@@ -1,0 +1,41 @@
+name: Release Cancel
+
+on:
+  workflow_dispatch:
+    inputs:
+      reservation_id:
+        description: Durable release reservation id to discard
+        required: true
+        type: string
+      reason:
+        description: Why this identity is being discarded
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-controller
+  cancel-in-progress: false
+
+jobs:
+  discard:
+    name: Discard release identity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout release automation
+        uses: actions/checkout@v6
+
+      - name: Discard reservation
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESERVATION_ID: ${{ inputs.reservation_id }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/release_pipeline.py discard \
+            --reservation-id "${RESERVATION_ID}" \
+            --reason "${REASON}"
