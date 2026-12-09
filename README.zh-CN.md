@@ -35,7 +35,7 @@ Tavily Hikari 是一个面向 MCP (Model Context Protocol) 的 Tavily 代理层�
 - **管理路由升级**：管理端采用 URL Path 路由（如 `/admin/dashboard`、`/admin/tokens/:id`、`/admin/keys/:id`），不再使用旧 hash 子路由。
 - **用户控制台 Path 路由**：用户控制台现使用 `/console`、`/console/dashboard`、`/console/tokens` 与 `/console/tokens/:id`；首页 token 引导仍刻意保留 `/#<token>` / `/#<token-id>` hash 兼容，避免把完整 token 带入 path/query 日志面。
 - **完整审计**：`request_logs` 表保留 method/path/query、状态码、错误信息、透传/丢弃头部等字段，方便回溯配额损耗与异常请求。
-- **生产级 CI/CD**：GitHub Actions 对代码格式、lint、单元测试把关；发版由 PR intent label 驱动（打 tag + GitHub Release + 推送 `ghcr.io` 镜像）。
+- **生产级 CI/CD**：GitHub Actions 对代码格式、lint、单元测试把关；发版由显式手动 `target` 驱动（打 tag + GitHub Release + 推送 `ghcr.io` 镜像）。
 
 ## 组件与数据流
 
@@ -489,21 +489,22 @@ codex mcp list | grep tavily_hikari
 - **Git Hooks**：运行 `bun install --frozen-lockfile` 或 `bun run hooks:install` 会安装 shared `post-checkout` hook；若 `PATH` 上存在 `lefthook` 二进制，还会一并刷新 `cargo fmt`、`cargo clippy`、`bunx --bun dprint fmt` 与 `bunx --bun commitlint --edit` 提交 hooks。
 - **无 Node 验证**：可运行 `bun run validate:no-node-runtime`，确认在前置失败 `node` shim 的情况下，仓库关键构建与 hook 路径仍可通过。
 - **CI**：`.github/workflows/ci.yml` 负责 linked worktree bootstrap smoke、lint、测试、PR 构建与集成 smoke。
-- **Label Gate**：`.github/workflows/label-gate.yml` 强制 PR 必须且只能有 1 个 intent label（`type:*`）与 1 个 channel label（`channel:*`）。
-- **Release**：`.github/workflows/release.yml` 在 main CI 通过后触发，负责打 tag / 创建 Release / 发布 Linux 二进制包 / 推送 GHCR 镜像。发布完成通过 workflow 结果与摘要提供，不回写源 PR 评论。
+- **Release**：`.github/workflows/release.yml` 是手动 `workflow_dispatch` 控制器，唯一输入是 `target`（`patch` / `minor` / `major` / `X.Y.Z` / `X.Y.Z-rc.N`）。它从 trusted final baseline 解析 canonical version，先写 `release-state` 分支上的 durable reservation，再创建只改 `VERSION` 的 preparation PR，dispatch 所需 checks、发布 `Release Preparation Witness`，经分支保护合并后冻结输入并发布 tag / GitHub Release / Linux 二进制 / GHCR 镜像。`release-recovery.yml` 只按 `reservation_id` 补齐同一身份；`release-cancel.yml` 只能在产物产生前废弃身份。
 
-## 发版（PR Label）
+## 发版（Manual target）
 
-本仓库使用 PR label 决定“是否发版 + bump 级别”：
+发版是显式手动操作：
 
-- 每个 PR 必须且只能有 1 个 intent label：`type:patch` / `type:minor` / `type:major` / `type:docs` / `type:skip`。
-- 每个 PR 必须且只能有 1 个 channel label：`channel:stable` / `channel:rc`。
-- PR 合并到 `main` 且 CI 通过后：
-  - `type:patch|minor|major`：计算下一版本并发布 tag（稳定：`vX.Y.Z`；预发布：`vX.Y.Z-rc.<sha7>`），同时创建 GitHub Release、推送 GHCR 镜像（稳定：`latest`、`vX.Y.Z`；预发布：仅 `vX.Y.Z-rc.<sha7>`，不推进 `latest`）。发布完成通过 workflow 结果与摘要提供，不回写源 PR 评论。
-  - `type:docs|skip`：不发版（不打 tag / 不推镜像）。
-- 同一次 release run 中，前端 `web/dist` 只会构建一次，再复用给 Docker 镜像与 Linux 二进制发布 job。
+- 唯一输入是 `target`：`patch` / `minor` / `major` / `X.Y.Z` / `X.Y.Z-rc.N`。
+- 版本从 durable `release-state` 分支记录的 trusted final baseline 解析；`Cargo.toml`、label、PR metadata、merge 顺序和 workflow artifact 都不是版本基线。
+- 在任何 tag、Release 或 artifact 副作用之前写入 durable reservation，绑定版本、source SHA、policy、operator 与状态。
+- 控制器创建只改 `VERSION` 的 preparation PR，dispatch 所需 checks、发布 `Release Preparation Witness`，并启用受保护的 auto-merge；PR 必须通过 `main` 分支保护与 signed commits 合并。
+- 合并后冻结 source archive 与 input manifest，每个 artifact 只构建一次并记录 digest，然后发布：
+  - stable（`X.Y.Z`）：GitHub Release + GHCR `latest` 与 `vX.Y.Z`
+  - prerelease（`X.Y.Z-rc.N`）：prerelease GitHub Release + 仅 GHCR `vX.Y.Z-rc.N`（不推进 `latest`）
+- `.github/workflows/release-recovery.yml` 只按 `reservation_id` 重试同一身份，不接受新 target；`.github/workflows/release-cancel.yml` 只能在产物产生前废弃 reservation，并永久烧毁该版本。
+- 生产部署由 owner 侧执行；必须使用 `release-manifest.json` 与不可变 OCI digest，不得为部署重新构建或重打 tag。
 - 如果 release 在首次 attempt 命中了瞬时 Docker Hub / BuildKit 拉取故障，repo-local notifier 会自动重跑一次 failed Docker jobs，并抑制第一次 Telegram 告警；若重跑后仍失败，则后续 attempt 会正常告警。
-- 如果某个 commit 无法映射到“恰好一个 PR”，则会保守跳过发版（避免误发）。
 
 ## 生产部署提示
 

@@ -1,0 +1,27 @@
+name: Release Recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      reservation_id:
+        description: Existing durable release reservation id
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+  actions: read
+  checks: read
+
+concurrency:
+  group: release-controller
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    name: Recover manual release
+    uses: ./.github/workflows/release-pipeline.yml
+    with:
+      reservation_id: ${{ inputs.reservation_id }}
+    secrets: inherit

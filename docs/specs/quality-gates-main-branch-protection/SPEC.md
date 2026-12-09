@@ -53,9 +53,9 @@
 
 - repo-local contract 必须声明 `main` 的 branch protection 目标状态，并把 required checks 锁定为：
   - `Quality Gates Contract`
-  - `Release intent label gate`
   - `Worktree Bootstrap Smoke`
   - `Web Assets`
+  - `Version Layer Reuse`
   - `Lint & Checks`
   - `Backend Shard Plan`
   - `Backend Tests`
@@ -63,6 +63,8 @@
   - `Compose Smoke (ForwardAuth + Caddy)`
   - `Build (Release)`
   - `Docs Pages Gate`
+  - `Release Preparation Witness`
+- `release_gate` 必须声明 `Release` workflow 的 preparation checks 与 witness；`deploy_gate` 必须声明 owner-side external target，不能把部署写成未实现的自动 gate。
 - `build-docs`、`build-storybook`、`assemble-pages` 必须继续保留为可见 leaf checks，但只作为 informational surface，不直接作为 branch protection required checks。
 - `Docs Pages Gate` 必须在所有 PR 到 `main` 时稳定出现；当本次变更与 docs-site / Storybook / docs-pages assemble 无关时，该 gate 必须 success/no-op，而不是直接缺失。
 - `Quality Gates Contract` 必须能在本地与 CI 内验证 `.github/quality-gates.json` 是否仍与当前 workflow inventory 一致。
@@ -146,6 +148,7 @@
 ### Testing
 
 - `python3 .github/scripts/check_quality_gates.py`
+- `python3 .github/scripts/release_policy.py`
 - `python3 .github/scripts/check_quality_gates.py --emit-branch-protection-payload > /tmp/tavily-hikari-branch-protection.json`
 - `python3 .github/scripts/check_quality_gates.py --github-live IvanLi-CN/tavily-hikari --github-branch main`
 - `cd docs-site && bun run build`
@@ -178,6 +181,7 @@
 - `.github/quality-gates.json`
 - `.github/workflows/ci.yml`
 - `.github/workflows/docs-pages.yml`
-- `.github/workflows/label-gate.yml`
+- `.github/workflows/release.yml`
+- `.github/workflows/release-pipeline.yml`
 - `.github/workflows/quality-gates.yml`
 - `docs/specs/ci-backend-test-split/SPEC.md`

@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "policy_id": "manual-version-release-v1",
+  "policy_version": 1,
+  "release_unit": "tavily-hikari",
+  "target": {
+    "field": "target",
+    "grammar": ["patch", "minor", "major", "exact-final", "exact-rc"],
+    "exact_final_pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+    "exact_rc_pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[1-9][0-9]*$",
+    "forbid_label_derivation": true,
+    "owner_target_authoritative": true
+  },
+  "version": {
+    "scheme": "semver",
+    "tag_prefix": "v",
+    "prerelease_channel": "rc",
+    "channel_from_target": true
+  },
+  "baseline": {
+    "source": "release-state",
+    "legacy_version": "0.90.3",
+    "legacy_tag": "v0.90.3",
+    "bootstrap": "legacy-tag-only",
+    "semantic_states": ["published", "completed"],
+    "occupancy_states": [
+      "claimed",
+      "prepared",
+      "merged",
+      "frozen",
+      "published",
+      "completed",
+      "discarded"
+    ]
+  },
+  "reservation": {
+    "storage": "release-state-branch",
+    "branch": "release-state",
+    "state_file": "state.json",
+    "claim_key": "release-unit:canonical-version",
+    "single_active_identity": true,
+    "states": [
+      "claimed",
+      "prepared",
+      "merged",
+      "frozen",
+      "published",
+      "completed",
+      "discarded"
+    ],
+    "terminal_states": ["completed", "discarded"],
+    "transitions": {
+      "claimed": ["prepared", "discarded"],
+      "prepared": ["merged", "discarded"],
+      "merged": ["frozen", "discarded"],
+      "frozen": ["published"],
+      "published": ["completed"],
+      "completed": [],
+      "discarded": []
+    }
+  },
+  "preparation": {
+    "version_file": "VERSION",
+    "branch_prefix": "release/",
+    "pr_base": "main",
+    "merge_method": "MERGE",
+    "auto_merge": true,
+    "witness_check": "Release Preparation Witness",
+    "required_checks": [
+      "Quality Gates Contract",
+      "Worktree Bootstrap Smoke",
+      "Web Assets",
+      "Version Layer Reuse",
+      "Lint & Checks",
+      "Backend Shard Plan",
+      "Backend Tests",
+      "Frontend Checks",
+      "Compose Smoke (ForwardAuth + Caddy)",
+      "Build (Release)",
+      "Docs Pages Gate"
+    ],
+    "dispatched_workflows": ["CI Pipeline", "Quality Gates", "Docs Pages"]
+  },
+  "publication": {
+    "stable": {
+      "github_release": "final",
+      "image_tags": ["latest", "v<version>"],
+      "prerelease": false
+    },
+    "rc": {
+      "github_release": "prerelease",
+      "image_tags": ["v<version>"],
+      "prerelease": true
+    }
+  },
+  "artifacts": {
+    "manifest": "release-manifest.json",
+    "source_archive": "release-source.tar.gz",
+    "retention_days": 90
+  },
+  "deploy": {
+    "mode": "owner-side",
+    "target": "external",
+    "status": "not-configured",
+    "artifact_manifest": "release-manifest.json",
+    "required_artifacts": [
+      "release-manifest.json",
+      "release-source.tar.gz",
+      "binary-native",
+      "binary-portable",
+      "oci-image"
+    ]
+  },
+  "concurrency": {
+    "group": "release-controller",
+    "cancel_in_progress": false
+  },
+  "recovery": {
+    "workflow": "Release Recovery",
+    "cancel_workflow": "Release Cancel",
+    "same_identity_only": true,
+    "tag_identity_first": true
+  },
+  "owner_prerequisites": [
+    "v* tag namespace protected against update/deletion; release workflow creates tags and fails closed on collisions",
+    "release-state branch writable by GitHub Actions and audited by maintainers",
+    "main branch protection requires the checks declared in quality-gates.json",
+    "GitHub Actions may create pull requests and check runs",
+    "repository auto-merge is enabled for the release preparation PR",
+    "production deployment target, credentials, environment approval, and smoke test are owner-managed"
+  ]
+}

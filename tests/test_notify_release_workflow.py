@@ -37,7 +37,7 @@ class NotifyReleaseWorkflowContractTests(unittest.TestCase):
             self.assertIn("summary:", block)
 
     def test_filters_and_smoke_path_remain_scoped(self):
-        self.assertIn("      - Release\n      - CI Pipeline", self.source)
+        self.assertIn("      - Release\n      - Release Recovery", self.source)
         self.assertIn("    types:\n      - completed", self.source)
         self.assertIn("    branches:\n      - main", self.source)
         self.assertIn("  workflow_dispatch:", self.source)
@@ -46,10 +46,20 @@ class NotifyReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("outcome: failure", self.source)
 
     def test_summary_is_complete_for_failure_and_smoke_notifications(self):
-        for field in ("project:", "status:", "result:", "target_sha:", "run_url:"):
-            self.assertIn(field, self.source)
+        for field in (
+            "project:",
+            "status:",
+            "result:",
+            "target_sha:",
+            "reservation_id:",
+            "version:",
+            "tag:",
+            "merge_sha:",
+            "run_url:",
+        ):
+            self.assertIn(field, self.notifier_source)
         self.assertIn("smoke_title:", self.source)
-        self.assertIn("failure_title:", self.notifier_source)
+        self.assertIn("recovery:", self.notifier_source)
         self.assertIn("summary: ${{ needs.resolve_release_context.outputs.summary }}", self.source)
         self.assertIn("summary: ${{ steps.resolve.outputs.summary }}", self.source)
 

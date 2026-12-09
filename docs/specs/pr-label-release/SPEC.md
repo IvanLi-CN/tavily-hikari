@@ -1,5 +1,8 @@
 # Plan: PR Label Release (GitHub Actions)
 
+> Superseded by `docs/specs/manual-version-release-delivery/SPEC.md`. This document is retained
+> as the historical record of the label-driven release route; it is not current release policy.
+
 ## Background
 
 当前仓库在 `main` 上的发版（打 tag + GitHub Release + 推送镜像）是“push to main 就发版”的模式，

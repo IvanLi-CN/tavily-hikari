@@ -15,6 +15,7 @@ class WorkflowSpec:
     path: Path
     name: str
     pr_capable: bool
+    dispatch_capable: bool
     jobs: dict[str, str]
 
 
@@ -70,6 +71,7 @@ def parse_workflow(path: Path) -> WorkflowSpec:
     lines = path.read_text(encoding="utf-8").splitlines()
     workflow_name: str | None = None
     pr_capable = False
+    dispatch_capable = False
     jobs: dict[str, str] = {}
     in_jobs = False
     in_on = False
@@ -88,6 +90,7 @@ def parse_workflow(path: Path) -> WorkflowSpec:
         if indent == 0 and raw_line.startswith("on:"):
             inline_events = parse_inline_event_names(raw_line.split(":", 1)[1])
             pr_capable = pr_capable or bool(inline_events)
+            dispatch_capable = dispatch_capable or "workflow_dispatch" in raw_line
             in_on = not inline_events and raw_line.split(":", 1)[1].strip() == ""
             continue
 
@@ -98,6 +101,8 @@ def parse_workflow(path: Path) -> WorkflowSpec:
                 event_name = stripped.split(":", 1)[0].strip()
                 if event_name in {"pull_request", "pull_request_target"}:
                     pr_capable = True
+                if event_name == "workflow_dispatch":
+                    dispatch_capable = True
                 continue
 
         if indent == 0 and stripped == "jobs:":
@@ -124,7 +129,13 @@ def parse_workflow(path: Path) -> WorkflowSpec:
     if not workflow_name:
         raise ValidationError(f"{path}: missing top-level workflow name")
 
-    return WorkflowSpec(path=path, name=workflow_name, pr_capable=pr_capable, jobs=jobs)
+    return WorkflowSpec(
+        path=path,
+        name=workflow_name,
+        pr_capable=pr_capable,
+        dispatch_capable=dispatch_capable,
+        jobs=jobs,
+    )
 
 
 def load_workflows(repo_root: Path) -> dict[str, WorkflowSpec]:
@@ -214,6 +225,31 @@ def validate_contract_schema(contract: dict[str, Any]) -> None:
         require_string(item, "workflow")
         require_string_list(item, "jobs")
 
+    release_gate = contract.get("release_gate")
+    if not isinstance(release_gate, dict):
+        raise ValidationError("release_gate must be an object")
+    require_string(release_gate, "workflow")
+    require_string_list(release_gate, "jobs")
+    preparation_checks = require_string_list(release_gate, "preparation_checks")
+    witness_check = require_string(release_gate, "witness_check")
+    if witness_check not in required_checks:
+        raise ValidationError(
+            f"release_gate.witness_check {witness_check!r} must be declared in required_checks"
+        )
+    expected_preparation = set(required_checks) - {witness_check}
+    if set(preparation_checks) != expected_preparation:
+        raise ValidationError(
+            "release_gate.preparation_checks must equal required_checks minus witness_check"
+        )
+
+    deploy_gate = contract.get("deploy_gate")
+    if not isinstance(deploy_gate, dict):
+        raise ValidationError("deploy_gate must be an object")
+    require_string(deploy_gate, "mode")
+    require_string(deploy_gate, "target")
+    require_string(deploy_gate, "artifact_manifest")
+    require_bool(deploy_gate, "required")
+
 
 def validate_contract_against_workflows(
     contract: dict[str, Any], workflows: dict[str, WorkflowSpec]
@@ -243,10 +279,83 @@ def validate_contract_against_workflows(
                 )
             mapped_checks.add(job_name)
 
+    release_gate = contract["release_gate"]
+    release_workflow_name = release_gate["workflow"]
+    if release_workflow_name not in workflows:
+        raise ValidationError(f"release workflow {release_workflow_name!r} does not exist")
+    release_workflow = workflows[release_workflow_name]
+    if not release_workflow.dispatch_capable:
+        raise ValidationError(
+            f"release workflow {release_workflow_name!r} has no workflow_dispatch trigger"
+        )
+    for job_name in release_gate["jobs"]:
+        if job_name not in release_workflow.jobs.values():
+            raise ValidationError(
+                f"release workflow {release_workflow_name!r} does not define a job named {job_name!r}"
+            )
+    mapped_checks.add(release_gate["witness_check"])
+
+    deploy_gate = contract["deploy_gate"]
+    if deploy_gate["mode"] == "owner-side":
+        if deploy_gate["required"]:
+            raise ValidationError("owner-side deploy_gate cannot declare required=true")
+    elif deploy_gate["required"]:
+        raise ValidationError(
+            "non-owner-side deploy_gate requires a workflow-backed deploy check, which is not implemented"
+        )
+
     missing = sorted(declared_checks - mapped_checks)
     if missing:
         raise ValidationError(
-            "declared checks missing from expected_pr_workflows: " + ", ".join(missing)
+            "declared checks missing from expected_pr_workflows or release_gate: "
+            + ", ".join(missing)
+        )
+
+
+def validate_release_contract_alignment(
+    repo_root: Path,
+    contract: dict[str, Any],
+    workflows: dict[str, WorkflowSpec],
+) -> None:
+    path = repo_root / ".github" / "release-contract.json"
+    try:
+        release_contract = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ValidationError(f"missing release contract: {path}") from exc
+    except json.JSONDecodeError as exc:
+        raise ValidationError(f"{path}: invalid JSON: {exc}") from exc
+    if not isinstance(release_contract, dict):
+        raise ValidationError("release contract must be a JSON object")
+
+    preparation = release_contract.get("preparation")
+    if not isinstance(preparation, dict):
+        raise ValidationError("release contract preparation must be an object")
+    preparation_checks = preparation.get("required_checks")
+    if not isinstance(preparation_checks, list) or set(preparation_checks) != set(
+        contract["release_gate"]["preparation_checks"]
+    ):
+        raise ValidationError(
+            "release contract preparation.required_checks must match quality-gates release_gate.preparation_checks"
+        )
+    if preparation.get("witness_check") != contract["release_gate"]["witness_check"]:
+        raise ValidationError(
+            "release contract preparation.witness_check must match quality-gates release_gate.witness_check"
+        )
+
+    recovery = release_contract.get("recovery")
+    if not isinstance(recovery, dict):
+        raise ValidationError("release contract recovery must be an object")
+    for key in ("workflow", "cancel_workflow"):
+        name = recovery.get(key)
+        if not isinstance(name, str) or name not in workflows:
+            raise ValidationError(
+                f"release contract recovery.{key} must name an existing workflow"
+            )
+
+    dispatched = preparation.get("dispatched_workflows")
+    if not isinstance(dispatched, list) or any(name not in workflows for name in dispatched):
+        raise ValidationError(
+            "release contract preparation.dispatched_workflows must name existing workflows"
         )
 
 
@@ -501,6 +610,7 @@ def main() -> int:
         validate_contract_schema(contract)
         workflows = load_workflows(repo_root)
         validate_contract_against_workflows(contract, workflows)
+        validate_release_contract_alignment(repo_root, contract, workflows)
 
         if args.emit_branch_protection_payload:
             print(json.dumps(build_branch_protection_payload(contract), indent=2))
