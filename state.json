@@ -168,6 +168,7 @@
       "channel": "stable",
       "claim_key": "tavily-hikari:0.91.1",
       "created_at": "2026-12-09T08:34:12.571084Z",
+      "discard_reason": "preparation PR #707 did not expose a visible required-check rollup; discard and re-dispatch after status bridge fix",
       "frozen_manifest_digest": null,
       "history": [
         {
@@ -179,6 +180,11 @@
           "actor": "github:IvanLi-CN",
           "at": "2026-12-09T08:34:23.218418Z",
           "event": "prepared"
+        },
+        {
+          "actor": "github:IvanLi-CN",
+          "at": "2026-12-09T09:50:14.245811Z",
+          "event": "discarded"
         }
       ],
       "merge_commit_verified": null,
@@ -194,14 +200,14 @@
       "reservation_id": "rel-0.91.1-804c9e754abe",
       "source_archive_digest": null,
       "source_sha": "804c9e754abe64a5f562df99dc688bc21a1046d9",
-      "state": "prepared",
+      "state": "discarded",
       "tag": "v0.91.1",
       "target": "patch",
       "target_kind": "symbolic",
-      "updated_at": "2026-12-09T08:34:23.218418Z",
+      "updated_at": "2026-12-09T09:50:14.245811Z",
       "witness_check_run_id": null
     }
   ],
-  "revision": 8,
+  "revision": 9,
   "schema_version": 1
 }
