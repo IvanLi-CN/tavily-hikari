@@ -549,6 +549,7 @@
       ],
       "include_prefixes": [
         "tests::alert_projection::",
+        "tests::alert_projection_canonical_slots::",
         "store::key_store_alert_event_projection::tests::alert_projection_redacts_"
       ]
     },
