@@ -865,11 +865,14 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                         .proxy
                         .begin_admin_alerts_cache_warm_liveness_stage();
                 }
-                state.proxy.prepare_admin_alerts_canonical_warm().await?;
                 if let Some(reason) = state.proxy.admin_alerts_cache_warm_defer_reason() {
                     return Err(admin_alerts_warm_deferred(reason));
                 }
-                let groups_result = admin_alerts_canonical_groups_for_warm(state.as_ref()).await;
+                let groups_result = admin_alerts_canonical_groups_for_warm(
+                    state.as_ref(),
+                    snapshot_cache_generation.is_some(),
+                )
+                .await;
                 if liveness_slot {
                     state
                         .proxy
@@ -998,9 +1001,9 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                         || reason == "catalog_build_in_progress"
                         || reason == "catalog_payload_build_in_progress" =>
                 {
-                    // Groups and Catalog each commit one bounded slice before
-                    // asking the controller for the next independently-admitted
-                    // slice. This is forward progress, not a failed warm attempt.
+                    // Groups spends its slot on one logical stage (many bounded
+                    // checkpoints); Catalog commits one bounded slice. This is
+                    // forward progress, not a failed warm attempt.
                     cache
                         .lock()
                         .await
@@ -1105,6 +1108,7 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
 
 async fn admin_alerts_canonical_groups_for_warm(
     state: &AppState,
+    resume_active: bool,
 ) -> Result<
     (
         PaginatedAlertGroups,
@@ -1128,7 +1132,10 @@ async fn admin_alerts_canonical_groups_for_warm(
         owner,
         None,
     );
-    let result = state.proxy.admin_alert_canonical_groups_page_for_warm().await;
+    let result = state
+        .proxy
+        .admin_alert_canonical_groups_page_for_warm_with_resume(resume_active)
+        .await;
     // The guard is deliberately disarmed only after the owner token is
     // cleared. If cancellation occurs before that await completes, its
     // owner-checked Drop cleanup releases the in-flight flag safely.
@@ -1316,6 +1323,19 @@ pub(crate) async fn rearm_admin_alerts_prewarm_for_test(state: &AppState) {
         .lock()
         .await
         .admin_alerts_prewarm_not_before = None;
+}
+
+#[cfg(test)]
+pub(crate) async fn stop_admin_alerts_prewarm_for_test(state: &AppState) {
+    let task = dashboard_overview_cache_for_state(state)
+        .lock()
+        .await
+        .admin_alerts_prewarm_task
+        .take();
+    if let Some(task) = task {
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 #[cfg(test)]

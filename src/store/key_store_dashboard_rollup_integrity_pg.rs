@@ -200,7 +200,7 @@ impl KeyStore {
             .fetch_optional(&mut *conn)
             .await?;
             let current_day_source_fence: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(MAX(id), 0) FROM observability.request_logs WHERE visibility = $1 AND created_at >= $2 AND created_at < $3",
+                REQUEST_LOG_VISIBLE_MAX_ID_OR_ZERO_SQL,
             )
             .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
             .bind(day_start)
@@ -507,7 +507,7 @@ impl KeyStore {
             return Ok(false);
         };
         let current_fence: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(id), 0) FROM observability.request_logs WHERE visibility = $1 AND created_at >= $2 AND created_at < $3",
+            REQUEST_LOG_VISIBLE_MAX_ID_OR_ZERO_SQL,
         )
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(day_start)

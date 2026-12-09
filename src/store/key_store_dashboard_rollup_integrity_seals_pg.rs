@@ -170,7 +170,7 @@ impl KeyStore {
             .fetch_one(&mut *conn)
             .await?;
             let current_fence: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(MAX(id), 0) FROM observability.request_logs WHERE visibility = $1 AND created_at >= $2 AND created_at < $3",
+                REQUEST_LOG_VISIBLE_MAX_ID_OR_ZERO_SQL,
             )
             .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
             .bind(day_start)
@@ -235,7 +235,7 @@ impl KeyStore {
         .fetch_one(self.pg()?)
         .await?;
         let source_fence_before: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(id), 0) FROM observability.request_logs WHERE visibility = $1 AND created_at >= $2 AND created_at < $3",
+            REQUEST_LOG_VISIBLE_MAX_ID_OR_ZERO_SQL,
         )
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(day_start)
@@ -262,7 +262,7 @@ impl KeyStore {
                 total
             });
         let source_fence_after: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(id), 0) FROM observability.request_logs WHERE visibility = $1 AND created_at >= $2 AND created_at < $3",
+            REQUEST_LOG_VISIBLE_MAX_ID_OR_ZERO_SQL,
         )
         .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
         .bind(day_start)
@@ -288,7 +288,7 @@ impl KeyStore {
         let mut conn = self.begin_dashboard_rollup_integrity_short_write_pg().await?;
         let write_result = async {
             let current_fence: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(MAX(id), 0) FROM observability.request_logs WHERE visibility = $1 AND created_at >= $2 AND created_at < $3",
+                REQUEST_LOG_VISIBLE_MAX_ID_OR_ZERO_SQL,
             )
             .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
             .bind(day_start)
@@ -335,11 +335,19 @@ impl KeyStore {
                        item.durable_source_version,
                        COALESCE(
                            (
-                               SELECT MAX(id)
-                               FROM observability.request_logs
-                               WHERE visibility = $1
-                                 AND created_at >= item.range_start
-                                 AND created_at < item.range_end
+                               -- Same fence probe as `REQUEST_LOG_VISIBLE_MAX_ID_SQL`, but bound
+                               -- to the work item's window. `OFFSET 0` keeps the aggregate off
+                               -- the `request_logs_pkey` backward walk, which skips every row
+                               -- newer than the window (491_865 per five-minute window here).
+                               SELECT MAX(window_logs.id)
+                               FROM (
+                                   SELECT id
+                                   FROM observability.request_logs
+                                   WHERE visibility = $1
+                                     AND created_at >= item.range_start
+                                     AND created_at < item.range_end
+                                   OFFSET 0
+                               ) AS window_logs
                            ),
                            0
                        ) AS current_source_fence
@@ -720,7 +728,7 @@ impl KeyStore {
                 });
             };
             let current_fence: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(MAX(id), 0) FROM observability.request_logs WHERE visibility = $1 AND created_at >= $2 AND created_at < $3",
+                REQUEST_LOG_VISIBLE_MAX_ID_OR_ZERO_SQL,
             )
             .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
             .bind(day_start)

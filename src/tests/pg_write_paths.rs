@@ -1574,6 +1574,202 @@ async fn alert_groups_page_runs_on_postgres() {
     assert_eq!(group.count, 2);
 }
 
+/// One projected alert event, shaped like the projection writer's output.
+struct GroupedAlertPayload<'a> {
+    source_id: &'a str,
+    occurred_at: i64,
+    alert_type: &'a str,
+    token_id: &'a str,
+    user_id: Option<&'a str>,
+    key_id: Option<&'a str>,
+    request_kind_key: &'a str,
+    error_message: Option<&'a str>,
+}
+
+impl GroupedAlertPayload<'_> {
+    fn to_json(&self) -> String {
+        let Self {
+            source_id,
+            occurred_at,
+            alert_type,
+            token_id,
+            user_id,
+            key_id,
+            request_kind_key,
+            error_message,
+        } = *self;
+        serde_json::json!({
+        "source_kind": "auth_token_log",
+        "source_id": source_id,
+        "row_sort_id": source_id,
+        "alert_type": alert_type,
+        "occurred_at": occurred_at,
+        "token_id": token_id,
+        "key_id": key_id,
+        "request_log_id": null,
+        "method": "POST",
+        "path": "/api/search",
+        "query": null,
+        "request_kind_key": request_kind_key,
+        "request_kind_label": request_kind_key,
+        "request_kind_detail": null,
+        "result_status": "quota_exhausted",
+        "failure_kind": null,
+        "error_message": error_message,
+        "counts_business_quota": false,
+        "user_id": user_id,
+        "user_display_name": null,
+        "user_username": null,
+        "reason_code": null,
+        "reason_summary": null,
+        "reason_detail": null,
+        "job_id": null,
+        "job_type": null,
+        "job_trigger_source": null,
+        "job_status": null,
+        "job_attempt": null,
+        "job_message": null,
+        "job_queued_at": null,
+        "job_started_at": null,
+        "job_finished_at": null,
+        })
+        .to_string()
+    }
+}
+
+/// Grouping reads only a narrow slice of the payload, but its output must stay identical to the
+/// full projection: one semantic mother group with its child range, and one compat group.
+#[tokio::test]
+async fn alert_groups_page_keeps_semantic_and_compat_groups_on_postgres() {
+    let now = unique_epoch();
+    let Some(proxy) = open_pg_proxy_or_skip("pg-alert-groups-semantics", now).await else {
+        return;
+    };
+    let tag = nanoid!(8);
+    let token_id = format!("tok-{tag}");
+    let user_id = format!("usr-{tag}");
+    let key_id = format!("key-{tag}");
+    let rate_message = "user request rate limit exceeded on rolling 5m window (limit 25, used 25)";
+    let events = [
+        (
+            now - 300,
+            ALERT_TYPE_USER_REQUEST_RATE_LIMITED,
+            Some(user_id.as_str()),
+            None,
+            rate_message,
+        ),
+        (
+            now - 240,
+            ALERT_TYPE_USER_REQUEST_RATE_LIMITED,
+            Some(user_id.as_str()),
+            None,
+            rate_message,
+        ),
+        (
+            now - 180,
+            ALERT_TYPE_UPSTREAM_USAGE_LIMIT_432,
+            None,
+            Some(key_id.as_str()),
+            "",
+        ),
+        (
+            now - 120,
+            ALERT_TYPE_UPSTREAM_USAGE_LIMIT_432,
+            None,
+            Some(key_id.as_str()),
+            "",
+        ),
+    ];
+    for (index, (occurred_at, alert_type, user, key, error_message)) in
+        events.into_iter().enumerate()
+    {
+        let source_id = format!("atl:{tag}-{index}");
+        let request_kind = if key.is_some() {
+            "api:search"
+        } else {
+            "mcp_search"
+        };
+        let error_message = (!error_message.is_empty()).then_some(error_message);
+        let payload = GroupedAlertPayload {
+            source_id: &source_id,
+            occurred_at,
+            alert_type,
+            token_id: &token_id,
+            user_id: user,
+            key_id: key,
+            request_kind_key: request_kind,
+            error_message,
+        }
+        .to_json();
+        let binds = [
+            Bind::Text("auth_token_log"),
+            Bind::Text(&source_id),
+            Bind::Int(occurred_at),
+            Bind::Text(&source_id),
+            Bind::Text(&payload),
+            Bind::Int(now),
+        ];
+        execute_statement(
+            proxy.key_store.as_ref(),
+            "INSERT INTO observability.dashboard_alert_projection_events \
+             (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &binds,
+        )
+        .await;
+    }
+
+    let request_kinds: Vec<String> = Vec::new();
+    let page = proxy
+        .key_store
+        .fetch_admin_alert_groups_page(
+            None,
+            Some(now - 900),
+            Some(now),
+            None,
+            Some(&token_id),
+            None,
+            &request_kinds,
+            1,
+            20,
+        )
+        .await
+        .expect("postgres alert groups page");
+    assert_eq!(page.total, 2, "one semantic mother and one compat group");
+
+    let mother = page
+        .items
+        .iter()
+        .find(|item| item.grouping_kind == "mother")
+        .expect("semantic mother group");
+    assert_eq!(mother.alert_type, ALERT_TYPE_USER_REQUEST_RATE_LIMITED);
+    assert_eq!(mother.subject_kind, ALERT_SUBJECT_USER);
+    assert_eq!(mother.subject_id, user_id);
+    assert_eq!(mother.count, 2);
+    assert_eq!(mother.first_seen, now - 300);
+    assert_eq!(mother.last_seen, now - 240);
+    assert_eq!(mother.latest_event.occurred_at, now - 240);
+    assert_eq!(mother.semantic_window_kind.as_deref(), Some("request_rate"));
+    assert_eq!(mother.semantic_window_minutes, Some(5));
+    assert_eq!(mother.child_count, 1);
+    assert_eq!(mother.children.len(), 1);
+
+    let compat = page
+        .items
+        .iter()
+        .find(|item| item.grouping_kind == "compat")
+        .expect("compat group");
+    assert_eq!(compat.alert_type, ALERT_TYPE_UPSTREAM_USAGE_LIMIT_432);
+    assert_eq!(compat.subject_kind, ALERT_SUBJECT_KEY);
+    assert_eq!(compat.subject_id, key_id);
+    assert_eq!(compat.count, 2);
+    assert_eq!(compat.first_seen, now - 180);
+    assert_eq!(compat.last_seen, now - 120);
+    assert_eq!(compat.latest_event.occurred_at, now - 120);
+    assert_eq!(compat.semantic_window_kind, None);
+    assert_eq!(compat.child_count, 0);
+}
+
 /// The projection family must work as one unit on PostgreSQL: seed an alert source row, run a
 /// slice, and observe the projected row plus an advanced generation and a non-`projecting` status.
 #[tokio::test]
@@ -1992,6 +2188,89 @@ async fn request_log_gc_existence_probes_use_index_scans() {
     )
     .await;
     assert_keyset_page_plan(&plan, REQUEST_LOG_BODY_GC_CANDIDATES_FROM_START_SQL);
+
+    tx.rollback().await.expect("rollback probe transaction");
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard quota sample window
+// ---------------------------------------------------------------------------
+
+/// The dashboard quota-charge window must probe the predecessor sample per Key. Grouping every
+/// historical row by `key_id` first makes PostgreSQL hash-join the whole sample table, and that
+/// join falls back to a sequential scan once the table is large enough; the per-Key lateral
+/// keeps the probe on the `(key_id, captured_at DESC, id DESC)` covering index.
+#[tokio::test]
+async fn dashboard_quota_sample_window_probes_predecessors_by_key() {
+    let Some(proxy) = open_pg_proxy_or_skip("dashboard-quota-sample-plan", unique_epoch()).await
+    else {
+        return;
+    };
+    let pool = proxy.key_store.pg().expect("postgres pool");
+    let seed_floor = unique_epoch();
+    let suffix = nanoid!(
+        8,
+        &[
+            '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+        ]
+    );
+    // Seed and analyze inside the probe transaction: the plan only needs a populated table, and
+    // rolling the rows back keeps repeated runs from growing the shared database.
+    let mut tx = pool.begin().await.expect("postgres transaction");
+    sqlx::query(
+        r#"
+        INSERT INTO core.api_keys (id, api_key, status, created_at)
+        SELECT $1 || '-' || g, 'tvly-' || $1 || '-' || g, 'active', $2
+        FROM generate_series(0, 49) AS g
+        ON CONFLICT (id) DO NOTHING
+        "#,
+    )
+    .bind(format!("quota-plan-{suffix}"))
+    .bind(seed_floor)
+    .execute(&mut *tx)
+    .await
+    .expect("seed quota plan keys");
+    sqlx::query(
+        r#"
+        WITH RECURSIVE candidates(id) AS (
+            VALUES(1)
+            UNION ALL
+            SELECT id + 1 FROM candidates WHERE id < 2048
+        )
+        INSERT INTO core.api_key_quota_sync_samples (
+            key_id, quota_limit, quota_remaining, captured_at, source
+        )
+        SELECT $1 || '-' || (id % 50), 1000, 1000 - id, $2 + (id / 50), 'quota-plan-test'
+        FROM candidates
+        "#,
+    )
+    .bind(format!("quota-plan-{suffix}"))
+    .bind(seed_floor)
+    .execute(&mut *tx)
+    .await
+    .expect("seed quota sync samples");
+    sqlx::query("ANALYZE core.api_key_quota_sync_samples")
+        .execute(&mut *tx)
+        .await
+        .expect("analyze quota sync samples");
+
+    let probe = format!("dashboard_quota_sample_probe_{suffix}");
+    let plan = explain_generic_probe_plan(
+        &mut tx,
+        &format!("PREPARE {probe}(bigint, bigint, bigint) AS {DASHBOARD_QUOTA_SAMPLE_ROWS_SQL}"),
+        &format!(
+            "EXPLAIN (COSTS OFF) EXECUTE {probe}({}::bigint, {}::bigint, {}::bigint)",
+            seed_floor,
+            seed_floor + 41,
+            seed_floor + 41
+        ),
+    )
+    .await;
+    assert_index_plan(
+        &plan,
+        "idx_api_key_quota_sync_samples_key_captured",
+        DASHBOARD_QUOTA_SAMPLE_ROWS_SQL,
+    );
 
     tx.rollback().await.expect("rollback probe transaction");
 }
