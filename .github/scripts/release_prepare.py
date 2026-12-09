@@ -631,8 +631,9 @@ def wait_for_required_checks(
     head_sha: str,
     required: list[str],
     deadline: float,
-) -> None:
+) -> dict[str, dict[str, Any]]:
     pending = set(required)
+    successful: dict[str, dict[str, Any]] = {}
     while time.time() < deadline:
         checks = get_check_runs(ctx, head_sha)
         by_name: dict[str, list[dict[str, Any]]] = {}
@@ -652,17 +653,86 @@ def wait_for_required_checks(
                     f"required check {name!r} failed for {head_sha}: "
                     f"{failed[0].get('conclusion')}"
                 )
-            if any(
-                item.get("status") == "completed" and item.get("conclusion") == "success"
+            success_candidates = [
+                item
                 for item in candidates
-            ):
+                if item.get("status") == "completed" and item.get("conclusion") == "success"
+            ]
+            if success_candidates:
+                successful[name] = max(
+                    success_candidates,
+                    key=lambda item: (item.get("completed_at") or "", item.get("id") or 0),
+                )
                 pending.remove(name)
         if not pending:
-            return
+            return successful
         time.sleep(CHECK_POLL_SECONDS)
     raise ReleaseError(
         "timed out waiting for required checks: " + ", ".join(sorted(pending))
     )
+
+
+def publish_required_statuses(
+    ctx: Context,
+    head_sha: str,
+    required: list[str],
+    checks: dict[str, dict[str, Any]],
+) -> None:
+    """Publish status contexts so a GITHUB_TOKEN-created PR gets a visible rollup.
+
+    GitHub does not expose workflow_dispatch check runs in the required-check rollup of
+    a pull request created by the built-in GITHUB_TOKEN. The dispatched check runs are
+    still the evidence; publish their exact required contexts as commit statuses only
+    after they succeeded. Branch protection still evaluates the contexts, so this is a
+    visibility bridge, not a bypass.
+    """
+    missing = sorted(set(required) - set(checks))
+    if missing:
+        raise ReleaseError("missing successful required checks: " + ", ".join(missing))
+
+    response = get_json(ctx, repo_path(ctx, f"/commits/{head_sha}/status"))
+    existing = response.get("statuses", []) if isinstance(response, dict) else []
+    latest: dict[str, dict[str, Any]] = {}
+    for status in existing:
+        if not isinstance(status, dict):
+            continue
+        context = status.get("context")
+        if isinstance(context, str) and context not in latest:
+            latest[context] = status
+
+    published = 0
+    for name in required:
+        current = latest.get(name)
+        if current is not None:
+            state = current.get("state")
+            if state == "success":
+                continue
+            if state in {"failure", "error"}:
+                raise ReleaseError(
+                    f"existing status context {name!r} is {state}; refusing to overwrite it"
+                )
+
+        check = checks.get(name)
+        if not isinstance(check, dict):
+            raise ReleaseError(f"missing successful check run for {name!r}")
+        target_url = check.get("html_url") or check.get("details_url")
+        if not isinstance(target_url, str) or not target_url:
+            target_url = f"https://github.com/{ctx.repo}/commit/{head_sha}/checks"
+        payload = {
+            "state": "success",
+            "context": name,
+            "description": "Verified by dispatched release preparation workflow",
+            "target_url": target_url,
+        }
+        created = post_json(ctx, repo_path(ctx, f"/statuses/{head_sha}"), payload)
+        if (
+            not isinstance(created, dict)
+            or created.get("state") != "success"
+            or created.get("context") != name
+        ):
+            raise ReleaseError(f"GitHub did not publish status context {name!r}")
+        published += 1
+    log(f"published {published} required status context(s) on {head_sha}")
 
 
 def create_witness(ctx: Context, head_sha: str, reservation: dict[str, Any]) -> int:
@@ -747,8 +817,16 @@ def enable_auto_merge(ctx: Context, number: int) -> None:
         raise ReleaseError(f"cannot enable auto-merge for #{number}: {exc}") from exc
 
 
-def wait_for_merge(ctx: Context, number: int, deadline: float) -> dict[str, Any]:
+def wait_for_merge(
+    ctx: Context, number: int, deadline: float, expected_main_sha: str
+) -> dict[str, Any]:
     while time.time() < deadline:
+        main_head = get_branch_head(ctx, "main")
+        if main_head != expected_main_sha:
+            raise ReleaseError(
+                f"main moved from {expected_main_sha} to {main_head} while waiting for "
+                f"preparation PR #{number}; discard the reservation and dispatch a new target"
+            )
         pull = get_pull(ctx, number)
         if pull.get("merged") is True:
             return pull
@@ -850,12 +928,9 @@ def ensure_merged(ctx: Context, reservation: dict[str, Any]) -> dict[str, Any]:
             existing_ids,
             time.time() + WORKFLOW_DISPATCH_WAIT_SECONDS,
         )
-        wait_for_required_checks(
-            ctx,
-            head_sha,
-            ctx.contract["preparation"]["required_checks"],
-            deadline,
-        )
+        required_checks = ctx.contract["preparation"]["required_checks"]
+        checks = wait_for_required_checks(ctx, head_sha, required_checks, deadline)
+        publish_required_statuses(ctx, head_sha, required_checks, checks)
         witness_id = create_witness(ctx, head_sha, reservation)
 
         main_head = get_branch_head(ctx, "main")
@@ -871,7 +946,9 @@ def ensure_merged(ctx: Context, reservation: dict[str, Any]) -> dict[str, Any]:
             pull = get_pull(ctx, number)
             if pull.get("merged") is not True:
                 raise
-        pull = wait_for_merge(ctx, number, time.time() + MERGE_TIMEOUT_SECONDS)
+        pull = wait_for_merge(
+            ctx, number, time.time() + MERGE_TIMEOUT_SECONDS, ctx.source_sha
+        )
         merge_sha = pull.get("merge_commit_sha")
         if not isinstance(merge_sha, str) or not merge_sha:
             raise ReleaseError(f"merged PR #{number} has no merge commit SHA")
