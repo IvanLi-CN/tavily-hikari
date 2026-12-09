@@ -123,6 +123,22 @@ class ManualReleaseWorkflowContractTests(unittest.TestCase):
         ):
             self.assertTrue(job_block(self.pipeline, job))
 
+    def test_release_identity_jobs_have_contents_write(self):
+        for job in ("resolve", "freeze"):
+            self.assertIn(
+                "permissions:\n      contents: write",
+                job_block(self.pipeline, job),
+                job,
+            )
+        self.assertIn(
+            "permissions:\n      contents: write",
+            job_block(self.release, "publish"),
+        )
+        self.assertIn(
+            "permissions:\n      contents: write",
+            job_block(self.recovery, "recover"),
+        )
+
     def test_pipeline_builds_from_frozen_inputs(self):
         for job in ("web-assets", "docker-native", "binary-native", "binary-portable"):
             block = job_block(self.pipeline, job)

@@ -27,6 +27,10 @@ jobs:
     name: Resolve release identity
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    permissions:
+      contents: write
+      actions: read
+      checks: read
     outputs:
       reservation_id: ${{ steps.resolve.outputs.reservation_id }}
       state: ${{ steps.resolve.outputs.state }}
@@ -95,6 +99,9 @@ jobs:
     timeout-minutes: 20
     needs: [resolve]
     if: ${{ needs.resolve.outputs.needs_build == 'true' }}
+    permissions:
+      contents: write
+      actions: read
     outputs:
       inputs_ready: ${{ steps.freeze.outputs.inputs_ready }}
       supports_portable: ${{ steps.capabilities.outputs.supports_portable }}
