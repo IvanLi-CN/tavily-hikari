@@ -166,12 +166,20 @@ class FakeStatusApi:
 
 
 class FakeMergeApi:
-    def __init__(self, main_sha: str) -> None:
+    def __init__(self, main_sha: str, merged: bool = False) -> None:
         self.main_sha = main_sha
+        self.merged = merged
 
     def request_json(
         self, method: str, path: str, *, payload: dict | None = None, allow_404: bool = False
     ) -> dict:
+        if method == "GET" and "/pulls/" in path:
+            return {
+                "state": "closed" if self.merged else "open",
+                "merged": self.merged,
+                "merge_commit_sha": "c" * 40 if self.merged else None,
+                "mergeable_state": "clean",
+            }
         if method == "GET" and path.endswith("/git/ref/heads/main"):
             return {"object": {"sha": self.main_sha}}
         raise AssertionError(f"unexpected request {method} {path}")
@@ -249,6 +257,12 @@ class PreparationStatusTests(unittest.TestCase):
         with self.assertRaises(ReleaseError) as raised:
             wait_for_merge(ctx, 707, time.time() + 10, "a" * 40)
         self.assertIn("main moved", str(raised.exception))
+
+    def test_wait_for_merge_accepts_pr_merge_moving_main(self):
+        api = FakeMergeApi("b" * 40, merged=True)
+        ctx = SimpleNamespace(api=api, repo="owner/repo")
+        pull = wait_for_merge(ctx, 1, time.time() + 10, "a" * 40)
+        self.assertTrue(pull["merged"])
 
     def test_auto_merge_clean_status_falls_back(self):
         api = FakeAutoMergeApi("Pull request is in clean status")

@@ -848,15 +848,15 @@ def wait_for_merge(
     ctx: Context, number: int, deadline: float, expected_main_sha: str
 ) -> dict[str, Any]:
     while time.time() < deadline:
+        pull = get_pull(ctx, number)
+        if pull.get("merged") is True:
+            return pull
         main_head = get_branch_head(ctx, "main")
         if main_head != expected_main_sha:
             raise ReleaseError(
                 f"main moved from {expected_main_sha} to {main_head} while waiting for "
                 f"preparation PR #{number}; discard the reservation and dispatch a new target"
             )
-        pull = get_pull(ctx, number)
-        if pull.get("merged") is True:
-            return pull
         if pull.get("state") == "closed":
             raise ReleaseError(f"preparation PR #{number} was closed without merge")
         mergeable_state = pull.get("mergeable_state")
