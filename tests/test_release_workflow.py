@@ -10,6 +10,9 @@ RELEASE_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "
 RELEASE_PREPARE_PATH = (
     Path(__file__).resolve().parents[1] / ".github" / "scripts" / "release_prepare.py"
 )
+PIPELINE_SCRIPT_PATH = (
+    Path(__file__).resolve().parents[1] / ".github" / "scripts" / "release_pipeline.py"
+)
 PIPELINE_PATH = (
     Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release-pipeline.yml"
 )
@@ -81,6 +84,22 @@ class ManualReleaseWorkflowContractTests(unittest.TestCase):
             source,
         )
         self.assertIn("wait_for_dispatched_runs(\n            ctx,\n            branch,", source)
+
+    def test_pr_workflows_skip_version_only_preparation(self):
+        root = Path(__file__).resolve().parents[1]
+        for name in ("ci.yml", "quality-gates.yml", "docs-pages.yml"):
+            source = (root / ".github" / "workflows" / name).read_text(encoding="utf-8")
+            self.assertIn("paths-ignore:", source, name)
+            self.assertIn("- VERSION", source, name)
+
+    def test_preparation_dispatches_main_ci_after_merge(self):
+        source = RELEASE_PREPARE_PATH.read_text(encoding="utf-8")
+        self.assertIn('dispatch_workflow(ctx, "ci.yml", "main")', source)
+        self.assertIn('run.get("event") in {"push", "workflow_dispatch"}', source)
+
+    def test_pipeline_accepts_controller_dispatched_main_ci(self):
+        source = PIPELINE_SCRIPT_PATH.read_text(encoding="utf-8")
+        self.assertIn('run.get("event") in {"push", "workflow_dispatch"}', source)
 
     def test_recovery_workflow_only_accepts_reservation_id(self):
         self.assertIn("  workflow_dispatch:\n", self.recovery)

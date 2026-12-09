@@ -3,6 +3,8 @@ name: Docs Pages
 on:
   pull_request:
     branches: [main, "prd/**"]
+    paths-ignore:
+      - VERSION
   push:
     branches: [main]
   workflow_dispatch:
