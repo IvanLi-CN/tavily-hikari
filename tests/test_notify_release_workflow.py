@@ -45,6 +45,12 @@ class NotifyReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("github.event_name == 'workflow_dispatch'", self.source)
         self.assertIn("outcome: failure", self.source)
 
+    def test_notifier_allowlist_matches_workflow_filters(self):
+        match = re.search(r"RELEASE_WORKFLOW_NAMES = \{([^}]*)\}", self.notifier_source)
+        self.assertIsNotNone(match)
+        names = sorted(re.findall(r'"([^"]+)"', match.group(1)))
+        self.assertEqual(names, ["Release", "Release Recovery"])
+
     def test_summary_is_complete_for_failure_and_smoke_notifications(self):
         for field in (
             "project:",

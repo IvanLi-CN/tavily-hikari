@@ -50,18 +50,18 @@ def parse_inline_event_names(raw: str) -> set[str]:
         return {
             token.strip()
             for token in value[1:-1].split(",")
-            if token.strip() in {"pull_request", "pull_request_target"}
+            if token.strip() in {"pull_request", "pull_request_target", "workflow_dispatch"}
         }
 
     if value.startswith("{") and value.endswith("}"):
         event_names: set[str] = set()
         for item in value[1:-1].split(","):
             key = item.split(":", 1)[0].strip()
-            if key in {"pull_request", "pull_request_target"}:
+            if key in {"pull_request", "pull_request_target", "workflow_dispatch"}:
                 event_names.add(key)
         return event_names
 
-    if value in {"pull_request", "pull_request_target"}:
+    if value in {"pull_request", "pull_request_target", "workflow_dispatch"}:
         return {value}
 
     return set()
@@ -89,8 +89,10 @@ def parse_workflow(path: Path) -> WorkflowSpec:
 
         if indent == 0 and raw_line.startswith("on:"):
             inline_events = parse_inline_event_names(raw_line.split(":", 1)[1])
-            pr_capable = pr_capable or bool(inline_events)
-            dispatch_capable = dispatch_capable or "workflow_dispatch" in raw_line
+            pr_capable = pr_capable or bool(
+                inline_events & {"pull_request", "pull_request_target"}
+            )
+            dispatch_capable = dispatch_capable or "workflow_dispatch" in inline_events
             in_on = not inline_events and raw_line.split(":", 1)[1].strip() == ""
             continue
 
@@ -298,13 +300,12 @@ def validate_contract_against_workflows(
             )
 
     deploy_gate = contract["deploy_gate"]
-    if deploy_gate["mode"] == "owner-side":
-        if deploy_gate["required"]:
-            raise ValidationError("owner-side deploy_gate cannot declare required=true")
-    elif deploy_gate["required"]:
-        raise ValidationError(
-            "non-owner-side deploy_gate requires a workflow-backed deploy check, which is not implemented"
-        )
+    if deploy_gate["mode"] != "owner-side":
+        raise ValidationError("only owner-side deploy_gate is supported")
+    if deploy_gate["target"] != "external":
+        raise ValidationError("owner-side deploy_gate target must be 'external'")
+    if deploy_gate["required"]:
+        raise ValidationError("owner-side deploy_gate cannot declare required=true")
 
     missing = sorted(declared_checks - mapped_checks)
     if missing:
@@ -353,12 +354,29 @@ def validate_release_contract_alignment(
             raise ValidationError(
                 f"release contract recovery.{key} must name an existing workflow"
             )
+        if not workflows[name].dispatch_capable:
+            raise ValidationError(
+                f"release contract recovery.{key} workflow {name!r} has no workflow_dispatch trigger"
+            )
 
     dispatched = preparation.get("dispatched_workflows")
     if not isinstance(dispatched, list) or any(name not in workflows for name in dispatched):
         raise ValidationError(
             "release contract preparation.dispatched_workflows must name existing workflows"
         )
+    for name in dispatched:
+        if not workflows[name].dispatch_capable:
+            raise ValidationError(
+                f"preparation workflow {name!r} has no workflow_dispatch trigger"
+            )
+
+    artifacts = release_contract.get("artifacts")
+    deploy_gate = contract.get("deploy_gate")
+    if isinstance(artifacts, dict) and isinstance(deploy_gate, dict):
+        if deploy_gate.get("artifact_manifest") != artifacts.get("manifest"):
+            raise ValidationError(
+                "deploy_gate.artifact_manifest must match release contract artifacts.manifest"
+            )
 
 
 def build_branch_protection_payload(contract: dict[str, Any]) -> dict[str, Any]:

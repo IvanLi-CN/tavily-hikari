@@ -12,7 +12,7 @@ baseline、durable reservation、exact merge identity 与 same-identity recovery
 - 版本由 repo-local policy 从 durable release-state baseline 解析。
 - 任何 tag、Release、镜像或二进制副作用之前，先写 durable reservation。
 - 版本只通过 `VERSION`-only preparation PR 进入 `main`，经分支保护、signed commits、required
-  checks 与 `Release Preparation Witness` 合并。
+  checks 与 informational `Release Preparation Witness` 后合并。
 - 合并后冻结 source inputs，每个 artifact 只构建一次并记录 digest；Release 与部署消费同一
   identity。
 
@@ -150,10 +150,11 @@ compare-and-swap ref 更新；并发写入冲突时重读并重新判断。
   deletion；`Release Preparation Witness` 是 informational controller check，不在 required checks
   中。
 - repository ruleset `Release tag immutability (v*)`：对 `refs/tags/v*` 禁止 update/deletion；
-  repository admin 可 bypass 处理异常；release workflow 只创建 tag，不移动或删除 tag。
+  当前没有常驻 bypass actor，异常修复需先编辑 ruleset；release workflow 只创建 tag，不移动或
+  删除 tag。
 - repository ruleset `Release state branch protection`：对 `refs/heads/release-state` 禁止
-  deletion、non-fast-forward 与 merge commit；repository admin 可 bypass 修复；Actions 的
-  fast-forward CAS 写入正常通过。
+  deletion、non-fast-forward 与 merge commit；当前没有常驻 bypass actor，修复前需先编辑
+  ruleset；Actions 的 fast-forward CAS 写入正常通过。
 - repository settings：auto-merge 已启用；GitHub Actions 可以创建 PR 与 check run。
 
 ## 验证

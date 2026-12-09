@@ -32,8 +32,10 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESERVATION_ID: ${{ inputs.reservation_id }}
+          REASON: ${{ inputs.reason }}
         run: |
           set -euo pipefail
           python3 .github/scripts/release_pipeline.py discard \
-            --reservation-id "${{ inputs.reservation_id }}" \
-            --reason "${{ inputs.reason }}"
+            --reservation-id "${RESERVATION_ID}" \
+            --reason "${REASON}"

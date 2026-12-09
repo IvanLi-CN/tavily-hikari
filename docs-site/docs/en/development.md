@@ -59,11 +59,10 @@ single static artifact with Storybook mounted under `/storybook/`.
   - `Compose Smoke (ForwardAuth + Caddy)`
   - `Build (Release)`
   - `Docs Pages Gate`
-  - `Release Preparation Witness`
 - `Docs Pages Gate` is the only required docs-surface check. `build-docs`, `build-storybook`, and `assemble-pages` stay visible as leaf checks for failure triage; when a PR is unrelated to docs/site/Storybook, the gate returns success/no-op instead of disappearing.
 - `CI Pipeline` handles Rust checks, backend tests, and compose smoke coverage.
 - `Docs Pages` now evaluates scope on every PR and `main` push; when docs/web/README/root `.bun-version`/assemble inputs are relevant it builds docs-site + Storybook and deploys Pages, otherwise it only emits the no-op `Docs Pages Gate` success.
-- `Release` accepts only a single manual `workflow_dispatch` `target`. It writes a durable reservation, opens a `VERSION`-only preparation PR, dispatches the required checks, publishes the preparation witness, merges, and then builds from frozen inputs to publish the tag, GitHub Release, binaries, and GHCR images. `Release Recovery` completes the same identity by `reservation_id`; `Release Cancel` only discards identities that have not produced artifacts.
+- `Release` accepts only a single manual `workflow_dispatch` `target`. It writes a durable reservation, opens a `VERSION`-only preparation PR, dispatches the required checks, publishes an informational preparation witness, merges, and then builds from frozen inputs to publish the tag, GitHub Release, binaries, and GHCR images. `Release Recovery` completes the same identity by `reservation_id`; `Release Cancel` only discards identities that have not produced artifacts.
 
 ## Owner-side drift audit
 

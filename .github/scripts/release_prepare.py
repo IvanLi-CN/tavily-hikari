@@ -27,15 +27,25 @@ from release_state import (
     StateError,
     store_from_contract,
 )
-from release_version import VersionError, resolve_target
+from release_version import (
+    VersionError,
+    compare_versions,
+    parse_version,
+    resolve_target,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTRACT_PATH = REPO_ROOT / ".github" / "release-contract.json"
 CHECK_POLL_SECONDS = 20
 MERGE_POLL_SECONDS = 20
-WORKFLOW_DISPATCH_WAIT_SECONDS = 1200
+WORKFLOW_DISPATCH_WAIT_SECONDS = 600
 CHECKS_TIMEOUT_SECONDS = 3600
 MERGE_TIMEOUT_SECONDS = 1800
+PREPARATION_WORKFLOW_FILES = {
+    "CI Pipeline": "ci.yml",
+    "Quality Gates": "quality-gates.yml",
+    "Docs Pages": "docs-pages.yml",
+}
 
 
 @dataclass
@@ -155,13 +165,16 @@ def get_check_runs(ctx: Context, sha: str) -> list[dict[str, Any]]:
 
 
 def find_ci_run_for_commit(ctx: Context, sha: str) -> dict[str, Any] | None:
+    matches: list[dict[str, Any]] = []
+    seen_suites: set[int] = set()
     for check in get_check_runs(ctx, sha):
         suite = check.get("check_suite")
         if not isinstance(suite, dict):
             continue
         suite_id = suite.get("id")
-        if not isinstance(suite_id, int):
+        if not isinstance(suite_id, int) or suite_id in seen_suites:
             continue
+        seen_suites.add(suite_id)
         runs = get_json(
             ctx,
             repo_path(ctx, f"/actions/runs?check_suite_id={suite_id}&per_page=100"),
@@ -177,8 +190,13 @@ def find_ci_run_for_commit(ctx: Context, sha: str) -> dict[str, Any] | None:
                 and run.get("event") == "push"
                 and run.get("conclusion") == "success"
             ):
-                return run
-    return None
+                matches.append(run)
+    if not matches:
+        return None
+    return max(
+        matches,
+        key=lambda run: (run.get("run_number") or 0, run.get("created_at") or ""),
+    )
 
 
 def verify_source(ctx: Context) -> dict[str, Any]:
@@ -231,6 +249,18 @@ def validate_baseline(ctx: Context, state: dict[str, Any]) -> dict[str, Any]:
     baseline = ctx.store.baseline()
     semantic_version = baseline["semantic_version"]
     semantic_tag = baseline["semantic_tag"]
+    try:
+        parsed_baseline = parse_version(semantic_version)
+    except VersionError as exc:
+        raise ReleaseError(f"trusted baseline {semantic_version!r} is not valid SemVer") from exc
+    if parsed_baseline.prerelease:
+        raise ReleaseError(f"trusted baseline {semantic_version} must be a final version")
+    highest = highest_final_tag(ctx)
+    if highest is not None and compare_versions(parsed_baseline, highest[0]) < 0:
+        raise ReleaseError(
+            f"trusted baseline {semantic_version} is behind existing final tag {highest[1]}; "
+            "update the release-state baseline before dispatching"
+        )
     tag_commit = get_tag_commit(ctx, semantic_tag)
     if tag_commit is None:
         raise ReleaseError(f"trusted baseline tag {semantic_tag} is missing")
@@ -256,6 +286,28 @@ def validate_baseline(ctx: Context, state: dict[str, Any]) -> dict[str, Any]:
                 f"expected {merge_sha}"
             )
     return baseline
+
+
+def highest_final_tag(ctx: Context) -> tuple[Any, str] | None:
+    tags = get_json(ctx, repo_path(ctx, "/tags?per_page=100"))
+    if not isinstance(tags, list):
+        return None
+    highest: tuple[Any, str] | None = None
+    for item in tags:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name.startswith("v"):
+            continue
+        try:
+            version = parse_version(name[1:])
+        except VersionError:
+            continue
+        if version.prerelease:
+            continue
+        if highest is None or compare_versions(version, highest[0]) > 0:
+            highest = (version, name)
+    return highest
 
 
 def check_occupancy(
@@ -320,6 +372,39 @@ def branch_has_version(ctx: Context, branch: str, version: str) -> bool:
     return decoded == version
 
 
+def verify_version_only_commit(
+    ctx: Context, base_sha: str, head_sha: str, version: str
+) -> None:
+    if base_sha == head_sha:
+        raise ReleaseError("preparation commit must advance the source commit")
+    comparison = get_json(
+        ctx,
+        repo_path(ctx, f"/compare/{base_sha}...{head_sha}"),
+    )
+    if not isinstance(comparison, dict):
+        raise ReleaseError(f"cannot compare {base_sha}...{head_sha}")
+    if comparison.get("status") != "ahead" or comparison.get("behind_by") != 0:
+        raise ReleaseError(
+            f"preparation commit {head_sha} is not a direct descendant of {base_sha}"
+        )
+    files = comparison.get("files")
+    if not isinstance(files, list) or len(files) != 1:
+        raise ReleaseError(
+            f"preparation commit {head_sha} must change exactly one file, found "
+            f"{len(files) if isinstance(files, list) else 'unknown'}"
+        )
+    changed = files[0]
+    if not isinstance(changed, dict) or changed.get("filename") != "VERSION":
+        raise ReleaseError(f"preparation commit {head_sha} must only change VERSION")
+    if changed.get("status") not in {"added", "modified"}:
+        raise ReleaseError(
+            f"preparation commit {head_sha} has unexpected VERSION status "
+            f"{changed.get('status')!r}"
+        )
+    if not branch_has_version(ctx, head_sha, version):
+        raise ReleaseError(f"preparation commit {head_sha} does not contain VERSION={version}")
+
+
 def ensure_branch_and_commit(ctx: Context, branch: str, version: str) -> str:
     head = get_branch_head(ctx, branch)
     if head is None:
@@ -336,11 +421,12 @@ def ensure_branch_and_commit(ctx: Context, branch: str, version: str) -> str:
         parent_shas = [
             item.get("sha") for item in parents if isinstance(item, dict)
         ] if isinstance(parents, list) else []
-        if parent_shas != [ctx.source_sha] or not branch_has_version(ctx, branch, version):
+        if parent_shas != [ctx.source_sha]:
             raise ReleaseError(
                 f"preparation branch {branch} exists at {head} but is not the expected "
                 f"version-only child of {ctx.source_sha}"
             )
+        verify_version_only_commit(ctx, ctx.source_sha, head, version)
         return head
 
     mutation = """
@@ -482,11 +568,36 @@ def workflow_runs_for_branch(ctx: Context, branch: str) -> list[dict[str, Any]]:
     return [item for item in runs if isinstance(item, dict)] if isinstance(runs, list) else []
 
 
+def dispatch_run_ids(
+    ctx: Context, branch: str, workflow_names: list[str]
+) -> dict[str, set[int]]:
+    existing = {name: set() for name in workflow_names}
+    for run in workflow_runs_for_branch(ctx, branch):
+        name = run.get("name")
+        run_id = run.get("id")
+        if name in existing and isinstance(run_id, int):
+            existing[name].add(run_id)
+    return existing
+
+
+def dispatch_preparation_workflows(
+    ctx: Context, branch: str, workflow_names: list[str]
+) -> dict[str, set[int]]:
+    existing = dispatch_run_ids(ctx, branch, workflow_names)
+    for name in workflow_names:
+        workflow_file = PREPARATION_WORKFLOW_FILES.get(name)
+        if workflow_file is None:
+            raise ReleaseError(f"no workflow file mapping for preparation workflow {name!r}")
+        dispatch_workflow(ctx, workflow_file, branch)
+    return existing
+
+
 def wait_for_dispatched_runs(
     ctx: Context,
     branch: str,
     head_sha: str,
     workflow_names: list[str],
+    existing_ids: dict[str, set[int]],
     deadline: float,
 ) -> None:
     pending = set(workflow_names)
@@ -498,13 +609,15 @@ def wait_for_dispatched_runs(
             name = run.get("name")
             if name not in pending:
                 continue
-            if run.get("status") == "completed":
-                if run.get("conclusion") != "success":
-                    raise ReleaseError(
-                        f"dispatched workflow {name!r} failed for {head_sha}: "
-                        f"{run.get('conclusion')}"
-                    )
-                pending.remove(name)
+            run_id = run.get("id")
+            if not isinstance(run_id, int) or run_id in existing_ids.get(name, set()):
+                continue
+            conclusion = run.get("conclusion")
+            if run.get("status") == "completed" and conclusion not in (None, "success"):
+                raise ReleaseError(
+                    f"dispatched workflow {name!r} failed for {head_sha}: {conclusion}"
+                )
+            pending.remove(name)
         if not pending:
             return
         time.sleep(CHECK_POLL_SECONDS)
@@ -702,6 +815,12 @@ def ensure_merged(ctx: Context, reservation: dict[str, Any]) -> dict[str, Any]:
                     f"merge commit {merge_sha} does not contain "
                     f"VERSION={reservation['canonical_version']}"
                 )
+            verify_version_only_commit(
+                ctx,
+                reservation["source_sha"],
+                merge_sha,
+                reservation["canonical_version"],
+            )
             return ctx.store.transition(
                 reservation["reservation_id"],
                 "prepared",
@@ -719,12 +838,16 @@ def ensure_merged(ctx: Context, reservation: dict[str, Any]) -> dict[str, Any]:
             )
             raise ReleaseError(f"preparation PR #{number} was closed without merge")
 
+        branch = reservation["preparation_branch"]
+        workflow_names = ctx.contract["preparation"]["dispatched_workflows"]
+        existing_ids = dispatch_preparation_workflows(ctx, branch, workflow_names)
         deadline = time.time() + CHECKS_TIMEOUT_SECONDS
         wait_for_dispatched_runs(
             ctx,
-            reservation["preparation_branch"],
+            branch,
             head_sha,
-            ctx.contract["preparation"]["dispatched_workflows"],
+            workflow_names,
+            existing_ids,
             time.time() + WORKFLOW_DISPATCH_WAIT_SECONDS,
         )
         wait_for_required_checks(
@@ -763,6 +886,12 @@ def ensure_merged(ctx: Context, reservation: dict[str, Any]) -> dict[str, Any]:
                 f"merge commit {merge_sha} does not contain "
                 f"VERSION={reservation['canonical_version']}"
             )
+        verify_version_only_commit(
+            ctx,
+            reservation["source_sha"],
+            merge_sha,
+            reservation["canonical_version"],
+        )
         if pull.get("base", {}).get("ref") != "main":
             raise ReleaseError(f"preparation PR #{number} did not merge into main")
         log(f"merged preparation PR #{number} as {merge_sha}")

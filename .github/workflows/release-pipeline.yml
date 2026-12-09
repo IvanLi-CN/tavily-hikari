@@ -201,6 +201,7 @@ jobs:
             release-inputs.json
             release-source.tar.gz
           if-no-files-found: error
+          overwrite: true
           retention-days: 90
 
       - name: Record frozen state
@@ -277,6 +278,7 @@ jobs:
           name: release-web-dist
           path: web/dist
           if-no-files-found: error
+          overwrite: true
 
   docker-native:
     name: Build and smoke image (${{ matrix.arch }})
@@ -1070,7 +1072,10 @@ jobs:
           MIGRATOR_TAGS: ${{ steps.meta-migrator.outputs.tags }}
         run: |
           set -euo pipefail
-          server_ref="$(printf '%s\n' "${SERVER_TAGS}" | head -n1)"
+          server_ref="$(printf '%s\n' "${SERVER_TAGS}" | grep -E ':v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$' | head -n1 || true)"
+          if [[ -z "${server_ref}" ]]; then
+            server_ref="$(printf '%s\n' "${SERVER_TAGS}" | head -n1)"
+          fi
           migrator_ref="$(printf '%s\n' "${MIGRATOR_TAGS}" | head -n1)"
           python3 - "${server_ref}" "${migrator_ref}" "release-manifest-digests.json" <<'PY'
           import json
@@ -1103,6 +1108,7 @@ jobs:
           name: release-manifest-digests
           path: release-manifest-digests.json
           if-no-files-found: error
+          overwrite: true
 
       - name: Summary
         if: always()
@@ -1161,7 +1167,6 @@ jobs:
       RELEASE_MERGE_SHA: ${{ needs.resolve.outputs.merge_sha }}
     steps:
       - name: Checkout release source
-        if: ${{ needs.freeze.outputs.inputs_ready == 'true' }}
         uses: actions/checkout@v6
         with:
           ref: ${{ needs.resolve.outputs.merge_sha }}
@@ -1337,6 +1342,17 @@ jobs:
                   }
               )
 
+          for path in ("scripts/install-tvly-hikari.sh", "scripts/tvly-hikari"):
+              if os.path.exists(path):
+                  artifacts.append(
+                      {
+                          "name": os.path.basename(path),
+                          "digest": f"sha256:{sha256(path)}",
+                          "surface": "github-release",
+                          "kind": "cli",
+                      }
+                  )
+
           source_archive = "release-source.tar.gz"
           artifacts.append(
               {
@@ -1457,7 +1473,16 @@ jobs:
             echo "no binary release assets found" >&2
             exit 1
           fi
+          cli_assets=()
+          for path in scripts/install-tvly-hikari.sh scripts/tvly-hikari; do
+            if [[ -f "${path}" ]]; then
+              dest="${{ runner.temp }}/$(basename "${path}")"
+              install -m 0755 "${path}" "${dest}"
+              cli_assets+=("${dest}")
+            fi
+          done
           gh release upload "${RELEASE_TAG}" "${assets[@]}" \
+            "${cli_assets[@]}" \
             release-manifest.json release-source.tar.gz \
             --clobber --repo "${GITHUB_REPOSITORY}"
 

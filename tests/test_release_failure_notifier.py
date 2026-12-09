@@ -78,6 +78,17 @@ class FailureClassificationTests(unittest.TestCase):
         self.assertFalse(result.transient_docker_failure)
         self.assertEqual(result.reason, "no_docker_job_failed")
 
+    def test_reusable_workflow_docker_job_name_is_classified(self):
+        result = MODULE.classify_failed_jobs(
+            [
+                job(
+                    name="publish / Build and smoke image (amd64)",
+                    log="auth.docker.io\nTLS handshake timeout\nClient.Timeout exceeded while awaiting headers",
+                )
+            ]
+        )
+        self.assertTrue(result.transient_docker_failure)
+
     def test_identity_markers_are_extracted(self):
         identity = MODULE.extract_identity([IDENTITY_LOG])
         self.assertEqual(identity["reservation_id"], "rel-0.91.0-aaaaaaaaaaaa")
@@ -111,6 +122,8 @@ class FailureClassificationTests(unittest.TestCase):
             MERGE,
             "gh workflow run release-recovery.yml",
             "gh workflow run release-cancel.yml",
+            "gh workflow run release-recovery.yml -f reservation_id=rel-0.91.0-aaaaaaaaaaaa",
+            "gh workflow run release-cancel.yml -f reservation_id=rel-0.91.0-aaaaaaaaaaaa",
         ):
             self.assertIn(expected, summary)
 
@@ -141,7 +154,54 @@ class NotifierMainTests(unittest.TestCase):
                 return ""
             return self.log
 
-    def run_main(self, fake: "NotifierMainTests.FakeApi", *, attempt: str = "1"):
+    class MultiJobApi(FakeApi):
+        def __init__(self) -> None:
+            super().__init__(log="")
+            self.requested: list[str] = []
+
+        def request_json(self, method: str, path: str, **kwargs):
+            return {
+                "jobs": [
+                    {
+                        "id": 1,
+                        "name": "Prepare manual release",
+                        "conclusion": "success",
+                    },
+                    {
+                        "id": 2,
+                        "name": "publish / Build and smoke image (amd64)",
+                        "conclusion": "failure",
+                    },
+                    {
+                        "id": 3,
+                        "name": "publish / Resolve release identity",
+                        "conclusion": "skipped",
+                    },
+                ]
+            }
+
+        def request_text(self, method: str, path: str, **kwargs):
+            self.requested.append(path)
+            if method == "POST":
+                return ""
+            if path.endswith("/jobs/1/logs"):
+                return IDENTITY_LOG
+            if path.endswith("/jobs/2/logs"):
+                return (
+                    "auth.docker.io\nTLS handshake timeout\n"
+                    "Client.Timeout exceeded while awaiting headers\n"
+                )
+            if path.endswith("/jobs/3/logs"):
+                raise MODULE.GitHubApiError(404, "no logs for skipped job")
+            return ""
+
+    def run_main(
+        self,
+        fake: "NotifierMainTests.FakeApi",
+        *,
+        attempt: str = "1",
+        summary_path: str = "",
+    ):
         output = tempfile.NamedTemporaryFile(delete=False)
         output.close()
         env = {
@@ -156,7 +216,7 @@ class NotifierMainTests(unittest.TestCase):
             "RUN_URL": "https://example.test/run/123",
             "TRIGGERING_ACTOR": "owner",
             "GITHUB_OUTPUT": output.name,
-            "GITHUB_STEP_SUMMARY": "",
+            "GITHUB_STEP_SUMMARY": summary_path,
         }
         with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
             MODULE, "GitHubApi", return_value=fake
@@ -199,6 +259,39 @@ class NotifierMainTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(outputs["rerun_triggered"], "false")
         self.assertEqual(fake.rerun_calls, [])
+
+    def test_prefixed_identity_and_docker_jobs_are_normalized(self):
+        fake = self.MultiJobApi()
+        code, outputs = self.run_main(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(outputs["reservation_id"], "rel-0.91.0-aaaaaaaaaaaa")
+        self.assertEqual(outputs["rerun_triggered"], "true")
+        self.assertFalse(any(path.endswith("/jobs/3/logs") for path in fake.requested))
+
+    def test_inspection_failure_emits_degraded_alert(self):
+        class BrokenApi(self.FakeApi):
+            def request_json(self, method: str, path: str, **kwargs):
+                raise MODULE.GitHubApiError(500, "jobs unavailable")
+
+        summary = tempfile.NamedTemporaryFile(delete=False)
+        summary.close()
+        code, outputs = self.run_main(BrokenApi(log=""), summary_path=summary.name)
+        self.assertEqual(code, 0)
+        self.assertEqual(outputs["alert_suppressed"], "false")
+        text = Path(summary.name).read_text(encoding="utf-8")
+        Path(summary.name).unlink(missing_ok=True)
+        self.assertIn("failed to inspect some workflow jobs", text)
+
+    def test_rerun_failure_keeps_the_alert(self):
+        fake = self.FakeApi(
+            log="auth.docker.io\nTLS handshake timeout\nClient.Timeout exceeded while awaiting headers\n",
+            rerun_error=MODULE.GitHubApiError(403, "Resource not accessible by integration"),
+        )
+        code, outputs = self.run_main(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(outputs["rerun_triggered"], "false")
+        self.assertEqual(outputs["alert_suppressed"], "false")
+        self.assertIn("GitHubApiError", outputs["rerun_error"])
 
     def test_unsupported_workflow_is_rejected(self):
         fake = self.FakeApi(log=IDENTITY_LOG)

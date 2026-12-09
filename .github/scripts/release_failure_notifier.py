@@ -81,7 +81,11 @@ def pattern_hits(text: str, patterns: Sequence[tuple[str, re.Pattern[str]]]) -> 
 
 
 def is_docker_job_name(name: str) -> bool:
-    return any(pattern.search(name) for pattern in DOCKER_JOB_PATTERNS)
+    return any(pattern.search(normalize_job_name(name)) for pattern in DOCKER_JOB_PATTERNS)
+
+
+def normalize_job_name(name: str) -> str:
+    return name.rsplit(" / ", 1)[-1].strip()
 
 
 def classify_failed_jobs(failed_jobs: Sequence[JobLog]) -> FailureClassification:
@@ -160,6 +164,7 @@ def compose_extra_details(
     *,
     rerun_triggered: bool,
     rerun_error: str,
+    inspection_error: str = "",
 ) -> str:
     details: list[str] = []
     if identity.get("reservation_id"):
@@ -192,6 +197,8 @@ def compose_extra_details(
         )
     if not identity.get("reservation_id"):
         details.append("reservation identity was not present in failed job logs")
+    if inspection_error:
+        details.append(f"failed to inspect some workflow jobs: {inspection_error}")
     return join_details(*details)
 
 
@@ -266,11 +273,14 @@ def inspect_jobs(api: GitHubApi, repository: str, jobs: Sequence[dict]) -> list[
         name = job.get("name")
         if not isinstance(job_id, int) or not isinstance(name, str):
             continue
-        log = api.request_text(
-            "GET",
-            f"/repos/{repository}/actions/jobs/{job_id}/logs",
-            accept=API_ACCEPT,
-        ) or ""
+        try:
+            log = api.request_text(
+                "GET",
+                f"/repos/{repository}/actions/jobs/{job_id}/logs",
+                accept=API_ACCEPT,
+            ) or ""
+        except GitHubApiError:
+            log = ""
         output.append(JobLog(job_id=job_id, name=name, conclusion="failure", log=log))
     return output
 
@@ -280,16 +290,22 @@ def inspect_identity_logs(
 ) -> list[str]:
     logs: list[str] = []
     for job in jobs:
-        if job.get("name") not in IDENTITY_JOB_NAMES:
+        if job.get("conclusion") == "skipped":
+            continue
+        name = job.get("name")
+        if not isinstance(name, str) or normalize_job_name(name) not in IDENTITY_JOB_NAMES:
             continue
         job_id = job.get("id")
         if not isinstance(job_id, int):
             continue
-        log = api.request_text(
-            "GET",
-            f"/repos/{repository}/actions/jobs/{job_id}/logs",
-            accept=API_ACCEPT,
-        ) or ""
+        try:
+            log = api.request_text(
+                "GET",
+                f"/repos/{repository}/actions/jobs/{job_id}/logs",
+                accept=API_ACCEPT,
+            ) or ""
+        except GitHubApiError:
+            log = ""
         logs.append(log)
     return logs
 
@@ -338,13 +354,16 @@ def main() -> int:
 
     api = GitHubApi(token=token)
     attempt = int(run_attempt) if run_attempt.isdigit() else 1
+    inspection_error = ""
     try:
         jobs = list_jobs(api, repository, run_id, attempt)
         failed_jobs = inspect_jobs(api, repository, jobs)
         identity_logs = inspect_identity_logs(api, repository, jobs)
     except (GitHubApiError, RuntimeError) as exc:
+        inspection_error = f"{type(exc).__name__}: {exc}"
         print(f"[release-notifier] cannot inspect failed jobs: {exc}", file=sys.stderr)
-        return 1
+        failed_jobs = []
+        identity_logs = []
 
     identity = extract_identity([job.log for job in failed_jobs] + identity_logs)
     classification = classify_failed_jobs(failed_jobs)
@@ -363,6 +382,7 @@ def main() -> int:
         classification,
         rerun_triggered=rerun_triggered,
         rerun_error=rerun_error,
+        inspection_error=inspection_error,
     )
     summary = compose_notification_summary(
         repository=repository,

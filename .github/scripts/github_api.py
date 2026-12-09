@@ -2,6 +2,7 @@
 """Small GitHub REST/GraphQL client shared by release automation scripts."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from typing import Any
@@ -25,10 +26,12 @@ class GitHubApi:
         token: str | None = None,
         api_root: str | None = None,
         user_agent: str = DEFAULT_USER_AGENT,
+        timeout: float = 30.0,
     ) -> None:
         self.token = token or os.environ.get("GITHUB_TOKEN", "")
         self.api_root = (api_root or os.environ.get("GITHUB_API_URL") or DEFAULT_API_ROOT).rstrip("/")
         self.user_agent = user_agent
+        self.timeout = timeout
 
     def request_text(
         self,
@@ -54,13 +57,15 @@ class GitHubApi:
             headers["Content-Type"] = "application/json"
         req = request.Request(url, data=data, method=method, headers=headers)
         try:
-            with request.urlopen(req) as response:
+            with request.urlopen(req, timeout=self.timeout) as response:
                 return response.read().decode("utf-8", errors="replace")
         except error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
             if allow_404 and exc.code == 404:
                 return None
             raise GitHubApiError(exc.code, body) from exc
+        except (error.URLError, http.client.HTTPException) as exc:
+            raise GitHubApiError(0, f"{method} {url}: {exc}") from exc
 
     def request_json(
         self,

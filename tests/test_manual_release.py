@@ -6,11 +6,13 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / ".github" / "scripts"))
 
 from release_policy import ContractError, load_contract, validate_contract  # noqa: E402
+from release_prepare import highest_final_tag  # noqa: E402
 from release_state import (  # noqa: E402
     MemoryStateBackend,
     ReleaseStateStore,
@@ -108,6 +110,25 @@ class ReleaseContractTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             validate_contract(data)
 
+    def test_legacy_version_must_be_final_semver(self):
+        data = copy.deepcopy(contract())
+        data["baseline"]["legacy_version"] = "0.91.0-rc.1"
+        data["baseline"]["legacy_tag"] = "v0.91.0-rc.1"
+        with self.assertRaises(ContractError):
+            validate_contract(data)
+
+    def test_semantic_states_must_be_reservation_states(self):
+        data = copy.deepcopy(contract())
+        data["baseline"]["semantic_states"] = ["publish"]
+        with self.assertRaises(ContractError):
+            validate_contract(data)
+
+    def test_boolean_schema_version_is_rejected(self):
+        data = copy.deepcopy(contract())
+        data["schema_version"] = True
+        with self.assertRaises(ContractError):
+            validate_contract(data)
+
     def test_preparation_witness_is_not_a_branch_required_check(self):
         data = json.loads(QUALITY_GATES_PATH.read_text(encoding="utf-8"))
         witness = data["release_gate"]["witness_check"]
@@ -189,6 +210,41 @@ class ReleaseStateTests(unittest.TestCase):
         self.assertEqual(baseline["semantic_version"], "0.91.0")
         self.assertIn("0.91.0", baseline["occupancy_versions"])
 
+    def test_baseline_ignores_rc_and_picks_the_highest_final(self):
+        store = self.make_store()
+
+        def publish(version: str, channel: str) -> None:
+            reservation = store.claim(
+                {
+                    **request(version=version, source="b" * 40),
+                    "channel": channel,
+                }
+            )
+            for current, new, updates in (
+                ("claimed", "prepared", None),
+                ("prepared", "merged", {"merge_sha": "c" * 40}),
+                ("merged", "frozen", {"frozen_manifest_digest": "d" * 64}),
+                ("frozen", "published", {"release_url": f"https://example.test/{version}"}),
+                ("published", "completed", None),
+            ):
+                store.transition(
+                    reservation["reservation_id"],
+                    current,
+                    new,
+                    updates,
+                    actor="github:owner",
+                )
+
+        publish("0.91.5-rc.1", "rc")
+        self.assertEqual(store.baseline()["semantic_version"], "0.91.0")
+
+        publish("0.92.0", "stable")
+        publish("0.93.0", "stable")
+        baseline = store.baseline()
+        self.assertEqual(baseline["semantic_version"], "0.93.0")
+        self.assertEqual(baseline["semantic_tag"], "v0.93.0")
+        self.assertIn("0.91.5-rc.1", baseline["occupancy_versions"])
+
     def test_invalid_transition_is_rejected(self):
         store = self.make_store()
         claimed = store.claim(request())
@@ -254,6 +310,26 @@ class ReleaseStateTests(unittest.TestCase):
             actor="github:owner",
         )
         self.assertEqual(discarded["state"], "discarded")
+
+
+class BaselineTagTests(unittest.TestCase):
+    def test_highest_final_tag_ignores_rc_and_invalid_tags(self):
+        class FakeApi:
+            def request_json(self, method, path, **kwargs):
+                self.path = path
+                return [
+                    {"name": "v0.90.3"},
+                    {"name": "v0.91.0"},
+                    {"name": "v0.92.0-rc.1"},
+                    {"name": "not-a-release-tag"},
+                ]
+
+        api = FakeApi()
+        ctx = SimpleNamespace(api=api, repo="owner/repo")
+        highest = highest_final_tag(ctx)
+        self.assertIsNotNone(highest)
+        self.assertEqual(highest[1], "v0.91.0")
+        self.assertIn("/tags?per_page=100", api.path)
 
 
 if __name__ == "__main__":

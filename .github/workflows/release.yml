@@ -23,7 +23,7 @@ jobs:
   prepare:
     name: Prepare manual release
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 150
     outputs:
       reservation_id: ${{ steps.prepare.outputs.reservation_id }}
       version: ${{ steps.prepare.outputs.version }}
@@ -49,10 +49,12 @@ jobs:
       - name: Summary
         if: always()
         shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
         run: |
           {
             echo "### Manual release preparation"
-            echo "- target: ${{ inputs.target }}"
+            echo "- target: ${TARGET}"
             echo "- reservation_id: ${{ steps.prepare.outputs.reservation_id || '<none>' }}"
             echo "- version: ${{ steps.prepare.outputs.version || '<none>' }}"
             echo "- tag: ${{ steps.prepare.outputs.tag || '<none>' }}"

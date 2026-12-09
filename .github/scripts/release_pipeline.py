@@ -87,13 +87,16 @@ def current_actor(ctx: Context) -> str:
 
 
 def find_main_ci_run(ctx: Context, sha: str) -> dict[str, Any] | None:
+    matches: list[dict[str, Any]] = []
+    seen_suites: set[int] = set()
     for check in get_check_runs(ctx, sha):
         suite = check.get("check_suite")
         if not isinstance(suite, dict):
             continue
         suite_id = suite.get("id")
-        if not isinstance(suite_id, int):
+        if not isinstance(suite_id, int) or suite_id in seen_suites:
             continue
+        seen_suites.add(suite_id)
         runs = get_json(
             ctx,
             repo_path(ctx, f"/actions/runs?check_suite_id={suite_id}&per_page=100"),
@@ -108,8 +111,13 @@ def find_main_ci_run(ctx: Context, sha: str) -> dict[str, Any] | None:
                 and run.get("head_sha") == sha
                 and run.get("event") == "push"
             ):
-                return run
-    return None
+                matches.append(run)
+    if not matches:
+        return None
+    return max(
+        matches,
+        key=lambda run: (run.get("run_number") or 0, run.get("created_at") or ""),
+    )
 
 
 def wait_for_main_ci(ctx: Context, reservation: dict[str, Any]) -> None:
@@ -123,7 +131,7 @@ def wait_for_main_ci(ctx: Context, reservation: dict[str, Any]) -> None:
             conclusion = run.get("conclusion")
             if conclusion == "success":
                 return
-            if conclusion in {"failure", "cancelled", "timed_out", "action_required"}:
+            if conclusion is not None and conclusion != "success":
                 if reservation["state"] == "merged":
                     ctx.store.transition(
                         reservation["reservation_id"],
@@ -345,6 +353,11 @@ def discard(ctx: Context, reservation_id: str, reason: str) -> dict[str, Any]:
         )
     if reservation["state"] == "discarded":
         return reservation
+    tag_commit = get_tag_commit(ctx, reservation["tag"])
+    if tag_commit is not None:
+        raise ReleaseError(
+            f"tag {reservation['tag']} already exists; use same-identity recovery instead of discard"
+        )
     if not reason.strip():
         raise ReleaseError("discard requires a non-empty reason")
     return ctx.store.transition(

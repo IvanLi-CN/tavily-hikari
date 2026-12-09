@@ -7,12 +7,16 @@ import unittest
 
 
 RELEASE_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release.yml"
+RELEASE_PREPARE_PATH = (
+    Path(__file__).resolve().parents[1] / ".github" / "scripts" / "release_prepare.py"
+)
 PIPELINE_PATH = (
     Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release-pipeline.yml"
 )
 RECOVERY_PATH = (
     Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release-recovery.yml"
 )
+CANCEL_PATH = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release-cancel.yml"
 DOCKERFILE_PATH = Path(__file__).resolve().parents[1] / "Dockerfile"
 S2PG_SMOKE_PATH = (
     Path(__file__).resolve().parents[1] / ".github" / "scripts" / "release-s2pg-smoke.sh"
@@ -70,6 +74,14 @@ class ManualReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("reservation_id: ${{ needs.prepare.outputs.reservation_id }}", self.release)
         self.assertIn("secrets: inherit", self.release)
 
+    def test_preparation_dispatches_workflows_before_waiting(self):
+        source = RELEASE_PREPARE_PATH.read_text(encoding="utf-8")
+        self.assertIn(
+            "existing_ids = dispatch_preparation_workflows(ctx, branch, workflow_names)",
+            source,
+        )
+        self.assertIn("wait_for_dispatched_runs(\n            ctx,\n            branch,", source)
+
     def test_recovery_workflow_only_accepts_reservation_id(self):
         self.assertIn("  workflow_dispatch:\n", self.recovery)
         self.assertIn("      reservation_id:\n", self.recovery)
@@ -115,6 +127,10 @@ class ManualReleaseWorkflowContractTests(unittest.TestCase):
             "release_pipeline.py publish",
             "release_pipeline.py complete",
             "gh release view",
+            "prerelease: ${{ env.RELEASE_CHANNEL == 'rc' }}",
+            "scripts/install-tvly-hikari.sh",
+            "scripts/tvly-hikari",
+            '"${cli_assets[@]}"',
         ):
             self.assertIn(expected, block)
 
@@ -129,7 +145,6 @@ class ManualReleaseWorkflowContractTests(unittest.TestCase):
     def test_published_recovery_skips_rebuild_and_only_completes(self):
         block = job_block(self.pipeline, "github-release")
         for step in (
-            "Checkout release source",
             "Download frozen release inputs",
             "Build release manifest and notes",
             "Create/Update GitHub Release",
@@ -142,13 +157,30 @@ class ManualReleaseWorkflowContractTests(unittest.TestCase):
                 step,
             )
         self.assertNotIn(
+            "if: ${{ needs.freeze.outputs.inputs_ready == 'true' }}",
+            step_block(block, "Checkout release source"),
+        )
+        self.assertIn("needs.resolve.outputs.state == 'published'", block)
+        self.assertIn("needs.freeze.result == 'skipped'", block)
+        self.assertNotIn(
             "needs.freeze.outputs.inputs_ready == 'true'",
             step_block(block, "Complete release state"),
         )
 
     def test_release_workflows_add_no_tolerated_failure(self):
-        for source in (self.release, self.pipeline, self.recovery):
+        cancel = CANCEL_PATH.read_text(encoding="utf-8")
+        for source in (self.release, self.pipeline, self.recovery, cancel):
             self.assertNotIn("continue-on-error", source)
+
+    def test_cancel_inputs_are_passed_through_environment(self):
+        cancel = CANCEL_PATH.read_text(encoding="utf-8")
+        self.assertIn("RESERVATION_ID: ${{ inputs.reservation_id }}", cancel)
+        self.assertIn("REASON: ${{ inputs.reason }}", cancel)
+        self.assertNotIn('--reason "${{ inputs.reason }}"', cancel)
+
+    def test_preparation_summary_passes_target_through_environment(self):
+        self.assertIn("TARGET: ${{ inputs.target }}", self.release)
+        self.assertNotIn('echo "- target: ${{ inputs.target }}"', self.release)
 
 
 class MigratorImageContractTests(unittest.TestCase):
@@ -223,12 +255,18 @@ class MigratorImageContractTests(unittest.TestCase):
         self.assertIn("release-manifest-digests.json", block)
 
         server_meta = step_block(block, "Extract metadata (tags, labels)")
-        self.assertIn("type=raw,value=latest", server_meta)
+        self.assertIn(
+            "type=raw,value=latest,enable=${{ needs.resolve.outputs.channel == 'stable' }}",
+            server_meta,
+        )
         self.assertIn("type=raw,value=v${{ env.APP_EFFECTIVE_VERSION }}", server_meta)
 
         migrator_meta = step_block(block, "Extract migrator metadata (version tag only)")
         self.assertIn("type=raw,value=v${{ env.APP_EFFECTIVE_VERSION }}", migrator_meta)
         self.assertNotIn("latest", migrator_meta)
+
+        digest_step = step_block(block, "Export multi-arch manifest digests")
+        self.assertIn("grep -E ':v[0-9]+\\.[0-9]+\\.[0-9]+", digest_step)
 
     def test_migrator_smoke_keeps_the_server_smoke_coverage(self):
         self.assertIn("set -Eeuo pipefail", self.smoke)

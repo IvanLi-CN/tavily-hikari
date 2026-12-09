@@ -59,11 +59,10 @@ GitHub Pages workflow 会分别构建 docs-site 与 Storybook，再把 Storybook
   - `Compose Smoke (ForwardAuth + Caddy)`
   - `Build (Release)`
   - `Docs Pages Gate`
-  - `Release Preparation Witness`
 - `Docs Pages Gate` 是 docs surface 的唯一 required check。`build-docs`、`build-storybook`、`assemble-pages` 仍会保留为 leaf checks，用来定位具体失败点；若本次改动与 docs/site/Storybook 无关，该 gate 会 success/no-op，而不是缺失。
 - `CI Pipeline` 负责 Rust 检查、后端测试与 compose smoke。
 - `Docs Pages` 对所有 PR / `main` push 都会执行 scope 判断；命中 docs/web/README/根 `.bun-version`/assemble 相关改动时，它负责 docs-site + Storybook 的构建、组装与 GitHub Pages 发布，否则只产出 `Docs Pages Gate` 的 no-op success。
-- `Release` 只接受手动 `workflow_dispatch` 的单一 `target` 输入；它先写 durable reservation，再创建只改 `VERSION` 的 preparation PR，dispatch 所需 checks 并发布 witness，合并后从冻结输入构建并发布 tag、GitHub Release、二进制与 GHCR 镜像。`Release Recovery` 只按 `reservation_id` 补齐同一身份，`Release Cancel` 只能废弃尚未产生产物的身份。
+- `Release` 只接受手动 `workflow_dispatch` 的单一 `target` 输入；它先写 durable reservation，再创建只改 `VERSION` 的 preparation PR，dispatch 所需 checks 并发布 informational witness，合并后从冻结输入构建并发布 tag、GitHub Release、二进制与 GHCR 镜像。`Release Recovery` 只按 `reservation_id` 补齐同一身份，`Release Cancel` 只能废弃尚未产生产物的身份。
 
 ## Owner-side drift audit
 

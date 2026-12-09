@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from release_version import VersionError, parse_version
+
 REQUIRED_TRANSITIONS = {
     "claimed": {"prepared", "discarded"},
     "prepared": {"merged", "discarded"},
@@ -89,7 +91,8 @@ def _validate_transitions(transitions: dict[str, Any], states: list[str], termin
 
 
 def validate_contract(contract: dict[str, Any]) -> None:
-    if contract.get("schema_version") != 1:
+    schema_version = contract.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != 1:
         raise ContractError("schema_version must equal 1")
 
     _require_non_empty_string(contract, "policy_id")
@@ -128,9 +131,15 @@ def validate_contract(contract: dict[str, Any]) -> None:
     legacy_tag = _require_non_empty_string(baseline, "legacy_tag")
     if legacy_tag != f"v{legacy_version}":
         raise ContractError("baseline.legacy_tag must equal 'v' + baseline.legacy_version")
+    try:
+        parsed_legacy = parse_version(legacy_version)
+    except VersionError as exc:
+        raise ContractError("baseline.legacy_version must be a final SemVer") from exc
+    if parsed_legacy.prerelease:
+        raise ContractError("baseline.legacy_version must be a final SemVer")
     if _require_non_empty_string(baseline, "bootstrap") != "legacy-tag-only":
         raise ContractError("baseline.bootstrap must be 'legacy-tag-only'")
-    _require_string_list(baseline, "semantic_states")
+    semantic_states = _require_string_list(baseline, "semantic_states")
     occupancy_states = _require_string_list(baseline, "occupancy_states")
 
     reservation = _require(contract, "reservation", dict)
@@ -147,6 +156,11 @@ def validate_contract(contract: dict[str, Any]) -> None:
         raise ContractError(f"reservation.terminal_states contains unknown states: {unknown_terminal}")
     if set(occupancy_states) != set(states):
         raise ContractError("baseline.occupancy_states must match reservation.states")
+    unknown_semantic = sorted(set(semantic_states) - set(states))
+    if unknown_semantic:
+        raise ContractError(
+            f"baseline.semantic_states contains unknown states: {unknown_semantic}"
+        )
     transitions = _require(reservation, "transitions", dict)
     _validate_transitions(transitions, states, terminal_states)
 

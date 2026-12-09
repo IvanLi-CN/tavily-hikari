@@ -63,7 +63,6 @@
   - `Compose Smoke (ForwardAuth + Caddy)`
   - `Build (Release)`
   - `Docs Pages Gate`
-  - `Release Preparation Witness`
 - `release_gate` 必须声明 `Release` workflow 的 preparation checks 与 witness；`deploy_gate` 必须声明 owner-side external target，不能把部署写成未实现的自动 gate。
 - `build-docs`、`build-storybook`、`assemble-pages` 必须继续保留为可见 leaf checks，但只作为 informational surface，不直接作为 branch protection required checks。
 - `Docs Pages Gate` 必须在所有 PR 到 `main` 时稳定出现；当本次变更与 docs-site / Storybook / docs-pages assemble 无关时，该 gate 必须 success/no-op，而不是直接缺失。
