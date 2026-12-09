@@ -1,12 +1,13 @@
 /// Sample rows for one dashboard window plus the newest predecessor sample per Key.
 ///
-/// `window_rows` is an index-only range on the `captured_at` key. The predecessor probe must
-/// stay a per-Key lateral: grouping every historical row by `key_id` first makes the planner
-/// hash-join the whole sample table whenever the window is not the current day, and that join
-/// degrades to a sequential scan once the table carries a few hundred thousand rows. The
-/// `(key_id, captured_at DESC, id DESC)` covering index answers each probe without touching the
-/// heap, and the join back to the sample table returns every row that ties on the maximum
-/// `captured_at`, preserving the previous result shape.
+/// `window_rows` is an index range on the `captured_at` key. The predecessor probe must stay a
+/// per-Key lateral: grouping every historical row by `key_id` first makes the planner hash-join
+/// the whole sample table whenever the window is not the current day, and that join degrades to
+/// a sequential scan once the table carries a few hundred thousand rows. The
+/// `(key_id, captured_at DESC, id DESC)` covering index answers each predecessor key lookup, but
+/// both the window and baseline row fetches still visit the heap for `quota_remaining`; the join
+/// back to the sample table returns every row that ties on the maximum `captured_at`, preserving
+/// the previous result shape.
 pub(crate) const DASHBOARD_QUOTA_SAMPLE_ROWS_SQL: &str = r#"
     WITH window_rows AS (
         SELECT id, key_id, quota_remaining, captured_at

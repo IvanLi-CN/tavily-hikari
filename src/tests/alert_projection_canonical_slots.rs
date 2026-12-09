@@ -90,6 +90,20 @@ async fn admin_alerts_canonical_groups_warm_slot_publishes_multiple_compat_parti
         .expect("seed a compat partition event");
     }
 
+    let zero_budget = proxy
+        .advance_admin_alert_canonical_groups_build_for_slot_with_resume(
+            std::time::Duration::ZERO,
+            true,
+        )
+        .await;
+    assert!(
+        matches!(
+            zero_budget,
+            Err(ProxyError::Deferred { ref reason, .. }) if reason == "groups_build_in_progress"
+        ),
+        "a zero-budget slot must return the typed in-progress defer"
+    );
+
     let (groups, build_generation, _, _) = proxy
         .advance_admin_alert_canonical_groups_build_for_slot(std::time::Duration::from_secs(30))
         .await
@@ -104,6 +118,38 @@ async fn admin_alerts_canonical_groups_warm_slot_publishes_multiple_compat_parti
     .await
     .expect("read the published canonical state");
     assert_eq!(state, (2, 0, 2));
+
+    sqlx::query(
+        "UPDATE observability.dashboard_alert_projection_state \
+            SET generation = generation + 1, observed_at = $1, stale_reason = 'retention_pruned'",
+    )
+    .bind(now)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("move the projection fence");
+    sqlx::query(
+        "UPDATE observability.dashboard_alert_projection_history_state \
+            SET generation = generation + 1",
+    )
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("move the history fence");
+    sqlx::query(
+        "UPDATE observability.dashboard_alert_projection_revision_state \
+            SET revision = revision + 1 WHERE singleton = 1",
+    )
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("move the projection revision");
+    let resumed = proxy
+        .advance_admin_alert_canonical_groups_build_for_slot_with_resume(
+            std::time::Duration::from_secs(30),
+            true,
+        )
+        .await
+        .expect("a resumed slot must serve the published model after the fence moves");
+    assert_eq!(resumed.0.total, 2);
+    assert_eq!(resumed.1, 2);
 
     drop(proxy);
     let _ = std::fs::remove_file(&db_path);

@@ -43,16 +43,25 @@ async fn startup_query_indexes_exist_with_expected_shape() {
     };
 
     for (name, fragment) in EXPECTED_INDEXES {
-        let row: Option<(String, bool)> = sqlx::query_as(
-            "SELECT pg_get_indexdef(indexrelid), indisvalid FROM pg_index \
-             WHERE indexrelid = to_regclass($1)",
+        let row: Option<(String, bool, bool, bool)> = sqlx::query_as(
+            "SELECT pg_get_indexdef(indexrelid), indisvalid, indpred IS NULL, indisunique \
+             FROM pg_index WHERE indexrelid = to_regclass($1)",
         )
         .bind(name)
         .fetch_optional(&pool)
         .await
         .expect("read index definition");
-        let (definition, valid) = row.unwrap_or_else(|| panic!("migrations must create {name}"));
+        let (definition, valid, full, unique) =
+            row.unwrap_or_else(|| panic!("migrations must create {name}"));
         assert!(valid, "{name} must be a valid index, not a failed build");
+        assert!(
+            full,
+            "{name} must be non-partial: its probe carries no matching predicate"
+        );
+        assert!(
+            !unique,
+            "{name} must not be unique; it is an access-path index"
+        );
         assert!(
             definition.to_lowercase().contains(fragment),
             "{name} must keep the shape its query needs, found: {definition}"

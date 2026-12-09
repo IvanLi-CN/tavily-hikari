@@ -2272,5 +2272,24 @@ async fn dashboard_quota_sample_window_probes_predecessors_by_key() {
         DASHBOARD_QUOTA_SAMPLE_ROWS_SQL,
     );
 
+    let analyzed = sqlx::query_scalar::<_, String>(&format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) EXECUTE {probe}({}::bigint, {}::bigint, {}::bigint)",
+        seed_floor,
+        seed_floor + 41,
+        seed_floor + 41
+    ))
+    .fetch_all(&mut *tx)
+    .await
+    .expect("explain analyzed quota probe")
+    .join("\n");
+    assert!(
+        analyzed.contains("Nested Loop"),
+        "quota sample must probe per Key with a nested loop, got plan:\n{analyzed}"
+    );
+    assert!(
+        analyzed.contains("loops=50"),
+        "quota sample must run one predecessor probe per sampled Key, got plan:\n{analyzed}"
+    );
+
     tx.rollback().await.expect("rollback probe transaction");
 }

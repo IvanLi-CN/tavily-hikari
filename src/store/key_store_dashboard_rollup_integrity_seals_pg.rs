@@ -336,7 +336,8 @@ impl KeyStore {
                        COALESCE(
                            (
                                -- Same fence probe as `REQUEST_LOG_VISIBLE_MAX_ID_SQL`, but bound
-                               -- to the work item's window. `OFFSET 0` keeps the aggregate off
+                               -- to the work item's window. Keep this shape in sync with the
+                               -- shared constant. `OFFSET 0` keeps the aggregate off
                                -- the `request_logs_pkey` backward walk, which skips every row
                                -- newer than the window (491_865 per five-minute window here).
                                SELECT MAX(window_logs.id)
