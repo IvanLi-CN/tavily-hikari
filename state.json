@@ -253,8 +253,44 @@
       "target_kind": "exact-rc",
       "updated_at": "2026-12-09T10:55:48.310664Z",
       "witness_check_run_id": null
+    },
+    {
+      "artifacts": [],
+      "baseline_tag": "v0.91.0",
+      "baseline_version": "0.91.0",
+      "canonical_version": "0.92.0-rc.3",
+      "channel": "rc",
+      "claim_key": "tavily-hikari:0.92.0-rc.3",
+      "created_at": "2026-12-09T11:27:59.097568Z",
+      "frozen_manifest_digest": null,
+      "history": [
+        {
+          "actor": "github:IvanLi-CN",
+          "at": "2026-12-09T11:27:59.097568Z",
+          "event": "claimed"
+        }
+      ],
+      "merge_commit_verified": null,
+      "merge_sha": null,
+      "operator": "github:IvanLi-CN",
+      "policy_id": "manual-version-release-v1",
+      "policy_sha256": "cbccef3af9c37ad5c16d9dab1ccd714a8617c567a86c34503405f377e789c7e6",
+      "policy_version": 1,
+      "preparation_branch": "release/v0.92.0-rc.3",
+      "preparation_head_sha": null,
+      "preparation_pr": null,
+      "release_url": null,
+      "reservation_id": "rel-0.92.0-rc.3-15e222e62a72",
+      "source_archive_digest": null,
+      "source_sha": "15e222e62a721b9d182d0d71b0822642e2290e7c",
+      "state": "claimed",
+      "tag": "v0.92.0-rc.3",
+      "target": "0.92.0-rc.3",
+      "target_kind": "exact-rc",
+      "updated_at": "2026-12-09T11:27:59.097568Z",
+      "witness_check_run_id": null
     }
   ],
-  "revision": 12,
+  "revision": 13,
   "schema_version": 1
 }
