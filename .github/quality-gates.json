@@ -24,8 +24,7 @@
     "Frontend Checks",
     "Compose Smoke (ForwardAuth + Caddy)",
     "Build (Release)",
-    "Docs Pages Gate",
-    "Release Preparation Witness"
+    "Docs Pages Gate"
   ],
   "informational_checks": ["build-docs", "build-storybook", "assemble-pages"],
   "release_gate": {

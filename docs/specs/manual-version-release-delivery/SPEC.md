@@ -88,8 +88,9 @@ compare-and-swap ref 更新；并发写入冲突时重读并重新判断。
 - 控制器创建 PR 到 `main`，dispatch `CI Pipeline`、`Quality Gates`、`Docs Pages` 到精确
   preparation head。
 - 只有 SHA、workflow、branch、repository 全部匹配且 completed successful 的 checks 才被接受。
-- 所有 required checks 成功后，控制器通过 Checks API 发布幂等 `Release Preparation Witness`；
-  witness 不绕过审批、不隐藏失败 check、不放宽分支保护。
+- 所有 required checks 成功后，控制器通过 Checks API 发布幂等 informational
+  `Release Preparation Witness`；witness 只作为控制器侧 attestation，不进入 branch protection 的
+  required checks，不阻塞普通 PR，也不绕过审批、不隐藏失败 check、不放宽分支保护。
 - 合并前确认 `main` 未移动到其他 source；合并后确认 exact merge SHA、signed commit 与 `main`
   可达性。
 - 如果 preparation PR 被关闭未合并，reservation 进入 `discarded`，版本烧毁。
@@ -135,16 +136,19 @@ compare-and-swap ref 更新；并发写入冲突时重读并重新判断。
 - `main` 分支保护要求 `.github/quality-gates.json` 声明的 checks、signed commits、PR-only、
   strict up-to-date、禁 force-push 与禁删除。
 - 迁移顺序：先把 GitHub `main` branch protection 的 required checks 从旧
-  `Release intent label gate` 同步到新的 `Release Preparation Witness` 与
-  `.github/quality-gates.json` 列表，再合并本变更；否则旧 required check 会阻塞 PR。
+  `Release intent label gate` 同步到 `.github/quality-gates.json` 的 required checks；
+  `Release Preparation Witness` 保持 informational，不加入 required checks。合并本变更后再按最终
+  声明复核。
 - 允许仓库 auto-merge，并允许 `GITHUB_TOKEN` 创建 branch/commit/PR/check run。
 - 生产部署目标、凭据、environment approval 与 smoke test 由 owner 另行准备。
 - 通知 transport 继续使用已选定的 Oidrune OIDC reusable workflow；不新增 secret 或渠道。
 
 ## GitHub settings
 
-- `main` branch protection：required checks 与 `.github/quality-gates.json` 一致，strict、signed
-  commits、PR-only、admins enforced、禁 force-push、禁 deletion。
+- `main` branch protection：required checks 与 `.github/quality-gates.json` 的
+  `required_checks` 一致，strict、signed commits、PR-only、admins enforced、禁 force-push、禁
+  deletion；`Release Preparation Witness` 是 informational controller check，不在 required checks
+  中。
 - repository ruleset `Release tag immutability (v*)`：对 `refs/tags/v*` 禁止 update/deletion；
   repository admin 可 bypass 处理异常；release workflow 只创建 tag，不移动或删除 tag。
 - repository ruleset `Release state branch protection`：对 `refs/heads/release-state` 禁止

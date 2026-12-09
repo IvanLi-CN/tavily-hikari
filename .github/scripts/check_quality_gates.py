@@ -232,14 +232,17 @@ def validate_contract_schema(contract: dict[str, Any]) -> None:
     require_string_list(release_gate, "jobs")
     preparation_checks = require_string_list(release_gate, "preparation_checks")
     witness_check = require_string(release_gate, "witness_check")
-    if witness_check not in required_checks:
+    if witness_check in required_checks:
         raise ValidationError(
-            f"release_gate.witness_check {witness_check!r} must be declared in required_checks"
+            f"release_gate.witness_check {witness_check!r} must not be a required branch-protection check"
         )
-    expected_preparation = set(required_checks) - {witness_check}
-    if set(preparation_checks) != expected_preparation:
+    if witness_check in informational_checks:
         raise ValidationError(
-            "release_gate.preparation_checks must equal required_checks minus witness_check"
+            f"release_gate.witness_check {witness_check!r} must not be a workflow-backed informational check"
+        )
+    if set(preparation_checks) != set(required_checks):
+        raise ValidationError(
+            "release_gate.preparation_checks must equal required_checks"
         )
 
     deploy_gate = contract.get("deploy_gate")
@@ -293,7 +296,6 @@ def validate_contract_against_workflows(
             raise ValidationError(
                 f"release workflow {release_workflow_name!r} does not define a job named {job_name!r}"
             )
-    mapped_checks.add(release_gate["witness_check"])
 
     deploy_gate = contract["deploy_gate"]
     if deploy_gate["mode"] == "owner-side":

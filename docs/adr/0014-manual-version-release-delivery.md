@@ -24,8 +24,9 @@ and every later stage must be able to prove that it is operating on the same ide
   Release, image, or binary side effect. One non-terminal identity is allowed; collisions and
   burned versions fail closed.
 - A `VERSION`-only preparation PR is created with a signed GitHub commit. The controller dispatches
-  the required checks to the exact preparation head, publishes an idempotent
-  `Release Preparation Witness`, and enables protected auto-merge. The release workflow never writes
+  the required checks to the exact preparation head, publishes an idempotent informational
+  `Release Preparation Witness`, and enables protected auto-merge. The witness is not a
+  branch-protection required check, so normal PRs are unaffected. The release workflow never writes
   `main` directly.
 - After merge, the controller verifies the exact merge SHA, main CI, and tag identity, freezes the
   source archive and input manifest, builds each artifact once, and records digests. Stable

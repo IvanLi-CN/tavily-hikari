@@ -27,6 +27,7 @@ from release_version import (  # noqa: E402
 )
 
 CONTRACT_PATH = ROOT / ".github" / "release-contract.json"
+QUALITY_GATES_PATH = ROOT / ".github" / "quality-gates.json"
 
 
 def contract() -> dict:
@@ -106,6 +107,16 @@ class ReleaseContractTests(unittest.TestCase):
         data["baseline"]["legacy_tag"] = "v9.9.9"
         with self.assertRaises(ContractError):
             validate_contract(data)
+
+    def test_preparation_witness_is_not_a_branch_required_check(self):
+        data = json.loads(QUALITY_GATES_PATH.read_text(encoding="utf-8"))
+        witness = data["release_gate"]["witness_check"]
+        self.assertNotIn(witness, data["required_checks"])
+        self.assertNotIn(witness, data["informational_checks"])
+        self.assertEqual(
+            set(data["release_gate"]["preparation_checks"]),
+            set(data["required_checks"]),
+        )
 
 
 class ReleaseStateTests(unittest.TestCase):
