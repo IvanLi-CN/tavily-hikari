@@ -2194,7 +2194,8 @@ async fn request_log_gc_existence_probes_use_index_scans() {
 
 /// `admin_alert_canonical_catalog_state.source_complete` is `bigint` in PostgreSQL. The catalog
 /// builder must decode and bind it as an integer, matching the Groups state loader; SQLite's
-/// bool affinity does not carry over.
+/// bool affinity does not carry over. The snapshot query only selects the group-event envelope,
+/// so the facet decoder must read the projection fields from `payload_json`.
 #[tokio::test]
 async fn canonical_catalog_source_complete_round_trips_as_bigint() {
     let now = unique_epoch();
@@ -2210,6 +2211,59 @@ async fn canonical_catalog_source_complete_round_trips_as_bigint() {
     )
     .await;
 
+    let source_id = format!("catalog-facet-{now}");
+    let row_sort_id = format!("catalog-row-{now}");
+    let payload = serde_json::json!({
+        "source_kind": "request",
+        "source_id": source_id.clone(),
+        "row_sort_id": row_sort_id.clone(),
+        "alert_type": "rate_limit",
+        "occurred_at": now,
+        "token_id": "token-1",
+        "key_id": "key-1",
+        "request_log_id": null,
+        "method": "POST",
+        "path": "/mcp",
+        "query": null,
+        "request_kind_key": "api",
+        "request_kind_label": "API",
+        "request_kind_detail": null,
+        "result_status": null,
+        "failure_kind": null,
+        "error_message": null,
+        "counts_business_quota": true,
+        "user_id": "user-1",
+        "user_display_name": "User One",
+        "user_username": "user1",
+        "reason_code": null,
+        "reason_summary": null,
+        "reason_detail": null,
+        "job_id": null,
+        "job_type": null,
+        "job_trigger_source": null,
+        "job_status": null,
+        "job_attempt": null,
+        "job_message": null,
+        "job_queued_at": null,
+        "job_started_at": null,
+        "job_finished_at": null
+    })
+    .to_string();
+    for table in [
+        "admin_alert_canonical_catalog_payload_items",
+        "admin_alert_canonical_catalog_payload_items_v2",
+        "admin_alert_canonical_catalog_payloads",
+        "admin_alert_canonical_catalog_facets",
+        "admin_alert_canonical_group_events",
+    ] {
+        execute_statement(
+            store,
+            &format!("DELETE FROM observability.{table} WHERE build_generation = ?"),
+            &[Bind::Int(generation)],
+        )
+        .await;
+    }
+
     execute_statement(
         store,
         "UPDATE observability.admin_alert_canonical_catalog_state \
@@ -2217,6 +2271,24 @@ async fn canonical_catalog_source_complete_round_trips_as_bigint() {
                 source_complete = 0 \
           WHERE singleton = 1",
         &[Bind::Int(generation), Bind::Int(i64::MIN)],
+    )
+    .await;
+
+    execute_statement(
+        store,
+        "INSERT INTO observability.admin_alert_canonical_group_events \
+            (build_generation, source_kind, source_id, occurred_at, row_sort_id, \
+             partition_key, payload_json) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        &[
+            Bind::Int(generation),
+            Bind::Text("request"),
+            Bind::Text(&source_id),
+            Bind::Int(now),
+            Bind::Text(&row_sort_id),
+            Bind::Text("test"),
+            Bind::Text(&payload),
+        ],
     )
     .await;
 
@@ -2241,6 +2313,33 @@ async fn canonical_catalog_source_complete_round_trips_as_bigint() {
         source_complete, 1,
         "the catalog snapshot slice must persist source_complete as BIGINT 1"
     );
+    let facet_count = fetch_scalar(
+        store,
+        "SELECT count(*) \
+           FROM observability.admin_alert_canonical_catalog_facets \
+          WHERE build_generation = ? AND facet_kind = 'type' AND facet_value = 'rate_limit'",
+        &[Bind::Int(generation)],
+    )
+    .await;
+    assert!(
+        facet_count >= 1,
+        "the catalog snapshot must decode facets from the group-event payload_json"
+    );
+
+    for table in [
+        "admin_alert_canonical_group_events",
+        "admin_alert_canonical_catalog_facets",
+        "admin_alert_canonical_catalog_payloads",
+        "admin_alert_canonical_catalog_payload_items",
+        "admin_alert_canonical_catalog_payload_items_v2",
+    ] {
+        execute_statement(
+            store,
+            &format!("DELETE FROM observability.{table} WHERE build_generation = ?"),
+            &[Bind::Int(generation)],
+        )
+        .await;
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -130,14 +130,21 @@ impl KeyStore {
         }
     }
 
-    /// Facet aggregation shared by both dialects: decode each projected row and accumulate the
+    /// Facet aggregation for the catalog snapshot: each group-event row carries the serialized
+    /// projection payload, not the projection columns, so decode the payload and accumulate the
     /// distinct facet values with their item counts.
     fn admin_alert_catalog_facets_pg(
         rows: Vec<sqlx::postgres::PgRow>,
     ) -> Result<CatalogFacets, ProxyError> {
         let mut facets = CatalogFacets::new();
         for row in rows {
-            let projection = Self::decode_alert_event_projection_row_pg(row)?;
+            let payload_json = sqlx::Row::try_get::<String, _>(&row, "payload_json")?;
+            let projection = serde_json::from_str::<AlertEventProjectionRow>(&payload_json)
+                .map_err(|error| {
+                    ProxyError::Other(format!(
+                        "canonical alert catalog payload decode failed: {error}"
+                    ))
+                })?;
             Self::accumulate_admin_alert_catalog_facets(projection, &mut facets);
         }
         Ok(facets)
