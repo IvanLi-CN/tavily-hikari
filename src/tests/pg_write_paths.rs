@@ -2192,6 +2192,57 @@ async fn request_log_gc_existence_probes_use_index_scans() {
     tx.rollback().await.expect("rollback probe transaction");
 }
 
+/// `admin_alert_canonical_catalog_state.source_complete` is `bigint` in PostgreSQL. The catalog
+/// builder must decode and bind it as an integer, matching the Groups state loader; SQLite's
+/// bool affinity does not carry over.
+#[tokio::test]
+async fn canonical_catalog_source_complete_round_trips_as_bigint() {
+    let now = unique_epoch();
+    let Some(proxy) = open_pg_proxy_or_skip("pg-write-canonical-catalog", now).await else {
+        return;
+    };
+    let store = &proxy.key_store;
+    let generation = fetch_scalar(
+        store,
+        "SELECT active_generation \
+           FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+        &[],
+    )
+    .await;
+
+    execute_statement(
+        store,
+        "UPDATE observability.admin_alert_canonical_catalog_state \
+            SET build_generation = ?, cursor_occurred_at = ?, cursor_row_sort_id = '', \
+                source_complete = 0 \
+          WHERE singleton = 1",
+        &[Bind::Int(generation), Bind::Int(i64::MIN)],
+    )
+    .await;
+
+    let result = store
+        .fetch_admin_alert_catalog_for_canonical_snapshot(generation)
+        .await;
+    match result {
+        Ok(_) | Err(ProxyError::Deferred { .. }) => {}
+        Err(error) => {
+            panic!("canonical catalog warm must decode and persist BIGINT source_complete: {error}")
+        }
+    }
+
+    let source_complete = fetch_scalar(
+        store,
+        "SELECT source_complete \
+           FROM observability.admin_alert_canonical_catalog_state WHERE singleton = 1",
+        &[],
+    )
+    .await;
+    assert_eq!(
+        source_complete, 1,
+        "the catalog snapshot slice must persist source_complete as BIGINT 1"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Dashboard quota sample window
 // ---------------------------------------------------------------------------
