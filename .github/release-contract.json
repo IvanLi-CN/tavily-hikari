@@ -122,7 +122,7 @@
     "tag_identity_first": true
   },
   "owner_prerequisites": [
-    "v* tag namespace protected against update/deletion; release workflow creates tags and fails closed on collisions",
+    "v* tag namespace protected against deletion; release workflow creates tags and fails closed on any existing tag",
     "release-state branch writable by GitHub Actions and audited by maintainers",
     "main branch protection requires the checks declared in quality-gates.json",
     "Release Preparation Witness is an informational controller check and is not a branch-protection required check",
