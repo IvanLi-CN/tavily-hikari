@@ -109,7 +109,7 @@ def find_main_ci_run(ctx: Context, sha: str) -> dict[str, Any] | None:
             if (
                 run.get("name") == "CI Pipeline"
                 and run.get("head_sha") == sha
-                and run.get("event") == "push"
+                and run.get("event") in {"push", "workflow_dispatch"}
             ):
                 matches.append(run)
     if not matches:

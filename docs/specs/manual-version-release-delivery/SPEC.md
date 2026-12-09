@@ -87,6 +87,9 @@ compare-and-swap ref 更新；并发写入冲突时重读并重新判断。
   固定为 dispatch source SHA。
 - 控制器创建 PR 到 `main`，dispatch `CI Pipeline`、`Quality Gates`、`Docs Pages` 到精确
   preparation head。
+- preparation PR 只改 `VERSION`；`pull_request` workflows 通过 `paths-ignore: [VERSION]` 跳过，
+  required checks 由 controller 的 `workflow_dispatch` run 提供，避免 bot-created PR 的 approval
+  状态阻塞 auto-merge。
 - 只有 SHA、workflow、branch、repository 全部匹配且 completed successful 的 checks 才被接受。
 - 所有 required checks 成功后，控制器通过 Checks API 发布幂等 informational
   `Release Preparation Witness`；witness 只作为控制器侧 attestation，不进入 branch protection 的
@@ -99,6 +102,9 @@ compare-and-swap ref 更新；并发写入冲突时重读并重新判断。
 
 - `resolve` 验证 reservation、merge commit、tag identity 与 main CI；main CI 终态失败且无产物时
   转入 `discarded`。
+- auto-merge 未产生 `push` main CI 时，preparation controller 在合并后显式 dispatch
+  `CI Pipeline` 到 `main`；`resolve` 接受同一 merge SHA 的 `push` 或 controller dispatch 的
+  `workflow_dispatch` run。
 - `freeze` 从 merge SHA 生成 `release-source.tar.gz` 与 `release-inputs.json`，记录 source
   archive digest、lockfile digest、commit range、policy 与 reservation。
 - 所有 build job 只消费 `release-inputs` artifact；`web/dist` 只构建一次并复用给 Docker 与

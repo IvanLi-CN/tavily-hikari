@@ -31,6 +31,9 @@ and every later stage must be able to prove that it is operating on the same ide
 - After merge, the controller verifies the exact merge SHA, main CI, and tag identity, freezes the
   source archive and input manifest, builds each artifact once, and records digests. Stable
   publishes `latest` and `vX.Y.Z`; rc publishes only `vX.Y.Z-rc.N` and a prerelease GitHub Release.
+- VERSION-only preparation PRs skip `pull_request` workflows. If auto-merge does not produce a
+  `push` main CI run, the controller dispatches `CI Pipeline` on `main`; the pipeline accepts the
+  `workflow_dispatch` run for the merge SHA.
 - `Release Recovery` accepts only `reservation_id` and completes the same identity. `Release Cancel` can discard only identities that have not produced artifacts; the version is burned.
 - Production deployment remains owner-side. The release manifest and immutable OCI digests are the
   deployment inputs; deployment must not rebuild or retag artifacts.

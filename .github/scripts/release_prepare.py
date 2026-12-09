@@ -187,7 +187,7 @@ def find_ci_run_for_commit(ctx: Context, sha: str) -> dict[str, Any] | None:
             if (
                 run.get("name") == "CI Pipeline"
                 and run.get("head_sha") == sha
-                and run.get("event") == "push"
+                and run.get("event") in {"push", "workflow_dispatch"}
                 and run.get("conclusion") == "success"
             ):
                 matches.append(run)
@@ -895,6 +895,8 @@ def ensure_merged(ctx: Context, reservation: dict[str, Any]) -> dict[str, Any]:
         if pull.get("base", {}).get("ref") != "main":
             raise ReleaseError(f"preparation PR #{number} did not merge into main")
         log(f"merged preparation PR #{number} as {merge_sha}")
+        if find_ci_run_for_commit(ctx, merge_sha) is None:
+            dispatch_workflow(ctx, "ci.yml", "main")
         return ctx.store.transition(
             reservation["reservation_id"],
             "prepared",

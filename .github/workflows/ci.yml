@@ -9,6 +9,8 @@ on:
     branches:
       - main
       - "prd/**"
+    paths-ignore:
+      - VERSION
   workflow_dispatch:
 
 concurrency:
