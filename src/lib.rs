@@ -1060,6 +1060,23 @@ const OUTCOME_QUOTA_EXHAUSTED: &str = "quota_exhausted";
 const OUTCOME_UNKNOWN: &str = "unknown";
 pub const REQUEST_LOG_VISIBILITY_VISIBLE: &str = "visible";
 pub const REQUEST_LOG_VISIBILITY_SUPPRESSED_RETRY_SHADOW: &str = "suppressed_retry_shadow";
+
+/// Newest visible request log id inside one `created_at` window.
+///
+/// The `OFFSET 0` subquery is load-bearing: a bare `MAX(id)` lets the planner answer the
+/// aggregate with a `Limit 1` backward walk of `request_logs_pkey`, which has to skip every row
+/// newer than the window (599_124 rows for a five-minute window at production size) and is picked
+/// again as soon as the prepared statement falls back to a generic plan. Keeping the aggregate on
+/// the subquery pins it to the `(visibility, created_at, id)` index range instead.
+pub const REQUEST_LOG_VISIBLE_MAX_ID_SQL: &str = "SELECT MAX(window_logs.id) \
+     FROM (SELECT id FROM observability.request_logs \
+     WHERE visibility = $1 AND created_at >= $2 AND created_at < $3 OFFSET 0) AS window_logs";
+
+/// [`REQUEST_LOG_VISIBLE_MAX_ID_SQL`] with an empty window reported as `0`.
+pub const REQUEST_LOG_VISIBLE_MAX_ID_OR_ZERO_SQL: &str = "SELECT COALESCE(MAX(window_logs.id), 0) \
+     FROM (SELECT id FROM observability.request_logs \
+     WHERE visibility = $1 AND created_at >= $2 AND created_at < $3 OFFSET 0) AS window_logs";
+
 pub const REQUEST_KIND_CANONICAL_BACKFILL_BATCH_SIZE: i64 = 500;
 pub const REQUEST_USER_ID_BACKFILL_BATCH_SIZE: i64 = 1000;
 const REQUEST_USER_ID_BACKFILL_STABILITY_GRACE_SECS: i64 = 60;

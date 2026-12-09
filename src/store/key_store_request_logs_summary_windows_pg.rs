@@ -1,3 +1,47 @@
+/// Sample rows for one dashboard window plus the newest predecessor sample per Key.
+///
+/// `window_rows` is an index range on the `captured_at` key. The predecessor probe must stay a
+/// per-Key lateral: grouping every historical row by `key_id` first makes the planner hash-join
+/// the whole sample table whenever the window is not the current day, and that join degrades to
+/// a sequential scan once the table carries a few hundred thousand rows. The
+/// `(key_id, captured_at DESC, id DESC)` covering index answers each predecessor key lookup, but
+/// both the window and baseline row fetches still visit the heap for `quota_remaining`; the join
+/// back to the sample table returns every row that ties on the maximum `captured_at`, preserving
+/// the previous result shape.
+pub(crate) const DASHBOARD_QUOTA_SAMPLE_ROWS_SQL: &str = r#"
+    WITH window_rows AS (
+        SELECT id, key_id, quota_remaining, captured_at
+        FROM core.api_key_quota_sync_samples
+        WHERE captured_at >= $1
+          AND captured_at < $2
+    ),
+    sampled_keys AS (
+        SELECT DISTINCT key_id FROM window_rows
+    ),
+    baseline_rows AS (
+        SELECT candidate.id, candidate.key_id, candidate.quota_remaining,
+               candidate.captured_at
+        FROM sampled_keys sampled
+        CROSS JOIN LATERAL (
+            SELECT s.id, s.key_id, s.quota_remaining, s.captured_at
+            FROM core.api_key_quota_sync_samples s
+            WHERE s.key_id = sampled.key_id
+              AND s.captured_at = (
+                  SELECT MAX(p.captured_at)
+                  FROM core.api_key_quota_sync_samples p
+                  WHERE p.key_id = sampled.key_id
+                    AND p.captured_at < $3
+              )
+        ) candidate
+    )
+    SELECT id, key_id, quota_remaining, captured_at
+    FROM window_rows
+    UNION ALL
+    SELECT id, key_id, quota_remaining, captured_at
+    FROM baseline_rows
+    ORDER BY key_id ASC, captured_at ASC, id ASC
+"#;
+
 /// PostgreSQL twins of the summary-window read helpers.
 ///
 /// The SQLite implementations stay in `key_store_request_logs_summary_windows.rs` and keep
@@ -281,38 +325,7 @@ impl KeyStore {
         .fetch_all(&mut **tx)
         .await?;
 
-        let sample_rows = sqlx::query(
-            r#"
-            WITH window_rows AS (
-                SELECT id, key_id, quota_remaining, captured_at
-                FROM core.api_key_quota_sync_samples
-                WHERE captured_at >= $1
-                  AND captured_at < $2
-            ),
-            sampled_keys AS (
-                SELECT DISTINCT key_id FROM window_rows
-            ),
-            baseline_rows AS (
-                SELECT s.id, s.key_id, s.quota_remaining, s.captured_at
-                FROM core.api_key_quota_sync_samples s
-                INNER JOIN (
-                    SELECT key_id, MAX(captured_at) AS captured_at
-                    FROM core.api_key_quota_sync_samples
-                    WHERE captured_at < $3
-                      AND key_id IN (SELECT key_id FROM sampled_keys)
-                    GROUP BY key_id
-                ) latest
-                    ON latest.key_id = s.key_id
-                   AND latest.captured_at = s.captured_at
-            )
-            SELECT id, key_id, quota_remaining, captured_at
-            FROM window_rows
-            UNION ALL
-            SELECT id, key_id, quota_remaining, captured_at
-            FROM baseline_rows
-            ORDER BY key_id ASC, captured_at ASC, id ASC
-            "#,
-        )
+        let sample_rows = sqlx::query(DASHBOARD_QUOTA_SAMPLE_ROWS_SQL)
         .bind(series_start)
         .bind(series_end_exclusive)
         .bind(series_start)

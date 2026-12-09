@@ -1072,3 +1072,153 @@ async fn alerts_and_dashboard_recent_alerts_include_api_key_exhausted_and_job_fa
 
     let _ = std::fs::remove_file(db_path);
 }
+
+#[tokio::test]
+async fn admin_alerts_canonical_build_advances_through_a_retention_prune() {
+    let db_path = temp_db_path("admin-alerts-canonical-retention-prune");
+    let db_str = db_path.to_string_lossy().to_string();
+    let proxy = TavilyProxy::with_endpoint(
+        vec!["tvly-admin-alerts-canonical-retention-prune".to_string()],
+        DEFAULT_UPSTREAM,
+        &db_str,
+    )
+    .await
+    .expect("proxy created");
+    let pool = connect_test_pool(&db_str).await;
+    let now = chrono::Utc::now().timestamp();
+    let source_fence = proxy
+        .admin_alerts_canonical_warm_projection_fence()
+        .await
+        .expect("read source fence");
+    sqlx::query(
+        r#"UPDATE observability.admin_alert_canonical_groups_state
+              SET active_generation = 0, active_row_count = 0,
+                  build_generation = 2, build_projection_revision = 1,
+                  build_source_recent_generation = $1, build_source_history_generation = $2,
+                  build_phase = 'aggregating', build_partition_key = '',
+                  build_partition_after_key = '',
+                  build_partition_cursor_occurred_at = -9223372036854775808,
+                  build_partition_cursor_row_sort_id = '',
+                  build_partition_events_json = '[]',
+                  build_partition_source_complete = 0,
+                  build_partition_fragment_next_position = 1,
+                  build_partition_finalize_fragment_position = 1,
+                  build_next_position = 1
+            WHERE singleton = 1"#,
+    )
+    .bind(source_fence.0)
+    .bind(source_fence.1)
+    .execute(&pool)
+    .await
+    .expect("seed a resumable canonical aggregation");
+    let payload = serde_json::json!({
+        "source_kind": "auth_token_log",
+        "source_id": "retention-prune-source",
+        "row_sort_id": "atl:retention-prune",
+        "alert_type": "upstream_error",
+        "occurred_at": now,
+        "token_id": "retention-prune-token",
+        "key_id": null,
+        "request_log_id": null,
+        "method": "POST",
+        "path": "/mcp",
+        "query": null,
+        "request_kind_key": "mcp_call",
+        "request_kind_label": "MCP call",
+        "request_kind_detail": "POST /mcp",
+        "result_status": "error",
+        "failure_kind": "other",
+        "error_message": "HTTP 500",
+        "counts_business_quota": false,
+        "user_id": null,
+        "user_display_name": null,
+        "user_username": null,
+        "reason_code": null,
+        "reason_summary": null,
+        "reason_detail": null,
+        "job_id": null,
+        "job_type": null,
+        "job_trigger_source": null,
+        "job_status": null,
+        "job_attempt": null,
+        "job_message": null,
+        "job_queued_at": null,
+        "job_started_at": null,
+        "job_finished_at": null
+    })
+    .to_string();
+    sqlx::query(
+        r#"INSERT INTO observability.admin_alert_canonical_group_events
+               (build_generation, source_kind, source_id, occurred_at, row_sort_id,
+                partition_key, payload_json)
+           VALUES (2, 'auth_token_log', 'retention-prune-source', $1,
+                   'auth_token_log:retention-prune-source',
+                   'upstream_error:token:retention-prune-token:mcp_call', $2)"#,
+    )
+    .bind(now)
+    .bind(payload)
+    .execute(&pool)
+    .await
+    .expect("seed a compat partition event");
+
+    // A retention prune marks every projection source stale and moves the fence.
+    let pruned = sqlx::query(
+        "UPDATE observability.dashboard_alert_projection_state \
+            SET generation = generation + 1, observed_at = $1, \
+                stale_reason = 'retention_pruned'",
+    )
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("mark projection sources pruned")
+    .rows_affected();
+    assert_eq!(pruned, 3, "the projection state has three sources");
+    sqlx::query(
+        "UPDATE observability.dashboard_alert_projection_history_state \
+            SET generation = generation + 1",
+    )
+    .execute(&pool)
+    .await
+    .expect("move the history fence");
+    sqlx::query(
+        "UPDATE observability.dashboard_alert_projection_revision_state \
+            SET revision = revision + 1 WHERE singleton = 1",
+    )
+    .execute(&pool)
+    .await
+    .expect("move the projection revision");
+
+    let state = Arc::new(AppState {
+        proxy,
+        static_dir: None,
+        forward_auth: ForwardAuthConfig::new(None, None, None, None),
+        forward_auth_enabled: false,
+        builtin_admin: BuiltinAdminAuth::new(false, None, None),
+        admin_passkey: AdminPasskeyOptions::disabled(),
+        linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
+        linuxdo_credit: LinuxDoCreditOptions::disabled(),
+        node_id: "canonical-retention-prune".to_string(),
+        dev_open_admin: false,
+        usage_base: "http://127.0.0.1:58088".to_string(),
+        api_key_ip_geo_origin: "https://api.country.is".to_string(),
+        dashboard_overview_cache: new_dashboard_overview_cache(),
+        remote_attempt_admission: new_remote_attempt_admission(),
+    });
+    let pause = install_admin_alerts_warm_after_groups_pause_for_test(state.as_ref()).await;
+    prewarm_admin_alerts(state.clone()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(20), pause.wait_until_arrived())
+        .await
+        .expect("the staged canonical build must deliver its model through the prune");
+    let published: (i64, i64, i64) = sqlx::query_as(
+        "SELECT active_generation, build_generation, active_row_count \
+           FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the published canonical state");
+    assert_eq!(published, (2, 0, 1));
+    pause.release();
+    stop_admin_alerts_prewarm_for_test(state.as_ref()).await;
+
+    let _ = std::fs::remove_file(db_path);
+}

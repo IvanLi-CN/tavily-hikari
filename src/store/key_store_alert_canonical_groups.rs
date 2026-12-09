@@ -170,6 +170,20 @@ impl KeyStore {
     pub(crate) async fn admin_alert_canonical_groups_page_for_warm(
         &self,
     ) -> Result<(PaginatedAlertGroups, AdminAlertsCanonicalSnapshot), ProxyError> {
+        self.admin_alert_canonical_groups_page_for_warm_with_resume(false)
+            .await
+    }
+
+    /// Advances the canonical Groups build for one warm attempt.
+    ///
+    /// `resume_active` is set once this attempt has staged a build. A build that
+    /// publishes after the projection advanced keeps its captured fence; the
+    /// caller must still receive its model so the triple can be published as
+    /// stale. Without the flag the next attempt starts a fresh build instead.
+    pub(crate) async fn admin_alert_canonical_groups_page_for_warm_with_resume(
+        &self,
+        resume_active: bool,
+    ) -> Result<(PaginatedAlertGroups, AdminAlertsCanonicalSnapshot), ProxyError> {
         let current_fence = self.admin_alerts_canonical_warm_projection_fence().await?;
         let state = self.load_admin_alert_canonical_groups_state().await?;
         // Builds created before the time-keyset cursor existed have a rowid-only
@@ -190,7 +204,7 @@ impl KeyStore {
         }
         if state.build_generation == 0
             && state.active_generation > 0
-            && state.active_source_fence == current_fence
+            && (resume_active || state.active_source_fence == current_fence)
         {
             let snapshot = AdminAlertsCanonicalSnapshot {
                 build_generation: state.active_generation,
@@ -211,6 +225,12 @@ impl KeyStore {
         // warm publishes a triple built from a newer fence. The build itself is
         // allowed to finish so its fenced rows stay consistent with the revision
         // recorded at build start.
+        //
+        // Coverage gates only a *new* snapshot: it proves the projection had no
+        // unprojected rows when the revision was captured. A build that already
+        // captured its revision is fenced by that revision, so later projection
+        // advances (including a retention prune that marks every source stale)
+        // must not starve it.
         let snapshot = if state.build_generation > 0 {
             AdminAlertsCanonicalSnapshot {
                 build_generation: state.build_generation,
@@ -218,6 +238,7 @@ impl KeyStore {
                 source_fence: state.build_source_fence,
             }
         } else {
+            self.prepare_admin_alerts_canonical_warm().await?;
             self.start_admin_alert_canonical_groups_build().await?
         };
         self.advance_admin_alert_canonical_groups_build(snapshot).await?;

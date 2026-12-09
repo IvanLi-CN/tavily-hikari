@@ -549,6 +549,7 @@
       ],
       "include_prefixes": [
         "tests::alert_projection::",
+        "tests::alert_projection_canonical_slots::",
         "store::key_store_alert_event_projection::tests::alert_projection_redacts_"
       ]
     },
@@ -565,6 +566,7 @@
         "tests::maintenance_queue_performance::",
         "tests::schema_migrations::",
         "tests::schema_migration_compatibility::",
+        "tests::startup_query_indexes::",
         "tests::reconciliation_controller::"
       ]
     },

@@ -762,6 +762,73 @@ impl KeyStore {
         query.push(")");
     }
 
+    /// Grouping source for the projected alert events, restricted to the payload members the
+    /// classification and the window keys read.
+    ///
+    /// The projection stores its payload as text, so every `payload_json::jsonb` cast reparses the
+    /// document. The full projection above extracts 33 members, which meant 33 parses per event
+    /// and made the Groups count scan the whole retention window at seconds per thousand rows.
+    /// Parsing once into a materialized `jsonb` column and extracting the seven grouping members
+    /// from it keeps the read proportional to the window instead of the member count.
+    fn push_projected_alert_groups_source_cte_any<'a>(
+        query: &mut AlertSql<'a>,
+        filters: AlertEventFilters<'a>,
+    ) {
+        query.push(
+            r#"WITH alert_rows AS MATERIALIZED (
+                SELECT row_sort_id,
+                       occurred_at,
+                       payload_json::jsonb AS payload
+                  FROM observability.dashboard_alert_projection_events
+                 WHERE 1 = 1"#,
+        );
+        if let Some(since) = filters.since {
+            query.push(" AND occurred_at >= ").push_bind(since);
+        }
+        if let Some(until) = filters.until {
+            query.push(" AND occurred_at <= ").push_bind(until);
+        }
+        query.push(
+            r#"
+            ),
+            alerts AS (
+                SELECT row_sort_id,
+                       occurred_at,
+                       COALESCE((payload ->> 'alert_type'), '') AS alert_type,
+                       (payload ->> 'token_id') AS token_id,
+                       (payload ->> 'key_id') AS key_id,
+                       (payload ->> 'user_id') AS user_id,
+                       (payload ->> 'request_kind_key') AS request_kind_key,
+                       (payload ->> 'error_message') AS error_message,
+                       ((payload ->> 'job_id'))::bigint AS job_id
+                  FROM alert_rows
+                 WHERE 1 = 1"#,
+        );
+        if let Some(alert_type) = filters.alert_type {
+            // Column aliases are not visible in the same SELECT's WHERE, so the filters repeat
+            // the extraction they select. The unfiltered grouping read never pays for this.
+            query
+                .push(" AND COALESCE((payload ->> 'alert_type'), '') = ")
+                .push_bind(alert_type);
+        }
+        if let Some(user_id) = filters.user_id {
+            query
+                .push(" AND (payload ->> 'user_id') = ")
+                .push_bind(user_id);
+        }
+        if let Some(token_id) = filters.token_id {
+            query
+                .push(" AND (payload ->> 'token_id') = ")
+                .push_bind(token_id);
+        }
+        if let Some(key_id) = filters.key_id {
+            query
+                .push(" AND (payload ->> 'key_id') = ")
+                .push_bind(key_id);
+        }
+        query.push(")");
+    }
+
     fn push_alert_projection_source_selection<'a>(
         query: &mut QueryBuilder<'a, Postgres>,
         selected_source: Option<(&str, &'a [String])>,

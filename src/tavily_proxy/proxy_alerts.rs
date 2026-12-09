@@ -1,3 +1,9 @@
+/// One warm slot covers one canonical logical stage with bounded micro-transactions.
+/// The Groups state machine commits one checkpoint per slice, so the slot driver
+/// keeps stepping it until the budget is spent or the build publishes.
+const ADMIN_ALERTS_GROUPS_BUILD_SLOT_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlertProjectionSchedulerStep {
     pub dashboard_dirty: bool,
@@ -85,12 +91,6 @@ impl TavilyProxy {
         if let Some(store) = self.key_store.get() {
             store.finish_admin_alerts_cache_warm_liveness_stage();
         }
-    }
-
-    #[doc(hidden)]
-    #[doc(hidden)]
-    pub async fn prepare_admin_alerts_canonical_warm(&self) -> Result<(), ProxyError> {
-        self.store()?.prepare_admin_alerts_canonical_warm().await
     }
 
     #[doc(hidden)]
@@ -394,20 +394,63 @@ impl TavilyProxy {
     }
 
     #[doc(hidden)]
-    pub async fn admin_alert_canonical_groups_page_for_warm(
+    pub async fn admin_alert_canonical_groups_page_for_warm_with_resume(
         &self,
+        resume_active: bool,
     ) -> Result<(PaginatedAlertGroups, i64, i64, i64), ProxyError> {
-        self.store()?
-            .admin_alert_canonical_groups_page_for_warm()
+        self.advance_admin_alert_canonical_groups_build_for_slot_with_resume(
+            ADMIN_ALERTS_GROUPS_BUILD_SLOT_BUDGET,
+            resume_active,
+        )
+        .await
+    }
+
+    /// Drives the canonical Groups build for one warm slot.
+    ///
+    /// Each store call persists one bounded checkpoint and returns a typed defer
+    /// while the build is staged. Re-driving it here keeps one logical stage inside
+    /// one slot instead of spending a liveness wait per micro-transaction.
+    #[doc(hidden)]
+    pub async fn advance_admin_alert_canonical_groups_build_for_slot(
+        &self,
+        budget: std::time::Duration,
+    ) -> Result<(PaginatedAlertGroups, i64, i64, i64), ProxyError> {
+        self.advance_admin_alert_canonical_groups_build_for_slot_with_resume(budget, false)
             .await
-            .map(|(groups, snapshot)| {
-                (
-                    groups,
-                    snapshot.build_generation,
-                    snapshot.source_fence.0,
-                    snapshot.source_fence.1,
-                )
-            })
+    }
+
+    #[doc(hidden)]
+    pub async fn advance_admin_alert_canonical_groups_build_for_slot_with_resume(
+        &self,
+        budget: std::time::Duration,
+        mut resume_active: bool,
+    ) -> Result<(PaginatedAlertGroups, i64, i64, i64), ProxyError> {
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            let result = self
+                .store()?
+                .admin_alert_canonical_groups_page_for_warm_with_resume(resume_active)
+                .await;
+            let in_progress = matches!(
+                &result,
+                Err(ProxyError::Deferred { reason, .. }) if reason == "groups_build_in_progress"
+            );
+            if in_progress {
+                // The store just staged or advanced a build; later iterations in
+                // this slot must deliver its model even if the fence moved.
+                resume_active = true;
+            }
+            if !in_progress || std::time::Instant::now() >= deadline {
+                return result.map(|(groups, snapshot)| {
+                    (
+                        groups,
+                        snapshot.build_generation,
+                        snapshot.source_fence.0,
+                        snapshot.source_fence.1,
+                    )
+                });
+            }
+        }
     }
 
     pub async fn alert_catalog(&self) -> Result<AlertCatalog, ProxyError> {

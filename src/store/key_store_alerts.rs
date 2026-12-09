@@ -884,8 +884,9 @@ impl KeyStore {
     }
 
     pub(crate) async fn prepare_admin_alerts_canonical_warm(&self) -> Result<(), ProxyError> {
-        // Coverage is the attempt fence. The AppState controller calls this
-        // once before staging the three independently bounded cache values.
+        // Coverage is the fence for starting a new canonical snapshot. The Groups
+        // build calls this once before capturing its projection revision; a build
+        // that already owns a revision resumes without re-checking live coverage.
         self.ensure_admin_alert_projection_coverage_for_warm().await
     }
 
@@ -1237,7 +1238,9 @@ impl KeyStore {
         query: &mut AlertSql<'a>,
         filters: AlertEventFilters<'a>,
     ) {
-        Self::push_projected_alert_events_cte_any(query, filters);
+        // Grouping never reads the event payload, only the members that classify the event and
+        // key its window. The narrow source parses each payload once instead of once per member.
+        Self::push_projected_alert_groups_source_cte_any(query, filters);
         Self::push_alert_grouping_cte_tail(query, filters);
     }
 

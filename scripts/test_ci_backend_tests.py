@@ -205,6 +205,7 @@ class BackendTestRunnerContractTests(unittest.TestCase):
                 "tests::maintenance_queue_performance::",
                 "tests::schema_migrations::",
                 "tests::schema_migration_compatibility::",
+                "tests::startup_query_indexes::",
                 "tests::reconciliation_controller::",
                 "tests::upstream_reconciliation_continuation::",
                 "tests::upstream_reconciliation_engine::",
