@@ -97,6 +97,8 @@ compare-and-swap ref 更新；并发写入冲突时重读并重新判断。
 - 随后通过 Checks API 发布幂等 informational
   `Release Preparation Witness`；witness 只作为控制器侧 attestation，不进入 branch protection 的
   required checks，不阻塞普通 PR，也不绕过审批、不隐藏失败 check、不放宽分支保护。
+- 如果 auto-merge 因 PR 已 clean 无法启用，控制器以 exact head SHA 调用受保护的 merge API；
+  这仍经过 branch protection，不绕过 checks。
 - 合并前确认 `main` 未移动到其他 source；合并后确认 exact merge SHA、signed commit 与 `main`
   可达性。
 - 如果 preparation PR 被关闭未合并，reservation 进入 `discarded`，版本烧毁。

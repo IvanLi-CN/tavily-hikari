@@ -792,7 +792,7 @@ def get_pull_node_id(ctx: Context, number: int) -> str:
     return node_id
 
 
-def enable_auto_merge(ctx: Context, number: int) -> None:
+def enable_auto_merge(ctx: Context, number: int) -> bool:
     node_id = get_pull_node_id(ctx, number)
     mutation = """
     mutation EnableAutoMerge($input: EnablePullRequestAutoMergeInput!) {
@@ -811,10 +811,37 @@ def enable_auto_merge(ctx: Context, number: int) -> None:
                 }
             },
         )
+        return True
     except GitHubApiError as exc:
-        if "already enabled" in exc.message.lower():
-            return
+        message = exc.message.lower()
+        if "already enabled" in message:
+            return True
+        if "clean status" in message:
+            return False
         raise ReleaseError(f"cannot enable auto-merge for #{number}: {exc}") from exc
+
+
+def merge_pull_request(ctx: Context, number: int, head_sha: str) -> dict[str, Any]:
+    response = ctx.api.request_json(
+        "PUT",
+        repo_path(ctx, f"/pulls/{number}/merge"),
+        payload={
+            "sha": head_sha,
+            "merge_method": ctx.contract["preparation"]["merge_method"].lower(),
+        },
+    )
+    if (
+        not isinstance(response, dict)
+        or response.get("merged") is not True
+        or not isinstance(response.get("sha"), str)
+    ):
+        raise ReleaseError(f"cannot merge preparation PR #{number}: {response}")
+    return {
+        "merged": True,
+        "merge_commit_sha": response["sha"],
+        "state": "closed",
+        "base": {"ref": "main"},
+    }
 
 
 def wait_for_merge(
@@ -930,7 +957,6 @@ def ensure_merged(ctx: Context, reservation: dict[str, Any]) -> dict[str, Any]:
         )
         required_checks = ctx.contract["preparation"]["required_checks"]
         checks = wait_for_required_checks(ctx, head_sha, required_checks, deadline)
-        publish_required_statuses(ctx, head_sha, required_checks, checks)
         witness_id = create_witness(ctx, head_sha, reservation)
 
         main_head = get_branch_head(ctx, "main")
@@ -940,15 +966,14 @@ def ensure_merged(ctx: Context, reservation: dict[str, Any]) -> dict[str, Any]:
                 "discard the reservation and dispatch a new target"
             )
 
-        try:
-            enable_auto_merge(ctx, number)
-        except ReleaseError:
-            pull = get_pull(ctx, number)
-            if pull.get("merged") is not True:
-                raise
-        pull = wait_for_merge(
-            ctx, number, time.time() + MERGE_TIMEOUT_SECONDS, ctx.source_sha
-        )
+        auto_merge_enabled = enable_auto_merge(ctx, number)
+        publish_required_statuses(ctx, head_sha, required_checks, checks)
+        if auto_merge_enabled:
+            pull = wait_for_merge(
+                ctx, number, time.time() + MERGE_TIMEOUT_SECONDS, ctx.source_sha
+            )
+        else:
+            pull = merge_pull_request(ctx, number, head_sha)
         merge_sha = pull.get("merge_commit_sha")
         if not isinstance(merge_sha, str) or not merge_sha:
             raise ReleaseError(f"merged PR #{number} has no merge commit SHA")

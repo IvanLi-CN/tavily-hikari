@@ -13,9 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / ".github" / "scripts"))
 
 from release_policy import ContractError, load_contract, validate_contract  # noqa: E402
+from github_api import GitHubApiError  # noqa: E402
 from release_prepare import (  # noqa: E402
     ReleaseError,
+    enable_auto_merge,
     highest_final_tag,
+    merge_pull_request,
     publish_required_statuses,
     wait_for_merge,
 )
@@ -174,6 +177,42 @@ class FakeMergeApi:
         raise AssertionError(f"unexpected request {method} {path}")
 
 
+class FakeAutoMergeApi:
+    def __init__(self, mutation_error: str | None = None) -> None:
+        self.mutation_error = mutation_error
+
+    def graphql(self, query: str, variables: dict | None = None) -> dict:
+        if "PullRequestNode" in query:
+            return {
+                "repository": {
+                    "pullRequest": {"id": "PR_id", "state": "open", "merged": False}
+                }
+            }
+        if "EnableAutoMerge" in query:
+            if self.mutation_error is not None:
+                raise GitHubApiError(0, self.mutation_error)
+            return {
+                "enablePullRequestAutoMerge": {
+                    "pullRequest": {"number": 1, "autoMergeRequest": {"enabledAt": "now"}}
+                }
+            }
+        raise AssertionError(f"unexpected graphql {query}")
+
+
+class FakePullMergeApi:
+    def __init__(self, sha: str = "c" * 40) -> None:
+        self.sha = sha
+        self.payload: dict | None = None
+
+    def request_json(
+        self, method: str, path: str, *, payload: dict | None = None, allow_404: bool = False
+    ) -> dict:
+        if method == "PUT" and path.endswith("/pulls/1/merge"):
+            self.payload = payload
+            return {"merged": True, "sha": self.sha}
+        raise AssertionError(f"unexpected request {method} {path}")
+
+
 class PreparationStatusTests(unittest.TestCase):
     def test_publishes_required_status_contexts(self):
         api = FakeStatusApi()
@@ -210,6 +249,40 @@ class PreparationStatusTests(unittest.TestCase):
         with self.assertRaises(ReleaseError) as raised:
             wait_for_merge(ctx, 707, time.time() + 10, "a" * 40)
         self.assertIn("main moved", str(raised.exception))
+
+    def test_auto_merge_clean_status_falls_back(self):
+        api = FakeAutoMergeApi("Pull request is in clean status")
+        ctx = SimpleNamespace(
+            api=api,
+            owner="owner",
+            name="repo",
+            repo="owner/repo",
+            contract={"preparation": {"merge_method": "MERGE"}},
+        )
+        self.assertFalse(enable_auto_merge(ctx, 1))
+
+    def test_auto_merge_already_enabled_is_idempotent(self):
+        api = FakeAutoMergeApi("auto-merge is already enabled")
+        ctx = SimpleNamespace(
+            api=api,
+            owner="owner",
+            name="repo",
+            repo="owner/repo",
+            contract={"preparation": {"merge_method": "MERGE"}},
+        )
+        self.assertTrue(enable_auto_merge(ctx, 1))
+
+    def test_explicit_merge_uses_exact_head(self):
+        api = FakePullMergeApi()
+        ctx = SimpleNamespace(
+            api=api,
+            repo="owner/repo",
+            contract={"preparation": {"merge_method": "MERGE"}},
+        )
+        result = merge_pull_request(ctx, 1, "a" * 40)
+        self.assertTrue(result["merged"])
+        self.assertEqual(result["merge_commit_sha"], "c" * 40)
+        self.assertEqual(api.payload, {"sha": "a" * 40, "merge_method": "merge"})
 
 
 class ReleaseStateTests(unittest.TestCase):
