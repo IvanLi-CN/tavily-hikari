@@ -92,7 +92,9 @@ impl KeyStore {
         const CATALOG_PAYLOAD_SLICE_ROWS: i64 = 250;
 
         let mut session = self.begin_pg_read_session().await?;
-        let state = sqlx::query_as::<_, (i64, bool)>(
+        // `source_complete` is `bigint` by the affinity mapping; SQLite decodes 0/1 into bool,
+        // PostgreSQL does not.
+        let state = sqlx::query_as::<_, (i64, i64)>(
             "SELECT build_generation, source_complete \
              FROM observability.admin_alert_canonical_catalog_state WHERE singleton = 1",
         )
@@ -118,7 +120,7 @@ impl KeyStore {
                 reason: "catalog_snapshot_replaced".to_string(),
             });
         }
-        if !source_complete {
+        if source_complete == 0 {
             return Err(ProxyError::Deferred {
                 operation: "admin_alerts_cache_warm",
                 reason: "catalog_build_in_progress".to_string(),

@@ -14,7 +14,9 @@ impl KeyStore {
     ) -> Result<(), ProxyError> {
         const CATALOG_BUILD_SLICE_ROWS: i64 = 50;
         let mut session = self.begin_pg_read_session().await?;
-        let state = sqlx::query_as::<_, (i64, i64, String, bool)>(
+        // `source_complete` is `bigint` by the affinity mapping; SQLite decodes 0/1 into bool,
+        // PostgreSQL does not.
+        let state = sqlx::query_as::<_, (i64, i64, String, i64)>(
             "SELECT build_generation, cursor_occurred_at, cursor_row_sort_id, source_complete \
              FROM observability.admin_alert_canonical_catalog_state WHERE singleton = 1",
         )
@@ -57,7 +59,7 @@ impl KeyStore {
                 reason: "catalog_snapshot_replaced".to_string(),
             });
         }
-        if source_complete {
+        if source_complete != 0 {
             return Ok(());
         }
         let rows = rows.unwrap_or_default();
@@ -83,7 +85,7 @@ impl KeyStore {
         )
         .bind(next_cursor.0)
         .bind(&next_cursor.1)
-        .bind(complete)
+        .bind(i64::from(complete))
         .bind(build_generation)
         .bind(cursor_occurred_at)
         .bind(&cursor_row_sort_id)
