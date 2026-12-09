@@ -1,7 +1,92 @@
 {
   "reservations": [
     {
-      "artifacts": [],
+      "artifacts": [
+        {
+          "digest": "sha256:305135f967360167e0f5a532d424c801fa55abb107c136da1704ed43125cf926",
+          "kind": "oci-image",
+          "name": "ghcr.io/ivanli-cn/tavily-hikari:v0.92.0-rc.1",
+          "surface": "oci-registry"
+        },
+        {
+          "digest": "sha256:353ef9224cf2ed8f7d2919b103fac61668190cb62533ab9e7660b2567657325b",
+          "kind": "oci-image",
+          "name": "ghcr.io/ivanli-cn/tavily-hikari-s2pg:v0.92.0-rc.1",
+          "surface": "oci-registry"
+        },
+        {
+          "digest": "sha256:253373a416720bf9a5470d61f3f54e6f4ba5bffb9c21fa310cdaf2d73eca6ee9",
+          "kind": "binary",
+          "name": "tavily-hikari-v0.92.0-rc.1-linux-amd64-portable.tar.gz",
+          "surface": "github-release"
+        },
+        {
+          "digest": "sha256:f9974ea19c0ce95d90703e15889c36a12c0e544dab1cc451840478dba9613607",
+          "kind": "binary",
+          "name": "tavily-hikari-v0.92.0-rc.1-linux-amd64.tar.gz",
+          "surface": "github-release"
+        },
+        {
+          "digest": "sha256:8db440eeaf9cce3601f3bc8815695269348fe47fd838b655395d2ef2964e69cf",
+          "kind": "binary",
+          "name": "tavily-hikari-v0.92.0-rc.1-linux-arm64-portable.tar.gz",
+          "surface": "github-release"
+        },
+        {
+          "digest": "sha256:34faa443f8fd9b77b67121dbd7ff3244e934bde4b3b7374a4ec369cbf2f1dddf",
+          "kind": "binary",
+          "name": "tavily-hikari-v0.92.0-rc.1-linux-arm64.tar.gz",
+          "surface": "github-release"
+        },
+        {
+          "digest": "sha256:c4fa1840e15dc4dfcc072e421532e4fbb582bac81d0aeba732e07282c06cf63f",
+          "kind": "checksum",
+          "name": "tavily-hikari-v0.92.0-rc.1-linux-amd64-portable.tar.gz.sha256",
+          "surface": "github-release"
+        },
+        {
+          "digest": "sha256:cfd6c226ad48a10d50f88b0e4b52561d5127a79dc4188e507b428a12cf6f4ef8",
+          "kind": "checksum",
+          "name": "tavily-hikari-v0.92.0-rc.1-linux-amd64.tar.gz.sha256",
+          "surface": "github-release"
+        },
+        {
+          "digest": "sha256:1fdf2057e09b7ebbadb87d2833f33f0f6830d09c5aa13e54a71e68db03c5d9a5",
+          "kind": "checksum",
+          "name": "tavily-hikari-v0.92.0-rc.1-linux-arm64-portable.tar.gz.sha256",
+          "surface": "github-release"
+        },
+        {
+          "digest": "sha256:48aa5f31c5dd1704b7428f9c16320e3cf42be6e49d6e3ddd3415334b249c01fe",
+          "kind": "checksum",
+          "name": "tavily-hikari-v0.92.0-rc.1-linux-arm64.tar.gz.sha256",
+          "surface": "github-release"
+        },
+        {
+          "digest": "sha256:e84be8ef8d58e438dc61f267afa83581549f96cf05ceca4f8022f10537352f81",
+          "kind": "cli",
+          "name": "install-tvly-hikari.sh",
+          "surface": "github-release"
+        },
+        {
+          "digest": "sha256:a1478ac4612b0234dbb9ee56bcb30fcfff2a1bd40ce6c8001f7f58e1d9d82b71",
+          "kind": "cli",
+          "name": "tvly-hikari",
+          "surface": "github-release"
+        },
+        {
+          "digest": "sha256:60aab2b543e74501fd743d30eb3598f2a37dcf3ab6aa6fb6b5b5f471a56eccc7",
+          "kind": "source",
+          "name": "release-source.tar.gz",
+          "surface": "github-release"
+        },
+        {
+          "digest": "sha256:ef9bfc5ddd1f1aa10e0debde2ea4b3c2813e63fead1c825125ca2cd9c9aab767",
+          "kind": "manifest",
+          "name": "release-manifest.json",
+          "surface": "github-release"
+        }
+      ],
       "baseline_tag": "v0.91.0",
       "baseline_version": "0.91.0",
       "canonical_version": "0.92.0-rc.1",
@@ -29,6 +114,11 @@
           "actor": "github:IvanLi-CN",
           "at": "2026-12-09T07:37:17.974821Z",
           "event": "frozen"
+        },
+        {
+          "actor": "github:IvanLi-CN",
+          "at": "2026-12-09T07:48:17.560518Z",
+          "event": "published"
         }
       ],
       "merge_commit_verified": true,
@@ -40,18 +130,18 @@
       "preparation_branch": "release/v0.92.0-rc.1",
       "preparation_head_sha": "db152aa34a3703e83d0888cee74de4c6695f51c2",
       "preparation_pr": 704,
-      "release_url": null,
+      "release_url": "https://github.com/IvanLi-CN/tavily-hikari/releases/tag/v0.92.0-rc.1",
       "reservation_id": "rel-0.92.0-rc.1-18298a331fb8",
       "source_archive_digest": "60aab2b543e74501fd743d30eb3598f2a37dcf3ab6aa6fb6b5b5f471a56eccc7",
       "source_sha": "18298a331fb8b2e6f658cd2995b116b034a2da52",
-      "state": "frozen",
+      "state": "published",
       "tag": "v0.92.0-rc.1",
       "target": "0.92.0-rc.1",
       "target_kind": "exact-rc",
-      "updated_at": "2026-12-09T07:37:17.974821Z",
+      "updated_at": "2026-12-09T07:48:17.560518Z",
       "witness_check_run_id": 148078074417
     }
   ],
-  "revision": 4,
+  "revision": 5,
   "schema_version": 1
 }
