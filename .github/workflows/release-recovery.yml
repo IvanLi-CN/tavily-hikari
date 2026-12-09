@@ -21,6 +21,11 @@ concurrency:
 jobs:
   recover:
     name: Recover manual release
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+      checks: read
     uses: ./.github/workflows/release-pipeline.yml
     with:
       reservation_id: ${{ inputs.reservation_id }}

@@ -68,6 +68,12 @@ jobs:
     name: Publish manual release
     needs: [prepare]
     if: ${{ needs.prepare.outputs.should_publish == 'true' }}
+    permissions:
+      contents: write
+      packages: write
+      pull-requests: write
+      checks: write
+      actions: write
     uses: ./.github/workflows/release-pipeline.yml
     with:
       reservation_id: ${{ needs.prepare.outputs.reservation_id }}
