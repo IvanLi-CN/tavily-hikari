@@ -9,6 +9,8 @@ on:
     branches:
       - main
       - "prd/**"
+    paths-ignore:
+      - VERSION
   workflow_dispatch:
 
 concurrency:
@@ -69,7 +71,7 @@ jobs:
     name: Version Layer Reuse
     runs-on: ubuntu-24.04
     needs: [backend-tests]
-    if: ${{ always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+    if: ${{ always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/'))) }}
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -423,7 +425,7 @@ jobs:
     name: Compose Smoke (ForwardAuth + Caddy)
     runs-on: ubuntu-24.04
     needs: [web-assets, version-layer-reuse]
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/'))
     timeout-minutes: 20
     env:
       BASE_URL: http://127.0.0.1:8787
@@ -554,7 +556,7 @@ jobs:
   build:
     name: Build (Release)
     runs-on: ubuntu-24.04
-    if: ${{ always() && github.event_name == 'pull_request' && needs.web-assets.result == 'success' }}
+    if: ${{ always() && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/'))) && needs.web-assets.result == 'success' }}
     needs: [web-assets, backend-tests]
     timeout-minutes: 25
     steps:

@@ -15,7 +15,6 @@
   },
   "required_checks": [
     "Quality Gates Contract",
-    "Release intent label gate",
     "Worktree Bootstrap Smoke",
     "Web Assets",
     "Version Layer Reuse",
@@ -28,15 +27,35 @@
     "Docs Pages Gate"
   ],
   "informational_checks": ["build-docs", "build-storybook", "assemble-pages"],
+  "release_gate": {
+    "workflow": "Release",
+    "jobs": ["Prepare manual release", "Publish manual release"],
+    "preparation_checks": [
+      "Quality Gates Contract",
+      "Worktree Bootstrap Smoke",
+      "Web Assets",
+      "Version Layer Reuse",
+      "Lint & Checks",
+      "Backend Shard Plan",
+      "Backend Tests",
+      "Frontend Checks",
+      "Compose Smoke (ForwardAuth + Caddy)",
+      "Build (Release)",
+      "Docs Pages Gate"
+    ],
+    "witness_check": "Release Preparation Witness"
+  },
+  "deploy_gate": {
+    "mode": "owner-side",
+    "target": "external",
+    "artifact_manifest": "release-manifest.json",
+    "required": false
+  },
   "waivers": [],
   "expected_pr_workflows": [
     {
       "workflow": "Quality Gates",
       "jobs": ["Quality Gates Contract"]
-    },
-    {
-      "workflow": "PR Label Gate",
-      "jobs": ["Release intent label gate"]
     },
     {
       "workflow": "CI Pipeline",

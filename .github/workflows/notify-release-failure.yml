@@ -4,7 +4,7 @@ on:
   workflow_run:
     workflows:
       - Release
-      - CI Pipeline
+      - Release Recovery
     types:
       - completed
     branches:

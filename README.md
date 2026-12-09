@@ -41,7 +41,7 @@ Tavily Hikari is a Rust + Axum proxy for Tavily's MCP endpoint. It multiplexes m
 - **Path-based web console routes** – the user console now uses `/console`, `/console/dashboard`, `/console/tokens`, and `/console/tokens/:id`; homepage token bootstrap intentionally remains hash-based (`/#<token>` or `/#<token-id>`) so full tokens never move into path/query logging surfaces.
 - **Split PWA identities** – the public/user web app installs from `/`, `/console`, `/login`, and `/registration-paused`, while the admin web app installs only from `/admin/*`; both can reopen their shell offline, but live data and mutations stay network-only.
 - **Repo-local Relay Mesh brand assets** – the favicon, touch icons, public/admin PWA icons, and docs-site logo all derive from checked-in approved Relay Mesh lockup/icon assets, so the brand layer stays consistent without runtime image/CDN dependencies.
-- **CI + Release** – GitHub Actions runs lint/tests; releases are driven by PR intent labels and publish `ghcr.io/ivanli-cn/tavily-hikari:<tag>` with prebuilt web assets.
+- **CI + Release** – GitHub Actions runs lint/tests; releases are driven by an explicit manual `target` and publish `ghcr.io/ivanli-cn/tavily-hikari:<tag>` with prebuilt web assets.
 
 ## Architecture Snapshot
 
@@ -516,22 +516,22 @@ codex mcp list | grep tavily_hikari
 - Hooks: `bun install --frozen-lockfile` or `bun run hooks:install` installs the shared `post-checkout` hook; if the `lefthook` binary is available on `PATH`, it also refreshes automatic `cargo fmt`, `cargo clippy`, `bunx --bun dprint fmt`, and `bunx --bun commitlint --edit` commit hooks.
 - No-node proof: run `bun run validate:no-node-runtime` to verify the repo build/hook paths still pass when a failing `node` shim is prepended to `PATH`.
 - CI: `.github/workflows/ci.yml` runs the linked-worktree bootstrap smoke, lint/tests/build, and release prerequisites.
-- Release: `.github/workflows/release.yml` runs after main CI succeeds and publishes tags, GitHub Releases, Linux binary assets, and GHCR images. Release completion is reported by the workflow result and summary; it does not post back to the source PR.
+- Release: `.github/workflows/release.yml` is a manual `workflow_dispatch` controller. The only release input is `target` (`patch`, `minor`, `major`, `X.Y.Z`, or `X.Y.Z-rc.N`). It resolves the canonical version from the trusted final baseline, writes a durable reservation to the `release-state` branch, opens a `VERSION`-only preparation PR, dispatches the required checks, publishes the `Release Preparation Witness`, merges through branch protection, freezes the source inputs, and publishes the tag, GitHub Release, Linux binaries, and GHCR images. `.github/workflows/release-recovery.yml` completes the same identity by `reservation_id`; `.github/workflows/release-cancel.yml` discards an identity before artifacts exist.
 
-## Release (PR labels)
+## Release (manual target)
 
-Releases are label-driven:
+Releases are explicit manual operations:
 
-- Every PR must have exactly one intent label: `type:patch`, `type:minor`, `type:major`, `type:docs`, or `type:skip`.
-- Every PR must have exactly one channel label: `channel:stable` or `channel:rc`.
-- When a PR is merged into `main` and CI passes, the release workflow computes the next stable semver (`X.Y.Z`) and publishes:
-  - Git tag + GitHub Release
-  - GHCR image tags:
-    - stable (`channel:stable`): `latest`, `vX.Y.Z`
-    - prerelease (`channel:rc`): `vX.Y.Z-rc.<sha7>` (no `latest`)
-  - Web assets are built once per release run and reused by both Docker and binary release jobs
+- The only release input is `target`: `patch`, `minor`, `major`, `X.Y.Z`, or `X.Y.Z-rc.N`.
+- The version is resolved from the trusted final baseline recorded in the durable `release-state` branch. `Cargo.toml`, labels, PR metadata, merge order, and workflow artifacts are never version baselines.
+- A durable reservation is written before any tag, release, or artifact side effect. The reservation binds the version, source SHA, policy, operator, and state.
+- A `VERSION`-only preparation PR is opened. The controller dispatches the required checks, publishes the `Release Preparation Witness`, and enables protected auto-merge. The PR must merge through `main` branch protection with signed commits.
+- After merge, the controller freezes the source archive and input manifest, builds each artifact once, records digests, and publishes:
+  - stable (`X.Y.Z`): GitHub Release plus GHCR `latest` and `vX.Y.Z`
+  - prerelease (`X.Y.Z-rc.N`): prerelease GitHub Release plus GHCR `vX.Y.Z-rc.N` only (no `latest`)
+- `.github/workflows/release-recovery.yml` retries the same identity by `reservation_id`; it does not accept a new target. `.github/workflows/release-cancel.yml` discards a reservation before artifacts exist and burns that version.
+- Production deployment is owner-side. Use `release-manifest.json` and the immutable OCI digests; do not rebuild or retag an artifact for deployment.
 - If the release fails on a first-attempt transient Docker Hub / BuildKit fetch outage, the repo-local notifier auto-reruns failed Docker jobs once and suppresses the first Telegram alert; if the rerun still fails, the later attempt alerts normally.
-- If a commit cannot be mapped to exactly one PR, release is skipped (conservative default).
 
 ## Deployment Notes
 
