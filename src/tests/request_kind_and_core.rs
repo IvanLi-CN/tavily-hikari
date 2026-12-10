@@ -1,6 +1,13 @@
 use super::*;
 
 #[test]
+fn keepalive_business_quota_sql_is_non_billable() {
+    let sql =
+        crate::analysis::request_log_counts_business_quota_sql("request_kind_key", "request_body");
+    assert!(sql.contains("'mcp:keepalive'"));
+}
+
+#[test]
 fn parse_hhmm_validates_clock_time() {
     assert_eq!(parse_hhmm("07:00"), Some((7, 0)));
     assert_eq!(parse_hhmm("23:59"), Some((23, 59)));

@@ -209,8 +209,10 @@ impl KeyStore {
         let result = tokio::time::timeout_at(read_deadline, async { sqlx::query(
             r#"
             SELECT id, created_at, result_status, failure_kind, request_kind_key, request_body,
-                   path, business_credits, counts_business_quota
+                   path, business_credits, counts_business_quota, request_body_bytes,
+                   body_cleaned_reason
             FROM observability.request_logs
+            -- keepalive rows are counted as zero by the source scan below
             WHERE visibility = $1
               AND created_at >= $2 AND created_at < $3 AND id <= $4
               AND (
@@ -251,6 +253,17 @@ impl KeyStore {
                 None,
             )
             .key;
+            let request_body_bytes: Option<i64> = row.try_get("request_body_bytes")?;
+            let body_cleaned_reason: Option<String> = row.try_get("body_cleaned_reason")?;
+            if crate::store::request_log_is_dashboard_keepalive(
+                &request_kind_key,
+                &path,
+                request_body.is_some(),
+                request_body_bytes,
+                body_cleaned_reason.as_deref(),
+            ) {
+                continue;
+            }
             let stored_counts_business_quota: Option<i64> = row.try_get("counts_business_quota")?;
             let counts_business_quota = stored_counts_business_quota
                 .map(|value| value != 0)

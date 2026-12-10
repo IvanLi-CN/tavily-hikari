@@ -19,7 +19,7 @@
 
 ## Non-goals
 
-- 不改动 `站点当前状态 / 流量趋势 / 风险看板 / 行动中心` 的统计口径。
+- 不改动 `站点当前状态 / 流量趋势 / 风险看板 / 行动中心` 的统计口径；`mcp:keepalive` 的 dashboard 排除由 `../mcp-empty-payload-keepalive/SPEC.md` 定义。
 - 不改写 `/api/summary` 的即时概览语义。
 - 不调整请求日志页、token/key detail 或 request-kind quick filters 的交互设计。
 - 不改动任何非 dashboard 的计费、限额、风控判定逻辑。
@@ -45,11 +45,15 @@
   - `api:usage`
   - `mcp:initialize`
   - `mcp:ping`
+  - `mcp:keepalive`
   - `mcp:tools/list`
   - `mcp:resources/*`
   - `mcp:prompts/*`
   - `mcp:notifications/*`
   - 仅包含 control-plane 调用的 `mcp:batch`
+
+`mcp:keepalive`（空/whitespace root `/mcp` body）是协议 keepalive，不进入请求价值卡与 dashboard rollup；其请求日志仍保留。价值桶映射为 `other`，但卡片计数为零。
+
 - `unknown`
   - `api:unknown-path`
   - `mcp:unknown-method`
@@ -151,6 +155,7 @@
 - `/api/summary/windows` 与 admin SSE `summaryWindows` 在 `today / yesterday / month` 下都返回新增 5 个分类字段，并保持旧字段兼容。
 - `search / crawl / research / research-result` 的成功/失败进入 `valuable_*`。
 - `initialize / tools/list / notifications/* / usage` 的成功/失败进入 `other_*`。
+- 空/whitespace `/mcp` keepalive 不增加 `总请求数`、`其他成功/失败` 或 `未知调用`。
 - `unknown-path / unknown-method / unknown-payload / unsupported-path / third-party-tool` 进入 `unknown_count`。
 - 混合 `mcp:batch` 必须按照 `unknown > valuable > other` 分类。
 - `quota_exhausted` 若调用方可见，必须计入对应分类的失败计数。

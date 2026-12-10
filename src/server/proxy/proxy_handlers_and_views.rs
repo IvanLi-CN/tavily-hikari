@@ -516,6 +516,12 @@ async fn proxy_handler(
     if path.starts_with("/mcp") {
         if is_mcp_delete_root_request {
             lockable_tool = false;
+        } else if body_bytes.is_empty()
+            || body_bytes.iter().all(|byte| byte.is_ascii_whitespace())
+        {
+            // Empty or whitespace-only MCP payloads are session keepalives, not billable calls.
+            billable_flag = false;
+            lockable_tool = false;
         } else {
             match serde_json::from_slice::<Value>(&body_bytes) {
                 Ok(mut value) => {

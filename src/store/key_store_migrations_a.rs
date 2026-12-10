@@ -187,6 +187,9 @@ impl KeyStore {
         local_estimated_credits: i64,
         counts_business_quota: bool,
     ) -> DashboardRequestRollupCounts {
+        if request_kind_key.trim() == "mcp:keepalive" {
+            return DashboardRequestRollupCounts::default();
+        }
         let mut counts = DashboardRequestRollupCounts {
             total_requests: 1,
             local_estimated_credits: local_estimated_credits.max(0),

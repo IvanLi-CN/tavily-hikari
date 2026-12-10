@@ -1,4 +1,44 @@
 use super::*;
+use crate::store::request_log_is_dashboard_keepalive;
+
+#[test]
+fn dashboard_keepalive_detection_excludes_empty_mcp_rows() {
+    assert!(request_log_is_dashboard_keepalive(
+        "mcp:keepalive",
+        "/mcp",
+        false,
+        Some(0),
+        None
+    ));
+    assert!(request_log_is_dashboard_keepalive(
+        "mcp:unknown-payload",
+        "/mcp",
+        false,
+        Some(0),
+        None
+    ));
+    assert!(!request_log_is_dashboard_keepalive(
+        "mcp:unknown-payload",
+        "/mcp",
+        true,
+        Some(7),
+        None
+    ));
+    assert!(!request_log_is_dashboard_keepalive(
+        "mcp:unknown-payload",
+        "/mcp",
+        false,
+        Some(0),
+        Some("retention_expired")
+    ));
+    assert!(!request_log_is_dashboard_keepalive(
+        "mcp:ping",
+        "/mcp",
+        true,
+        Some(42),
+        None
+    ));
+}
 
 #[tokio::test]
 #[ignore = "SQLite-specific: joint recovery opens a SQLite store, so its PostgreSQL-only store methods fail"]
