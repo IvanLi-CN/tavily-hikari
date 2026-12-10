@@ -32,6 +32,13 @@ fn dashboard_keepalive_detection_excludes_empty_mcp_rows() {
         Some("retention_expired")
     ));
     assert!(!request_log_is_dashboard_keepalive(
+        "mcp:unknown-payload",
+        "/mcp",
+        false,
+        None,
+        None
+    ));
+    assert!(!request_log_is_dashboard_keepalive(
         "mcp:ping",
         "/mcp",
         true,

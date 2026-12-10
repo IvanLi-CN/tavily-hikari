@@ -814,7 +814,7 @@ pub(crate) fn request_log_is_dashboard_keepalive(
     kind == "mcp:unknown-payload"
         && path.trim() == "/mcp"
         && !request_body_present
-        && request_body_bytes.unwrap_or(0) == 0
+        && request_body_bytes == Some(0)
         && body_cleaned_reason.is_none()
 }
 
