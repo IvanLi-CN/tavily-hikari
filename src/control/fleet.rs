@@ -51,6 +51,7 @@ pub(crate) struct FleetConfig {
     pub ip_start: Ipv4Addr,
     pub control_url: String,
     pub control_token: Option<String>,
+    pub compose_project: Option<String>,
     pub host_id: String,
     pub placement_id: String,
     pub prune_grace_secs: i64,
@@ -87,6 +88,7 @@ impl FleetConfig {
             control_url: env_non_empty("HIKARI_CORE_CONTROL_URL")
                 .unwrap_or_else(|| DEFAULT_CONTROL_URL.to_string()),
             control_token: env_non_empty("CORE_CONTROL_TOKEN"),
+            compose_project: env_non_empty("HIKARI_CORE_COMPOSE_PROJECT"),
             host_id: env_non_empty("HIKARI_HOST_ID")
                 .or_else(|| env_non_empty("HOSTNAME"))
                 .unwrap_or_else(|| "local".to_string()),
@@ -496,6 +498,7 @@ impl Fleet {
                 edge_ipv4: ipv4.to_string(),
                 control_url: self.config.control_url.clone(),
                 control_token: self.config.control_token.clone(),
+                compose_project: self.config.compose_project.clone(),
             };
             let runtime_ref = match self.docker.create_core(&spec).await {
                 Ok(runtime_ref) => runtime_ref,
@@ -2124,6 +2127,7 @@ mod tests {
             ip_start: "172.31.240.10".parse().expect("ip"),
             control_url: "http://control:8787".to_string(),
             control_token: None,
+            compose_project: None,
             host_id: "test-host".to_string(),
             placement_id: "docker-local".to_string(),
             prune_grace_secs: 0,

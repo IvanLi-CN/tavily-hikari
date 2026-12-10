@@ -154,8 +154,23 @@ docker compose -f docker-compose.split.yml up -d
 curl -i http://127.0.0.1:8080/api/version        # control plane
 curl -i http://127.0.0.1:8080/mcp                # core pool, 503 until a core is weighted
 curl -i http://127.0.0.1:8080/internal/v1/meta   # 404 directly from the edge
+```
 
-docker compose -f docker-compose.split.yml down
+Split Compose passes its resolved project name (including any `-p` override) as `HIKARI_CORE_COMPOSE_PROJECT`. Use the same setting in custom Compose deployments. New cores show that project and service `core` in Docker labels; they intentionally have no Compose config hash. Control still owns their lifecycle. Existing containers keep their original labels until replaced through a fleet rollout.
+
+For a full teardown, drain and prune any older unlabeled cores through the fleet first. Resolve the project with the same Compose options used for startup. Stop ingress and Control before stopping and removing the remaining project-owned cores, so Control cannot recreate them and the Compose networks can be removed. This preserves the cores' bind-mounted state directories.
+
+```bash
+set -euo pipefail
+project=$(docker compose -f docker-compose.split.yml config --format json | jq -er .name)
+docker ps -a --filter label=hikari.core=1 --filter "label=com.docker.compose.project=$project"
+docker compose -p "$project" -f docker-compose.split.yml stop caddy control
+cores=$(docker ps -aq --filter label=hikari.core=1 --filter "label=com.docker.compose.project=$project")
+for core in $cores; do
+  docker stop "$core"
+  docker rm "$core"
+done
+docker compose -p "$project" -f docker-compose.split.yml down
 ```
 
 Data routes (`/mcp`, `/api/tavily/search|extract|crawl|map|research`, and

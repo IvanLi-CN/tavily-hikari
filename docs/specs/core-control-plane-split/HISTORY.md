@@ -9,6 +9,7 @@
 - 数据兼容：现有 `core` 与 `observability` schema 不回写、不重命名；新增 `control` schema 承载核心版本/实例/部署/配置 revision/租约等编排状态。
 - 回滚：迁移阶段允许回退到旧单进程镜像和未被覆盖的业务数据；正式拆分后核心 spool 固定为 v1，旧核心必须能重放，控制面不解析 spool。
 - 与旧 HA 的关系：本主题不恢复多节点 active/standby 或 HA outbox。control 仍是单一权威控制面；多实例只属于 core 池的流量与发布单元。
+- Compose 归属兼容性：标签在 Docker 容器创建时确定；已有核心随滚动替换获得归属，不需要强制重建在线容器。
 
 ## Replacements / Background
 

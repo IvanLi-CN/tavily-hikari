@@ -34,6 +34,7 @@ pub(crate) struct CoreContainerSpec {
     pub edge_ipv4: String,
     pub control_url: String,
     pub control_token: Option<String>,
+    pub compose_project: Option<String>,
 }
 
 impl CoreContainerSpec {
@@ -262,14 +263,21 @@ fn create_body(spec: &CoreContainerSpec) -> String {
         spec.edge_network.clone(),
         json!({ "IPAMConfig": { "IPv4Address": spec.edge_ipv4 } }),
     );
+    let mut labels = BTreeMap::from([
+        (CORE_LABEL, CORE_ROLE_LABEL_VALUE),
+        ("hikari.instance", spec.instance_id.as_str()),
+        ("hikari.version", spec.version.as_str()),
+    ]);
+    if let Some(project) = spec.compose_project.as_deref() {
+        // Group the container with the stack without a config hash that would
+        // enroll it in Compose's service and orphan reconciliation.
+        labels.insert("com.docker.compose.project", project);
+        labels.insert("com.docker.compose.service", "core");
+    }
     json!({
         "Image": spec.image,
         "Cmd": ["--role", "core"],
-        "Labels": {
-            CORE_LABEL: CORE_ROLE_LABEL_VALUE,
-            "hikari.instance": spec.instance_id,
-            "hikari.version": spec.version,
-        },
+        "Labels": labels,
         "Env": environment,
         "HostConfig": {
             "Binds": [format!("{}:{CONTAINER_DATA_DIR}", spec.state_dir.display())],
@@ -421,7 +429,23 @@ mod tests {
             edge_ipv4: "172.31.240.10".to_string(),
             control_url: "http://control:8787".to_string(),
             control_token: Some("s3cret".to_string()),
+            compose_project: Some("test-stack".to_string()),
         }
+    }
+
+    #[test]
+    fn core_without_compose_project_has_only_fleet_labels() {
+        let mut spec = spec();
+        spec.compose_project = None;
+        let body: Value = serde_json::from_str(&create_body(&spec)).expect("json body");
+        assert_eq!(
+            body["Labels"],
+            json!({
+                "hikari.core": "1",
+                "hikari.instance": "0.2.0-ab12",
+                "hikari.version": "0.2.0",
+            })
+        );
     }
 
     struct FakeDocker {
@@ -493,6 +517,10 @@ mod tests {
         assert_eq!(value["Labels"]["hikari.core"], "1");
         assert_eq!(value["Labels"]["hikari.instance"], "0.2.0-ab12");
         assert_eq!(value["Labels"]["hikari.version"], "0.2.0");
+        let labels = value["Labels"].as_object().expect("labels");
+        assert_eq!(labels["com.docker.compose.project"], "test-stack");
+        assert_eq!(labels["com.docker.compose.service"], "core");
+        assert!(!labels.contains_key("com.docker.compose.config-hash"));
         assert_eq!(
             value["HostConfig"]["RestartPolicy"]["Name"],
             "unless-stopped"

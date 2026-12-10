@@ -142,8 +142,23 @@ docker compose -f docker-compose.split.yml up -d
 curl -i http://127.0.0.1:8080/api/version        # control
 curl -i http://127.0.0.1:8080/mcp                # core 池；未加权前返回 503
 curl -i http://127.0.0.1:8080/internal/v1/meta   # 边缘直接返回 404
+```
 
-docker compose -f docker-compose.split.yml down
+Split Compose 通过 `HIKARI_CORE_COMPOSE_PROJECT` 传入实际项目名（包括 `-p` 覆盖）；自定义 Compose 部署也应传入这一配置。新建 Core 的 Docker 标签会标记所属项目及服务名 `core`，但不带 Compose 配置哈希，生命周期仍由 Control 管理。已有容器的标签不会变更，随 Core 滚动替换生效。
+
+完整拆栈前，先通过 fleet 排空并清理未打标签的旧 Core。沿用启动时的 Compose 参数来解析项目名，先停入口和 Control，再停止并移除该项目剩余的 Core，避免实例被重新创建或继续占用网络。此操作保留 Core 的 bind mount 状态目录。
+
+```bash
+set -euo pipefail
+project=$(docker compose -f docker-compose.split.yml config --format json | jq -er .name)
+docker ps -a --filter label=hikari.core=1 --filter "label=com.docker.compose.project=$project"
+docker compose -p "$project" -f docker-compose.split.yml stop caddy control
+cores=$(docker ps -aq --filter label=hikari.core=1 --filter "label=com.docker.compose.project=$project")
+for core in $cores; do
+  docker stop "$core"
+  docker rm "$core"
+done
+docker compose -p "$project" -f docker-compose.split.yml down
 ```
 
 数据路由（`/mcp`、`/api/tavily/search|extract|crawl|map|research`、
