@@ -1656,19 +1656,14 @@ async fn rebalance_rollup_recovery_is_fenced_and_resumable() {
     assert_eq!(integrity_status.state, "repairing");
     assert!(integrity_status.unverified_bucket_count > 0);
     // Other shards in the lane share this PostgreSQL database, so a pending hot or GC
-    // work item may legitimately win a slice before the recovery item resumes. Drive
-    // bounded slices until the recovery checkpoint completes instead of pinning the
-    // exact slice index that performs the repair.
+    // work item may win a slice before the recovery checkpoint resumes.
     let mut recovery_status = String::new();
     for _ in 0..8 {
         let slice = proxy
             .run_dashboard_rollup_integrity_slice()
             .await
             .expect("resume fenced recovery slice");
-        assert!(matches!(
-            slice.state.as_str(),
-            "deferred" | "repaired" | "verified"
-        ));
+        assert!(["deferred", "repaired", "verified"].contains(&slice.state.as_str()));
         recovery_status = sqlx::query_scalar(
             "SELECT status FROM dashboard_rollup_rebalance_recovery WHERE id = 1",
         )
