@@ -940,8 +940,44 @@
         "tvly-hikari"
       ],
       "witness_check_run_id": 148590072361
+    },
+    {
+      "artifacts": [],
+      "baseline_tag": "v0.92.2",
+      "baseline_version": "0.92.2",
+      "canonical_version": "0.92.3",
+      "channel": "stable",
+      "claim_key": "tavily-hikari:0.92.3",
+      "created_at": "2026-12-10T01:52:39.300421Z",
+      "frozen_manifest_digest": null,
+      "history": [
+        {
+          "actor": "github:IvanLi-CN",
+          "at": "2026-12-10T01:52:39.300421Z",
+          "event": "claimed"
+        }
+      ],
+      "merge_commit_verified": null,
+      "merge_sha": null,
+      "operator": "github:IvanLi-CN",
+      "policy_id": "manual-version-release-v1",
+      "policy_sha256": "cbccef3af9c37ad5c16d9dab1ccd714a8617c567a86c34503405f377e789c7e6",
+      "policy_version": 1,
+      "preparation_branch": "release/v0.92.3",
+      "preparation_head_sha": null,
+      "preparation_pr": null,
+      "release_url": null,
+      "reservation_id": "rel-0.92.3-c81543395a90",
+      "source_archive_digest": null,
+      "source_sha": "c81543395a900c5cd87640b79d03b5f29d787cb3",
+      "state": "claimed",
+      "tag": "v0.92.3",
+      "target": "patch",
+      "target_kind": "symbolic",
+      "updated_at": "2026-12-10T01:52:39.300421Z",
+      "witness_check_run_id": null
     }
   ],
-  "revision": 39,
+  "revision": 40,
   "schema_version": 1
 }
