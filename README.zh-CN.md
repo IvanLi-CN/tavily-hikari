@@ -176,8 +176,10 @@ Core 镜像不得携带 Compose 配置哈希；Control 在启动容器前会核�
       -H "Authorization: Bearer ${CORE_CONTROL_TOKEN:?}" \
       -H "X-Hikari-Fleet-Token: ${HIKARI_FLEET_TOKEN:?}" \
       "http://127.0.0.1:${PROXY_PORT:-8787}/internal/v1/fleet/instances"
-  ' | jq -er '
-    .instances | select(type == "array")
+  ' | jq -ser '
+    if length == 1 and (.[0] | type == "object") then .[0]
+    else error("Expected exactly one fleet registry object") end
+    | .instances | select(type == "array")
     | map(if has("runtime_ref") then .runtime_ref else error("Missing runtime_ref") end)
     | map(select(. != null))
     | select(all(.[]; type == "string" and test("^[a-f0-9]{64}$")))
