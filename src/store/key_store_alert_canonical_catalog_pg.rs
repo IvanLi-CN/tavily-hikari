@@ -12,7 +12,10 @@ impl KeyStore {
         &self,
         build_generation: i64,
     ) -> Result<(), ProxyError> {
-        const CATALOG_BUILD_SLICE_ROWS: i64 = 50;
+        // A production-sized catalog carries ~174k group events. At 50 rows per warm slot
+        // the snapshot alone takes ~58 hours; 1000 keeps each transaction bounded while
+        // bringing the same catalog down to ~3 hours.
+        const CATALOG_BUILD_SLICE_ROWS: i64 = 1000;
         let mut session = self.begin_pg_read_session().await?;
         // `source_complete` is `bigint` by the affinity mapping; SQLite decodes 0/1 into bool,
         // PostgreSQL does not.
