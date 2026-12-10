@@ -19,6 +19,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
 const CORE_LABEL: &str = "hikari.core";
 const CORE_ROLE_LABEL_VALUE: &str = "1";
+const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
+const COMPOSE_SERVICE_LABEL: &str = "com.docker.compose.service";
+const COMPOSE_CONFIG_HASH_LABEL: &str = "com.docker.compose.config-hash";
 const CONTAINER_DATA_DIR: &str = "/srv/app/data";
 const CORE_PORT: u16 = 8787;
 
@@ -117,6 +120,13 @@ impl DockerClient {
 
     /// Inspects one container; `None` when Docker no longer knows it.
     pub(crate) async fn inspect(&self, id: &str) -> Result<Option<CoreContainer>, String> {
+        Ok(self
+            .inspect_raw(id)
+            .await?
+            .and_then(|value| parse_inspect(&value, &self.edge_network)))
+    }
+
+    async fn inspect_raw(&self, id: &str) -> Result<Option<Value>, String> {
         let response = self
             .get(&format!("/containers/{}/json", encode(id)))
             .await?;
@@ -132,7 +142,7 @@ impl DockerClient {
         }
         let value: Value = serde_json::from_slice(&response.body)
             .map_err(|error| format!("docker inspect response is invalid JSON: {error}"))?;
-        Ok(parse_inspect(&value, &self.edge_network))
+        Ok(Some(value))
     }
 
     /// Creates, connects, and starts a core container. Returns the container id.
@@ -160,6 +170,17 @@ impl DockerClient {
             .ok_or_else(|| "docker create response has no Id".to_string())?
             .to_string();
 
+        if let Err(error) = self
+            .verify_core_compose_labels(&id, spec.compose_project.as_deref())
+            .await
+        {
+            return Err(match self.remove(&id).await {
+                Ok(()) => error,
+                Err(cleanup) => {
+                    format!("{error}; could not clean up core container {id}: {cleanup}")
+                }
+            });
+        }
         if let Err(error) = self.connect_network(&id, &spec.control_network).await {
             let _ = self.remove(&id).await;
             return Err(error);
@@ -169,6 +190,38 @@ impl DockerClient {
             return Err(error);
         }
         Ok(id)
+    }
+
+    async fn verify_core_compose_labels(
+        &self,
+        id: &str,
+        project: Option<&str>,
+    ) -> Result<(), String> {
+        let value = self
+            .inspect_raw(id)
+            .await?
+            .ok_or_else(|| "new core container disappeared before startup".to_string())?;
+        let labels = value
+            .pointer("/Config/Labels")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "docker inspect response has no core container labels".to_string())?;
+        // Docker merges image labels into the container config. Even an empty
+        // config-hash label is enough for Compose to consider it for orphan removal.
+        if labels.contains_key(COMPOSE_CONFIG_HASH_LABEL) {
+            return Err(format!(
+                "core image must not carry the {COMPOSE_CONFIG_HASH_LABEL} label"
+            ));
+        }
+        let matches = |key: &str, expected: Option<&str>| match labels.get(key) {
+            Some(value) => expected.is_some_and(|expected| value.as_str() == Some(expected)),
+            None => expected.is_none(),
+        };
+        if !matches(COMPOSE_PROJECT_LABEL, project)
+            || !matches(COMPOSE_SERVICE_LABEL, project.map(|_| "core"))
+        {
+            return Err("core container has unexpected Compose ownership labels".to_string());
+        }
+        Ok(())
     }
 
     pub(crate) async fn start(&self, id: &str) -> Result<(), String> {
@@ -271,8 +324,8 @@ fn create_body(spec: &CoreContainerSpec) -> String {
     if let Some(project) = spec.compose_project.as_deref() {
         // Group the container with the stack without a config hash that would
         // enroll it in Compose's service and orphan reconciliation.
-        labels.insert("com.docker.compose.project", project);
-        labels.insert("com.docker.compose.service", "core");
+        labels.insert(COMPOSE_PROJECT_LABEL, project);
+        labels.insert(COMPOSE_SERVICE_LABEL, "core");
     }
     json!({
         "Image": spec.image,
@@ -433,11 +486,26 @@ mod tests {
         }
     }
 
-    #[test]
-    fn core_without_compose_project_has_only_fleet_labels() {
+    #[tokio::test]
+    async fn core_without_compose_project_starts_with_only_fleet_labels() {
+        let fake = fake_docker(vec![
+            "HTTP/1.1 201 Created\r\nContent-Length: 12\r\n\r\n{\"Id\":\"abc\"}",
+            concat!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+                r#"{"Config":{"Labels":{"hikari.core":"1","hikari.instance":"0.2.0-ab12","hikari.version":"0.2.0"}}}"#,
+            ),
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+        ])
+        .await;
         let mut spec = spec();
         spec.compose_project = None;
-        let body: Value = serde_json::from_str(&create_body(&spec)).expect("json body");
+        let client = DockerClient::from_host(&format!("tcp://{}", fake.address)).expect("client");
+        assert_eq!(client.create_core(&spec).await.expect("create"), "abc");
+
+        let requests = fake.handle.await.expect("join");
+        let body = requests[0].split("\r\n\r\n").nth(1).expect("body");
+        let body: Value = serde_json::from_str(body).expect("json body");
         assert_eq!(
             body["Labels"],
             json!({
@@ -446,6 +514,7 @@ mod tests {
                 "hikari.version": "0.2.0",
             })
         );
+        assert!(requests[3].starts_with("POST /containers/abc/start "));
     }
 
     struct FakeDocker {
@@ -498,6 +567,10 @@ mod tests {
     async fn create_core_sends_labels_restart_network_and_bind() {
         let fake = fake_docker(vec![
             "HTTP/1.1 201 Created\r\nContent-Length: 12\r\n\r\n{\"Id\":\"abc\"}",
+            concat!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+                r#"{"Config":{"Labels":{"com.docker.compose.project":"test-stack","com.docker.compose.service":"core"}}}"#,
+            ),
             "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
         ])
@@ -507,7 +580,7 @@ mod tests {
         assert_eq!(id, "abc");
 
         let requests = fake.handle.await.expect("join");
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         let create = &requests[0];
         assert!(create.starts_with("POST /containers/create?name=hikari-core-0.2.0-ab12 "));
         let body = create.split("\r\n\r\n").nth(1).expect("body");
@@ -564,9 +637,53 @@ mod tests {
                 .any(|value| value == "CORE_CONTROL_TOKEN=s3cret")
         );
 
-        assert!(requests[1].starts_with("POST /networks/hikari-core-control/connect "));
-        assert!(requests[1].contains("\"Container\":\"abc\""));
-        assert!(requests[2].starts_with("POST /containers/abc/start "));
+        assert!(requests[1].starts_with("GET /containers/abc/json "));
+        assert!(requests[2].starts_with("POST /networks/hikari-core-control/connect "));
+        assert!(requests[2].contains("\"Container\":\"abc\""));
+        assert!(requests[3].starts_with("POST /containers/abc/start "));
+    }
+
+    #[tokio::test]
+    async fn create_core_removes_container_before_start_on_unsafe_labels_or_inspect_failure() {
+        for (project, inspect_response, expected_error) in [
+            (
+                Some("test-stack"),
+                concat!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+                    r#"{"Config":{"Labels":{"com.docker.compose.project":"test-stack","com.docker.compose.service":"core","com.docker.compose.config-hash":""}}}"#,
+                ),
+                "com.docker.compose.config-hash",
+            ),
+            (
+                None,
+                concat!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+                    r#"{"Config":{"Labels":{"com.docker.compose.project":"different-stack"}}}"#,
+                ),
+                "unexpected Compose ownership labels",
+            ),
+            (
+                Some("test-stack"),
+                "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+                "docker inspect failed with status 503",
+            ),
+        ] {
+            let fake = fake_docker(vec![
+                "HTTP/1.1 201 Created\r\nContent-Length: 12\r\n\r\n{\"Id\":\"abc\"}",
+                inspect_response,
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+            ])
+            .await;
+            let client =
+                DockerClient::from_host(&format!("tcp://{}", fake.address)).expect("client");
+            let mut spec = spec();
+            spec.compose_project = project.map(str::to_string);
+            let error = client.create_core(&spec).await.expect_err("unsafe core");
+            assert!(error.contains(expected_error), "{error}");
+            let requests = fake.handle.await.expect("join");
+            assert!(requests[1].starts_with("GET /containers/abc/json "));
+            assert!(requests[2].starts_with("DELETE /containers/abc?force=1&v=0 "));
+        }
     }
 
     #[tokio::test]

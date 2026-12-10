@@ -258,8 +258,8 @@ stateDiagram-v2
 - 控制面 MUST 登记核心版本：精确镜像 tag 或 digest、协议版本、配置 schema 范围、能力列表和构建信息；`latest` MUST NOT 作为核心版本。
 - 控制面启动或升级 MUST 登记自身发布版本，并在该版本没有运行中/预热中实例时幂等部署同版本核心；镜像拉取或启动失败 MUST 保持控制面健康并让旧核心继续承载流量。
 - Compose MUST 声明 PostgreSQL、socket-proxy、control、Caddy 和可选 Xray；MUST NOT 声明常驻 core service。
-- 使用 Compose 部署时，新建核心容器 MUST 标记实际 Compose 项目与 `core` 服务名；MUST NOT 注册为由 Compose 收敛的实例。
-- 整栈下线 MUST 复用启动时的 Compose 项目。该栈的全部核心（含未标记的旧实例）MUST 在停止控制面和 Caddy 前摘流、排空在途请求并确认未上报的 spool 已清零；无法证明排空时 MUST NOT 移除实例。移除 Compose 网络前 MUST 确认目标核心均已移除，且不得清理其他项目的核心。
+- 使用 Compose 部署时，新建核心容器 MUST 标记实际 Compose 项目与 `core` 服务名；MUST NOT 注册为由 Compose 收敛的实例。启动前 MUST 核对 Docker 实际标签，拒绝任何带 Compose 配置哈希或归属不符的容器。
+- 整栈下线 MUST 复用启动时的 Compose 项目。该栈的全部核心（含未标记的旧实例）MUST 在停止控制面和 Caddy 前摘流、排空在途请求并确认未上报的 spool 已清零；无法证明排空时 MUST NOT 移除实例。移除 Compose 网络前 MUST 同时检查目标 fleet 的容器引用、项目标签与 Core 网络，且不得清理其他项目的核心。
 - 控制面 MUST 通过当前 placement provider（单机实现为 Docker Engine API）创建、启动、停止和删除核心实例，并为每个实例挂载独立状态目录；provider 替换不得改变核心协议。
 - active 核心容器 MUST 使用能在主机/ Docker daemon 重启后自动恢复的运行策略（`unless-stopped` 或等价策略）；控制面 MUST 在排水/退役前发送 drain 并由核心持久化 `desired_state`，随后显式 stop，不能让已退役实例因重启重新接流量。
 - 核心启动时 MUST 先读 `desired_state`：`active` 才可 ready；`draining`/`retired` MUST 保持 not-ready 且不得接新请求。控制面启动时 MUST 对账数据库与实际 runtime 状态。
@@ -368,9 +368,9 @@ stateDiagram-v2
 
 ### VER-CCP-007
 
-- Method：部署新版本，执行 0/10/50/100 切流、长 SSE 排水、回滚、空池、控制面 SSE 更新和自动清理；核对创建请求只写入项目与服务归属，不写入 Compose 配置哈希。用非默认 Compose 项目验证拆栈，覆盖仍有在途或 spool 未清零的核心、未标记的旧核心和无残留的空栈。
+- Method：部署新版本，执行 0/10/50/100 切流、长 SSE 排水、回滚、空池、控制面 SSE 更新和自动清理；分别检查干净镜像和容器继承 Compose 配置哈希的创建流程。用非默认 Compose 项目验证拆栈，覆盖仍有在途或 spool 未清零的核心、未标记且已断网的旧核心和无残留的空栈。
 - covers: `REQ-CCP-008`, `REQ-CCP-009`
-- Pass condition：切流期间无 5xx；长流不被切断；回滚只改权重；空池 fail closed；管理/用户 SSE 由控制面摄入事件驱动；未满足 spool 清零时拒绝清理。拆栈只作用于启动时指定的项目；未经确认排空时不移除核心，有残留时不删除网络。
+- Pass condition：切流期间无 5xx；长流不被切断；回滚只改权重；空池 fail closed；管理/用户 SSE 由控制面摄入事件驱动；未满足 spool 清零时拒绝清理。带 Compose 配置哈希的容器不启动。拆栈只作用于启动时指定的项目；未经确认排空时不移除核心，有残留时不删除网络。
 
 ### VER-CCP-008
 
