@@ -2187,7 +2187,10 @@ pub fn canonicalize_request_log_request_kind(
     }
 
     let classified = classify_token_request_kind(path, None, body);
-    if classified.key == "mcp:unknown-payload" && path == "/mcp" {
+    // Without a stored kind there is nothing to canonicalise. Re-deriving from the path
+    // alone would drop the body and turn an unknown `/mcp` payload into a keepalive.
+    let has_stored_key = key.as_deref().is_some_and(|value| !value.trim().is_empty());
+    if has_stored_key && classified.key == "mcp:unknown-payload" && path == "/mcp" {
         finalize_token_request_kind("POST", path, None, key, label, detail)
     } else {
         classified

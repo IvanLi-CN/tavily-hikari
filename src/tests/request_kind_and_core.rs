@@ -8,6 +8,19 @@ fn keepalive_business_quota_sql_is_non_billable() {
 }
 
 #[test]
+fn canonicalize_without_a_stored_kind_keeps_the_body_classification() {
+    let tools_call = br#"{"jsonrpc":"2.0","method":"tools/call"}"#;
+    assert_eq!(
+        canonicalize_request_log_request_kind("/mcp", Some(tools_call), None, None, None).key,
+        "mcp:unknown-payload"
+    );
+    assert_eq!(
+        canonicalize_request_log_request_kind("/mcp", Some(b""), None, None, None).key,
+        "mcp:keepalive"
+    );
+}
+
+#[test]
 fn parse_hhmm_validates_clock_time() {
     assert_eq!(parse_hhmm("07:00"), Some((7, 0)));
     assert_eq!(parse_hhmm("23:59"), Some((23, 59)));

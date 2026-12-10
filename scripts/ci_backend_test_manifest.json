@@ -98,6 +98,7 @@
         "tavily_proxy::tests::",
         "tests::request_kind_and_core::parse_",
         "tests::request_kind_and_core::keepalive_",
+        "tests::request_kind_and_core::canonicalize_",
         "tests::proxy_affinity_and_summary::extract_",
         "tests::request_kind_and_core::extract_",
         "tests::proxy_affinity_and_summary::classify_",
