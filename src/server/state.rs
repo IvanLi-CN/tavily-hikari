@@ -620,9 +620,15 @@ async fn admin_alerts_canonical_last_good(
 )> {
     let cache = dashboard_overview_cache_for_state(state);
     let mut cache = cache.lock().await;
-    let position = cache.admin_alerts.entries.iter().position(|entry| {
-        entry.key == key && entry.canonical && entry.stored_at.elapsed() <= ADMIN_ALERTS_CACHE_TTL
-    })?;
+    // Canonical triples are retained until the next canonical publish replaces them.
+    // A rebuild can take hours; expiring the last-good after the 5-minute TTL would
+    // turn the admin Alerts page into a 503 for the whole rebuild. Readers already
+    // mark a generation/fence mismatch as stale, so the retained entry is safe.
+    let position = cache
+        .admin_alerts
+        .entries
+        .iter()
+        .position(|entry| entry.key == key && entry.canonical)?;
     let entry = cache.admin_alerts.entries.remove(position)?;
     let result = (
         entry.value.clone(),
