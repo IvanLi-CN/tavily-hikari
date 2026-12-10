@@ -17,6 +17,7 @@
   - `src/core/*` 实现加密快照缓存、control client、租约 journal、usage spool、本地 MCP session/affinity cache 与 drain。
   - `src/control/*` 实现配置签发、租约账本、幂等用量摄入、亲和 resolve/observe/invalidate，以及 fleet registry/Docker placement/Caddy cutover。
   - `docker-compose.split.yml` 只常驻 `control`、`socket-proxy` 与 `caddy`；`core` 由 control 按版本创建，使用 `hikari-edge` 静态地址与 `unless-stopped` 策略。
+  - Compose 将实际项目名通过 `HIKARI_CORE_COMPOSE_PROJECT` 传给 control；Docker placement 在启动前检查容器实际标签，移除继承 Compose 配置哈希或归属不符的容器。拆栈复用启动参数，在 control 和 Caddy 在线时确认全部目标核心排空后退役并移除，最后按 fleet 的 `runtime_ref`、项目标签和 Core 网络检查残留再执行 `down`。
   - `core` 容器不加入数据网络、不挂载 Docker socket/Caddy 管理目录/数据库凭据；core 只从快照与本地 spool 读取业务事实。
 - 目标模块归属：
   - core：`src/tavily_proxy/proxy_core.rs`、上游转发/HTTP/MCP 处理器、`src/server/handlers/tavily.rs`、`src/server/proxy/*`、`src/analysis.rs`、`src/forward_proxy*`、`src/upstream_privacy*`、数据面运行指标。

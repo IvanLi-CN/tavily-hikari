@@ -64,6 +64,8 @@ services:
       HIKARI_FLEET_TOKEN: ${HIKARI_FLEET_TOKEN:?set HIKARI_FLEET_TOKEN to a control-only admin token}
       # Image used for the control-owned core instances; pin a tag or digest in production.
       HIKARI_CORE_IMAGE: ${TAVILY_HIKARI_IMAGE:?set TAVILY_HIKARI_IMAGE to a pinned core tag or digest}
+      # Core containers belong to this project but are not Compose-managed services.
+      HIKARI_CORE_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:?Compose must resolve its project name}
       # Absolute host path bind-mounted into every core instance state directory.
       HIKARI_CORE_STATE_ROOT: ${HIKARI_CORE_STATE_ROOT:?set HIKARI_CORE_STATE_ROOT to an absolute host path}
       HIKARI_CORE_EDGE_NETWORK: hikari-edge

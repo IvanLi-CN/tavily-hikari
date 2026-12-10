@@ -137,13 +137,71 @@ export CORE_CONTROL_TOKEN='<control bearer>'
 export HIKARI_FLEET_TOKEN='<fleet admin token>'
 # 必填：存放每个核心状态与 spool 的宿主绝对路径。
 export HIKARI_CORE_STATE_ROOT='/var/lib/tavily-hikari/cores'
-docker compose -f docker-compose.split.yml up -d
+# 使用实际部署的项目名，拆栈时复用这组参数。
+project=tavily-hikari-split
+docker_cli=(docker)
+compose=("${docker_cli[@]}" compose -p "$project" -f docker-compose.split.yml)
+"${compose[@]}" up -d
 
 curl -i http://127.0.0.1:8080/api/version        # control
 curl -i http://127.0.0.1:8080/mcp                # core 池；未加权前返回 503
 curl -i http://127.0.0.1:8080/internal/v1/meta   # 边缘直接返回 404
+```
 
-docker compose -f docker-compose.split.yml down
+Split Compose 通过 `HIKARI_CORE_COMPOSE_PROJECT` 传入实际项目名（包括 `-p` 覆盖）；自定义 Compose 部署也应传入这一配置。新建 Core 的 Docker 标签会标记所属项目及服务名 `core`，但不带 Compose 配置哈希，生命周期仍由 Control 管理。已有容器的标签不会变更，随 Core 滚动替换生效。
+
+Core 镜像不得携带 Compose 配置哈希；Control 在启动容器前会核对 Docker 实际设置的标签。
+
+完整拆栈前，暂停部署及 fleet 变更。在同一 Docker context 中复用启动时的 `compose` 命令数组（含 `-p`、`--env-file` 和覆盖配置），先用 `"${compose[@]}" ps` 核对目标，再操作 fleet。
+
+1. 保持 Control 和 Caddy 运行，向目标 Control 查询 `GET /internal/v1/fleet/instances`。按 Docker 容器 ID 反查每个非空 `runtime_ref`，包括没有 Compose 标签或已断开两个 Core 网络的旧容器。再按项目标签和两个 Core 网络检查未登记的容器。归属不明时不要操作。
+2. 对每个运行中的目标调用 `POST /internal/v1/fleet/drain`，传入 `instance_id` 与晚于维护窗口的 RFC 3339 `deadline`，并确认 `drain_delivered: true`。排空会将路由权重降到零；未来的截止时间可防止对账任务在 spool 尚未上报完时停止实例。若排空耗时更久，在截止前延长。
+3. 从私有网络查询每个 Core 的 `GET /internal/v1/status`（需认证），确认 `desired_state: draining`、`inflight: 0`、`active_streams: 0`、`spool.attached: true` 和 `spool.unacked_events: 0` 后，才用 `instance_id` 调用 `POST /internal/v1/fleet/retire`，并用 `docker rm` 按 ID 移除对应的已停止容器（不加 `-f`）。已停止的 Core 也须有停机前已排空的证据；没有证据就先恢复并上报 spool。排空未确认或退役失败时不得继续。此操作保留 bind mount 状态目录。
+
+移除后，最后的检查会重新查询目标 Control 的实例登记。如果仍有登记的容器存在，或还有其他 Core 带目标项目标签、占用任一 Core 网络，则不拆栈。
+
+```bash
+(
+  set -euo pipefail
+  : "${compose[0]:?Reuse the startup Compose command}"
+  : "${docker_cli[0]:?Reuse the startup Docker command}"
+  scope=$("${compose[@]}" config --format json | jq -er '
+    [.name, .services.control.environment.HIKARI_CORE_EDGE_NETWORK,
+     .services.control.environment.HIKARI_CORE_CONTROL_NETWORK]
+    | select(all(.[]; type == "string" and length > 0)) | @tsv
+  ')
+  IFS=$'\t' read -r project edge_network control_network <<<"$scope"
+  runtime_refs=$("${compose[@]}" exec -T control sh -ec '
+    exec curl -fsS --noproxy "*" --max-time 10 \
+      -H "Authorization: Bearer ${CORE_CONTROL_TOKEN:?}" \
+      -H "X-Hikari-Fleet-Token: ${HIKARI_FLEET_TOKEN:?}" \
+      "http://127.0.0.1:${PROXY_PORT:-8787}/internal/v1/fleet/instances"
+  ' | jq -ser '
+    if length == 1 and (.[0] | type == "object") then .[0]
+    else error("Expected exactly one fleet registry object") end
+    | .instances | select(type == "array")
+    | map(if has("runtime_ref") then .runtime_ref else error("Missing runtime_ref") end)
+    | map(select(. != null))
+    | select(all(.[]; type == "string" and test("^[a-f0-9]{64}$")))
+    | join("\n")
+  ')
+  require_absent() {
+    local cores
+    cores=$("${docker_cli[@]}" ps -aq "$@") || return
+    if [[ -n "$cores" ]]; then
+      printf '%s\n%s\n' '仍有 Core 容器；先完成排空和移除，再运行 Compose down。' "$cores" >&2
+      exit 1
+    fi
+  }
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    require_absent --filter "id=$id"
+  done <<<"$runtime_refs"
+  for filter in "label=com.docker.compose.project=$project" "network=$edge_network" "network=$control_network"; do
+    require_absent --filter label=hikari.core=1 --filter "$filter"
+  done
+  "${compose[@]}" down
+)
 ```
 
 数据路由（`/mcp`、`/api/tavily/search|extract|crawl|map|research`、

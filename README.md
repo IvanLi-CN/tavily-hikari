@@ -149,13 +149,71 @@ export CORE_CONTROL_TOKEN='<control bearer>'
 export HIKARI_FLEET_TOKEN='<fleet admin token>'
 # Required: an absolute host directory for per-core state and spool volumes.
 export HIKARI_CORE_STATE_ROOT='/var/lib/tavily-hikari/cores'
-docker compose -f docker-compose.split.yml up -d
+# Use the deployment's project name and keep this command for teardown.
+project=tavily-hikari-split
+docker_cli=(docker)
+compose=("${docker_cli[@]}" compose -p "$project" -f docker-compose.split.yml)
+"${compose[@]}" up -d
 
 curl -i http://127.0.0.1:8080/api/version        # control plane
 curl -i http://127.0.0.1:8080/mcp                # core pool, 503 until a core is weighted
 curl -i http://127.0.0.1:8080/internal/v1/meta   # 404 directly from the edge
+```
 
-docker compose -f docker-compose.split.yml down
+Split Compose passes its resolved project name (including any `-p` override) as `HIKARI_CORE_COMPOSE_PROJECT`. Use the same setting in custom Compose deployments. New cores show that project and service `core` in Docker labels; they intentionally have no Compose config hash. Control still owns their lifecycle. Existing containers keep their original labels until replaced through a fleet rollout.
+
+Use a Core image without a Compose config hash. Control verifies the container's effective labels before starting it.
+
+For a full teardown, pause deployments and fleet changes. Reuse the exact startup `compose` array (including `-p`, any `--env-file`, and overrides) in the same Docker context. Check `"${compose[@]}" ps` to confirm the target before changing the fleet.
+
+1. With Control and Caddy still running, look up `GET /internal/v1/fleet/instances` on the target Control. Resolve each non-null `runtime_ref` to a Docker container ID, even if the container has no Compose labels or is disconnected from both Core networks. Also check for Core containers by project label and by both Core networks to catch unregistered containers. Do not act on unclear ownership.
+2. Call `POST /internal/v1/fleet/drain` for each running target using its `instance_id` and an RFC 3339 `deadline` past the maintenance window. Require `drain_delivered: true`. Drain sets the route weight to zero; the future deadline prevents reconciliation from stopping the instance while it is still flushing. If drainage takes longer, extend the deadline before it expires.
+3. Check each Core's authenticated `GET /internal/v1/status` on the private network. Require `desired_state: draining`, `inflight: 0`, `active_streams: 0`, `spool.attached: true`, and `spool.unacked_events: 0`. Only then call `POST /internal/v1/fleet/retire` with its `instance_id` and remove that stopped container by ID with `docker rm` (no `-f`). For already stopped cores, require proof that they drained before stopping; if proof is missing, recover and flush their spool before removal. Do not continue on an unproven drain or failed retirement. This leaves bind-mounted state on disk.
+
+After removal, the final guard checks the target Control's registry again and refuses teardown if a registered container still exists, or if any other Core has the project label or occupies either Core network.
+
+```bash
+(
+  set -euo pipefail
+  : "${compose[0]:?Reuse the startup Compose command}"
+  : "${docker_cli[0]:?Reuse the startup Docker command}"
+  scope=$("${compose[@]}" config --format json | jq -er '
+    [.name, .services.control.environment.HIKARI_CORE_EDGE_NETWORK,
+     .services.control.environment.HIKARI_CORE_CONTROL_NETWORK]
+    | select(all(.[]; type == "string" and length > 0)) | @tsv
+  ')
+  IFS=$'\t' read -r project edge_network control_network <<<"$scope"
+  runtime_refs=$("${compose[@]}" exec -T control sh -ec '
+    exec curl -fsS --noproxy "*" --max-time 10 \
+      -H "Authorization: Bearer ${CORE_CONTROL_TOKEN:?}" \
+      -H "X-Hikari-Fleet-Token: ${HIKARI_FLEET_TOKEN:?}" \
+      "http://127.0.0.1:${PROXY_PORT:-8787}/internal/v1/fleet/instances"
+  ' | jq -ser '
+    if length == 1 and (.[0] | type == "object") then .[0]
+    else error("Expected exactly one fleet registry object") end
+    | .instances | select(type == "array")
+    | map(if has("runtime_ref") then .runtime_ref else error("Missing runtime_ref") end)
+    | map(select(. != null))
+    | select(all(.[]; type == "string" and test("^[a-f0-9]{64}$")))
+    | join("\n")
+  ')
+  require_absent() {
+    local cores
+    cores=$("${docker_cli[@]}" ps -aq "$@") || return
+    if [[ -n "$cores" ]]; then
+      printf '%s\n%s\n' 'Core containers remain; complete the drain and removal before running Compose down.' "$cores" >&2
+      exit 1
+    fi
+  }
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    require_absent --filter "id=$id"
+  done <<<"$runtime_refs"
+  for filter in "label=com.docker.compose.project=$project" "network=$edge_network" "network=$control_network"; do
+    require_absent --filter label=hikari.core=1 --filter "$filter"
+  done
+  "${compose[@]}" down
+)
 ```
 
 Data routes (`/mcp`, `/api/tavily/search|extract|crawl|map|research`, and

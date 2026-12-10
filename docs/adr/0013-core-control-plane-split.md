@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Split the request data plane from the control plane
