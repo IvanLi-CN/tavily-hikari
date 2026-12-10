@@ -37,7 +37,7 @@
 ### Out of scope
 
 - 上游 transport 行为变更或本地伪造 `204/200` session delete 成功响应。
-- 与该精确谓词无关的 `mcp:unknown-payload` 语义调整。
+- 与该精确谓词无关的 `mcp:unknown-payload` 语义调整；空 body 的 `mcp:keepalive` 分类由 `../mcp-empty-payload-keepalive/SPEC.md` 定义。
 - 线上执行说明之外的 deploy / merge / cleanup。
 
 ## 需求（Requirements）
@@ -85,7 +85,7 @@
 
 ### Edge cases / errors
 
-- 普通 root `/mcp` 非法 payload 仍保持 `mcp:unknown-payload`，并继续按真实 outcome 落入 error 视图。
+- 非空 root `/mcp` 非法 payload 仍保持 `mcp:unknown-payload`，并继续按真实 outcome 落入 error 视图；空/whitespace body 归入 `mcp:keepalive`。
 - 只有部分谓词命中时不得误修，例如 `POST /mcp 405`、`DELETE /mcp 400`、或 body 不含 session termination 文案的其它 `405`。
 - repair 第二次执行若没有新增候选，必须返回零变更且不得重复放大派生 usage/quota。
 
@@ -119,6 +119,9 @@
 - Given 一个真正的 root `/mcp` 非法 payload
   When 请求完成
   Then request kind 仍为 `mcp:unknown-payload`，且 error 视图语义不变。
+- Given 一个空/whitespace root `/mcp` body
+  When 请求完成
+  Then request kind 为 `mcp:keepalive`，且不进入 dashboard 请求统计。
 - Given 一个包含历史误分类行的数据库
   When repair binary `--dry-run`
   Then 只输出精确谓词命中的 rows / tokens / touched months 汇总，不写库。

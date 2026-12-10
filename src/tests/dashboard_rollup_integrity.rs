@@ -1,4 +1,51 @@
 use super::*;
+use crate::store::request_log_is_dashboard_keepalive;
+
+#[test]
+fn dashboard_keepalive_detection_excludes_empty_mcp_rows() {
+    assert!(request_log_is_dashboard_keepalive(
+        "mcp:keepalive",
+        "/mcp",
+        false,
+        Some(0),
+        None
+    ));
+    assert!(request_log_is_dashboard_keepalive(
+        "mcp:unknown-payload",
+        "/mcp",
+        false,
+        Some(0),
+        None
+    ));
+    assert!(!request_log_is_dashboard_keepalive(
+        "mcp:unknown-payload",
+        "/mcp",
+        true,
+        Some(7),
+        None
+    ));
+    assert!(!request_log_is_dashboard_keepalive(
+        "mcp:unknown-payload",
+        "/mcp",
+        false,
+        Some(0),
+        Some("retention_expired")
+    ));
+    assert!(!request_log_is_dashboard_keepalive(
+        "mcp:unknown-payload",
+        "/mcp",
+        false,
+        None,
+        None
+    ));
+    assert!(!request_log_is_dashboard_keepalive(
+        "mcp:ping",
+        "/mcp",
+        true,
+        Some(42),
+        None
+    ));
+}
 
 #[tokio::test]
 #[ignore = "SQLite-specific: joint recovery opens a SQLite store, so its PostgreSQL-only store methods fail"]
@@ -1608,16 +1655,26 @@ async fn rebalance_rollup_recovery_is_fenced_and_resumable() {
         .expect("read recovery integrity status");
     assert_eq!(integrity_status.state, "repairing");
     assert!(integrity_status.unverified_bucket_count > 0);
-    let second = proxy
-        .run_dashboard_rollup_integrity_slice()
+    // Other shards in the lane share this PostgreSQL database, so a pending hot or GC
+    // work item may win a slice before the recovery checkpoint resumes.
+    let mut recovery_status = String::new();
+    for _ in 0..8 {
+        let slice = proxy
+            .run_dashboard_rollup_integrity_slice()
+            .await
+            .expect("resume fenced recovery slice");
+        assert!(["deferred", "repaired", "verified"].contains(&slice.state.as_str()));
+        recovery_status = sqlx::query_scalar(
+            "SELECT status FROM dashboard_rollup_rebalance_recovery WHERE id = 1",
+        )
+        .fetch_one(proxy.key_store.pg().expect("pg pool"))
         .await
-        .expect("resume fenced recovery slice");
-    assert_eq!(second.state, "repaired");
-    let third = proxy
-        .run_dashboard_rollup_integrity_slice()
-        .await
-        .expect("complete recovery operation");
-    assert!(matches!(third.state.as_str(), "verified" | "repaired"));
+        .expect("read recovery operation status");
+        if recovery_status == "complete" {
+            break;
+        }
+    }
+    assert_eq!(recovery_status, "complete");
 
     let recovered_total: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(total_requests), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
@@ -1628,12 +1685,6 @@ async fn rebalance_rollup_recovery_is_fenced_and_resumable() {
     .await
     .expect("read recovered rebalance rollup");
     assert_eq!(recovered_total, 501);
-    let recovery_status: String =
-        sqlx::query_scalar("SELECT status FROM dashboard_rollup_rebalance_recovery WHERE id = 1")
-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
-            .await
-            .expect("read recovery operation status");
-    assert_eq!(recovery_status, "complete");
 
     proxy
         .run_dashboard_rollup_integrity_slice()

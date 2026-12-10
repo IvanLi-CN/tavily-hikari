@@ -42,7 +42,7 @@
 ### MUST
 
 - `mcp:session-delete-unsupported` 的 display `resultStatus` 必须为 `neutral`。
-- 其它 request kind 不得被误改，尤其是 `mcp:unknown-payload`、`mcp:unknown-method`、普通 upstream error 与 `quota_exhausted`。
+- 其它 request kind 不得被误改，尤其是 `mcp:unknown-payload`、`mcp:unknown-method`、普通 upstream error 与 `quota_exhausted`；空/whitespace `/mcp` body 的 `mcp:keepalive` 分类由 `../mcp-empty-payload-keepalive/SPEC.md` 定义。
 - `/api/logs`、`/api/keys/:id/logs/page`、`/api/tokens/:id/logs/page`、token snapshot / public token logs 的 item 返回值必须一致。
 - 现有 `result=neutral` / `result=error` filter 与 facets 行为保持不变，只修 item 序列化输出。
 

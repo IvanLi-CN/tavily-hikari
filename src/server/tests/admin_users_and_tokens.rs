@@ -180,7 +180,7 @@ use super::upstream_support_and_manual_jobs::*;
         let now = now.timestamp();
         let charlie_daily_success_at = day_start + 3_601;
         let charlie_latest_activity_at = now + 3_601;
-        let request_kind = classify_token_request_kind("/api/tavily/search", None);
+        let request_kind = classify_token_request_kind("/api/tavily/search", None, None);
         sqlx::query(
             r#"
             INSERT INTO auth_token_logs (

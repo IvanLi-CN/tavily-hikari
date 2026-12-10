@@ -38,7 +38,7 @@ impl KeyStore {
             .and_then(crate::core::cache::parse_rfc3339)
             .unwrap_or(now);
         let path = event.path.as_deref().unwrap_or_default();
-        let mut request_kind = classify_token_request_kind(path, None);
+        let mut request_kind = classify_token_request_kind(path, event.method.as_deref(), None);
         if let Some(key) = event.request_kind.as_deref().map(str::trim)
             && !key.is_empty()
         {
@@ -216,7 +216,7 @@ impl KeyStore {
             .and_then(crate::core::cache::parse_rfc3339)
             .unwrap_or(now);
         let path = event.path.as_deref().unwrap_or_default();
-        let mut request_kind = classify_token_request_kind(path, None);
+        let mut request_kind = classify_token_request_kind(path, event.method.as_deref(), None);
         if let Some(key) = event.request_kind.as_deref().map(str::trim)
             && !key.is_empty()
         {

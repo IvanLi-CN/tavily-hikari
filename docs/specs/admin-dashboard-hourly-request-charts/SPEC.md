@@ -132,6 +132,7 @@
   - `mcpBillable`
   - `apiNonBillable`
   - `apiBillable`
+- `mcp:keepalive`（空/whitespace root `/mcp` body）是协议 keepalive，不进入 5 分钟桶、小时桶、调用结果、调用类型或积分序列；其请求日志仍保留。该排除由 `../mcp-empty-payload-keepalive/SPEC.md` 定义。
 - 积分口径：
   - `localEstimatedCredits` 复用 `dashboard_request_rollup_buckets.local_estimated_credits`，按图表桶聚合本地已落账业务积分。
   - `upstreamActualCredits` 复用额度扣减卡的 quota 样本差分口径：按 Key 读取窗口前最近基线与窗口内样本，将 `max(previousRemaining - currentRemaining, 0)` 归入当前样本所在的 5 分钟桶。
@@ -180,6 +181,7 @@
 
 - 管理员仪表盘首页能直接看到请求趋势图表，不再显示旧 sparkline 卡片。
 - `/api/dashboard/overview` 与 `/api/events` snapshot 都包含 `hourlyRequestWindow`，且 dashboard 切到该路由后可实时刷新。
+- 空/whitespace `/mcp` keepalive 不增加 `hourlyRequestWindow` 的任何计数，也不改变 `rollupIntegrity` 的验证结果。
 - `hourlyRequestWindow.bucketSeconds = 300`、`retainedBuckets = 589`、`visibleBuckets = 73`，且最新一桶必须等于 `currentFiveMinuteStart`。
 - 5 分钟桶最后一组必须是当前服务器本地 5 分钟进行中；横轴标签则按浏览器本地时间展示同一批 bucket。
 - 当固定范围内缺少 bucket 时，对应柱/点/线段保持空缺，不得补 0、不插值、不自行生成 bucket。

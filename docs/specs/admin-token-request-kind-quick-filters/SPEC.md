@@ -18,7 +18,7 @@
 ### Non-goals
 
 - 不新增新的分页 query 参数；日志请求仍只使用重复 `request_kind=` 参数提交精确筛选。
-- 不修改 `Charged Credits` 展示含义或任何 quota / billing 计算逻辑。
+- 不修改 `Charged Credits` 展示含义或任何 quota / billing 计算逻辑；`mcp:keepalive` 的非计费分类由 `../mcp-empty-payload-keepalive/SPEC.md` 定义。
 - 不把同类快捷筛选扩散到 `/admin/requests`、public logs 或其它详情页。
 - 不把快捷筛选状态同步到 URL query、浏览器历史或全局 store。
 
@@ -69,7 +69,7 @@
 ### Internal interfaces
 
 - canonical 分组必须由后端按 request-kind 规则提供，前端只消费，不再按 `request_kind_key` 或 `business_credits` 本地重算。
-- `mcp:initialize`、`mcp:ping`、`mcp:tools/list`、`mcp:resources/*`、`mcp:prompts/*`、`mcp:notifications/*` 视为 `non_billable`；raw `mcp:raw:/mcp*` fallback 维持 billable safe-default。
+- `mcp:initialize`、`mcp:ping`、`mcp:keepalive`、`mcp:tools/list`、`mcp:resources/*`、`mcp:prompts/*`、`mcp:notifications/*` 视为 `non_billable`；root `/mcp` 的空或纯 whitespace body 归类为 `mcp:keepalive`；raw `mcp:raw:/mcp*` fallback 维持 billable safe-default。
 - `api:research-result` 与 `api:usage` 视为 `non_billable`；其余现有 API request kinds 维持 billable safe-default。
 
 ## 验收标准（Acceptance Criteria）
@@ -80,6 +80,9 @@
 - Given 当前时间窗存在 `MCP | search`、`MCP | tools/list`、`API | search`、`API | research result`
   When 管理员选择 `Billing=Paid` 且 `Type=MCP`
   Then 当前勾选集合只包含 billable MCP request kinds，并触发同一套精确 `request_kind=` 拉取。
+- Given 当前时间窗存在 `MCP | keepalive`
+  When 管理员选择 `Billing=Free` 且 `Type=MCP`
+  Then `mcp:keepalive` 被包含，且不会出现在 `Billing=Paid` 的结果中。
 - Given 快捷筛选已经生成一组勾选
   When 管理员再手动勾选或取消单个 request kind
   Then 若结果不再等于当前快捷组合，`Billing` 与 `Type` 的显示态回退为 `Any`，但手动勾选保持有效。

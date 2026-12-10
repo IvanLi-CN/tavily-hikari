@@ -491,7 +491,8 @@ async fn proxy_handler(
             || (incoming_proxy_session_id.is_none()
                 && is_mcp_initialize
                 && planned_initialize_gateway_mode == tavily_hikari::MCP_GATEWAY_MODE_REBALANCE));
-    let request_kind = classify_token_request_kind(&path, Some(body_bytes.as_ref()));
+    let request_kind =
+        classify_token_request_kind(&path, Some(method.as_str()), Some(body_bytes.as_ref()));
 
     // Billing plan (1:1 upstream credits):
     // - Non-business whitelist methods are ignored by business quota.
@@ -515,6 +516,12 @@ async fn proxy_handler(
     let mut invalid_mcp_request_message: Option<String> = None;
     if path.starts_with("/mcp") {
         if is_mcp_delete_root_request {
+            lockable_tool = false;
+        } else if body_bytes.is_empty()
+            || body_bytes.iter().all(|byte| byte.is_ascii_whitespace())
+        {
+            // Empty or whitespace-only MCP payloads are session keepalives, not billable calls.
+            billable_flag = false;
             lockable_tool = false;
         } else {
             match serde_json::from_slice::<Value>(&body_bytes) {

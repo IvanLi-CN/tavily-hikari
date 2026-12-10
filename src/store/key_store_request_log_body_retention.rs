@@ -261,7 +261,11 @@ impl KeyStore {
         let binding_effect_summary = entry.binding_effect_summary.map(str::to_string);
         let selection_effect_summary = entry.selection_effect_summary.map(str::to_string);
         let request_kind = normalize_request_kind_for_response_context(
-            classify_token_request_kind(entry.path, Some(entry.request_body)),
+            classify_token_request_kind(
+                entry.path,
+                Some(entry.method.as_str()),
+                Some(entry.request_body),
+            ),
             ResponseRequestKindContext {
                 method: entry.method.as_str(),
                 path: entry.path,
@@ -504,7 +508,11 @@ impl KeyStore {
             let created_at = self.backend_time.now_ts();
             let status_code = Some(entry.response_status.as_u16() as i64);
             let request_kind = normalize_request_kind_for_response_context(
-                classify_token_request_kind(&entry.path, Some(&entry.request_body)),
+                classify_token_request_kind(
+                    &entry.path,
+                    Some(entry.method.as_str()),
+                    Some(&entry.request_body),
+                ),
                 ResponseRequestKindContext {
                     method: entry.method.as_str(),
                     path: &entry.path,

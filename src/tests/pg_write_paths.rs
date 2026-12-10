@@ -571,6 +571,121 @@ async fn request_log_flush_runs_on_postgres() {
     );
 }
 
+#[tokio::test]
+async fn empty_mcp_keepalive_request_log_is_non_billable_on_postgres() {
+    let now = unique_epoch();
+    let Some(proxy) = open_pg_proxy_or_skip("pg-write-keepalive-request-log", now).await else {
+        return;
+    };
+    let store = proxy.key_store.as_ref();
+    let tag = nanoid!(10);
+    let key = format!("{tag}-keepalive-key");
+    let (key_id, _) = store
+        .add_or_undelete_key_with_status(&key)
+        .await
+        .expect("create keepalive key");
+    let token = store
+        .create_access_token(Some("pg write paths keepalive"))
+        .await
+        .expect("create keepalive token");
+    let headers: Vec<String> = Vec::new();
+    let entry = AttemptLog {
+        key_id: Some(&key_id),
+        auth_token_id: Some(&token.id),
+        method: &Method::POST,
+        path: "/mcp",
+        query: None,
+        status: Some(StatusCode::OK),
+        tavily_status_code: None,
+        error: None,
+        request_body: b"",
+        response_body: b"",
+        outcome: OUTCOME_SUCCESS,
+        failure_kind: None,
+        key_effect_code: KEY_EFFECT_NONE,
+        key_effect_summary: None,
+        binding_effect_code: KEY_EFFECT_NONE,
+        binding_effect_summary: None,
+        selection_effect_code: KEY_EFFECT_NONE,
+        selection_effect_summary: None,
+        gateway_mode: Some("rebalance"),
+        experiment_variant: Some("rebalance"),
+        proxy_session_id: Some("keepalive-session"),
+        routing_subject_hash: None,
+        upstream_operation: Some("mcp"),
+        fallback_reason: None,
+        forwarded_headers: &headers,
+        dropped_headers: &headers,
+        client_ip: None,
+    };
+    let request_log_id = store
+        .log_attempt(entry)
+        .await
+        .expect("log keepalive attempt");
+    store
+        .flush_request_stats_writes()
+        .await
+        .expect("flush keepalive request stats");
+
+    let row = sqlx::query(
+        r#"
+        SELECT request_kind_key, counts_business_quota, request_body_bytes, business_credits
+        FROM observability.request_logs
+        WHERE id = $1
+        "#,
+    )
+    .bind(request_log_id)
+    .fetch_one(store.pg().expect("postgres pool"))
+    .await
+    .expect("fetch keepalive request log");
+    assert_eq!(
+        row.try_get::<String, _>("request_kind_key").unwrap(),
+        "mcp:keepalive"
+    );
+    assert_eq!(row.try_get::<i64, _>("counts_business_quota").unwrap(), 0);
+    assert_eq!(row.try_get::<i64, _>("request_body_bytes").unwrap(), 0);
+    assert!(
+        row.try_get::<Option<i64>, _>("business_credits")
+            .unwrap()
+            .is_none()
+    );
+
+    let key_bucket_total = fetch_scalar(
+        store,
+        "SELECT CAST(COALESCE(SUM(total_requests), 0)::BIGINT AS BIGINT) FROM observability.api_key_usage_buckets \
+         WHERE api_key_id = $1",
+        &[Bind::Text(&key_id)],
+    )
+    .await;
+    let key_bucket_unknown = fetch_scalar(
+        store,
+        "SELECT CAST(COALESCE(SUM(unknown_count), 0)::BIGINT AS BIGINT) FROM observability.api_key_usage_buckets \
+         WHERE api_key_id = $1",
+        &[Bind::Text(&key_id)],
+    )
+    .await;
+    assert_eq!(key_bucket_total, 0);
+    assert_eq!(key_bucket_unknown, 0);
+
+    let bucket_start = minute_bucket(now);
+    let dashboard_bucket_total = fetch_scalar(
+        store,
+        "SELECT CAST(COALESCE(SUM(total_requests), 0)::BIGINT AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
+         WHERE bucket_start = $1 AND bucket_secs = $2",
+        &[Bind::Int(bucket_start), Bind::Int(SECS_PER_MINUTE_I64)],
+    )
+    .await;
+    let dashboard_bucket_unknown = fetch_scalar(
+        store,
+        "SELECT CAST(COALESCE(SUM(unknown_count), 0)::BIGINT AS BIGINT) FROM observability.dashboard_request_rollup_buckets \
+         WHERE bucket_start = $1 AND bucket_secs = $2",
+        &[Bind::Int(bucket_start), Bind::Int(SECS_PER_MINUTE_I64)],
+    )
+    .await;
+    assert_eq!(dashboard_bucket_total, 0);
+    assert_eq!(dashboard_bucket_unknown, 0);
+}
+
 // ---------------------------------------------------------------------------
 // 3. Alert projection rebuild idempotency
 // ---------------------------------------------------------------------------

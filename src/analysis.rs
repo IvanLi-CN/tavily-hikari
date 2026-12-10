@@ -814,6 +814,10 @@ pub(crate) fn build_mcp_unknown_payload_kind(detail: Option<String>) -> TokenReq
     TokenRequestKind::new("mcp:unknown-payload", "MCP | unknown payload", detail)
 }
 
+pub(crate) fn build_mcp_keepalive_kind() -> TokenRequestKind {
+    TokenRequestKind::new("mcp:keepalive", "MCP | keepalive", None)
+}
+
 pub(crate) fn build_mcp_session_delete_unsupported_kind() -> TokenRequestKind {
     TokenRequestKind::new(
         "mcp:session-delete-unsupported",
@@ -889,6 +893,7 @@ pub(crate) fn canonical_request_kind_label(key: &str) -> Option<&'static str> {
         "mcp:batch" => Some("MCP | batch"),
         "mcp:initialize" => Some("MCP | initialize"),
         "mcp:ping" => Some("MCP | ping"),
+        "mcp:keepalive" => Some("MCP | keepalive"),
         "mcp:tools/list" => Some("MCP | tools/list"),
         "mcp:session-delete-unsupported" => Some("MCP | session delete unsupported"),
         "mcp:unsupported-path" => Some("MCP | unsupported path"),
@@ -922,6 +927,7 @@ pub fn is_canonical_request_kind_key(key: &str) -> bool {
             | "mcp:batch"
             | "mcp:initialize"
             | "mcp:ping"
+            | "mcp:keepalive"
             | "mcp:tools/list"
             | "mcp:session-delete-unsupported"
             | "mcp:unsupported-path"
@@ -1066,15 +1072,30 @@ pub(crate) fn classify_mcp_request_kind_from_message(value: &Value) -> Option<To
     Some(build_mcp_unknown_method_kind(method))
 }
 
-pub(crate) fn classify_mcp_request_kind(path: &str, body: Option<&[u8]>) -> TokenRequestKind {
+pub(crate) fn classify_mcp_request_kind(
+    path: &str,
+    method: Option<&str>,
+    body: Option<&[u8]>,
+) -> TokenRequestKind {
     if path != "/mcp" {
         return build_mcp_unsupported_path_kind(path);
     }
+    // Only a POST keepalive is a protocol heartbeat. A DELETE (session teardown) with an
+    // empty body must keep its billable unknown-payload error semantics.
+    let keepalive_allowed = method.is_none_or(|method| method.eq_ignore_ascii_case("POST"));
     let Some(body) = body else {
-        return build_mcp_unknown_payload_kind(Some(path.to_string()));
+        return if keepalive_allowed {
+            build_mcp_keepalive_kind()
+        } else {
+            build_mcp_unknown_payload_kind(Some(path.to_string()))
+        };
     };
-    if body.is_empty() {
-        return build_mcp_unknown_payload_kind(Some(path.to_string()));
+    if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return if keepalive_allowed {
+            build_mcp_keepalive_kind()
+        } else {
+            build_mcp_unknown_payload_kind(Some(path.to_string()))
+        };
     }
 
     let parsed = match serde_json::from_slice::<Value>(body) {
@@ -1115,7 +1136,11 @@ pub(crate) fn classify_mcp_request_kind(path: &str, body: Option<&[u8]>) -> Toke
     }
 }
 
-pub fn classify_token_request_kind(path: &str, body: Option<&[u8]>) -> TokenRequestKind {
+pub fn classify_token_request_kind(
+    path: &str,
+    method: Option<&str>,
+    body: Option<&[u8]>,
+) -> TokenRequestKind {
     match path {
         "/api/tavily/search" => build_api_request_kind("search"),
         "/api/tavily/extract" => build_api_request_kind("extract"),
@@ -1126,7 +1151,7 @@ pub fn classify_token_request_kind(path: &str, body: Option<&[u8]>) -> TokenRequ
         _ if path.starts_with("/api/tavily/research/") => {
             build_api_request_kind_named("research-result", "research result")
         }
-        _ if path.starts_with("/mcp") => classify_mcp_request_kind(path, body),
+        _ if path.starts_with("/mcp") => classify_mcp_request_kind(path, method, body),
         _ => build_api_unknown_path_kind(path),
     }
 }
@@ -1218,7 +1243,7 @@ pub(crate) fn normalize_request_kind_for_response_context(
 pub(crate) fn canonical_request_kind_stored_predicate_sql(expr: &str) -> String {
     let value = format!("COALESCE({expr}, '')");
     format!(
-        "({value} IN ('api:search', 'api:extract', 'api:crawl', 'api:map', 'api:research', 'api:research-result', 'api:usage', 'api:unknown-path', 'mcp:search', 'mcp:extract', 'mcp:crawl', 'mcp:map', 'mcp:research', 'mcp:batch', 'mcp:initialize', 'mcp:ping', 'mcp:tools/list', 'mcp:session-delete-unsupported', 'mcp:unsupported-path', 'mcp:unknown-payload', 'mcp:unknown-method', 'mcp:third-party-tool') OR {value} LIKE 'mcp:resources/%' OR {value} LIKE 'mcp:prompts/%' OR {value} LIKE 'mcp:notifications/%')"
+        "({value} IN ('api:search', 'api:extract', 'api:crawl', 'api:map', 'api:research', 'api:research-result', 'api:usage', 'api:unknown-path', 'mcp:search', 'mcp:extract', 'mcp:crawl', 'mcp:map', 'mcp:research', 'mcp:batch', 'mcp:initialize', 'mcp:ping', 'mcp:keepalive', 'mcp:tools/list', 'mcp:session-delete-unsupported', 'mcp:unsupported-path', 'mcp:unknown-payload', 'mcp:unknown-method', 'mcp:third-party-tool') OR {value} LIKE 'mcp:resources/%' OR {value} LIKE 'mcp:prompts/%' OR {value} LIKE 'mcp:notifications/%')"
     )
 }
 
@@ -1251,6 +1276,7 @@ pub(crate) fn canonical_request_kind_label_sql(kind_expr: &str) -> String {
             WHEN {normalized} = 'mcp:batch' THEN 'MCP | batch'
             WHEN {normalized} = 'mcp:initialize' THEN 'MCP | initialize'
             WHEN {normalized} = 'mcp:ping' THEN 'MCP | ping'
+            WHEN {normalized} = 'mcp:keepalive' THEN 'MCP | keepalive'
             WHEN {normalized} = 'mcp:tools/list' THEN 'MCP | tools/list'
             WHEN {normalized} = 'mcp:session-delete-unsupported' THEN 'MCP | session delete unsupported'
             WHEN {normalized} = 'mcp:unsupported-path' THEN 'MCP | unsupported path'
@@ -1319,6 +1345,7 @@ fn token_log_stored_kind_sql(path_expr: &str, key_expr: &str) -> String {
                 'mcp:batch',
                 'mcp:initialize',
                 'mcp:ping',
+                'mcp:keepalive',
                 'mcp:tools/list',
                 'mcp:session-delete-unsupported',
                 'mcp:unsupported-path',
@@ -1442,6 +1469,7 @@ pub fn token_request_kind_billing_group(key: &str) -> &'static str {
         || normalized == "api:unknown-path"
         || normalized.starts_with("mcp:initialize")
         || normalized.starts_with("mcp:ping")
+        || normalized == "mcp:keepalive"
         || normalized.starts_with("mcp:tools/list")
         || normalized == "mcp:session-delete-unsupported"
         || normalized == "mcp:unsupported-path"
@@ -1479,6 +1507,7 @@ fn request_value_bucket_from_kind(key: &str) -> RequestValueBucket {
         | "mcp:map"
         | "mcp:research" => RequestValueBucket::Valuable,
         "api:usage" | "mcp:initialize" | "mcp:ping" | "mcp:tools/list" => RequestValueBucket::Other,
+        "mcp:keepalive" => RequestValueBucket::Other,
         "api:unknown-path"
         | "mcp:unknown-method"
         | "mcp:unknown-payload"
@@ -1565,7 +1594,7 @@ pub fn token_request_kind_billing_group_for_request(
     path: &str,
     body: Option<&[u8]>,
 ) -> &'static str {
-    let request_kind = classify_token_request_kind(path, body);
+    let request_kind = classify_token_request_kind(path, None, body);
     token_request_kind_billing_group_for_request_log(&request_kind.key, body)
 }
 
@@ -1695,7 +1724,7 @@ pub fn operational_class_for_request_path(
     result_status: &str,
     failure_kind: Option<&str>,
 ) -> &'static str {
-    let request_kind = classify_token_request_kind(path, body);
+    let request_kind = classify_token_request_kind(path, None, body);
     let counts_business_quota = request_log_counts_business_quota(&request_kind.key, body);
     operational_class_for_token_log(
         &request_kind.key,
@@ -1711,6 +1740,9 @@ pub(crate) fn request_log_counts_business_quota(
 ) -> bool {
     let normalized = request_kind_key.trim();
     if normalized == "mcp:session-delete-unsupported" {
+        return false;
+    }
+    if normalized == "mcp:keepalive" {
         return false;
     }
     normalized != "mcp:batch" || !mcp_request_body_all_non_billable(body)
@@ -1746,7 +1778,7 @@ pub fn operational_class_for_request_log(
 pub(crate) fn token_request_kind_non_billable_mcp_sql(expr: &str) -> String {
     let normalized = format!("LOWER(TRIM(COALESCE({expr}, '')))");
     format!(
-        "({normalized} IN ('mcp:initialize', 'mcp:ping', 'mcp:tools/list', 'mcp:session-delete-unsupported', 'mcp:unsupported-path', 'mcp:unknown-payload', 'mcp:unknown-method', 'mcp:third-party-tool') OR {normalized} LIKE 'mcp:resources/%' OR {normalized} LIKE 'mcp:prompts/%' OR {normalized} LIKE 'mcp:notifications/%')"
+        "({normalized} IN ('mcp:initialize', 'mcp:ping', 'mcp:keepalive', 'mcp:tools/list', 'mcp:session-delete-unsupported', 'mcp:unsupported-path', 'mcp:unknown-payload', 'mcp:unknown-method', 'mcp:third-party-tool') OR {normalized} LIKE 'mcp:resources/%' OR {normalized} LIKE 'mcp:prompts/%' OR {normalized} LIKE 'mcp:notifications/%')"
     )
 }
 
@@ -1861,6 +1893,7 @@ fn request_value_bucket_from_kind_sql(expr: &str) -> String {
                 'api:usage',
                 'mcp:initialize',
                 'mcp:ping',
+                'mcp:keepalive',
                 'mcp:tools/list'
             )
               OR {normalized} LIKE 'mcp:resources/%'
@@ -2030,6 +2063,7 @@ pub(crate) fn request_log_counts_business_quota_sql(
         "
         CASE
             WHEN {normalized} = 'mcp:session-delete-unsupported' THEN 0
+            WHEN {normalized} = 'mcp:keepalive' THEN 0
             WHEN {normalized} = 'mcp:batch' AND {batch_non_billable} THEN 0
             ELSE 1
         END
@@ -2058,11 +2092,11 @@ pub(crate) fn result_bucket_case_sql(
 }
 
 pub(crate) fn derive_token_request_kind_fallback(
-    _method: &str,
+    method: &str,
     path: &str,
     _query: Option<&str>,
 ) -> TokenRequestKind {
-    classify_token_request_kind(path, None)
+    classify_token_request_kind(path, Some(method), None)
 }
 
 fn normalize_request_kind_field(value: Option<String>) -> Option<String> {
@@ -2149,11 +2183,14 @@ pub fn canonicalize_request_log_request_kind(
             stored_key,
             normalize_request_kind_field(detail),
         )
-        .unwrap_or_else(|| classify_token_request_kind(path, body));
+        .unwrap_or_else(|| classify_token_request_kind(path, None, body));
     }
 
-    let classified = classify_token_request_kind(path, body);
-    if classified.key == "mcp:unknown-payload" && path == "/mcp" {
+    let classified = classify_token_request_kind(path, None, body);
+    // Without a stored kind there is nothing to canonicalise. Re-deriving from the path
+    // alone would drop the body and turn an unknown `/mcp` payload into a keepalive.
+    let has_stored_key = key.as_deref().is_some_and(|value| !value.trim().is_empty());
+    if has_stored_key && classified.key == "mcp:unknown-payload" && path == "/mcp" {
         finalize_token_request_kind("POST", path, None, key, label, detail)
     } else {
         classified
@@ -2584,5 +2621,40 @@ mod tests {
         );
         let decision = classify_quarantine_reason(Some(403), body).expect("quarantine decision");
         assert_eq!(decision.reason_code, BLOCKED_KEY_REASON_INVALID_API_KEY);
+    }
+
+    #[test]
+    fn empty_mcp_payload_is_a_non_billable_keepalive() {
+        for body in [Some(&b""[..]), Some(&b" \n\t"[..]), None] {
+            let kind = classify_token_request_kind("/mcp", Some("POST"), body);
+            assert_eq!(kind.key, "mcp:keepalive");
+            assert_eq!(kind.label, "MCP | keepalive");
+            assert!(!request_log_counts_business_quota(&kind.key, body));
+            assert_eq!(
+                request_value_bucket_from_kind(&kind.key),
+                RequestValueBucket::Other
+            );
+            let delete_kind = classify_token_request_kind("/mcp", Some("DELETE"), body);
+            assert_eq!(delete_kind.key, "mcp:unknown-payload");
+            assert!(request_log_counts_business_quota(&delete_kind.key, body));
+            assert_eq!(
+                operational_class_for_token_log(&kind.key, "success", None, false),
+                OPERATIONAL_CLASS_NEUTRAL
+            );
+        }
+
+        assert_eq!(
+            classify_token_request_kind("/mcp", Some("POST"), Some(&b"{"[..])).key,
+            "mcp:unknown-payload"
+        );
+        assert_eq!(
+            classify_token_request_kind("/mcp/extra", None, None).key,
+            "mcp:unsupported-path"
+        );
+        assert!(is_canonical_request_kind_key("mcp:keepalive"));
+        assert_eq!(
+            canonical_request_kind_key_for_filter("mcp:keepalive"),
+            "mcp:keepalive"
+        );
     }
 }

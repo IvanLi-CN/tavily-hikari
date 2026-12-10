@@ -797,6 +797,27 @@ impl DashboardRequestRollupCounts {
     }
 }
 
+/// Whether a request log row is MCP protocol keepalive noise that dashboard rollups must
+/// exclude. New rows carry `mcp:keepalive`; legacy empty-body `mcp:unknown-payload` rows are
+/// recognized by their missing body and untouched body-retention fields.
+pub(crate) fn request_log_is_dashboard_keepalive(
+    request_kind_key: &str,
+    path: &str,
+    request_body_present: bool,
+    request_body_bytes: Option<i64>,
+    body_cleaned_reason: Option<&str>,
+) -> bool {
+    let kind = request_kind_key.trim();
+    if kind == "mcp:keepalive" {
+        return true;
+    }
+    kind == "mcp:unknown-payload"
+        && path.trim() == "/mcp"
+        && !request_body_present
+        && request_body_bytes == Some(0)
+        && body_cleaned_reason.is_none()
+}
+
 pub(crate) fn sqlite_paths_match(lhs: &str, rhs: &str) -> bool {
     let lhs_path = std::path::Path::new(lhs);
     let rhs_path = std::path::Path::new(rhs);
