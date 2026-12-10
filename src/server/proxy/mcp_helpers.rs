@@ -1105,7 +1105,7 @@ async fn build_and_log_local_mcp_protocol_response(
     sse_transport: bool,
 ) -> Result<Response<Body>, StatusCode> {
     let analysis = analyze_mcp_attempt(response_status, response_body);
-    let request_kind = classify_token_request_kind(path, Some(request_body));
+    let request_kind = classify_token_request_kind(path, Some(method.as_str()), Some(request_body));
     let empty_headers: [String; 0] = [];
     let request_log_id = match state
         .proxy

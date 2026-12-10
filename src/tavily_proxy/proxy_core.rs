@@ -2156,7 +2156,8 @@ impl TavilyProxy {
         entry: &AttemptLog<'_>,
     ) -> hikari_protocol::UsageEvent {
         let occurred_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let request_kind = classify_token_request_kind(entry.path, Some(entry.request_body));
+        let request_kind =
+            classify_token_request_kind(entry.path, Some(entry.method.as_str()), Some(entry.request_body));
         let failure_kind = entry
             .failure_kind
             .map(str::to_string)

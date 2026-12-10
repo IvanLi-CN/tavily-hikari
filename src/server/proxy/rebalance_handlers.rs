@@ -572,7 +572,8 @@ async fn mcp_subpath_reject_handler(
     let body_bytes = body::to_bytes(body, BODY_LIMIT)
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let request_kind = classify_token_request_kind(&path, Some(body_bytes.as_ref()));
+    let request_kind =
+        classify_token_request_kind(&path, Some(method.as_str()), Some(body_bytes.as_ref()));
     let response_body = b"Not Found".as_slice();
     let empty_headers: [String; 0] = [];
 

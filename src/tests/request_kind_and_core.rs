@@ -273,15 +273,15 @@ fn analyze_mcp_attempt_marks_mixed_success_and_error_as_error() {
 #[test]
 fn classify_token_request_kind_maps_http_routes_and_unknown_paths() {
     assert_eq!(
-        classify_token_request_kind("/api/tavily/search", None),
+        classify_token_request_kind("/api/tavily/search", None, None),
         TokenRequestKind::new("api:search", "API | search", None)
     );
     assert_eq!(
-        classify_token_request_kind("/api/tavily/research/req_123", None),
+        classify_token_request_kind("/api/tavily/research/req_123", None, None),
         TokenRequestKind::new("api:research-result", "API | research result", None)
     );
     assert_eq!(
-        classify_token_request_kind("/api/custom/raw", None),
+        classify_token_request_kind("/api/custom/raw", None, None),
         TokenRequestKind::new(
             "api:unknown-path",
             "API | unknown path",
@@ -289,7 +289,7 @@ fn classify_token_request_kind_maps_http_routes_and_unknown_paths() {
         )
     );
     assert_eq!(
-        classify_token_request_kind("/mcp/sse", None),
+        classify_token_request_kind("/mcp/sse", Some("GET"), None),
         TokenRequestKind::new(
             "mcp:unsupported-path",
             "MCP | unsupported path",
@@ -309,7 +309,7 @@ fn classify_token_request_kind_maps_mcp_control_plane_and_canonical_unknowns() {
       }
     }"#;
     assert_eq!(
-        classify_token_request_kind("/mcp", Some(search_body)),
+        classify_token_request_kind("/mcp", Some("POST"), Some(search_body)),
         TokenRequestKind::new("mcp:search", "MCP | search", None)
     );
 
@@ -322,7 +322,7 @@ fn classify_token_request_kind_maps_mcp_control_plane_and_canonical_unknowns() {
       }
     }"#;
     assert_eq!(
-        classify_token_request_kind("/mcp", Some(tool_body)),
+        classify_token_request_kind("/mcp", Some("POST"), Some(tool_body)),
         TokenRequestKind::new(
             "mcp:third-party-tool",
             "MCP | third-party tool",
@@ -339,7 +339,7 @@ fn classify_token_request_kind_maps_mcp_control_plane_and_canonical_unknowns() {
       }
     }"#;
     assert_eq!(
-        classify_token_request_kind("/mcp", Some(tool_variant_body)),
+        classify_token_request_kind("/mcp", Some("POST"), Some(tool_variant_body)),
         TokenRequestKind::new(
             "mcp:third-party-tool",
             "MCP | third-party tool",
@@ -353,7 +353,7 @@ fn classify_token_request_kind_maps_mcp_control_plane_and_canonical_unknowns() {
       "method": "initialize"
     }"#;
     assert_eq!(
-        classify_token_request_kind("/mcp", Some(init_body)),
+        classify_token_request_kind("/mcp", Some("POST"), Some(init_body)),
         TokenRequestKind::new("mcp:initialize", "MCP | initialize", None)
     );
 }
@@ -375,7 +375,7 @@ fn classify_token_request_kind_maps_mcp_mixed_batch_to_batch_with_detail() {
       }
     ]"#;
     assert_eq!(
-        classify_token_request_kind("/mcp", Some(mixed_batch)),
+        classify_token_request_kind("/mcp", Some("POST"), Some(mixed_batch)),
         TokenRequestKind::new(
             "mcp:batch",
             "MCP | batch",
@@ -398,7 +398,7 @@ fn classify_token_request_kind_maps_mcp_mixed_batch_to_batch_with_detail() {
       }
     ]"#;
     assert_eq!(
-        classify_token_request_kind("/mcp", Some(same_batch)),
+        classify_token_request_kind("/mcp", Some("POST"), Some(same_batch)),
         TokenRequestKind::new("mcp:search", "MCP | search", None)
     );
 }

@@ -659,7 +659,7 @@ impl TavilyProxy {
         selection_effect_summary: Option<&str>,
         request_log_id: Option<i64>,
     ) -> Result<(), ProxyError> {
-        let request_kind = classify_token_request_kind(path, None);
+        let request_kind = classify_token_request_kind(path, Some(method.as_str()), None);
         self.record_token_attempt_with_kind_request_log_metadata(
             token_id,
             method,
@@ -1066,7 +1066,7 @@ impl TavilyProxy {
         selection_effect_summary: Option<&str>,
         request_log_id: Option<i64>,
     ) -> Result<i64, ProxyError> {
-        let request_kind = classify_token_request_kind(path, None);
+        let request_kind = classify_token_request_kind(path, Some(method.as_str()), None);
         self.record_pending_billing_attempt_with_kind_request_log_metadata(
             token_id,
             method,
@@ -1327,7 +1327,7 @@ impl TavilyProxy {
         selection_effect_summary: Option<&str>,
         request_log_id: Option<i64>,
     ) -> Result<i64, ProxyError> {
-        let request_kind = classify_token_request_kind(path, None);
+        let request_kind = classify_token_request_kind(path, Some(method.as_str()), None);
         self.record_pending_billing_attempt_for_subject_with_kind_request_log(
             token_id,
             method,

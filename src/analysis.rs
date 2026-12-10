@@ -1072,15 +1072,30 @@ pub(crate) fn classify_mcp_request_kind_from_message(value: &Value) -> Option<To
     Some(build_mcp_unknown_method_kind(method))
 }
 
-pub(crate) fn classify_mcp_request_kind(path: &str, body: Option<&[u8]>) -> TokenRequestKind {
+pub(crate) fn classify_mcp_request_kind(
+    path: &str,
+    method: Option<&str>,
+    body: Option<&[u8]>,
+) -> TokenRequestKind {
     if path != "/mcp" {
         return build_mcp_unsupported_path_kind(path);
     }
+    // Only a POST keepalive is a protocol heartbeat. A DELETE (session teardown) with an
+    // empty body must keep its billable unknown-payload error semantics.
+    let keepalive_allowed = method.is_none_or(|method| method.eq_ignore_ascii_case("POST"));
     let Some(body) = body else {
-        return build_mcp_keepalive_kind();
+        return if keepalive_allowed {
+            build_mcp_keepalive_kind()
+        } else {
+            build_mcp_unknown_payload_kind(Some(path.to_string()))
+        };
     };
     if body.iter().all(|byte| byte.is_ascii_whitespace()) {
-        return build_mcp_keepalive_kind();
+        return if keepalive_allowed {
+            build_mcp_keepalive_kind()
+        } else {
+            build_mcp_unknown_payload_kind(Some(path.to_string()))
+        };
     }
 
     let parsed = match serde_json::from_slice::<Value>(body) {
@@ -1121,7 +1136,11 @@ pub(crate) fn classify_mcp_request_kind(path: &str, body: Option<&[u8]>) -> Toke
     }
 }
 
-pub fn classify_token_request_kind(path: &str, body: Option<&[u8]>) -> TokenRequestKind {
+pub fn classify_token_request_kind(
+    path: &str,
+    method: Option<&str>,
+    body: Option<&[u8]>,
+) -> TokenRequestKind {
     match path {
         "/api/tavily/search" => build_api_request_kind("search"),
         "/api/tavily/extract" => build_api_request_kind("extract"),
@@ -1132,7 +1151,7 @@ pub fn classify_token_request_kind(path: &str, body: Option<&[u8]>) -> TokenRequ
         _ if path.starts_with("/api/tavily/research/") => {
             build_api_request_kind_named("research-result", "research result")
         }
-        _ if path.starts_with("/mcp") => classify_mcp_request_kind(path, body),
+        _ if path.starts_with("/mcp") => classify_mcp_request_kind(path, method, body),
         _ => build_api_unknown_path_kind(path),
     }
 }
@@ -1575,7 +1594,7 @@ pub fn token_request_kind_billing_group_for_request(
     path: &str,
     body: Option<&[u8]>,
 ) -> &'static str {
-    let request_kind = classify_token_request_kind(path, body);
+    let request_kind = classify_token_request_kind(path, None, body);
     token_request_kind_billing_group_for_request_log(&request_kind.key, body)
 }
 
@@ -1705,7 +1724,7 @@ pub fn operational_class_for_request_path(
     result_status: &str,
     failure_kind: Option<&str>,
 ) -> &'static str {
-    let request_kind = classify_token_request_kind(path, body);
+    let request_kind = classify_token_request_kind(path, None, body);
     let counts_business_quota = request_log_counts_business_quota(&request_kind.key, body);
     operational_class_for_token_log(
         &request_kind.key,
@@ -2073,11 +2092,11 @@ pub(crate) fn result_bucket_case_sql(
 }
 
 pub(crate) fn derive_token_request_kind_fallback(
-    _method: &str,
+    method: &str,
     path: &str,
     _query: Option<&str>,
 ) -> TokenRequestKind {
-    classify_token_request_kind(path, None)
+    classify_token_request_kind(path, Some(method), None)
 }
 
 fn normalize_request_kind_field(value: Option<String>) -> Option<String> {
@@ -2164,10 +2183,10 @@ pub fn canonicalize_request_log_request_kind(
             stored_key,
             normalize_request_kind_field(detail),
         )
-        .unwrap_or_else(|| classify_token_request_kind(path, body));
+        .unwrap_or_else(|| classify_token_request_kind(path, None, body));
     }
 
-    let classified = classify_token_request_kind(path, body);
+    let classified = classify_token_request_kind(path, None, body);
     if classified.key == "mcp:unknown-payload" && path == "/mcp" {
         finalize_token_request_kind("POST", path, None, key, label, detail)
     } else {
@@ -2604,7 +2623,7 @@ mod tests {
     #[test]
     fn empty_mcp_payload_is_a_non_billable_keepalive() {
         for body in [Some(&b""[..]), Some(&b" \n\t"[..]), None] {
-            let kind = classify_token_request_kind("/mcp", body);
+            let kind = classify_token_request_kind("/mcp", Some("POST"), body);
             assert_eq!(kind.key, "mcp:keepalive");
             assert_eq!(kind.label, "MCP | keepalive");
             assert!(!request_log_counts_business_quota(&kind.key, body));
@@ -2612,6 +2631,9 @@ mod tests {
                 request_value_bucket_from_kind(&kind.key),
                 RequestValueBucket::Other
             );
+            let delete_kind = classify_token_request_kind("/mcp", Some("DELETE"), body);
+            assert_eq!(delete_kind.key, "mcp:unknown-payload");
+            assert!(request_log_counts_business_quota(&delete_kind.key, body));
             assert_eq!(
                 operational_class_for_token_log(&kind.key, "success", None, false),
                 OPERATIONAL_CLASS_NEUTRAL
@@ -2619,11 +2641,11 @@ mod tests {
         }
 
         assert_eq!(
-            classify_token_request_kind("/mcp", Some(&b"{"[..])).key,
+            classify_token_request_kind("/mcp", Some("POST"), Some(&b"{"[..])).key,
             "mcp:unknown-payload"
         );
         assert_eq!(
-            classify_token_request_kind("/mcp/extra", None).key,
+            classify_token_request_kind("/mcp/extra", None, None).key,
             "mcp:unsupported-path"
         );
         assert!(is_canonical_request_kind_key("mcp:keepalive"));
