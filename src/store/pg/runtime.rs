@@ -223,3 +223,24 @@ fn join_versions(versions: &[i64]) -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::MIGRATOR;
+
+    #[test]
+    fn embedded_migration_versions_are_unique_and_ascending() {
+        let versions = MIGRATOR
+            .migrations
+            .iter()
+            .map(|migration| migration.version)
+            .collect::<Vec<_>>();
+        let mut expected = versions.clone();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(
+            versions, expected,
+            "embedded migrations must have unique, ascending versions"
+        );
+    }
+}
