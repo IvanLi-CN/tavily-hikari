@@ -59,8 +59,9 @@ pub use runtime_logging::{
 };
 pub use store::pg::{PgConfigError, PgStartupPlan, PgStore};
 pub use store::{
-    DbLogStatus, PerfLogScope, emit_low_memory_protection_decision, emit_perf_log,
-    emit_sampled_perf_log, is_transient_write_error,
+    DbLogStatus, PerfLogScope, ScheduledJobRetentionOptions, ScheduledJobRetentionReport,
+    emit_low_memory_protection_decision, emit_perf_log, emit_sampled_perf_log,
+    is_transient_write_error,
 };
 #[doc(hidden)]
 pub use store::{ensure_test_database, test_database_url_with_isolation, with_test_search_path};
@@ -1274,6 +1275,9 @@ pub const REQUEST_LOG_RETENTION_DAYS_MIN: i64 = 0;
 pub const REQUEST_LOG_RETENTION_DAYS_MAX: i64 = 92;
 pub const REQUEST_LOG_RETENTION_MAX_DAYS_DEFAULT: i64 = 32;
 pub const AUTH_TOKEN_LOG_RETENTION_DAYS_DEFAULT: i64 = 92;
+pub const SCHEDULED_JOB_RETENTION_DAYS_DEFAULT: i64 = 30;
+pub const SCHEDULED_JOB_RETENTION_DAYS_MIN: i64 = 7;
+pub const SCHEDULED_JOB_RETENTION_DAYS_MAX: i64 = 365;
 pub const REQUEST_LOG_RETENTION_HEAVY_THRESHOLD_PERCENT_DEFAULT: i64 = 80;
 pub const REQUEST_LOG_RETENTION_HEAVY_THRESHOLD_PERCENT_MIN: i64 = 50;
 pub const REQUEST_LOG_RETENTION_HEAVY_THRESHOLD_PERCENT_MAX: i64 = 150;
@@ -1350,6 +1354,7 @@ const META_KEY_ADMIN_TOTP_FAILURE_COUNT_V1: &str = "admin_totp_failure_count_v1"
 const META_KEY_ADMIN_TOTP_LOCKED_UNTIL_V1: &str = "admin_totp_locked_until_v1";
 const META_KEY_REQUEST_RATE_LIMIT_V1: &str = "request_rate_limit_v1";
 const META_KEY_AUTH_TOKEN_LOG_RETENTION_DAYS_V1: &str = "auth_token_log_retention_days_v1";
+const META_KEY_SCHEDULED_JOB_RETENTION_DAYS_V1: &str = "scheduled_job_retention_days_v1";
 
 static PROCESS_ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 
@@ -1717,6 +1722,45 @@ pub fn normalize_request_log_retention_settings(
 pub fn effective_auth_token_log_retention_days() -> Result<i64, ProxyError> {
     parse_auth_token_log_retention_days_env()
         .map(|value| value.unwrap_or(AUTH_TOKEN_LOG_RETENTION_DAYS_DEFAULT))
+        .map_err(ProxyError::Other)
+}
+
+/// `core.scheduled_jobs` retention in days, clamped to a range that keeps a usable job
+/// history for the admin job list and the job-failure alert feed.
+///
+/// Environment variable: `SCHEDULED_JOB_RETENTION_DAYS` (integer, clamped, never fails).
+pub fn normalize_scheduled_job_retention_days(value: i64) -> Option<i64> {
+    (SCHEDULED_JOB_RETENTION_DAYS_MIN..=SCHEDULED_JOB_RETENTION_DAYS_MAX)
+        .contains(&value)
+        .then_some(value)
+}
+
+fn parse_scheduled_job_retention_days_env() -> Result<Option<i64>, String> {
+    with_process_env_lock(|| match std::env::var("SCHEDULED_JOB_RETENTION_DAYS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let parsed = trimmed
+                .parse::<i64>()
+                .map_err(|err| format!("SCHEDULED_JOB_RETENTION_DAYS must be an integer: {err}"))?;
+            normalize_scheduled_job_retention_days(parsed)
+                .map(Some)
+                .ok_or_else(|| {
+                    format!(
+                        "SCHEDULED_JOB_RETENTION_DAYS must be between \
+                         {SCHEDULED_JOB_RETENTION_DAYS_MIN} and {SCHEDULED_JOB_RETENTION_DAYS_MAX}"
+                    )
+                })
+        }
+        Err(_) => Ok(None),
+    })
+}
+
+pub fn effective_scheduled_job_retention_days() -> Result<i64, ProxyError> {
+    parse_scheduled_job_retention_days_env()
+        .map(|value| value.unwrap_or(SCHEDULED_JOB_RETENTION_DAYS_DEFAULT))
         .map_err(ProxyError::Other)
 }
 

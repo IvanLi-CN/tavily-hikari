@@ -2865,6 +2865,17 @@ impl TavilyProxy {
             .await
     }
 
+    /// Retention for the finished-job log. Only terminal rows past the retention window are
+    /// deleted; the live queue (`queued`/`running`) is never a candidate.
+    pub async fn gc_scheduled_jobs_with_options(
+        &self,
+        options: ScheduledJobRetentionOptions,
+    ) -> Result<ScheduledJobRetentionReport, ProxyError> {
+        self.store()?
+            .delete_old_scheduled_jobs_bounded(self.backend_time.now_ts(), options)
+            .await
+    }
+
     pub async fn linuxdo_user_tag_binding_refresh_wait_secs(&self, max_age_secs: i64) -> i64 {
         let Some(store) = self.key_store.get() else {
             return max_age_secs.max(0);
