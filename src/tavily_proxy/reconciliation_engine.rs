@@ -74,6 +74,51 @@ pub enum ClaimedReconciliationRunOutcome {
 
 pub(crate) struct ReconciliationEngine;
 
+/// What the scheduler knows about the Research channel when the Main run is
+/// claimed. The Main run reserves one bypass request for Research only when
+/// the next automatic slot can actually serve Research (`BypassReserved`);
+/// when the current turn already belongs to Research (`OwnedByResearch`) the
+/// follow-up path itself is the Research-respecting continuation. Every other
+/// state leaves the second request usable for Main candidates, so a 20-second
+/// budget is not spent on a single slow candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ReconciliationResearchChannel {
+    NotQueued,
+    BypassReserved,
+    OwnedByResearch,
+}
+
+impl ReconciliationResearchChannel {
+    pub(crate) fn bypass_reserves_research_followup(self) -> bool {
+        matches!(self, Self::BypassReserved | Self::OwnedByResearch)
+    }
+}
+
+/// Whether a claimed Main run may reuse its fairness slot for a second candidate.
+///
+/// The follow-up is the bypass Research needs when a ready drain is queued
+/// (`BypassReserved`); with no Research waiting it must serve a second Main
+/// candidate, otherwise one slow key spends the whole remote window.
+pub(crate) fn main_followup_allowed(
+    has_turn: bool,
+    research_channel: ReconciliationResearchChannel,
+) -> bool {
+    !(has_turn && research_channel.bypass_reserves_research_followup())
+}
+
+/// Admission and channel facts the scheduler owns for one claimed run. Keeping
+/// them together keeps the run entry points readable as the scheduler learns
+/// more about the lanes it is sharing.
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct ReconciliationRunSchedule<'a> {
+    pub remote_attempt_admission: Option<&'a Arc<RemoteAttemptAdmissionController>>,
+    pub reconciliation_turn: Option<&'a crate::ReconciliationTurn>,
+    pub research_channel: ReconciliationResearchChannel,
+    pub manual_remote_attempt: bool,
+}
+
 #[derive(Clone, Copy)]
 struct ReconciliationRemoteBudget {
     main_remote_deadline: std::time::Instant,
@@ -217,6 +262,9 @@ struct ReconciliationRemoteAttemptContext<'a> {
     try_remote_attempt: bool,
     allow_main_followup: bool,
     attempt_deadline: Option<std::time::Instant>,
+    /// Lower ceiling for a single outbound request. Unset means the shipped
+    /// per-request timeout applies.
+    request_timeout_ceiling: Option<std::time::Duration>,
 }
 
 /// A stable, non-sensitive classification for failures before a reconciliation
@@ -273,21 +321,37 @@ impl TransportFailureKind {
     }
 }
 
+/// One candidate attempt may reach the wire twice: the proxy sender runs its
+/// plan and then the direct fallback. A candidate's share of the remote window
+/// is therefore split across both sends.
+const RECONCILIATION_ATTEMPT_SENDS: u32 = 2;
+
 impl ReconciliationRemoteAttemptContext<'_> {
     fn deadline_remaining(self) -> Option<std::time::Duration> {
         self.attempt_deadline
             .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
     }
 
+    /// Wire timeout for one HTTP send. The proxy sender may retry one candidate
+    /// through its direct fallback, so a slot is split across both sends to keep
+    /// the whole attempt inside the candidate's share of the remote window.
     fn request_timeout(self) -> std::time::Duration {
-        self.attempt_deadline
-            .map(|deadline| {
-                deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .min(std::time::Duration::from_secs(QUOTA_SYNC_FETCH_TIMEOUT_SECS))
+        self.slot_remaining()
+            .map(|remaining| {
+                (remaining / RECONCILIATION_ATTEMPT_SENDS)
                     .max(std::time::Duration::from_millis(1))
             })
             .unwrap_or_else(|| std::time::Duration::from_secs(QUOTA_SYNC_FETCH_TIMEOUT_SECS))
+    }
+
+    fn slot_remaining(self) -> Option<std::time::Duration> {
+        let ceiling = self.request_timeout_ceiling?;
+        Some(
+            self.attempt_deadline
+                .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap_or(ceiling)
+                .min(ceiling),
+        )
     }
 
     fn with_attempt_deadline(self, deadline: std::time::Instant) -> Self {
@@ -297,18 +361,24 @@ impl ReconciliationRemoteAttemptContext<'_> {
         }
     }
 
-    fn with_main_followup(self) -> Self {
+    /// One candidate's share of the remaining remote window. The split keeps
+    /// the run able to reach another candidate, so a slow upstream key cannot
+    /// hold the sole admission slot for the whole budget.
+    fn with_request_timeout(self, timeout: std::time::Duration) -> Self {
         Self {
-            allow_main_followup: true,
+            request_timeout_ceiling: Some(timeout),
             ..self
         }
     }
 
-    fn with_main_followup_if(self, allow: bool) -> Self {
-        if allow {
-            self.with_main_followup()
-        } else {
-            self
+    /// Whether a second Main request may reuse this run's fairness slot. The
+    /// scheduler decides once, when the run is claimed: the follow-up is only
+    /// useful when no ready Research drain is waiting for the next automatic
+    /// slot.
+    fn with_main_followup(self, allow: bool) -> Self {
+        Self {
+            allow_main_followup: allow,
+            ..self
         }
     }
 
@@ -322,10 +392,7 @@ impl ReconciliationRemoteAttemptContext<'_> {
         }
         let acquire = async {
             match (self.reconciliation_turn, self.remote_attempt_admission) {
-                (Some(turn), _)
-                    if self.allow_main_followup
-                        && turn.kind() == crate::ReconciliationTurnKind::Main =>
-                {
+                (Some(turn), _) if self.allow_main_followup => {
                     turn.acquire_followup_attempt().await.map(Some)
                 }
                 (Some(turn), _) => turn.acquire_attempt().await.map(Some),
@@ -573,10 +640,15 @@ impl ReconciliationEngine {
         usage_base: &str,
         job_id: i64,
         claim_generation: i64,
-        remote_attempt_admission: Option<Arc<RemoteAttemptAdmissionController>>,
-        reconciliation_turn: Option<crate::ReconciliationTurn>,
-        manual_remote_attempt: bool,
+        owned_admission: Option<Arc<RemoteAttemptAdmissionController>>,
+        turn: Option<crate::ReconciliationTurn>,
+        schedule: ReconciliationRunSchedule<'_>,
     ) -> Result<ClaimedReconciliationRunOutcome, ProxyError> {
+        let ReconciliationRunSchedule {
+            research_channel,
+            manual_remote_attempt,
+            ..
+        } = schedule;
         let proxy = proxy.clone();
         let finalization_proxy = proxy.clone();
         let usage_base = usage_base.to_string();
@@ -606,9 +678,14 @@ impl ReconciliationEngine {
                 .run_upstream_reconciliation_once_inner(
                     &usage_base,
                     Some((job_id, claim_generation)),
-                    remote_attempt_admission,
-                    reconciliation_turn.as_ref(),
-                    manual_remote_attempt,
+                    ReconciliationRunSchedule {
+                        // The run owns the controller and the turn while it is
+                        // claimed, so the inner schedule points at those.
+                        remote_attempt_admission: owned_admission.as_ref(),
+                        reconciliation_turn: turn.as_ref(),
+                        research_channel,
+                        manual_remote_attempt,
+                    },
                 )
                 .await
         })
@@ -669,6 +746,27 @@ impl ReconciliationEngine {
             err,
             ProxyError::Other(message) if message == Self::REMOTE_REQUEST_DEADLINE_ERROR
         )
+    }
+
+    /// Share of the remaining remote window for one outbound request.
+    ///
+    /// A run can make at most [`Self::MAX_REMOTE_ATTEMPTS`] requests, so the
+    /// first request may only spend the window beyond one shipped per-request
+    /// timeout. The remainder is what a second candidate can still use, while
+    /// the last request may spend everything that is left.
+    /// `None` means the window cannot fund a request at all.
+    fn remote_attempt_timeout(remote_remaining: std::time::Duration) -> Option<std::time::Duration> {
+        (!remote_remaining.is_zero()).then(|| {
+            let reserved_follow_up = std::time::Duration::from_secs(QUOTA_SYNC_FETCH_TIMEOUT_SECS);
+            let share = remote_remaining.saturating_sub(reserved_follow_up);
+            // Below the follow-up reserve the remainder itself caps this
+            // request; there is nothing left to protect.
+            if share.is_zero() {
+                remote_remaining
+            } else {
+                share.min(reserved_follow_up)
+            }
+        })
     }
 
     fn is_remote_request_timeout(err: &ProxyError) -> bool {
@@ -738,7 +836,7 @@ impl TavilyProxy {
         claim_generation: i64,
         remote_attempt_admission: Option<Arc<RemoteAttemptAdmissionController>>,
         reconciliation_turn: Option<crate::ReconciliationTurn>,
-        manual_remote_attempt: bool,
+        schedule: ReconciliationRunSchedule<'_>,
     ) -> Result<ClaimedReconciliationRunOutcome, ProxyError> {
         ReconciliationEngine::run_claimed(
             self,
@@ -747,7 +845,7 @@ impl TavilyProxy {
             claim_generation,
             remote_attempt_admission,
             reconciliation_turn,
-            manual_remote_attempt,
+            schedule,
         )
         .await
     }
@@ -760,7 +858,8 @@ mod reconciliation_engine_tests {
     use crate::{ProxyError, TavilyProxy};
 
     use super::{
-        ReconciliationEngine, ReconciliationOutcome, TransportFailureKind,
+        ReconciliationEngine, ReconciliationOutcome, ReconciliationRemoteAttemptContext,
+        ReconciliationResearchChannel, TransportFailureKind, main_followup_allowed,
         should_emit_reconciliation_summary_at,
     };
 
@@ -809,6 +908,83 @@ mod reconciliation_engine_tests {
             2,
             "a remote attempt must leave a durable finalization reserve"
         );
+    }
+
+    #[test]
+    fn a_first_request_reserves_one_timeout_for_the_follow_up() {
+        use std::time::Duration;
+
+        // A fresh run keeps one shipped per-request timeout for a second
+        // candidate, so a slow key cannot hold the slot for the whole window.
+        assert_eq!(
+            ReconciliationEngine::remote_attempt_timeout(Duration::from_secs(14)),
+            Some(Duration::from_secs(14 - crate::QUOTA_SYNC_FETCH_TIMEOUT_SECS))
+        );
+        // Once the remainder is below one timeout the request is cut at that
+        // remainder instead of running past the window.
+        assert_eq!(
+            ReconciliationEngine::remote_attempt_timeout(Duration::from_secs(3)),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            ReconciliationEngine::remote_attempt_timeout(Duration::from_millis(250)),
+            Some(Duration::from_millis(250))
+        );
+        // An exhausted window funds no request at all.
+        assert_eq!(
+            ReconciliationEngine::remote_attempt_timeout(Duration::ZERO),
+            None
+        );
+    }
+
+    #[test]
+    fn a_slot_is_shared_by_the_plan_and_its_direct_fallback() {
+        use std::time::Duration;
+
+        let slot = std::time::Instant::now() + Duration::from_secs(10);
+        let context = ReconciliationRemoteAttemptContext {
+            remote_attempt_admission: None,
+            reconciliation_turn: None,
+            manual_remote_attempt: false,
+            try_remote_attempt: false,
+            allow_main_followup: false,
+            attempt_deadline: Some(slot),
+            request_timeout_ceiling: Some(Duration::from_secs(10)),
+        };
+        // The proxy sender may reach the wire twice inside one attempt, so each
+        // wire send gets half the slot rather than the whole slot each.
+        let wire = context.request_timeout();
+        assert!(wire >= Duration::from_secs(4) && wire <= Duration::from_secs(5), "{wire:?}");
+        assert_eq!(context.slot_remaining().map(|r| r <= Duration::from_secs(10)), Some(true));
+    }
+
+    #[test]
+    fn research_bypass_is_reserved_only_for_reachable_research_slots() {
+        use crate::ReconciliationResearchChannel;
+
+        assert!(!ReconciliationResearchChannel::NotQueued.bypass_reserves_research_followup());
+        assert!(ReconciliationResearchChannel::BypassReserved.bypass_reserves_research_followup());
+        assert!(ReconciliationResearchChannel::OwnedByResearch.bypass_reserves_research_followup());
+    }
+
+    #[test]
+    fn main_followup_serves_a_second_candidate_unless_research_holds_the_bypass() {
+        // No Research waiting: the second request belongs to a second Main candidate.
+        assert!(main_followup_allowed(
+            true,
+            ReconciliationResearchChannel::NotQueued
+        ));
+        // A ready drain the bypass serves keeps that request for Research.
+        assert!(!main_followup_allowed(
+            true,
+            ReconciliationResearchChannel::BypassReserved
+        ));
+        // Without a claimed turn the follow-up path is not taken at all; the flag must
+        // not block the ordinary admission path.
+        assert!(main_followup_allowed(
+            false,
+            ReconciliationResearchChannel::BypassReserved
+        ));
     }
 
     #[test]

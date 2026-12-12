@@ -685,10 +685,34 @@ impl TavilyProxy {
         &self,
         usage_base: &str,
     ) -> Result<i64, ProxyError> {
+        self.run_upstream_reconciliation_once_with_research_channel(
+            usage_base,
+            ReconciliationResearchChannel::NotQueued,
+        )
+        .await
+    }
+
+    /// The scheduler's channel view is the only thing a one-shot run cannot
+    /// observe on its own. Every other caller keeps the shipped default.
+    #[doc(hidden)]
+    pub async fn run_upstream_reconciliation_once_with_research_channel(
+        &self,
+        usage_base: &str,
+        research_channel: ReconciliationResearchChannel,
+    ) -> Result<i64, ProxyError> {
         let deadline = std::time::Instant::now() + ReconciliationEngine::ONE_SHOT_ADMISSION_WAIT;
         loop {
             match self
-                .run_upstream_reconciliation_once_inner(usage_base, None, None, None, false)
+                .run_upstream_reconciliation_once_inner(
+                    usage_base,
+                    None,
+                    ReconciliationRunSchedule {
+                        remote_attempt_admission: None,
+                        reconciliation_turn: None,
+                        research_channel,
+                        manual_remote_attempt: false,
+                    },
+                )
                 .await?
             {
                 ClaimedReconciliationRunOutcome::Completed {
@@ -783,7 +807,12 @@ impl TavilyProxy {
             claim_generation,
             remote_attempt_admission,
             None,
-            false,
+            ReconciliationRunSchedule {
+                remote_attempt_admission: None,
+                reconciliation_turn: None,
+                research_channel: ReconciliationResearchChannel::NotQueued,
+                manual_remote_attempt: false,
+            },
         )
         .await
     }
@@ -792,23 +821,34 @@ impl TavilyProxy {
         &self,
         usage_base: &str,
         claimed_job: Option<(i64, i64)>,
-        remote_attempt_admission: Option<Arc<RemoteAttemptAdmissionController>>,
-        reconciliation_turn: Option<&crate::ReconciliationTurn>,
-        manual_remote_attempt: bool,
+        schedule: ReconciliationRunSchedule<'_>,
     ) -> Result<ClaimedReconciliationRunOutcome, ProxyError> {
+        let ReconciliationRunSchedule {
+            remote_attempt_admission,
+            reconciliation_turn,
+            research_channel,
+            manual_remote_attempt,
+        } = schedule;
         let started_at = std::time::Instant::now();
+        // Bind the scheduler's channel view once. A queued Research drain that the
+        // bypass serves keeps the second request for Research; with no Research
+        // waiting, that request belongs to a second Main candidate so a slow key
+        // cannot spend the whole window.
+        let main_followup =
+            main_followup_allowed(reconciliation_turn.is_some(), research_channel);
         // SQLite operation telemetry has no PostgreSQL counterpart; the metric
         // stays absent and the reported delta collapses to zero.
         let remote_attempt_metrics_started = remote_attempt_admission
             .as_ref()
             .map(|controller| controller.metrics());
         let remote_attempt_context = ReconciliationRemoteAttemptContext {
-            remote_attempt_admission: remote_attempt_admission.as_ref(),
+            remote_attempt_admission,
             reconciliation_turn,
             manual_remote_attempt,
             try_remote_attempt: false,
-            allow_main_followup: false,
+            allow_main_followup: main_followup,
             attempt_deadline: None,
+            request_timeout_ceiling: None,
         };
         // A PostgreSQL deployment has no single-writer pool to admit against, so the SQLite
         // bulk permit that used to gate candidate preparation here has no analogue.
@@ -1139,32 +1179,40 @@ impl TavilyProxy {
         // Research into a precondition for main settlement: reserve
         // conservatively and select the full sweep only after main durable
         // finalization.
+        //
+        // The reserve only buys a second outbound request for Research when the
+        // scheduler reports that the next automatic slot can serve Research.
+        // When that slot belongs to Main, spending one request on a single
+        // candidate and keeping the other for a sweep that will never run
+        // starves both lanes inside the same budget.
         let mut research_reservation_read_budget_deferred = false;
-        let research_reservation_required = claimed_job.is_none() && match self
-            .store()?
-            .has_due_upstream_reconciliation_research()
-            .await
-        {
-            Ok(due) => due,
-            Err(err) if ReconciliationEngine::projection_read_budget_is_deferred(&err) => {
-                research_reservation_read_budget_deferred = true;
-                tracing::debug!(
-                    component = "reconciliation",
-                    event = "research_reservation_unknown",
-                    "Research eligibility could not be read before main settlement; retaining the bounded reserve"
-                );
-                true
-            }
-            Err(err) if is_transient_write_error(&err) => {
-                tracing::debug!(
-                    component = "reconciliation",
-                    event = "research_reservation_unknown",
-                    "Research eligibility could not be read before main settlement; retaining the bounded reserve"
-                );
-                true
-            }
-            Err(err) => return Err(err),
-        };
+        let research_reservation_required = claimed_job.is_none()
+            && research_channel.bypass_reserves_research_followup()
+            && match self
+                .store()?
+                .has_due_upstream_reconciliation_research()
+                .await
+            {
+                Ok(due) => due,
+                Err(err) if ReconciliationEngine::projection_read_budget_is_deferred(&err) => {
+                    research_reservation_read_budget_deferred = true;
+                    tracing::debug!(
+                        component = "reconciliation",
+                        event = "research_reservation_unknown",
+                        "Research eligibility could not be read before main settlement; retaining the bounded reserve"
+                    );
+                    true
+                }
+                Err(err) if is_transient_write_error(&err) => {
+                    tracing::debug!(
+                        component = "reconciliation",
+                        event = "research_reservation_unknown",
+                        "Research eligibility could not be read before main settlement; retaining the bounded reserve"
+                    );
+                    true
+                }
+                Err(err) => return Err(err),
+            };
         if std::time::Instant::now() >= candidate_hydration_deadline {
             let defer_reason = if research_reservation_read_budget_deferred {
                 "projection_read_budget"
@@ -1193,6 +1241,7 @@ impl TavilyProxy {
             backlog_lane_budget,
             candidate_recent_count = recent_candidate_count,
             candidate_backlog_count = backlog_candidate_count,
+            research_channel = ?research_channel,
             research_polled_count = 0_i64,
             research_terminal_count = 0_i64,
             research_pending_count = 0_i64,
@@ -1342,7 +1391,18 @@ impl TavilyProxy {
                     };
                     let remote_remaining = main_remote_deadline
                         .saturating_duration_since(std::time::Instant::now());
-                    let request_timeout = Duration::from_secs(QUOTA_SYNC_FETCH_TIMEOUT_SECS);
+                    // The first request may only use the part of the window the
+                    // second one cannot use: it reserves the shipped per-request
+                    // timeout for the follow-up so one slow candidate cannot
+                    // hold the admission slot for the whole budget. The last
+                    // request may use everything that remains.
+                    let Some(request_timeout) =
+                        ReconciliationEngine::remote_attempt_timeout(remote_remaining)
+                    else {
+                        main_remote_budget_deferred = true;
+                        budget_exhausted = true;
+                        break;
+                    };
                     if remote_remaining < request_timeout {
                         main_remote_budget_deferred = true;
                         budget_exhausted = true;
@@ -1386,10 +1446,11 @@ impl TavilyProxy {
                         attempted_candidate_count += 1;
                         candidate_attempted = true;
                     }
-                    let allow_main_followup = remote_request_count > 0
-                        && reconciliation_turn
-                            .map(|turn| turn.allows_main_followup())
-                            .unwrap_or(true);
+                    // The follow-up keeps this run's slot for a second
+                    // candidate. Research gets that slot back while the
+                    // scheduler still owns a reachable Research reservation,
+                    // so the bypass or the next automatic turn can serve it.
+                    let allow_main_followup = remote_request_count > 0 && main_followup;
                     remote_request_started = true;
                     if remote_request_count == 0 {
                         first_remote_ms = Some(
@@ -1405,7 +1466,8 @@ impl TavilyProxy {
                             &mut reservation,
                             remote_attempt_context
                                 .with_attempt_deadline(main_remote_deadline)
-                                .with_main_followup_if(allow_main_followup),
+                                .with_main_followup(allow_main_followup)
+                                .with_request_timeout(request_timeout),
                         )
                         .await;
                     let request_started = usage_result
@@ -1447,14 +1509,28 @@ impl TavilyProxy {
                             break;
                         }
                         Err((err, retry_after, _))
-                            if matches!(&err, ProxyError::Http(error) if error.is_timeout()) =>
+                            if ReconciliationEngine::is_remote_request_timeout(&err) =>
                         {
-                            transport_failure_windows += 1;
+                            // A request cut short by its own window is a
+                            // transport failure for this candidate only. A
+                            // timeout before the request left this process
+                            // stays an admission defer. Later candidates keep
+                            // the rest of the remote budget either way.
+                            if request_started {
+                                transport_failure_windows += 1;
+                            } else {
+                                remote_attempt_limit_reached = true;
+                                main_remote_budget_deferred = true;
+                            }
                             last_transport_kind = Some(TransportFailureKind::Timeout.as_str());
                             retry_reason = Some("transport_failure".to_string());
                             retry_key_id = Some(key_id.clone());
                             retry_outcome = Some(ReconciliationOutcome::TransportFailure);
-                            retry_at = retry_after;
+                            retry_at = if remote_attempt_limit_reached {
+                                None
+                            } else {
+                                retry_after
+                            };
                             break;
                         }
                         Ok(usage) => {

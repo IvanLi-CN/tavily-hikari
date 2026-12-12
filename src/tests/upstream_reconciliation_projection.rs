@@ -286,6 +286,98 @@ async fn reconciliation_research_selector_rotates_with_a_claim_fenced_cursor() {
 }
 
 #[tokio::test]
+async fn reconciliation_reaches_two_candidates_inside_one_remote_window() {
+    let db_path = reconciliation_test_db_path();
+    let db_string = db_path.to_string_lossy().to_string();
+    let now = local_ts(2026, 7, 15, 12, 0);
+    let (backend_time, _) = BackendTime::manual_from_ts(now);
+    let proxy = TavilyProxy::with_options_and_time(
+        vec!["tvly-reconciliation-two-candidates"],
+        "http://127.0.0.1:9",
+        &db_string,
+        TavilyProxyOptions::from_database_path(&db_string),
+        backend_time,
+    )
+    .await
+    .expect("create proxy");
+    let mut settings = proxy.get_system_settings().await.expect("load settings");
+    settings.upstream_project_id_mode = UpstreamProjectIdMode::AccessToken;
+    settings.api_rebalance_enabled = true;
+    settings.api_rebalance_percent = 100;
+    settings.rebalance_mcp_enabled = true;
+    settings.rebalance_mcp_session_percent = 100;
+    proxy
+        .set_system_settings(&settings)
+        .await
+        .expect("save compare-only settings");
+    let key_id = proxy
+        .add_or_undelete_key("tvly-reconciliation-two-candidates")
+        .await
+        .expect("create reconciliation key");
+    for token_id in ["first-candidate-token", "second-candidate-token"] {
+        sqlx::query(
+            r#"
+            INSERT INTO upstream_reconciliation_usage (
+                token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
+                request_count, first_used_at, last_used_at, updated_at, settlement_mode
+            ) VALUES ($1, $2, '2026-07-15/S1', $3, $4, $5, $6, 1, $7, $8, $9, 'shadow')
+            "#,
+        )
+        .bind(token_id)
+        .bind(&key_id)
+        .bind(format!("project-{token_id}"))
+        .bind(format!("token:{token_id}"))
+        .bind(now - 4_000)
+        .bind(now - 900)
+        .bind(now - 1_000)
+        .bind(now - 900)
+        .bind(now - 900)
+        .execute(proxy.key_store.pg().expect("pg pool"))
+        .await
+        .expect("seed reconciliation usage");
+    }
+    let usage_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let usage_hits_for_route = Arc::clone(&usage_hits);
+    let app = Router::new().route(
+        "/usage",
+        get(move || {
+            let usage_hits = Arc::clone(&usage_hits_for_route);
+            async move {
+                usage_hits.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({ "key": { "usage": 0 } }))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind reconciliation upstream");
+    let addr = listener
+        .local_addr()
+        .expect("read reconciliation upstream address");
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .await
+            .expect("serve reconciliation upstream");
+    });
+
+    assert_eq!(
+        proxy
+            .run_upstream_reconciliation_once(&format!("http://{addr}"))
+            .await
+            .expect("run reconciliation over two candidates"),
+        2
+    );
+    assert_eq!(
+        usage_hits.load(Ordering::SeqCst),
+        2,
+        "both candidates must reach the upstream inside a single run"
+    );
+
+    drop(proxy);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
 async fn reconciliation_due_research_uses_reserved_budget_after_a_slow_main_attempt() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
@@ -390,7 +482,8 @@ async fn reconciliation_due_research_uses_reserved_budget_after_a_slow_main_atte
                 let usage_hits = Arc::clone(&usage_hits_for_route);
                 async move {
                     usage_hits.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(8_500)).await;
+                    // Slower than this candidate's share of the remote window.
+                    tokio::time::sleep(Duration::from_millis(9_500)).await;
                     Json(serde_json::json!({ "key": { "usage": 0 } }))
                 }
             }),
@@ -419,32 +512,48 @@ async fn reconciliation_due_research_uses_reserved_budget_after_a_slow_main_atte
 
     assert_eq!(
         proxy
-            .run_upstream_reconciliation_once(&format!("http://{addr}"))
+            .run_upstream_reconciliation_once_with_research_channel(
+                &format!("http://{addr}"),
+                crate::ReconciliationResearchChannel::BypassReserved,
+            )
             .await
             .expect("run reconciliation with a slow main attempt"),
         0
     );
+    // The candidate is bounded by its share of the remote window, so the slow
+    // upstream is cut and recorded as a retryable main wait instead of
+    // consuming the whole run. The proxy sender may use one direct fallback
+    // inside that same bounded attempt, so the upstream sees the attempt's
+    // wire sends rather than an unbounded retry loop.
     assert!(
         (1..=2).contains(&usage_hits.load(Ordering::SeqCst)),
-        "one eligible main candidate may use the existing bounded HTTP retry path"
+        "a slow main candidate must stay inside one bounded attempt"
     );
+    let slow_settlement: (String, Option<String>, i64) = sqlx::query_as(
+        "SELECT status, degraded_reason, attempt_count FROM core.upstream_reconciliation_settlements WHERE settlement_key = 'v1:slow-main-token:2026-07-15/S1'",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read slow main settlement");
+    assert_eq!(slow_settlement.0, "waiting");
+    assert_eq!(slow_settlement.2, 1);
+    let slow_work: (i64, i64, i64, Option<String>) = sqlx::query_as(
+        "SELECT work_generation, completed_generation, transport_failure_streak, last_outcome FROM core.upstream_reconciliation_work WHERE token_id = 'slow-main-token' AND period_code = '2026-07-15/S1'",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read slow main work");
+    assert!(
+        slow_work.1 < slow_work.0,
+        "a cut candidate keeps its work incomplete for the next run"
+    );
+    assert_eq!(slow_work.2, 1);
+    assert_eq!(slow_work.3.as_deref(), Some("transport_failure"));
     assert_eq!(
         research_hits.load(Ordering::SeqCst),
         1,
         "a due research item must receive its reserved request window after the durable main retry"
     );
-    let main_work: (i64, i64, String) = sqlx::query_as(
-        r#"
-        SELECT work_generation, completed_generation, last_outcome
-        FROM upstream_reconciliation_work
-        WHERE token_id = 'slow-main-token' AND period_code = '2026-07-15/S1'
-        "#,
-    )
-    .fetch_one(proxy.key_store.pg().expect("pg pool"))
-    .await
-    .expect("read retryable main work");
-    assert!(main_work.1 < main_work.0);
-    assert_eq!(main_work.2, "transport_failure");
     let research_terminal_at: Option<i64> = sqlx::query_scalar(
         "SELECT terminal_at FROM upstream_reconciliation_research WHERE request_id = 'reserved-research-request'",
     )

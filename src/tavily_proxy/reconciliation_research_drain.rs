@@ -331,6 +331,7 @@ impl TavilyProxy {
             try_remote_attempt: true,
             allow_main_followup: false,
             attempt_deadline: Some(request_deadline),
+            request_timeout_ceiling: None,
         };
         let result = self
             .fetch_upstream_research_poll(
