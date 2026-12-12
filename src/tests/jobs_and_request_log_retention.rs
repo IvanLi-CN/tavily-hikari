@@ -2250,6 +2250,8 @@ async fn request_logs_gc_resumes_body_scan_after_unexpired_scan_limit() {
         .await
         .expect("run resumed request logs gc");
     assert_eq!(second_report.cleaned_request_log_bodies, 1);
+    // The unexpired debug bodies keep the body cursor retained for `restart_at`, so the resumed
+    // pass ends as a continuation. It must not read as zero progress.
     assert!(second_report.completed);
     assert!(!second_report.has_more);
 
@@ -2422,11 +2424,11 @@ async fn request_logs_gc_continues_when_body_scan_only_advances_cursor() {
         .await
         .expect("run multi-batch request logs gc");
     assert_eq!(report.cleaned_request_log_bodies, 1);
-    assert!(
-        report.completed,
-        "expected the final cursor pass to complete: {report:?}"
-    );
-    assert!(!report.has_more);
+    // The unexpired debug bodies keep the retained window open, so the scan may only advance.
+    assert!(report.body_scan_cursor_advanced);
+    assert!(report.has_more);
+    assert!(!report.completed);
+    assert_ne!(report.progress_status, "incomplete_zero_progress");
     assert!(report.unique_retention_users == 1 && report.retention_context_cache_hits >= 63);
 
     let cleaned_body: Option<Vec<u8>> =
@@ -2519,8 +2521,11 @@ async fn request_logs_gc_preserves_cursor_until_retained_bodies_expire() {
         .await
         .expect("run request logs gc over retained bodies");
     assert_eq!(report.cleaned_request_log_bodies, 0);
-    assert!(report.completed);
-    assert!(!report.has_more);
+    // The cursor is retained for the retained window, so the pass is a continuation that only
+    // waits on `restart_at`; it must not read as zero progress.
+    assert!(!report.completed);
+    assert!(report.has_more);
+    assert_eq!(report.progress_status, "waiting_restart");
 
     let cursor = proxy
         .key_store
@@ -2552,8 +2557,14 @@ async fn request_logs_gc_preserves_cursor_until_retained_bodies_expire() {
         .await
         .expect("run request logs gc before retained bodies expire");
     assert_eq!(second_report.cleaned_request_log_bodies, 0);
-    assert!(second_report.completed);
-    assert!(!second_report.has_more);
+    // Retained bodies keep the window open, so the scan stays parked at the boundary and only
+    // waits for `restart_at`; that is a quiescent state, not zero progress.
+    assert!(!second_report.completed);
+    assert!(second_report.has_more);
+    assert_eq!(second_report.progress_status, "waiting_restart");
+    // Retained bodies keep the window open, so the scan stays parked at the boundary and only
+    // waits for `restart_at`; that is a quiescent state, not zero progress.
+    assert_eq!(second_report.progress_status, "waiting_restart");
     let next_cursor = proxy
         .key_store
         .get_meta_string("request_log_body_gc_cursor_v1")
