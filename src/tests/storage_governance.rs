@@ -20,13 +20,11 @@ const GOVERNED_TABLES: &[&str] = &[
     "core.scheduled_jobs",
 ];
 
+/// Indexes 0016 retires. The effect-code keys on both log tables stay: they are the only keys
+/// that carry the effect column next to the time ordering the admin log pages filter and sort by.
 const DROPPED_INDEXES: &[&str] = &[
     "idx_account_usage_rollup_lookup",
-    "idx_token_logs_binding_effect_time",
-    "idx_token_logs_selection_effect_time",
     "idx_forward_proxy_attempts_proxy_time",
-    "idx_request_logs_binding_effect_time",
-    "idx_request_logs_selection_effect_time",
 ];
 
 async fn governed_pool() -> Option<sqlx::PgPool> {

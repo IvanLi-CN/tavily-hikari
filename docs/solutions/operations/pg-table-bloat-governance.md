@@ -28,8 +28,10 @@ normal startup gate and does two things:
   `vacuum = 5000 + 2 %`, `insert = 20000 + 5 %`, `analyze = 5000 + 2 %`.
 
 Nothing else about those tables changes. The drops take `ACCESS EXCLUSIVE` only for the catalog
-update; they neither rewrite nor scan a table, and they reclaim relation bytes at commit while the
-filesystem keeps the freed blocks until the relation is rewritten.
+update; they neither rewrite nor scan a table. Dropping an index unlinks its relation file at
+commit, so the index bytes `pg_relation_size` reported for it are returned to the filesystem then;
+no rewrite is required to release them. The rewrite step below is only about bloat inside the
+surviving relations.
 
 ## Current production shape (read-only observation, 2026-12)
 
@@ -55,24 +57,21 @@ SELECT schemaname, relname, indexrelname, idx_scan, idx_tup_read,
   FROM pg_stat_user_indexes
  WHERE indexrelname IN (
    'idx_account_usage_rollup_lookup',
-   'idx_token_logs_binding_effect_time',
-   'idx_token_logs_selection_effect_time',
-   'idx_forward_proxy_attempts_proxy_time',
-   'idx_request_logs_key_effect_time',
-   'idx_request_logs_binding_effect_time',
-   'idx_request_logs_selection_effect_time'
+   'idx_forward_proxy_attempts_proxy_time'
  );
 ```
 
 - `idx_scan = 0` since `pg_stat_database.stats_reset` is a clean green light.
-- Non-zero `idx_scan` on `idx_request_logs_key_effect_time`, `idx_token_logs_*_effect_time` or
-  `idx_forward_proxy_attempts_proxy_time` means a plan did use it. Before proceeding, check
-  `pg_stat_statements` for the query behind those plans and confirm it still has an equivalent key
-  (for the effect keys: `(code, created_at DESC, id DESC)`; for the proxy attempts:
-  `(occurred_at, proxy_key)`). If no equivalent remains, remove that one DROP from a follow-up
-  migration instead of accepting the regression.
+- Non-zero `idx_scan` on `idx_forward_proxy_attempts_proxy_time` means a plan did use it. Before
+  proceeding, check `pg_stat_statements` for the query behind that plan and confirm the surviving
+  `idx_forward_proxy_attempts_time_proxy (occurred_at, proxy_key)` serves it. If not, remove that
+  DROP from a follow-up migration instead of accepting the regression.
 - `idx_account_usage_rollup_lookup` is an exact duplicate of the primary key
   `(user_id, metric_kind, bucket_kind, bucket_start)`; `idx_scan` there is irrelevant.
+- The effect-code keys on both log tables are **not** dropped. They lead with a real column
+  (`token_id` on `core.auth_token_logs`, the effect code itself on `observability.request_logs`)
+  next to the `created_at DESC, id DESC` ordering the admin log pages already filter and sort by,
+  and no surviving key carries both the effect column and that ordering.
 
 If a machine restarted recently, `idx_scan` counters start at the restart. Read
 `pg_stat_database.stats_reset` first and treat a young counter as no evidence either way.
@@ -115,11 +114,15 @@ in the tables' existing composite keys, so treat the drops as a write-amplificat
 guaranteed multi-gigabyte reclaim. Cluster-wide `pg_relation_size` shrinks at commit; the
 filesystem only sees it after step 4.
 
-Rewrites (step 4): a fully compacted rewrite returns at most `heap + indexes - live`. Against the
-table above, the ceiling is roughly 5.3 GB for `forward_proxy_attempts`, 4.1 GB for
-`auth_token_logs` and 3.5 GB for `account_usage_rollup_buckets`; the dead-row share alone is under
-1 GB of that. With 31 GB free and a peak requirement of about one table's size per rewrite, one
-table at a time is safe; running two concurrently is not.
+Rewrites (step 4): a rewrite returns `current total - compacted total`, which nothing can predict
+before the rewrite runs; the tables' current totals (5.3 GB / 4.1 GB / 3.5 GB) are an upper bound,
+not an estimate. What each table actually has to give back differs:
+
+- `auth_token_logs` and `account_usage_rollup_buckets` carry hundreds of thousands of dead tuples,
+  so their heap rewrite is the bulk of the gain.
+- `forward_proxy_attempts` reports `dead = 0` and sets no `fillfactor`, so its heap rewrite returns
+  close to nothing; the measurable gain there is rebuilding its surviving bloated indexes. With 31 GB free and a peak requirement of about one table's size per rewrite, one
+  table at a time is safe; running two concurrently is not.
 
 Risks:
 

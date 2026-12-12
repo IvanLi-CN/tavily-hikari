@@ -60,8 +60,15 @@ DROP INDEX IF EXISTS core.idx_account_usage_rollup_lookup;
 -- Evidence required before dropping on a live database: `idx_scan = 0` in
 -- `pg_stat_user_indexes` since the last stats reset, and no plan in
 -- `pg_stat_statements` planned through either key.
-DROP INDEX IF EXISTS core.idx_token_logs_binding_effect_time;
-DROP INDEX IF EXISTS core.idx_token_logs_selection_effect_time;
+-- NOT DROPPED, and must not be without a replacement: the `auth_token_logs` effect keys lead
+-- with `token_id`, not with a constant column.
+--   idx_token_logs_binding_effect_time   (token_id, binding_effect_code,   created_at DESC, id DESC)
+--   idx_token_logs_selection_effect_time (token_id, selection_effect_code, created_at DESC, id DESC)
+-- The surviving `idx_token_logs_token_time (token_id, created_at DESC, id DESC)` lacks the effect
+-- column, so it cannot serve the token log list, its total count, or the `LIMIT 1` exists probe
+-- once they add `binding_effect_code = $n` / `selection_effect_code = $n`
+-- (`src/store/key_store_token_logs_pg.rs`). Dropping them forces a scan of every log of that
+-- token in the retention window. Their extra write cost is the price of that filter, not waste.
 
 -- `forward_proxy_attempts` is append-only and its two indexes differ only in key order:
 --   idx_forward_proxy_attempts_proxy_time (proxy_key, occurred_at)
@@ -73,15 +80,20 @@ DROP INDEX IF EXISTS core.idx_token_logs_selection_effect_time;
 -- `time_proxy` and the primary key.
 DROP INDEX IF EXISTS core.idx_forward_proxy_attempts_proxy_time;
 
--- `request_logs` carries the same constant-leading effect keys. `idx_request_logs_key_time
--- (api_key_id, created_at DESC)` stays: it is a real two-column key whose leading column is
--- most of the table's cardinality, and the key-facet rollup reads it. `idx_request_logs_time`
--- stays next to `idx_request_logs_visibility_time`, which cannot replace it for the
--- unconditional newest-first walks.
--- `idx_request_logs_auth_token_time` stays as well: `auth_token_id` identifies a client token,
--- and the admin request-log filter reads it per token.
-DROP INDEX IF EXISTS observability.idx_request_logs_binding_effect_time;
-DROP INDEX IF EXISTS observability.idx_request_logs_selection_effect_time;
+-- NOT DROPPED: the `request_logs` effect keys are the only indexes that support the admin
+-- request-log page filters. PostgreSQL keeps MCV statistics for these text columns, so a rare
+-- effect code is an equality with a good selectivity estimate, and the dropped key would be a
+-- contiguous newest-first range for exactly that code.
+--   idx_request_logs_binding_effect_time   (binding_effect_code,   created_at DESC, id DESC)
+--   idx_request_logs_selection_effect_time (selection_effect_code, created_at DESC, id DESC)
+-- Both `src/store/key_store_request_logs_and_dashboard_pg.rs` pages (cursor and offset) and the
+-- `LIMIT 1` exists probe filter on the effect column and order by `created_at DESC, id DESC`.
+-- Without them the planner walks the whole retention window newest-first and heap-fetches every
+-- non-matching row until it collects `LIMIT` matches.
+--
+-- `idx_request_logs_key_time (api_key_id, created_at DESC)` stays, `idx_request_logs_time` stays
+-- next to `idx_request_logs_visibility_time` for the unconditional newest-first walks, and
+-- `idx_request_logs_auth_token_time` stays for the per-token admin filter.
 
 -- ---------------------------------------------------------------------------
 -- 2. Autovacuum cost model for the high-churn tables

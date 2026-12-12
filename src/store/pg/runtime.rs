@@ -251,11 +251,7 @@ mod tests {
     fn bloat_governance_dropped_indexes_are_not_recreated() {
         const DROPPED: &[&str] = &[
             "idx_account_usage_rollup_lookup",
-            "idx_token_logs_binding_effect_time",
-            "idx_token_logs_selection_effect_time",
             "idx_forward_proxy_attempts_proxy_time",
-            "idx_request_logs_binding_effect_time",
-            "idx_request_logs_selection_effect_time",
         ];
         let mut recreated = Vec::new();
         for migration in MIGRATOR.migrations.iter() {
@@ -264,9 +260,15 @@ mod tests {
             }
             let sql = migration.sql.to_lowercase();
             for index in DROPPED {
-                let create = format!("create index if not exists {index}");
-                let create_unique = format!("create unique index if not exists {index}");
-                if sql.contains(&create) || sql.contains(&create_unique) {
+                // Migrations in this repository use both the guarded and the plain form, so the
+                // guard must match either one.
+                let forms = [
+                    format!("create index {index}"),
+                    format!("create index if not exists {index}"),
+                    format!("create unique index {index}"),
+                    format!("create unique index if not exists {index}"),
+                ];
+                if forms.iter().any(|form| sql.contains(form.as_str())) {
                     recreated.push(format!("{} re-creates {index}", migration.description));
                 }
             }
