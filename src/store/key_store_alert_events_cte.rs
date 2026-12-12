@@ -768,14 +768,21 @@ impl KeyStore {
     /// The projection stores its payload as text, so every `payload_json::jsonb` cast reparses the
     /// document. The full projection above extracts 33 members, which meant 33 parses per event
     /// and made the Groups count scan the whole retention window at seconds per thousand rows.
-    /// Parsing once into a materialized `jsonb` column and extracting the seven grouping members
-    /// from it keeps the read proportional to the window instead of the member count.
+    /// Parsing once and extracting the seven grouping members from that value keeps the read
+    /// proportional to the window instead of the member count.
+    ///
+    /// The source CTE stays inline (`NOT MATERIALIZED`). Inlining is what lets PostgreSQL push the
+    /// `occurred_at` window into the scan, where it becomes an index or bitmap condition;
+    /// `MATERIALIZED` evaluates the CTE as a standalone subplan into a tuplestore first, so an
+    /// unbounded caller materialised the entire table before the grouping ever looked at it, and a
+    /// bounded one still spilled its whole window to disk. The parse stays a single column of the
+    /// CTE, so inlining duplicates the extraction, not the parse.
     fn push_projected_alert_groups_source_cte_any<'a>(
         query: &mut AlertSql<'a>,
         filters: AlertEventFilters<'a>,
     ) {
         query.push(
-            r#"WITH alert_rows AS MATERIALIZED (
+            r#"WITH alert_rows AS NOT MATERIALIZED (
                 SELECT row_sort_id,
                        occurred_at,
                        payload_json::jsonb AS payload
@@ -805,8 +812,9 @@ impl KeyStore {
                  WHERE 1 = 1"#,
         );
         if let Some(alert_type) = filters.alert_type {
-            // Column aliases are not visible in the same SELECT's WHERE, so the filters repeat
-            // the extraction they select. The unfiltered grouping read never pays for this.
+            // Column aliases are not visible in the same SELECT's WHERE, so the filters read the
+            // extraction again rather than the alias. The unfiltered grouping read never pays
+            // for this.
             query
                 .push(" AND COALESCE((payload ->> 'alert_type'), '') = ")
                 .push_bind(alert_type);

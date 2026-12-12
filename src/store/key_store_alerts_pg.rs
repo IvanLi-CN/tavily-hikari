@@ -223,8 +223,33 @@ impl KeyStore {
     ) -> Result<PaginatedAlertGroups, ProxyError> {
         let page = page.max(1);
         let per_page = per_page.clamp(1, 100);
-        let offset = (page - 1) * per_page;
         let mut session = self.begin_pg_read_session().await?;
+        let (items, total) = self
+            .fetch_alert_group_projection_page_in_pg_session(&mut session, filters, page, per_page)
+            .await?;
+        session.finish().await?;
+        Ok(PaginatedAlertGroups {
+            items,
+            total,
+            page,
+            per_page,
+        })
+    }
+
+    /// Grouped page and its total over one caller-owned snapshot.
+    ///
+    /// The recent-alerts summary and the admin page both read it, so a summary sees the count and
+    /// the page from one projection generation instead of two.
+    async fn fetch_alert_group_projection_page_in_pg_session(
+        &self,
+        session: &mut crate::store::PgReadSession,
+        filters: AlertEventFilters<'_>,
+        page: i64,
+        per_page: i64,
+    ) -> Result<(Vec<AlertGroupRecord>, i64), ProxyError> {
+        let page = page.max(1);
+        let per_page = per_page.clamp(1, 100);
+        let offset = (page - 1) * per_page;
 
         let mut count = AlertSql::new();
         Self::push_projected_alert_groups_cte_any(&mut count, filters);
@@ -257,19 +282,48 @@ impl KeyStore {
             .collect::<Result<Vec<_>, _>>()?;
 
         let latest_events = self
-            .fetch_group_latest_events_in_pg_session(filters, &groups, &mut session)
+            .fetch_group_latest_events_in_pg_session(filters, &groups, &mut *session)
             .await?;
         let page_items = Self::build_alert_group_records(groups, latest_events);
         let items = self
-            .populate_selected_mother_groups_in_pg_session(filters, page_items, &mut session)
+            .populate_selected_mother_groups_in_pg_session(filters, page_items, &mut *session)
             .await?;
-        session.finish().await?;
-        Ok(PaginatedAlertGroups {
-            items,
-            total,
-            page,
-            per_page,
-        })
+        Ok((items, total))
+    }
+
+    /// Source totals for the recent-alerts summary, over the caller's snapshot.
+    ///
+    /// Source totals for the recent-alerts summary, over the caller's snapshot. Both counts read
+    /// the window index directly; the type counter parses each payload once for its single
+    /// member, and the filter and GROUP BY repeat the same expression so PostgreSQL evaluates it
+    /// once per row.
+    async fn fetch_recent_alert_source_counts_pg(
+        session: &mut sqlx::PgConnection,
+        filters: AlertEventFilters<'_>,
+    ) -> Result<(i64, Vec<(String, i64)>), ProxyError> {
+        const ALERT_TYPE: &str = "jsonb_extract_path_text(payload_json::jsonb, 'alert_type')";
+        let since = filters.since.ok_or_else(|| {
+            ProxyError::Other("recent alert summary needs a lower window bound".to_string())
+        })?;
+        let total_events = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM observability.dashboard_alert_projection_events \
+             WHERE occurred_at >= $1",
+        )
+        .bind(since)
+        .fetch_one(&mut *session)
+        .await?;
+        let counts_sql = format!(
+            "SELECT {ALERT_TYPE} AS alert_type, COUNT(*) AS count \
+               FROM observability.dashboard_alert_projection_events \
+              WHERE occurred_at >= $1 \
+                AND COALESCE(NULLIF(TRIM({ALERT_TYPE}), ''), '') <> '' \
+              GROUP BY {ALERT_TYPE}"
+        );
+        let count_rows = sqlx::query_as::<_, (String, i64)>(&counts_sql)
+            .bind(since)
+            .fetch_all(&mut *session)
+            .await?;
+        Ok((total_events, count_rows))
     }
 
     /// PostgreSQL twin of [`Self::fetch_projected_group_latest_events_in_admin_session`].

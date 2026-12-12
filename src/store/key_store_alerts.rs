@@ -1233,6 +1233,59 @@ impl KeyStore {
         format!("{} SELECT COUNT(*) FROM grouped_alerts", inner.sql())
     }
 
+    /// Pins the whole statement sequence of one read session to a single process.
+    ///
+    /// The grouping sorts its window repeatedly for its window functions, which the planner splits
+    /// across parallel workers; each worker reserves dynamic shared memory, and a busy server drops
+    /// the statement with "could not resize shared memory segment". The periodic summariser is the
+    /// only caller of this reader, so its snapshot runs single-process instead of competing with
+    /// the request path for shared memory.
+    ///
+    /// `SET LOCAL` is scoped to the caller's transaction, so the pool never hands the setting to
+    /// the next borrower, and it covers every statement the snapshot issues rather than just one.
+    async fn pin_alert_grouping_session_to_single_process(
+        session: &mut crate::store::PgReadSession,
+    ) -> Result<(), ProxyError> {
+        sqlx::query("SET LOCAL max_parallel_workers_per_gather = 0")
+            .execute(&mut *session.connection())
+            .await?;
+        Ok(())
+    }
+
+    /// Runs one pinned grouping snapshot and reports the setting inside it and after it.
+    ///
+    /// Test-only seam for the `pg-write-paths` contract: the pin must apply to the snapshot and
+    /// must not survive it, because the connection returns to the pool.
+    #[cfg(test)]
+    pub(crate) async fn pinned_alert_grouping_snapshot_settings_for_test(
+        &self,
+        since: i64,
+    ) -> Result<(i64, String, String), ProxyError> {
+        let filters = AlertEventFilters {
+            alert_type: None,
+            since: Some(since),
+            until: None,
+            user_id: None,
+            token_id: None,
+            key_id: None,
+            request_kinds: &[],
+        };
+        let mut session = self.begin_pg_read_session().await?;
+        Self::pin_alert_grouping_session_to_single_process(&mut session).await?;
+        let inside = sqlx::query_scalar::<_, String>(
+            "SELECT current_setting('max_parallel_workers_per_gather')",
+        )
+        .fetch_one(&mut *session.connection())
+        .await?;
+        let count = Self::query_projected_alert_groups_count_pg(&mut session, filters).await?;
+        session.finish().await?;
+        let after =
+            sqlx::query_scalar::<_, String>("SELECT current_setting('max_parallel_workers_per_gather')")
+                .fetch_one(self.pg()?)
+                .await?;
+        Ok((count, inside, after))
+    }
+
     #[allow(dead_code)] // consumed by the groups page port and its SQL seam
     fn push_projected_alert_groups_cte_any<'a>(
         query: &mut AlertSql<'a>,
@@ -1242,6 +1295,23 @@ impl KeyStore {
         // key its window. The narrow source parses each payload once instead of once per member.
         Self::push_projected_alert_groups_source_cte_any(query, filters);
         Self::push_alert_grouping_cte_tail(query, filters);
+    }
+
+    /// Counts the grouped alerts over one window on the caller's snapshot.
+    async fn query_projected_alert_groups_count_pg(
+        session: &mut crate::store::PgReadSession,
+        filters: AlertEventFilters<'_>,
+    ) -> Result<i64, ProxyError> {
+        let mut query = AlertSql::new();
+        Self::push_projected_alert_groups_cte_any(&mut query, filters);
+        query.push(" SELECT COUNT(*) FROM grouped_alerts");
+        query
+            .into_postgres()
+            .expect("postgres alert builder")
+            .build_query_scalar::<i64>()
+            .fetch_one(&mut *session.connection())
+            .await
+            .map_err(ProxyError::from)
     }
 
     fn push_alert_grouping_cte_tail<'a>(
@@ -1766,16 +1836,11 @@ impl KeyStore {
         filters: AlertEventFilters<'_>,
         _operation: DbOperation,
     ) -> Result<i64, ProxyError> {
-        let mut query = AlertSql::new();
-        Self::push_projected_alert_groups_cte_any(&mut query, filters);
-        query.push(" SELECT COUNT(*) FROM grouped_alerts");
-        query
-            .into_postgres()
-            .expect("postgres alert builder")
-            .build_query_scalar::<i64>()
-            .fetch_one(self.pg()?)
-            .await
-            .map_err(ProxyError::from)
+        let mut session = self.begin_pg_read_session().await?;
+        Self::pin_alert_grouping_session_to_single_process(&mut session).await?;
+        let count = Self::query_projected_alert_groups_count_pg(&mut session, filters).await?;
+        session.finish().await?;
+        Ok(count)
     }
 
     fn decode_default_alert_event_projection_row(
@@ -2088,10 +2153,8 @@ impl KeyStore {
         window_hours: i64,
     ) -> Result<RecentAlertsSummary, ProxyError> {
         let clamped_window_hours = window_hours.clamp(1, 24 * 30);
-        let since = self
-            .backend_time
-            .now_ts()
-            .saturating_sub(clamped_window_hours.saturating_mul(3600));
+        let now = self.backend_time.now_ts();
+        let since = now.saturating_sub(clamped_window_hours.saturating_mul(3600));
         let filters = AlertEventFilters {
             alert_type: None,
             since: Some(since),
@@ -2101,26 +2164,20 @@ impl KeyStore {
             key_id: None,
             request_kinds: &[],
         };
-        let pool = self.pg()?;
-        let mut total_query = AlertSql::new();
-        Self::push_alert_events_cte_any(&mut total_query, filters);
-        total_query.push(" SELECT COUNT(*) FROM alerts");
-        let total_events: i64 = total_query
-            .into_postgres()
-            .expect("postgres alert builder")
-            .build_query_scalar()
-            .fetch_one(pool)
-            .await?;
+        // One snapshot covers the whole summary, so its parts cannot come from two projection
+        // generations, and the statements it issues through `fetch_*` run in a transaction that
+        // owns the `SET LOCAL` they carry.
+        let mut session = self.begin_pg_read_session().await?;
+        Self::pin_alert_grouping_session_to_single_process(&mut session).await?;
+        let (total_events, count_rows) =
+            Self::fetch_recent_alert_source_counts_pg(session.connection(), filters).await?;
         let (top_groups, grouped_count) = self
-            .fetch_alert_group_projection_page(filters, 1, 10)
+            .fetch_alert_group_projection_page_in_pg_session(&mut session, filters, 1, 10)
             .await?;
 
         let mut grouped_count_windows = Vec::with_capacity(3);
         for grouped_window_hours in [1_i64, 24_i64, 24_i64 * 7] {
-            let grouped_since = self
-                .backend_time
-                .now_ts()
-                .saturating_sub(grouped_window_hours.saturating_mul(3600));
+            let grouped_since = now.saturating_sub(grouped_window_hours.saturating_mul(3600));
             let grouped_filters = AlertEventFilters {
                 alert_type: None,
                 since: Some(grouped_since),
@@ -2130,38 +2187,15 @@ impl KeyStore {
                 key_id: None,
                 request_kinds: &[],
             };
-            let mut grouped_count_query = AlertSql::new();
-            Self::push_alert_events_cte_any(&mut grouped_count_query, grouped_filters);
-            Self::push_alert_grouping_cte_tail(
-                &mut grouped_count_query,
-                grouped_filters,
-            );
-            grouped_count_query.push(" SELECT COUNT(*) FROM grouped_alerts");
+            let grouped_count =
+                Self::query_projected_alert_groups_count_pg(&mut session, grouped_filters)
+                    .await?;
             grouped_count_windows.push(RecentAlertsGroupedWindowCount {
                 window_hours: grouped_window_hours,
-                grouped_count: grouped_count_query
-                    .into_postgres()
-                    .expect("postgres alert builder")
-                    .build_query_scalar()
-                    .fetch_one(pool)
-                    .await?,
+                grouped_count,
             });
         }
-
-        let mut counts_query = AlertSql::new();
-        Self::push_alert_events_cte_any(&mut counts_query, filters);
-        counts_query.push(
-            " SELECT alert_type, COUNT(*) AS count \
-              FROM alerts \
-              WHERE COALESCE(NULLIF(TRIM(alert_type), ''), '') <> '' \
-              GROUP BY alert_type",
-        );
-        let count_rows = counts_query
-            .into_postgres()
-            .expect("postgres alert builder")
-            .build_query_as::<(String, i64)>()
-            .fetch_all(pool)
-            .await?;
+        session.finish().await?;
         let counts_by_type = Self::summarize_alert_type_count_rows(count_rows);
 
         Ok(RecentAlertsSummary {
