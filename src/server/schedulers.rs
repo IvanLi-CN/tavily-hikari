@@ -1,5 +1,7 @@
 use tavily_hikari::{
     ClaimedReconciliationRunOutcome,
+    ReconciliationResearchChannel,
+    ReconciliationRunSchedule,
     ClaimedResearchDrainOutcome,
     LinuxDoCreditRechargeOrder,
     LINUXDO_CREDIT_RECHARGE_REFUND_EXTERNAL_SUCCEEDED_PHASE,
@@ -427,13 +429,20 @@ const REMOTE_IO_SCHEDULED_JOB_TYPES: [&str; 8] = [
 
 async fn dequeue_next_scheduled_job(
     state: &AppState,
-) -> Result<Option<(JobLog, Option<ReconciliationTurn>)>, ProxyError> {
+) -> Result<
+    Option<(
+        JobLog,
+        Option<ReconciliationTurn>,
+        ReconciliationChannelReadiness,
+    )>,
+    ProxyError,
+> {
     let candidates = state.proxy.fetch_queued_scheduled_jobs(16).await?;
     if candidates.is_empty() {
         return Ok(None);
     }
 
-    let (selected, reconciliation_turn) =
+    let (selected, reconciliation_turn, reconciliation_readiness) =
         select_next_scheduled_candidate(state, &candidates).await?;
 
     let Some(candidate) = selected else {
@@ -473,7 +482,7 @@ async fn dequeue_next_scheduled_job(
     }
 
     match state.proxy.scheduled_job_mark_running(candidate.id).await? {
-        Some(job) => Ok(Some((job, reconciliation_turn))),
+        Some(job) => Ok(Some((job, reconciliation_turn, reconciliation_readiness))),
         None => Ok(None),
     }
 }
@@ -482,6 +491,7 @@ async fn run_queued_scheduled_job(
     state: Arc<AppState>,
     job: JobLog,
     reconciliation_turn: Option<ReconciliationTurn>,
+    reconciliation_readiness: ReconciliationChannelReadiness,
 ) {
     let job_type = job.job_type.clone();
     let key_id = job.key_id.clone();
@@ -497,6 +507,7 @@ async fn run_queued_scheduled_job(
         key_id.clone(),
         claimed_job,
         reconciliation_turn,
+        reconciliation_readiness,
         manual_remote_attempt,
     )
     .await;
@@ -661,17 +672,29 @@ fn spawn_maintenance_worker(state: Arc<AppState>) {
         let wake = maintenance_worker_wake_for_state(state.as_ref());
         loop {
             match dequeue_next_scheduled_job(state.as_ref()).await {
-                Ok(Some((job, reconciliation_turn))) => {
+                Ok(Some((job, reconciliation_turn, reconciliation_readiness))) => {
                     let remote_io_job = scheduled_job_uses_remote_io(&job.job_type);
                     if remote_io_job || reconciliation_turn.is_some() {
                         let run_state = state.clone();
                         let run_wake = wake.clone();
                         tokio::spawn(async move {
-                            run_queued_scheduled_job(run_state, job, reconciliation_turn).await;
+                            run_queued_scheduled_job(
+                                run_state,
+                                job,
+                                reconciliation_turn,
+                                reconciliation_readiness,
+                            )
+                            .await;
                             run_wake.notify_one();
                         });
                     } else {
-                        run_queued_scheduled_job(state.clone(), job, None).await;
+                        run_queued_scheduled_job(
+                            state.clone(),
+                            job,
+                            None,
+                            reconciliation_readiness,
+                        )
+                        .await;
                     }
                 }
                 Ok(None) => {
@@ -2191,6 +2214,7 @@ async fn run_manual_claimed_job(
     key_id: Option<String>,
     mut claimed_job: ClaimedScheduledJob,
     reconciliation_turn: Option<ReconciliationTurn>,
+    reconciliation_readiness: ReconciliationChannelReadiness,
     manual_remote_attempt: bool,
 ) -> bool {
     if job_type == "request_logs_gc" {
@@ -2405,7 +2429,12 @@ async fn run_manual_claimed_job(
                     claim_generation,
                     Some(remote_attempt_admission.clone()),
                     reconciliation_turn,
-                    manual_remote_attempt,
+                    ReconciliationRunSchedule {
+                        remote_attempt_admission: None,
+                        reconciliation_turn: None,
+                        research_channel: reconciliation_readiness.research_channel(),
+                        manual_remote_attempt,
+                    },
                 )
                 .await;
             persist_claimed_reconciliation_run(state, job_id, claim_generation, run_result).await

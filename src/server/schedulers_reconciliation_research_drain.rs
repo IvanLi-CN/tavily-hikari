@@ -5,6 +5,30 @@ fn scheduled_job_uses_db_execution_gate(job_type: &str) -> bool {
     )
 }
 
+/// Research channel readiness published to the main run owner.
+///
+/// The main run keeps a bypass request in reserve for Research only when the
+/// next automatic slot really belongs to (or is respectfully deferred to)
+/// Research. A main follow-up that cannot be used is a lost request
+/// opportunity inside the same budget.
+#[derive(Debug, Clone, Copy)]
+struct ReconciliationChannelReadiness {
+    research_queued: bool,
+    research_has_automatic_turn: bool,
+}
+
+impl ReconciliationChannelReadiness {
+    fn research_channel(self) -> ReconciliationResearchChannel {
+        if !self.research_queued {
+            ReconciliationResearchChannel::NotQueued
+        } else if self.research_has_automatic_turn {
+            ReconciliationResearchChannel::OwnedByResearch
+        } else {
+            ReconciliationResearchChannel::BypassReserved
+        }
+    }
+}
+
 fn reconciliation_turn_eligible_since(job: &QueuedScheduledJob) -> i64 {
     if job.job_type == RECONCILIATION_RESEARCH_DRAIN_JOB_TYPE {
         job.queued_at
@@ -16,7 +40,14 @@ fn reconciliation_turn_eligible_since(job: &QueuedScheduledJob) -> i64 {
 async fn select_next_scheduled_candidate(
     state: &AppState,
     candidates: &[QueuedScheduledJob],
-) -> Result<(Option<QueuedScheduledJob>, Option<ReconciliationTurn>), ProxyError> {
+) -> Result<
+    (
+        Option<QueuedScheduledJob>,
+        Option<ReconciliationTurn>,
+        ReconciliationChannelReadiness,
+    ),
+    ProxyError,
+> {
     let controller = remote_attempt_admission_for_state(state);
     let mut selected = candidates
         .iter()
@@ -81,16 +112,19 @@ async fn select_next_scheduled_candidate(
         }
     }
 
+    let research_queued = candidates
+        .iter()
+        .any(|candidate| candidate.job_type == RECONCILIATION_RESEARCH_DRAIN_JOB_TYPE);
+    let mut research_has_automatic_turn = false;
     if selected.is_none() && !controller.reconciliation_turn_required() {
         let main_available = candidates
             .iter()
             .any(|candidate| candidate.job_type == "upstream_reconciliation");
-        let research_available = candidates
-            .iter()
-            .any(|candidate| candidate.job_type == RECONCILIATION_RESEARCH_DRAIN_JOB_TYPE);
+        let research_available = research_queued;
         if let Some(turn) = controller
             .reserve_next_automatic_reconciliation_turn(main_available, research_available)
         {
+            research_has_automatic_turn = turn.kind() == ReconciliationTurnKind::ResearchDrain;
             let selected_job = candidates.iter().find(|candidate| match turn.kind() {
                 ReconciliationTurnKind::Main => candidate.job_type == "upstream_reconciliation",
                 ReconciliationTurnKind::ResearchDrain => {
@@ -138,7 +172,14 @@ async fn select_next_scheduled_candidate(
             .fetch_next_queued_scheduled_job_excluding_types(&REMOTE_IO_SCHEDULED_JOB_TYPES)
             .await?;
     }
-    Ok((selected, reconciliation_turn))
+    Ok((
+        selected,
+        reconciliation_turn,
+        ReconciliationChannelReadiness {
+            research_queued,
+            research_has_automatic_turn,
+        },
+    ))
 }
 
 #[cfg(test)]

@@ -339,11 +339,34 @@ async fn reconciliation_ignores_429_text_in_non_429_responses() {
             .expect("serve misleading 429 upstream");
     });
 
+    // A pending Research request with no ready drain queued must not hold a
+    // request that Main alone can use.
     assert_eq!(
         proxy
             .run_upstream_reconciliation_once(&format!("http://{addr}"))
             .await
             .expect("run reconciliation with non-429 failures"),
+        0
+    );
+    assert_eq!(
+        proxy
+            .key_store
+            .upstream_reconciliation_global_backoff_state()
+            .await
+            .expect("read global backoff state"),
+        (0, 0, 0)
+    );
+    // The scheduler owns the channel decision: replay the same run with a
+    // drain ready so the Research reservation and its poll outcome are
+    // observable.
+    assert_eq!(
+        proxy
+            .run_upstream_reconciliation_once_with_research_channel(
+                &format!("http://{addr}"),
+                crate::ReconciliationResearchChannel::BypassReserved,
+            )
+            .await
+            .expect("run reconciliation with a ready research channel"),
         0
     );
     assert_eq!(
