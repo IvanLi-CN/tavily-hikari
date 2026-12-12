@@ -830,12 +830,12 @@ impl TavilyProxy {
             manual_remote_attempt,
         } = schedule;
         let started_at = std::time::Instant::now();
-        // Bind the scheduler's channel view once. Research can take the next
-        // automatic slot only when a ready drain is queued while the bypass is
-        // already owned by a Research turn; otherwise this run keeps one
-        // follow-up request for a second candidate.
-        let research_slot_available = reconciliation_turn.is_some()
-            && !research_channel.bypass_reserves_research_followup();
+        // Bind the scheduler's channel view once. A queued Research drain that the
+        // bypass serves keeps the second request for Research; with no Research
+        // waiting, that request belongs to a second Main candidate so a slow key
+        // cannot spend the whole window.
+        let main_followup =
+            main_followup_allowed(reconciliation_turn.is_some(), research_channel);
         // SQLite operation telemetry has no PostgreSQL counterpart; the metric
         // stays absent and the reported delta collapses to zero.
         let remote_attempt_metrics_started = remote_attempt_admission
@@ -846,7 +846,7 @@ impl TavilyProxy {
             reconciliation_turn,
             manual_remote_attempt,
             try_remote_attempt: false,
-            allow_main_followup: !research_slot_available,
+            allow_main_followup: main_followup,
             attempt_deadline: None,
             request_timeout_ceiling: None,
         };
@@ -1450,8 +1450,7 @@ impl TavilyProxy {
                     // candidate. Research gets that slot back while the
                     // scheduler still owns a reachable Research reservation,
                     // so the bypass or the next automatic turn can serve it.
-                    let allow_main_followup = remote_request_count > 0
-                        && !research_slot_available;
+                    let allow_main_followup = remote_request_count > 0 && main_followup;
                     remote_request_started = true;
                     if remote_request_count == 0 {
                         first_remote_ms = Some(

@@ -95,6 +95,18 @@ impl ReconciliationResearchChannel {
     }
 }
 
+/// Whether a claimed Main run may reuse its fairness slot for a second candidate.
+///
+/// The follow-up is the bypass Research needs when a ready drain is queued
+/// (`BypassReserved`); with no Research waiting it must serve a second Main
+/// candidate, otherwise one slow key spends the whole remote window.
+pub(crate) fn main_followup_allowed(
+    has_turn: bool,
+    research_channel: ReconciliationResearchChannel,
+) -> bool {
+    !(has_turn && research_channel.bypass_reserves_research_followup())
+}
+
 /// Admission and channel facts the scheduler owns for one claimed run. Keeping
 /// them together keeps the run entry points readable as the scheduler learns
 /// more about the lanes it is sharing.
@@ -847,7 +859,8 @@ mod reconciliation_engine_tests {
 
     use super::{
         ReconciliationEngine, ReconciliationOutcome, ReconciliationRemoteAttemptContext,
-        TransportFailureKind, should_emit_reconciliation_summary_at,
+        ReconciliationResearchChannel, TransportFailureKind, main_followup_allowed,
+        should_emit_reconciliation_summary_at,
     };
 
     #[test]
@@ -952,6 +965,26 @@ mod reconciliation_engine_tests {
         assert!(!ReconciliationResearchChannel::NotQueued.bypass_reserves_research_followup());
         assert!(ReconciliationResearchChannel::BypassReserved.bypass_reserves_research_followup());
         assert!(ReconciliationResearchChannel::OwnedByResearch.bypass_reserves_research_followup());
+    }
+
+    #[test]
+    fn main_followup_serves_a_second_candidate_unless_research_holds_the_bypass() {
+        // No Research waiting: the second request belongs to a second Main candidate.
+        assert!(main_followup_allowed(
+            true,
+            ReconciliationResearchChannel::NotQueued
+        ));
+        // A ready drain the bypass serves keeps that request for Research.
+        assert!(!main_followup_allowed(
+            true,
+            ReconciliationResearchChannel::BypassReserved
+        ));
+        // Without a claimed turn the follow-up path is not taken at all; the flag must
+        // not block the ordinary admission path.
+        assert!(main_followup_allowed(
+            false,
+            ReconciliationResearchChannel::BypassReserved
+        ));
     }
 
     #[test]
