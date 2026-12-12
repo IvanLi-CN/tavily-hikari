@@ -1469,7 +1469,7 @@ async fn periodic_alert_grouping_snapshot_pins_workers_on_postgres() {
     let Some(proxy) = open_pg_proxy_or_skip("pg-alert-groups-pinned", now).await else {
         return;
     };
-    let (count, inside, after) = proxy
+    let (count, inside, after, plan) = proxy
         .key_store
         .pinned_alert_grouping_snapshot_settings_for_test(now - 24 * 3600)
         .await
@@ -1479,6 +1479,10 @@ async fn periodic_alert_grouping_snapshot_pins_workers_on_postgres() {
     assert_ne!(
         after, "0",
         "the statement-scoped setting must not outlive the snapshot"
+    );
+    assert!(
+        !plan.contains("Gather") && !plan.contains("Parallel"),
+        "the grouping statement must not plan any worker: {plan}"
     );
 }
 

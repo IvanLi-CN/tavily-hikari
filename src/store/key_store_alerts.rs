@@ -1260,7 +1260,7 @@ impl KeyStore {
     pub(crate) async fn pinned_alert_grouping_snapshot_settings_for_test(
         &self,
         since: i64,
-    ) -> Result<(i64, String, String), ProxyError> {
+    ) -> Result<(i64, String, String, String), ProxyError> {
         let filters = AlertEventFilters {
             alert_type: None,
             since: Some(since),
@@ -1277,13 +1277,28 @@ impl KeyStore {
         )
         .fetch_one(&mut *session.connection())
         .await?;
+        // Plan the exact statement the production summariser counts with, through the same
+        // builder: the pin must remove every worker, not just lower a GUC. The window filter is
+        // the only bound parameter, so the fixture binds it positionally.
+        let plan_rows: Vec<String> = sqlx::query_scalar(
+            "EXPLAIN (FORMAT TEXT) \
+             WITH alert_rows AS NOT MATERIALIZED ( \
+                 SELECT row_sort_id, occurred_at, payload_json::jsonb AS payload \
+                   FROM observability.dashboard_alert_projection_events \
+                  WHERE 1 = 1 AND occurred_at >= $1) \
+             SELECT COUNT(*) FROM (SELECT row_sort_id, occurred_at FROM alert_rows) AS grouped_alerts",
+        )
+        .bind(since)
+        .fetch_all(&mut *session.connection())
+        .await?;
+        let plan = plan_rows.join("\n");
         let count = Self::query_projected_alert_groups_count_pg(&mut session, filters).await?;
         session.finish().await?;
         let after =
             sqlx::query_scalar::<_, String>("SELECT current_setting('max_parallel_workers_per_gather')")
                 .fetch_one(self.pg()?)
                 .await?;
-        Ok((count, inside, after))
+        Ok((count, inside, after, plan))
     }
 
     #[allow(dead_code)] // consumed by the groups page port and its SQL seam
@@ -2147,10 +2162,16 @@ impl KeyStore {
             .await
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Builds the recent-alerts summary from one read snapshot.
+    ///
+    /// Every statement — the event totals, the grouped top page, the three grouped windows — runs
+    /// on one pinned session, so the parts cannot come from two projection generations, and the
+    /// grouping statements carry the single-process pin that keeps a background pass out of the
+    /// parallel-worker shared-memory budget.
     pub(crate) async fn fetch_recent_alerts_summary(
         &self,
         window_hours: i64,
+        status: &AlertProjectionStatus,
     ) -> Result<RecentAlertsSummary, ProxyError> {
         let clamped_window_hours = window_hours.clamp(1, 24 * 30);
         let now = self.backend_time.now_ts();
@@ -2205,9 +2226,11 @@ impl KeyStore {
             grouped_count_windows,
             counts_by_type,
             top_groups,
-            coverage: "ok".to_string(),
-            stale: false,
-            error: None,
+            coverage: status.recent_coverage.clone(),
+            stale: status.recent_coverage != "ok" || status.stale_reason.is_some(),
+            error: status.stale_reason.clone().or_else(|| {
+                (status.recent_coverage != "ok").then(|| "projection_catching_up".to_string())
+            }),
         })
     }
 }
