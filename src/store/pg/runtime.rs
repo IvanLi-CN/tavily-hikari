@@ -243,4 +243,62 @@ mod tests {
             "embedded migrations must have unique, ascending versions"
         );
     }
+
+    /// The log-table bloat migration removes keys that only duplicate or prefix another key.
+    /// A later migration that re-creates one of them must say so here instead of silently
+    /// restoring the write cost this governance exists to remove.
+    #[test]
+    fn bloat_governance_dropped_indexes_are_not_recreated() {
+        const DROPPED: &[&str] = &[
+            "idx_account_usage_rollup_lookup",
+            "idx_token_logs_binding_effect_time",
+            "idx_token_logs_selection_effect_time",
+            "idx_forward_proxy_attempts_proxy_time",
+            "idx_request_logs_binding_effect_time",
+            "idx_request_logs_selection_effect_time",
+        ];
+        let mut recreated = Vec::new();
+        for migration in MIGRATOR.migrations.iter() {
+            if migration.version <= 16 {
+                continue;
+            }
+            let sql = migration.sql.to_lowercase();
+            for index in DROPPED {
+                let create = format!("create index if not exists {index}");
+                let create_unique = format!("create unique index if not exists {index}");
+                if sql.contains(&create) || sql.contains(&create_unique) {
+                    recreated.push(format!("{} re-creates {index}", migration.description));
+                }
+            }
+        }
+        assert!(
+            recreated.is_empty(),
+            "dropped high-churn indexes came back: {recreated:?}"
+        );
+    }
+
+    /// Autovacuum reloptions are per-table and must land on every high-churn table that the
+    /// bloat governance covers, including tables no later migration touches.
+    #[test]
+    fn bloat_governance_sets_autovacuum_on_every_high_churn_table() {
+        let governance = MIGRATOR
+            .migrations
+            .iter()
+            .find(|migration| migration.version == 16)
+            .expect("bloat governance migration is embedded");
+        let sql = governance.sql.to_lowercase();
+        for table in [
+            "core.auth_token_logs",
+            "observability.request_logs",
+            "core.forward_proxy_attempts",
+            "core.account_usage_rollup_buckets",
+            "core.scheduled_jobs",
+        ] {
+            let statement = format!("alter table {table} set (");
+            assert!(
+                sql.contains(&statement),
+                "{table} must carry table-level autovacuum reloptions"
+            );
+        }
+    }
 }
