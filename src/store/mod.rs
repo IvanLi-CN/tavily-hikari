@@ -1500,6 +1500,8 @@ include!("key_store_analysis_pressure_pg.rs");
 include!("key_store_meta.rs");
 include!("key_store_token_success_metrics.rs");
 include!("key_store_jobs.rs");
+include!("key_store_jobs_gc.rs");
+include!("key_store_jobs_gc_tests.rs");
 include!("key_store_account_limit_snapshots.rs");
 include!("key_store_account_usage_rollups.rs");
 #[cfg(test)]

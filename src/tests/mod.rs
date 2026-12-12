@@ -43,6 +43,7 @@ mod request_kind_and_core;
 mod request_logs_gc_admission;
 mod request_rollup;
 mod request_rollup_public_metrics;
+mod scheduled_jobs_retention;
 mod schema_migration_compatibility;
 mod schema_migrations;
 mod startup_query_indexes;
