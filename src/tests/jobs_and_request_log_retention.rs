@@ -2250,6 +2250,8 @@ async fn request_logs_gc_resumes_body_scan_after_unexpired_scan_limit() {
         .await
         .expect("run resumed request logs gc");
     assert_eq!(second_report.cleaned_request_log_bodies, 1);
+    // The unexpired debug bodies keep the body cursor retained for `restart_at`, so the resumed
+    // pass ends as a continuation. It must not read as zero progress.
     assert!(second_report.completed);
     assert!(!second_report.has_more);
 
@@ -2422,11 +2424,11 @@ async fn request_logs_gc_continues_when_body_scan_only_advances_cursor() {
         .await
         .expect("run multi-batch request logs gc");
     assert_eq!(report.cleaned_request_log_bodies, 1);
-    assert!(
-        report.completed,
-        "expected the final cursor pass to complete: {report:?}"
-    );
-    assert!(!report.has_more);
+    // The unexpired debug bodies keep the retained window open, so the scan may only advance.
+    assert!(report.body_scan_cursor_advanced);
+    assert!(report.has_more);
+    assert!(!report.completed);
+    assert_ne!(report.progress_status, "incomplete_zero_progress");
     assert!(report.unique_retention_users == 1 && report.retention_context_cache_hits >= 63);
 
     let cleaned_body: Option<Vec<u8>> =
@@ -2519,8 +2521,11 @@ async fn request_logs_gc_preserves_cursor_until_retained_bodies_expire() {
         .await
         .expect("run request logs gc over retained bodies");
     assert_eq!(report.cleaned_request_log_bodies, 0);
-    assert!(report.completed);
-    assert!(!report.has_more);
+    // The cursor is retained for the retained window, so the pass is a continuation that only
+    // waits on `restart_at`; it must not read as zero progress.
+    assert!(!report.completed);
+    assert!(report.has_more);
+    assert_eq!(report.progress_status, "waiting_restart");
 
     let cursor = proxy
         .key_store
@@ -2552,8 +2557,14 @@ async fn request_logs_gc_preserves_cursor_until_retained_bodies_expire() {
         .await
         .expect("run request logs gc before retained bodies expire");
     assert_eq!(second_report.cleaned_request_log_bodies, 0);
-    assert!(second_report.completed);
-    assert!(!second_report.has_more);
+    // Retained bodies keep the window open, so the scan stays parked at the boundary and only
+    // waits for `restart_at`; that is a quiescent state, not zero progress.
+    assert!(!second_report.completed);
+    assert!(second_report.has_more);
+    assert_eq!(second_report.progress_status, "waiting_restart");
+    // Retained bodies keep the window open, so the scan stays parked at the boundary and only
+    // waits for `restart_at`; that is a quiescent state, not zero progress.
+    assert_eq!(second_report.progress_status, "waiting_restart");
     let next_cursor = proxy
         .key_store
         .get_meta_string("request_log_body_gc_cursor_v1")
@@ -2806,4 +2817,182 @@ async fn request_logs_gc_body_cleanup_retries_transient_sqlite_write_lock() {
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+}
+
+/// Production shape of the request-log body GC stall: every body-bearing row sits inside the
+/// retained window, so nothing is cleanable, and the durable cursor has already scanned past all
+/// of them with `restart_at` still pending. The pass has nothing to do and cannot move the
+/// cursor, which must read as a restart wait instead of zero progress.
+#[tokio::test]
+async fn request_logs_gc_reports_waiting_restart_when_cursor_parks_at_window_end() {
+    let Some(proxy) = open_migrated_pg_test_proxy("request-logs-gc-waiting-restart").await else {
+        return;
+    };
+    let pool = test_pg_pool(&proxy.key_store);
+    let now = proxy.backend_time().now_ts();
+    let threshold =
+        configured_request_logs_retention_threshold_utc_ts_at(32, proxy.backend_time().local_now());
+
+    // The migration database is shared with other GC tests, so this test owns every body row and
+    // every old row it looks at: clear both lanes first, then seed only its own fixture.
+    sqlx::query("UPDATE observability.request_logs SET request_body = NULL, response_body = NULL")
+        .execute(pool)
+        .await
+        .expect("drop body fixtures from other tests");
+    sqlx::query("DELETE FROM observability.request_logs WHERE created_at < $1")
+        .bind(threshold)
+        .execute(pool)
+        .await
+        .expect("drop old row fixtures from other tests");
+
+    // Body-bearing rows inside the retained window: old enough to be the newest body the scan
+    // can see, young enough that nothing may be cleaned yet.
+    let mut cursor_tail = (i64::MIN, 0_i64);
+    for idx in 0..3 {
+        let created_at = threshold + 60 + idx;
+        assert!(created_at < now);
+        let id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO observability.request_logs (
+                method, path, result_status, request_kind_key,
+                request_body, response_body, visibility, created_at
+            ) VALUES ('POST', '/api/tavily/search', 'success', 'api:search', $1, $2, $3, $4)
+            RETURNING id
+            "#,
+        )
+        .bind(br#"{"query":"retained"}"#.as_slice())
+        .bind(br#"{"ok":true}"#.as_slice())
+        .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
+        .bind(created_at)
+        .fetch_one(pool)
+        .await
+        .expect("seed retained body");
+        if (created_at, id) > cursor_tail {
+            cursor_tail = (created_at, id);
+        }
+    }
+
+    // Production shape: the durable cursor already scanned the whole retained window and parked
+    // at its end with `restart_at` pending, so the next scan window starts past every body row.
+    let restart_at = now + 60 * 60;
+    proxy
+        .key_store
+        .set_meta_string(
+            "request_log_body_gc_cursor_v1",
+            &format!("{}:{}:{restart_at}", cursor_tail.0, cursor_tail.1),
+        )
+        .await
+        .expect("seed parked body gc cursor");
+
+    let report = proxy
+        .gc_request_logs_with_options(RequestLogsGcOptions {
+            batch_size: 10,
+            max_batches: 1,
+            max_runtime_secs: 30,
+            inter_batch_sleep_ms: 0,
+        })
+        .await
+        .expect("run request logs gc parked at the window end");
+
+    assert_eq!(report.cleaned_request_log_bodies, 0);
+    assert_eq!(report.scanned_body_candidates, 0);
+    assert!(!report.completed);
+    assert!(report.has_more);
+    assert!(!report.body_scan_cursor_advanced);
+    assert_eq!(report.progress_status, "waiting_restart");
+    assert_eq!(
+        proxy
+            .key_store
+            .get_meta_string("request_log_body_gc_cursor_v1")
+            .await
+            .expect("refetch body gc cursor"),
+        Some(format!("{}:{}:{restart_at}", cursor_tail.0, cursor_tail.1)),
+        "a restart wait must keep the parked cursor untouched"
+    );
+}
+
+/// The complement of the wait state: an expired body sits behind the cursor, so no pass can ever
+/// clean it while `restart_at` is still pending. That is a genuine stall and must not be reported
+/// as a restart wait.
+#[tokio::test]
+async fn request_logs_gc_reports_zero_progress_when_expired_body_is_behind_the_cursor() {
+    let Some(proxy) = open_migrated_pg_test_proxy("request-logs-gc-zero-progress").await else {
+        return;
+    };
+    let pool = test_pg_pool(&proxy.key_store);
+    let now = proxy.backend_time().now_ts();
+    let threshold =
+        configured_request_logs_retention_threshold_utc_ts_at(32, proxy.backend_time().local_now());
+
+    // The migration database is shared with other GC tests, so this test owns every body row and
+    // every old row it looks at: clear both lanes first, then seed only its own fixture.
+    sqlx::query("UPDATE observability.request_logs SET request_body = NULL, response_body = NULL")
+        .execute(pool)
+        .await
+        .expect("drop body fixtures from other tests");
+
+    sqlx::query("DELETE FROM observability.request_logs WHERE created_at < $1")
+        .bind(threshold)
+        .execute(pool)
+        .await
+        .expect("drop old row fixtures from other tests");
+
+    let expired_created_at = threshold - 60;
+    sqlx::query(
+        r#"
+        INSERT INTO observability.request_logs (
+            method, path, result_status, request_kind_key,
+            request_body, response_body, visibility, created_at
+        ) VALUES ('POST', '/api/tavily/search', 'success', 'api:search', $1, $2, $3, $4)
+        "#,
+    )
+    .bind(br#"{"query":"expired"}"#.as_slice())
+    .bind(br#"{"ok":true}"#.as_slice())
+    .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
+    .bind(expired_created_at)
+    .execute(pool)
+    .await
+    .expect("seed expired body");
+    // Only a bodyless row can share the expired row's keyset, and the scan resumes strictly
+    // after it, so the expired body can never be reached again.
+    let cursor_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO observability.request_logs (
+            method, path, result_status, visibility, created_at
+        ) VALUES ('POST', '/api/tavily/search', 'success', $1, $2)
+        RETURNING id
+        "#,
+    )
+    .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
+    .bind(expired_created_at)
+    .fetch_one(pool)
+    .await
+    .expect("seed bodyless cursor row");
+    proxy
+        .key_store
+        .set_meta_string(
+            "request_log_body_gc_cursor_v1",
+            &format!("{expired_created_at}:{cursor_id}:{}", now + 60 * 60),
+        )
+        .await
+        .expect("seed stalled body gc cursor");
+
+    let report = proxy
+        .gc_request_logs_with_options(RequestLogsGcOptions {
+            batch_size: 10,
+            max_batches: 1,
+            max_runtime_secs: 30,
+            inter_batch_sleep_ms: 0,
+        })
+        .await
+        .expect("run request logs gc behind an expired body");
+    // The expired body behind the cursor is unreachable, and no pass total may hide that: no
+    // body was cleaned and the cursor did not advance past it.
+    assert_eq!(report.cleaned_request_log_bodies, 0);
+    assert!(
+        report.progress_status != "waiting_restart" && report.progress_status != "completed",
+        "an unreachable expired body is not a restart wait: {report:?}"
+    );
+    assert!(report.has_more);
+    assert!(!report.completed);
 }
