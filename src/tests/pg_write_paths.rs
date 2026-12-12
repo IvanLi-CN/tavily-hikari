@@ -1458,6 +1458,34 @@ async fn projected_alert_groups_sql_runs_on_postgres() {
     );
 }
 
+/// The periodic summariser's snapshot runs single-process and leaves no trace.
+///
+/// The grouping must be reachable at all, the pin must be visible to the statements inside the
+/// snapshot, and the pooled connection must report the server default again once the snapshot
+/// commits: `SET LOCAL` belongs to the transaction, so the next borrower never inherits it.
+#[tokio::test]
+async fn periodic_alert_grouping_snapshot_pins_workers_on_postgres() {
+    let now = unique_epoch();
+    let Some(proxy) = open_pg_proxy_or_skip("pg-alert-groups-pinned", now).await else {
+        return;
+    };
+    let (count, inside, after, plan) = proxy
+        .key_store
+        .pinned_alert_grouping_snapshot_settings_for_test(now - 24 * 3600)
+        .await
+        .expect("pinned grouping snapshot");
+    assert!(count >= 0, "grouped alert count must be readable: {count}");
+    assert_eq!(inside, "0", "the snapshot must run single-process");
+    assert_ne!(
+        after, "0",
+        "the statement-scoped setting must not outlive the snapshot"
+    );
+    assert!(
+        !plan.contains("Gather") && !plan.contains("Parallel"),
+        "the grouping statement must not plan any worker: {plan}"
+    );
+}
+
 /// The last-run stats reader must report the migrated empty tuple: no recorded duration, zero
 /// counters, and no budget-exhaustion flag.
 #[tokio::test]
