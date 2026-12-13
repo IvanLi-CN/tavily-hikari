@@ -99,6 +99,8 @@ interface CoreActionDialogProps {
 	action: CoreAction;
 	/** Frozen reason the action is unavailable, computed when it was opened. */
 	block: string | undefined;
+	/** Effective replica cap from the control plane, not the schema's hard limit. */
+	maxReplicas: number;
 	onClose: () => void;
 	onRestoreFocus: () => void;
 	onReceipt: (receipt: string) => void;
@@ -107,6 +109,7 @@ interface CoreActionDialogProps {
 export default function CoreActionDialog({
 	action,
 	block,
+	maxReplicas,
 	onClose,
 	onRestoreFocus,
 	onReceipt,
@@ -305,7 +308,7 @@ export default function CoreActionDialog({
 									name="replicas"
 									type="number"
 									min={1}
-									max={32}
+									max={maxReplicas}
 									defaultValue={1}
 								/>
 							</label>

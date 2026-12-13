@@ -657,7 +657,6 @@ fn instance_row(instance_id: &str, version: &str, desired_state: &str) -> Instan
         draining_started_at: None,
         spool_zero_at: None,
         cleanup_blocked_at: None,
-        lifecycle_error: None,
         spool_dropped_total: 0,
         spool_bytes: 0,
         spool_oldest_unacked_at: None,

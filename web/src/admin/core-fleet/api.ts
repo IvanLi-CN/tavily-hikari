@@ -39,7 +39,6 @@ export interface CoreInstance {
 	drainingStartedAt: number | null;
 	spoolZeroAt: number | null;
 	cleanupBlockedAt: number | null;
-	lifecycleError: string | null;
 	spoolUnacked: number;
 	spool: CoreSpool;
 }
@@ -77,6 +76,7 @@ export interface CoreSnapshot {
 		minDwellSecs: number;
 		warmupTimeoutSecs: number;
 		drainTimeoutSecs: number;
+		maxReplicas: number;
 	} | null;
 	servingVersion: string | null;
 	spool: CoreSpool[];

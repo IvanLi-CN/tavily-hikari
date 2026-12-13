@@ -135,8 +135,10 @@ function trackRuns(points: Point[], baseLine: Baseline): Band[][] {
 		// The last run has no following bucket to stop at. On a category axis the final tick
 		// already sits on the plot's right edge, so carrying the band forward by one step
 		// draws it outside the surface — a run that only covers the final bucket would be
-		// invisible. Give that case its bucket width to the left instead; longer runs keep
-		// the forward step, whose off-canvas tail the surface clips.
+		// invisible. Give that case its bucket width to the left instead. A longer run ends on
+		// its last tick: a category axis puts that tick on the plot's right edge and recharts
+		// applies no clip here, so a forward step would be painted past the plot and cut by the
+		// SVG viewport, leaving the current bucket a sliver in the margin.
 		const last = current[current.length - 1];
 		const step =
 			points.length > 1
@@ -148,10 +150,7 @@ function trackRuns(points: Point[], baseLine: Baseline): Band[][] {
 				{ x: last.x, top: last.top, bottom: last.bottom },
 			]);
 		} else {
-			runs.push([
-				...current,
-				{ x: last.x + step, top: last.top, bottom: last.bottom },
-			]);
+			runs.push(current);
 		}
 	}
 	return runs;

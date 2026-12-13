@@ -7,7 +7,6 @@ import {
 	coreStatusForVersion,
 	hasSpoolDrainProof,
 	pruneBlock,
-	shiftBlock,
 	weightShares,
 } from "./status";
 
@@ -27,7 +26,6 @@ function instance(overrides: Partial<CoreInstance> = {}): CoreInstance {
 		drainingStartedAt: null,
 		spoolZeroAt: null,
 		cleanupBlockedAt: null,
-		lifecycleError: null,
 		spoolUnacked: 0,
 		spool: {
 			instanceId: "inst-a",
@@ -145,8 +143,24 @@ describe("coreStatusForVersion", () => {
 			}),
 		).toBe("failed");
 	});
-
-	it("reports a deliberately stopped container as stopped", () => {
+	it("reports a drained-then-stopped container as stopped, not draining", () => {
+		// The console's drain leaves `desired_state = 'draining'`; the reconciler then stops
+		// the container and never clears it. A stopped container is no longer draining, and
+		// reporting it as such hides that the row is already prunable.
+		expect(
+			coreStatusForVersion({
+				version: "0.9.0",
+				instances: [
+					instance({
+						version: "0.9.0",
+						state: "stopped",
+						desiredState: "draining",
+					}),
+				],
+				deployments: [],
+			}),
+		).toBe("stopped");
+		// The internal retire path is the other way a version comes to rest.
 		expect(
 			coreStatusForVersion({
 				version: "0.9.0",
@@ -186,6 +200,21 @@ describe("coreStatusForVersion", () => {
 				deployments: [],
 			}),
 		).toBe("unused");
+		// Pruning deletes the instance rows but keeps the deployment history, so a version
+		// that served traffic is history rather than never-deployed.
+		expect(
+			coreStatusForVersion({
+				version: "1.0.0",
+				instances: [],
+				deployments: [
+					deployment({
+						state: "completed",
+						fromVersion: "0.9.0",
+						toVersion: "1.0.0",
+					}),
+				],
+			}),
+		).toBe("historical");
 		// An unknown backend value must not surface as a raw English chip.
 		expect(
 			coreStatusForVersion({
@@ -251,20 +280,6 @@ describe("spool drain proof", () => {
 					drainingStartedAt: 10,
 					spoolZeroAt: 20,
 				}),
-			),
-		).toBeUndefined();
-	});
-});
-
-describe("shiftBlock", () => {
-	it("allows shifting only from ready or shifting with a target", () => {
-		expect(shiftBlock(deployment({ state: "warming" }))).toBeTruthy();
-		expect(
-			shiftBlock(deployment({ state: "ready", targetWeights: {} })),
-		).toBeTruthy();
-		expect(
-			shiftBlock(
-				deployment({ state: "ready", targetWeights: { "inst-a": 10 } }),
 			),
 		).toBeUndefined();
 	});

@@ -62,7 +62,10 @@ impl KeyStore {
              GROUP BY 1, 2"
         );
         let rows = sqlx::query(&query)
-            .bind(window_start)
+            // Both bounds describe the same window: the fill loop below starts at
+            // `aligned_start`, so a tighter ingestion prefilter would decide the leading
+            // bucket by latency instead of by completion time.
+            .bind(aligned_start)
             .bind(aligned_start)
             .bind(interval_secs)
             .bind(window_end)

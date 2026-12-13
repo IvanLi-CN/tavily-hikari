@@ -174,9 +174,19 @@ export function coreStatusForVersion({
 	if (active) return "serving";
 	// Drain and warm-up are still in flight, so they outrank the stop/prune phases that a
 	// sibling replica may already have entered. The composite table orders them that way.
-	if (mine.some((instance) => instance.desiredState === "draining"))
+	//
+	// The container must still be up: the reconciler stops a drained replica and leaves
+	// `desired_state` alone, so without this guard every console-drained instance would keep
+	// reporting 排水中 after it finished, and the 已停止 row below could never be reached.
+	if (
+		mine.some(
+			(instance) =>
+				instance.desiredState === "draining" && instance.state === "running",
+		)
+	)
 		return "draining";
-	if (mine.length === 0) return "unused";
+	// A pruned version keeps its deployment rows, so it is history rather than never-deployed.
+	if (mine.length === 0) return relevant.length === 0 ? "unused" : "historical";
 	if (mine.every((instance) => stoppedContainerStates[instance.state] === true))
 		return "stopped";
 	return "historical";
@@ -209,19 +219,13 @@ export function pruneBlock(instance: CoreInstance): string | undefined {
 	if (instance.state !== "stopped" || instance.weight !== 0) {
 		return "仅可清理已停止且权重为 0 的实例。";
 	}
+	// The server's candidate test also requires an idle row; a stopped instance never
+	// heartbeats again, so a stale in-flight count would make the prune a silent no-op.
+	if (instance.inflight > 0) {
+		return `实例仍有 ${instance.inflight} 个在途请求。`;
+	}
 	if (!hasSpoolDrainProof(instance)) {
 		return "尚未取得排水后的 spool 清零证明。";
-	}
-	return undefined;
-}
-
-/** Why the deployment cannot shift weights, or `undefined` when it may. */
-export function shiftBlock(deployment: CoreDeployment): string | undefined {
-	if (!["ready", "shifting"].includes(deployment.state)) {
-		return "等待部署进入可切换阶段。";
-	}
-	if (Object.keys(deployment.targetWeights ?? {}).length === 0) {
-		return "服务端尚未提供目标权重。";
 	}
 	return undefined;
 }

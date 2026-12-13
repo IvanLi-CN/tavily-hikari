@@ -56,12 +56,11 @@ ALTER TABLE control.core_instances
     -- Set when the instance entered `draining`; the proof below is only valid after it.
     ADD COLUMN draining_started_at bigint,
     -- First instant after `draining_started_at` at which the spool reported zero unacked
-    -- events. A monotonically increasing counter per deployment, never a level check.
+    -- events. A single epoch instant, stamped once and never cleared: a later non-zero
+    -- report must not erase the proof the prune depends on.
     ADD COLUMN spool_zero_at bigint,
     -- Why prune refused to remove this instance's state directory, for operator triage.
     ADD COLUMN cleanup_blocked_at bigint,
-    -- Last lifecycle failure reported by placement or drain, shown on the instance row.
-    ADD COLUMN lifecycle_error text,
     ADD COLUMN spool_dropped_total bigint NOT NULL DEFAULT 0,
     ADD COLUMN spool_bytes bigint NOT NULL DEFAULT 0,
     ADD COLUMN spool_oldest_unacked_at bigint,

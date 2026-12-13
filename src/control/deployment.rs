@@ -260,15 +260,25 @@ fn restore_weights(
     instances: &[InstanceRow],
     serving_version: Option<&str>,
 ) -> BTreeMap<String, i32> {
-    instances
+    let mut weights: BTreeMap<String, i32> = instances
         .iter()
         .filter(|instance| instance.desired_state == "active")
-        .map(|instance| {
-            let serves =
-                serving_version == Some(instance.version.as_str()) && instance.state == "running";
-            (instance.instance_id.clone(), i32::from(serves) * 100)
+        .map(|instance| (instance.instance_id.clone(), 0))
+        .collect();
+    // The serving version's share is a percentage of the pool, so it is split across that
+    // version's replicas: writing 100 per replica would multiply the pool by the count.
+    let serving: Vec<&InstanceRow> = instances
+        .iter()
+        .filter(|instance| {
+            instance.desired_state == "active"
+                && instance.state == "running"
+                && serving_version == Some(instance.version.as_str())
         })
-        .collect()
+        .collect();
+    for (instance, share) in serving.iter().zip(distribute(100, serving.len())) {
+        weights.insert(instance.instance_id.clone(), share);
+    }
+    weights
 }
 
 impl Fleet {
@@ -344,6 +354,9 @@ impl Fleet {
                 if entered.rows_affected() == 0 {
                     // Hand the placed replicas back to the previous version before
                     // reporting the race, so they cannot linger as an active target.
+                    // The restore writes weights, so it must not interleave with a tick or a
+                    // manual drain that already holds the gate.
+                    let _gate = self.lock_weight_gate().await;
                     self.fail_deployment(
                         &deployment_id,
                         "deployment left pending while its instances were placed",
@@ -356,6 +369,9 @@ impl Fleet {
                 self.load_deployment(&deployment_id).await
             }
             Err(error) => {
+                // The restore writes weights, so it must not interleave with a tick or a
+                // manual drain that already holds the gate.
+                let _gate = self.lock_weight_gate().await;
                 self.fail_deployment(
                     &deployment_id,
                     &format!("placement failed: {}", error.message()),
@@ -585,14 +601,6 @@ impl Fleet {
                 // weight request the API refuses) must not leave the record open for
                 // ever: nothing else moves `ready` or `shifting` out of the way, and an
                 // open deployment blocks every later cutover.
-                if now - row.updated_at > policy.stage_timeout_secs {
-                    return self
-                        .fail_tick(
-                            &row.deployment_id,
-                            "stage timeout: the next weight stage could not be applied",
-                        )
-                        .await;
-                }
                 if row
                     .stage_not_before
                     .is_some_and(|not_before| now < not_before)
@@ -601,6 +609,16 @@ impl Fleet {
                         deployment_id: row.deployment_id,
                         state: row.state,
                     });
+                }
+                // Checked after the dwell gate: a stage waiting out a dwell longer than
+                // the timeout is waiting by design, not stuck.
+                if now - row.updated_at > policy.stage_timeout_secs {
+                    return self
+                        .fail_tick(
+                            &row.deployment_id,
+                            "stage timeout: the next weight stage could not be applied",
+                        )
+                        .await;
                 }
                 self.advance_stage(&row, &target, &source).await
             }
@@ -616,7 +634,11 @@ impl Fleet {
                 // The target must still be carrying the pool. Draining the last target
                 // replica after 100 % would otherwise let the cutover complete with no
                 // version serving at all.
-                if !target.iter().any(|instance| instance.weight > 0) {
+                // A dead target keeps its stored weight, so the state must be checked too.
+                if !target
+                    .iter()
+                    .any(|instance| instance.weight > 0 && instance.state == "running")
+                {
                     return self
                         .fail_tick(
                             &row.deployment_id,
@@ -624,9 +646,12 @@ impl Fleet {
                         )
                         .await;
                 }
+                // A source replica that crashed is stored with Docker's raw state (`exited`),
+                // and it can never earn the spool proof afterwards: accept any row that is no
+                // longer running instead of waiting out the drain timeout.
                 let drained = source.iter().all(|instance| {
                     instance.weight == 0
-                        && (instance.state == "stopped" || fleet::drain_proof_satisfied(instance))
+                        && (instance.state != "running" || fleet::drain_proof_satisfied(instance))
                 });
                 if !drained {
                     return Ok(Tick::Waiting {
@@ -702,7 +727,8 @@ impl Fleet {
             .copied()
             .filter(|instance| instance.state == "running")
             .collect();
-        let Some(next) = policy.next_stage(current) else {
+
+        let Some(mut next) = policy.next_stage(current) else {
             let state = if source.is_empty() {
                 "completed"
             } else {
@@ -731,6 +757,13 @@ impl Fleet {
                 state: state.to_string(),
             });
         };
+        // Nothing is serving yet: a partial stage would leave the pool short of 100, and the
+        // guard below would fail the deployment. A source-less cutover is a single step.
+        if row.from_version.is_none() {
+            while let Some(later) = policy.next_stage(next) {
+                next = later;
+            }
+        }
         let target_weight = policy.stage_weight(next);
         // A version with no running replica cannot take traffic: applying the stage would
         // move the target's share onto nothing and leave the pool short of 100.
@@ -1085,7 +1118,6 @@ mod tests {
             draining_started_at: None,
             spool_zero_at: None,
             cleanup_blocked_at: None,
-            lifecycle_error: None,
             spool_dropped_total: 0,
             spool_bytes: 0,
             spool_oldest_unacked_at: None,
@@ -1184,7 +1216,6 @@ mod tests {
             draining_started_at: None,
             spool_zero_at: None,
             cleanup_blocked_at: None,
-            lifecycle_error: None,
             spool_dropped_total: 0,
             spool_bytes: 0,
             spool_oldest_unacked_at: None,

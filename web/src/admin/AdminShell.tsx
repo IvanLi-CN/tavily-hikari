@@ -155,6 +155,7 @@ export default function AdminShell({
                           <button
                             key={child.target}
                             type="button"
+                            data-nav-target={child.target}
                             className={`admin-nav-subitem${child.target === activeItem ? ' admin-nav-subitem-active' : ''}`}
                             aria-current={child.target === activeItem ? 'page' : undefined}
                             onClick={() => handleSelectItem(child.target)}

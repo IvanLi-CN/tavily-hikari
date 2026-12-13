@@ -315,25 +315,28 @@ impl DockerClient {
         }) {
             return Err(format!("docker pull failed: {line}"));
         }
+
         // The Engine does not send `Docker-Content-Digest` on `/images/create`; that is a
         // registry header. The daemon reports the resolved digest in the progress stream as
-        // `{"status":"Digest: sha256:…"}`, so read the header when a proxy adds one and
-        // fall back to the stream. Without the fallback every pull fails and no release is
-        // ever pinned.
-        let digest = response
-            .header("docker-content-digest")
-            .map(str::to_owned)
+        // `{"status":"Digest: sha256:…"}`, so that is the authoritative source and the
+        // header is only a fallback for a daemon that happens to send one. Each candidate is
+        // validated on its own: a malformed header must not suppress a valid stream digest.
+        let stream_digest = body.lines().find_map(|line| {
+            let event: Value = serde_json::from_str(line).ok()?;
+            event
+                .get("status")
+                .and_then(Value::as_str)
+                .and_then(|status| status.strip_prefix("Digest: "))
+                .filter(|digest| is_digest(digest))
+                .map(str::to_owned)
+        });
+        let digest = stream_digest
             .or_else(|| {
-                body.lines().find_map(|line| {
-                    let event: Value = serde_json::from_str(line).ok()?;
-                    event
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .and_then(|status| status.strip_prefix("Digest: "))
-                        .map(str::to_owned)
-                })
+                response
+                    .header("docker-content-digest")
+                    .filter(|digest| is_digest(digest))
+                    .map(str::to_owned)
             })
-            .filter(|digest| is_digest(digest))
             .ok_or_else(|| "docker pull returned no repository digest".to_string())?;
         Ok(digest)
     }
@@ -399,7 +402,13 @@ fn split_image_reference(image: &str) -> Result<(String, String), String> {
                     "image {image} uses the latest tag; register an exact version tag"
                 ));
             }
-            Ok((image[..colon].to_string(), tag.to_string()))
+            let repository = &image[..colon];
+            // An empty repository makes the Engine dispatch to the import path instead of a
+            // pull, and the error it returns names nothing about the reference.
+            if repository.trim().is_empty() {
+                return Err(format!("image {image} has an invalid reference"));
+            }
+            Ok((repository.to_string(), tag.to_string()))
         }
         None => Err(format!("image {image} has no tag")),
     }

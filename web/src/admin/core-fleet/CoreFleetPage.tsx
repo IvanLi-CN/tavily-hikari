@@ -53,6 +53,7 @@ export default function CoreFleetPage({
 	const [actionBlock, setActionBlock] = useState<string | undefined>(undefined);
 	const [receipt, setReceipt] = useState("");
 	const opener = useRef<HTMLButtonElement | null>(null);
+	const pageRef = useRef<HTMLDivElement | null>(null);
 
 	function open(next: CoreAction, button: HTMLButtonElement) {
 		opener.current = button;
@@ -64,7 +65,9 @@ export default function CoreFleetPage({
 	const restoreFocus = useCallback(() => {
 		const target = opener.current;
 		if (target?.isConnected && !target.disabled) target.focus();
-		else document.getElementById("page-title")?.focus();
+		// A poll can disable the trigger while the dialog is open, and no element carries
+		// `page-title`: land on the console instead of dropping focus to the document body.
+		else pageRef.current?.focus();
 	}, []);
 
 	const data = snapshot.data;
@@ -129,7 +132,7 @@ export default function CoreFleetPage({
 	}
 
 	return (
-		<div className="core-fleet-page">
+		<div className="core-fleet-page" ref={pageRef} tabIndex={-1}>
 			<header className="core-fleet-header">
 				{/* The module header already renders the page title; this strip only adds tabs. */}
 				<SegmentedTabs
@@ -185,6 +188,7 @@ export default function CoreFleetPage({
 				<CoreActionDialog
 					action={action}
 					block={actionBlock}
+					maxReplicas={data?.deploymentPolicy?.maxReplicas ?? 8}
 					onClose={() => setAction(null)}
 					onRestoreFocus={restoreFocus}
 					onReceipt={(next) => {

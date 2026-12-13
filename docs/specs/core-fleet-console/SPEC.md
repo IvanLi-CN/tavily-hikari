@@ -19,8 +19,9 @@
 - `Version inventory`（版本清单）：内核页中按版本组织的单一列表；版本为主行，实例为展开子行。
 - `Deployment summary`（部署进度摘要）：以多轨道堆叠时间轴展示实际完成请求数或配置权重，标出活跃版本、最后一个不活跃版本和未接流的新版本。
 - `Deployment record`（部署记录）：部署详情页中的完整历史行。
+
 - `Core status`（核心状态）：由部署状态、实例状态与正权重派生出的唯一展示状态；每个版本或轨道只允许一个状态 chip。
-- `Spool drain proof`（spool 清零证明）：排水开始后观测到 `unacked_events == 0` 的证据；仅最后一次上报为 0 不构成证明。
+- `Spool drain proof`（spool 清零证明）：排水开始后观测到 `unacked_events == 0` 的证据；仅最后一次上报为 0 不构成证明。没有排水开始时间的存量行例外：以最后观测到的未确认计数为证据，否则它们永远无法清理。
 
 Interfaces:
 
@@ -75,19 +76,22 @@ Interfaces:
 - `Core status` MUST 由部署状态、实例状态与权重派生，MUST NOT 新增数据库状态列或 API 字段来承载它。
 - 派生 MUST 使用本文“Composite Status Model”的优先级与状态表；未知后端值 MUST 降级为“历史”，MUST NOT 把原始英文值渲染成 chip。
 - 实例行、摘要说明与图例中的版本号、实例数 MUST 使用普通文本。
-- Inputs：版本的实例集合、相关部署（进行中优先，否则最近终态）及其角色、是否存在正权重实例。
+- Inputs：版本的实例集合（容器状态与 `desired_state`）、相关部署（进行中优先，否则最近终态）及其角色、是否存在正权重实例。
 - Outputs：每个版本唯一的 chip 与色调。
 
 ### REQ-CF-005：部署编排状态机
 
 - `Core deployment` MUST 是持久记录，包含 ID、来源版本、目标版本、状态、目标权重、下一阶段权重、权重历史、错误文本、创建与更新时间。
 - 状态集合 MUST 为 `pending`、`warming`、`ready`、`shifting`、`draining_old`、`completed`、`failed`、`rolling_back`、`rolled_back`；`completed`、`failed`、`rolled_back` 是终态。
+
 - 状态推进 MUST 为 `pending → warming → ready → shifting → draining_old → completed`；`failed` 与 `rolling_back → rolled_back` 为旁支。
+- `rolling_back` MUST 可从任何非终态进入；回滚与阶段推进共享同一把权重闸门，不得交错。
+- `draining_old` MUST 在全部来源实例权重为 0 且（容器已非 `running` 或已取得 spool 清零证明）时进入 `completed`；否则保持等待直到排水截止时间。
 - 阶段 MUST 默认为 `0 → 10 → 50 → 100`，每阶段 MUST 有最短停留时间，默认 60 秒；阶段权重与最短停留时间 MUST 可配置。操作者手动切换权重时 MUST 清除剩余最短停留时间：那是显式要求立即推进。
 - 控制面 MUST 按阶段自动推进权重：发起部署本身就是操作者的决策，不提供停在 `ready` 的人工闸门。需要中止时使用回滚，而不是冻结阶段。
-- `pending`/`warming`/`ready` 超过超时阈值 MUST 进入 `failed`；失败只由超时或明确的启动/健康检查错误触发，`pending` 尚未写入实例行、目标为空本身 MUST NOT 被当作失败。排水阶段 MUST 有截止时间。
+- `pending`/`warming`/`ready`/`shifting` 超过超时阈值 MUST 进入 `failed`；失败由超时、明确的启动/健康检查错误，或无法计算/应用权重表触发。`pending` 尚未写入实例行、目标为空本身 MUST NOT 被当作失败。排水阶段 MUST 有截止时间。
 - 部署进入 `failed` 时 MUST 把该部署放置的实例权重归零，并把流量交回来源版本，避免失败的版本继续承接流量；即使失败发生在来源版本已被置零的最终阶段，MUST 仍先把来源版本重新入池再落终态。
-- 阶段推进 MUST 只在仍有运行中副本的版本之间分配正权重：停止的副本 MUST 显式写 0，而不是从请求中省略。无法让权重表求和为 100 时 MUST 判 `failed`，MUST NOT 写入全零权重表。
+- 阶段推进 MUST 只在仍有运行中实例的版本之间分配正权重：停止的实例 MUST 显式写 0，而不是从请求中省略。无法让权重表求和为 100 时 MUST 判 `failed`，MUST NOT 写入全零权重表。
 - 同一时刻 MUST 最多存在一条非终态部署；存在非终态部署时新的部署请求 MUST 被拒绝。
 - Inputs：部署请求、阶段推进结果、实例就绪与权重变化、排水结果。
 - Outputs：部署记录、下一阶段权重、权重历史条目、审计事件。
@@ -160,23 +164,24 @@ Interfaces:
 - `relevant deployment`：若存在涉及该版本的非终态部署，取最新一条；否则取最近一条涉及该版本的终态部署。
 - `role`：该版本在 `relevant deployment` 中是 `target`、`source` 或 `none`。
 - `active`：该版本至少一个实例 `weight > 0`。
-- `instance states`：该版本全部实例的容器状态集合。该字段承载运行时自己的词汇（`running`、`exited`、`dead` 等）与控制面写入的 `stopped`；`draining`、`retired` 属于 `desired_state`，不在其中。
+- `instance states`：该版本全部实例的容器状态集合。该字段承载运行时自己的词汇（`running`、`exited`、`dead` 等）与控制面写入的 `stopped`。
+- `desired_state`：该版本全部实例的目标状态（`active` / `draining` / `retired`）。排水意图与容器状态是两个独立维度，判定同时需要两者。
 
 ### 复合状态列表（按优先级从上到下）
 
-| #  | 状态           | chip   | 适用角色        | 判定                                                                                                                                                                              |
-| -- | -------------- | ------ | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1  | `failed`       | 失败   | any             | 相关部署为 `failed` 且版本是 target；或存在至少一个实例、该版本仍 `desired_state` 为 `active`、且全部实例容器状态不属于 `running`。来源版本在排水期崩溃 MUST 报失败，不得归入历史 |
-| 2  | `rolling_back` | 回滚中 | target / source | 相关部署为 `rolling_back`                                                                                                                                                         |
-| 3  | `rolled_back`  | 已回滚 | target          | 最近相关部署为 `rolled_back`，且该版本没有正权重实例                                                                                                                              |
-| 4  | `draining`     | 排水中 | source / 无部署 | 相关部署为 `draining_old` 且版本是 source；或没有正权重实例且存在 `desired_state` 为 `draining` 且容器状态仍为 `running` 的实例。容器已停止的实例不再算作排水中，交由状态 9 处理  |
-| 5  | `warming`      | 预热中 | target          | 相关部署为 `pending` / `warming` 且版本是 target                                                                                                                                  |
-| 6  | `ready`        | 待切换 | target          | 相关部署为 `ready`，版本是 target，且没有正权重实例                                                                                                                               |
-| 7  | `shifting`     | 切换中 | target / source | 相关部署为 `shifting`，且版本是 target 或 source                                                                                                                                  |
-| 8  | `serving`      | 接流中 | any             | 存在正权重实例                                                                                                                                                                    |
-| 9  | `stopped`      | 已停止 | any             | 存在至少一个实例，没有正权重实例，且全部实例容器状态属于 `stopped` / `exited` / `created`                                                                                         |
-| 10 | `unused`       | 未部署 | any             | 该版本没有任何实例，且没有任何涉及该版本的部署记录。清理过的版本落在状态 11                                                                                                       |
-| 11 | `historical`   | 历史   | any             | 未命中以上状态（包括未知后端值）                                                                                                                                                  |
+| #  | 状态           | chip   | 适用角色        | 判定                                                                                                                                                                                          |
+| -- | -------------- | ------ | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1  | `failed`       | 失败   | any             | 相关部署为 `failed` 且版本是 target；或存在至少一个实例、该版本 `desired_state` 为 `active` 或 `draining`、且全部实例容器状态不属于 `running`。来源版本在排水期崩溃 MUST 报失败，不得归入历史 |
+| 2  | `rolling_back` | 回滚中 | target / source | 相关部署为 `rolling_back`                                                                                                                                                                     |
+| 3  | `rolled_back`  | 已回滚 | target          | 最近相关部署为 `rolled_back`，且该版本没有正权重实例                                                                                                                                          |
+| 4  | `draining`     | 排水中 | source / 无部署 | 相关部署为 `draining_old` 且版本是 source；或没有正权重实例且存在 `desired_state` 为 `draining` 且容器状态仍为 `running` 的实例。容器已停止的实例不再算作排水中，交由状态 9 处理              |
+| 5  | `warming`      | 预热中 | target          | 相关部署为 `pending` / `warming` 且版本是 target                                                                                                                                              |
+| 6  | `ready`        | 待切换 | target          | 相关部署为 `ready`，版本是 target，且没有正权重实例                                                                                                                                           |
+| 7  | `shifting`     | 切换中 | target / source | 相关部署为 `shifting`，且版本是 target 或 source                                                                                                                                              |
+| 8  | `serving`      | 接流中 | any             | 存在正权重实例                                                                                                                                                                                |
+| 9  | `stopped`      | 已停止 | any             | 存在至少一个实例，没有正权重实例，且全部实例容器状态属于 `stopped` / `exited` / `created`                                                                                                     |
+| 10 | `unused`       | 未部署 | any             | 该版本没有任何实例，且没有任何涉及该版本的部署记录。清理过的版本落在状态 11                                                                                                                   |
+| 11 | `historical`   | 历史   | any             | 未命中以上状态（包括未知后端值）                                                                                                                                                              |
 
 ### 组合规则
 
@@ -194,22 +199,23 @@ stateDiagram-v2
     warming --> failed: 启动/健康检查失败
     ready --> shifting: target 首次获得正权重
     ready --> failed: 就绪超时
-    shifting --> serving: target 达到 100% 且部署 completed
+    serving --> shifting: 该版本成为进行中部署的 source
+    shifting --> serving: target 达到 100% 且部署进入 draining_old
     shifting --> draining: source 权重归零
     shifting --> rolling_back: 触发回滚
     shifting --> failed: 无法应用权重/健康检查失败
     draining --> stopped: 在途与 spool 清零且容器停止
     draining --> failed: 排水失败或超时
-    stopped --> pruned: 清理完成（注册行与状态目录一并删除）
+    stopped --> historical: 清理完成（注册行与状态目录一并删除）
     stopped --> stopped: 清理被拒（缺排水后清零证明）
     rolling_back --> rolled_back: target 回滚完成
     rolling_back --> serving: source 恢复权重
     rolling_back --> failed: 回滚失败
     serving --> warming: 新部署指向该版本
+    serving --> failed: 实例全部退出运行且 desired_state 仍为 active
     failed --> warming: 重新部署
     rolled_back --> warming: 重新部署
     stopped --> warming: 新部署指向
-    pruned --> warming: 新部署指向
     historical --> warming: 新部署指向
     serving --> historical: 版本退出接流且无相关部署
 ```
@@ -244,7 +250,7 @@ stateDiagram-v2
 
 - Method：对编排状态机做单元与集成测试，覆盖自动推进、阶段最短停留、超时失败、失败清理、回滚与并发部署拒绝。
 - covers: `REQ-CF-005`
-- Pass condition：状态只沿允许的边推进；阶段权重与最短停留生效；非终态部署唯一；失败或回滚后目标实例权重为 0 且来源版本重新接流，**包括失败发生在 `draining_old`（来源版本已被置零）的情形**；停止的副本不会让后续阶段被权重接口拒绝；无法凑满 100 权重时判 `failed` 而不是写入全零表；`rolling_back` 崩溃可由 tick 收敛；冲突路径返回可识别错误。
+- Pass condition：状态只沿允许的边推进；阶段权重与最短停留生效；非终态部署唯一；失败或回滚后目标实例权重为 0 且来源版本重新接流，**包括失败发生在 `draining_old`（来源版本已被置零）的情形**；停止的实例不会让后续阶段被权重接口拒绝；无法凑满 100 权重时判 `failed` 而不是写入全零表；`rolling_back` 崩溃可由 tick 收敛；冲突路径返回可识别错误。
 
 ### VER-CF-006
 

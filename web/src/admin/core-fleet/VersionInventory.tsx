@@ -285,7 +285,9 @@ export default function VersionInventory({
 													</div>
 												</TooltipTrigger>
 												<TooltipContent>
-													{version.imageDigest ?? "未登记 digest"}
+													<span className="break-all">
+														{version.imageDigest ?? "未登记 digest"}
+													</span>
 												</TooltipContent>
 											</Tooltip>
 										</TooltipProvider>

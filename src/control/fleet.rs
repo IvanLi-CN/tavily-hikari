@@ -190,7 +190,6 @@ pub(crate) struct InstanceRow {
     pub spool_zero_at: Option<i64>,
     /// Why prune refused to remove this instance's state directory.
     pub cleanup_blocked_at: Option<i64>,
-    pub lifecycle_error: Option<String>,
     pub spool_dropped_total: i64,
     pub spool_bytes: i64,
     pub spool_oldest_unacked_at: Option<i64>,
@@ -387,7 +386,7 @@ impl Fleet {
              data_endpoint, desired_state, weight, state, config_revision, inflight, \
              spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at, \
              deployment_id, draining_started_at, spool_zero_at, cleanup_blocked_at, \
-             lifecycle_error, spool_dropped_total, spool_bytes, spool_oldest_unacked_at, \
+             spool_dropped_total, spool_bytes, spool_oldest_unacked_at, \
              spool_attached, drain_forced \
              FROM control.core_instances ORDER BY version, instance_id",
         )
@@ -611,7 +610,6 @@ impl Fleet {
                     draining_started_at: None,
                     spool_zero_at: None,
                     cleanup_blocked_at: None,
-                    lifecycle_error: None,
                     spool_dropped_total: 0,
                     spool_bytes: 0,
                     spool_oldest_unacked_at: None,
@@ -943,7 +941,7 @@ impl Fleet {
              data_endpoint, desired_state, weight, state, config_revision, inflight, \
              spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at, \
              deployment_id, draining_started_at, spool_zero_at, cleanup_blocked_at, \
-             lifecycle_error, spool_dropped_total, spool_bytes, spool_oldest_unacked_at, \
+             spool_dropped_total, spool_bytes, spool_oldest_unacked_at, \
              spool_attached, drain_forced \
              FROM control.core_instances \
              WHERE state = 'stopped' AND weight = 0 AND inflight = 0 AND spool_unacked = 0 \
@@ -1423,7 +1421,7 @@ impl Fleet {
              data_endpoint, desired_state, weight, state, config_revision, inflight, \
              spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at, \
              deployment_id, draining_started_at, spool_zero_at, cleanup_blocked_at, \
-             lifecycle_error, spool_dropped_total, spool_bytes, spool_oldest_unacked_at, \
+             spool_dropped_total, spool_bytes, spool_oldest_unacked_at, \
              spool_attached, drain_forced \
              FROM control.core_instances WHERE instance_id = $1",
         )

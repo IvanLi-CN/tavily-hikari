@@ -1266,10 +1266,12 @@ if __name__ == "__main__":
                 .expect("shared pid after sync")
         };
         // No `shutdown_all`: the drop guard is the only thing that can stop it here.
-        assert!(
-            wait_for_process_exit(pid).await,
-            "the shared xray process {pid} survived its supervisor"
-        );
+        if !wait_for_process_exit(pid).await {
+            // Do not leave the survivor holding its loopback ports the way the original
+            // leak did; kill it before failing.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            panic!("the shared xray process {pid} survived its supervisor");
+        }
     }
 
     /// Polls for a process to disappear, treating "no such process" as success.

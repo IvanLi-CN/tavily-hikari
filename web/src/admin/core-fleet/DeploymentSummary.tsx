@@ -125,13 +125,23 @@ export default function DeploymentSummary({
 				}))
 				.sort((left, right) => left.at - right.at);
 		}
+		// A terminal deployment's `targetWeights` is the last plan it applied, not the
+		// weights in force: failing or rolling back restores the source version but leaves
+		// the field at the abandoned stage. Live instance rows hold the applied weights.
+		const live: Record<string, number> = {};
+		for (const row of instances) live[row.id] = row.weight;
+		if (Object.values(live).some((value) => value > 0)) {
+			const at = deployments[0]?.updatedAt ?? Math.floor(Date.now() / 1000);
+			return [{ at, weights: toVersions(live) }];
+		}
 		const single = deployments.find(
 			(deployment) => Object.keys(deployment.targetWeights ?? {}).length > 0,
 		);
 		return single
 			? [{ at: single.updatedAt, weights: toVersions(single.targetWeights) }]
 			: [];
-	}, [deployments, toVersions]);
+	}, [deployments, instances, toVersions]);
+
 
 	const sharesByAt = useMemo(() => {
 		const map = new Map<number, Map<string, number>>();

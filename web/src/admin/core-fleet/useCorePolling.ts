@@ -42,9 +42,15 @@ export function useCorePolling<T>(
 		// newer one already landed must not overwrite it, and a late failure must not raise
 		// an error over a newer success.
 		let generation = 0;
+		// One request in flight at a time. The generation is bumped when a request starts,
+		// so without this a reader slower than `intervalMs` would supersede its own reply on
+		// every tick: no result would ever land and `loading` would never clear.
+		let inFlight = false;
 		setLoading(true);
 		async function load() {
 			if (document.visibilityState === "hidden") return;
+			if (inFlight) return;
+			inFlight = true;
 			const mine = ++generation;
 			try {
 				const next = await readRef.current(controller.signal);
@@ -60,6 +66,7 @@ export function useCorePolling<T>(
 					return;
 				setError(cause instanceof Error ? cause : new Error(String(cause)));
 			} finally {
+				inFlight = false;
 				if (!cancelled && mine === generation) setLoading(false);
 			}
 		}

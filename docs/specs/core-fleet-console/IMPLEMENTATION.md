@@ -13,8 +13,8 @@
 - Requirement coverage：`REQ-CF-001..008`、`REQ-CF-010..012` 已实现。`REQ-CF-009` 随“数据面设置”一并撤除，编号不复用。单测覆盖复合状态派生、排水证明与阶段解析。八个动作均有控制台入口：切换权重与回滚位于部署记录页的操作列。
 
 - 后端落点：
-  - `src/store/pg/migrations/0016_core_deployments.sql`：新增 `control.core_deployments`（阶段状态机、`target_weights`、`next_weights`、`weight_history`、`stage_not_before`）；`core_releases.image_digest`；`core_instances` 新增 `deployment_id`、`draining_started_at`、`spool_zero_at`、`drain_forced`、`cleanup_blocked_at`、`lifecycle_error` 与 spool 观测列。
-  - `src/control/deployment.rs`：阶段编排。默认 `0 → 10 → 50 → 100`、最短停留 60 秒，无人工闸门；阶段与超时由 `HIKARI_DEPLOY_STAGES`、`HIKARI_DEPLOY_MIN_DWELL_SECS`、`HIKARI_DEPLOY_WARMUP_TIMEOUT_SECS`、`HIKARI_DEPLOY_DRAIN_TIMEOUT_SECS`、`HIKARI_DEPLOY_STAGE_TIMEOUT_SECS` 配置；非终态部署唯一；保留最近 100 条。阶段推进只为运行中的副本分配正权重，停止的副本显式写 0。失败时把该部署放置的实例权重归零并交回来源版本；即使失败发生在来源已被置零的 `draining_old`，也会先把来源重新入池。
+  - `src/store/pg/migrations/0016_core_deployments.sql`：新增 `control.core_deployments`（阶段状态机、`target_weights`、`next_weights`、`weight_history`、`stage_not_before`）；`core_releases.image_digest`；`core_instances` 新增 `deployment_id`、`draining_started_at`、`spool_zero_at`、`drain_forced`、`cleanup_blocked_at` 与 spool 观测列。
+  - `src/control/deployment.rs`：阶段编排。默认 `0 → 10 → 50 → 100`、最短停留 60 秒，无人工闸门；阶段与超时由 `HIKARI_DEPLOY_STAGES`、`HIKARI_DEPLOY_MIN_DWELL_SECS`、`HIKARI_DEPLOY_WARMUP_TIMEOUT_SECS`、`HIKARI_DEPLOY_DRAIN_TIMEOUT_SECS`、`HIKARI_DEPLOY_STAGE_TIMEOUT_SECS` 配置；非终态部署唯一；保留最近 100 条。阶段推进只为运行中的实例分配正权重，停止的实例显式写 0。失败时把该部署放置的实例权重归零并交回来源版本；即使失败发生在来源已被置零的 `draining_old`，也会先把来源重新入池。
   - `src/control/fleet.rs`：心跳记录 spool 观测，并在排水窗口内盖下 `spool_zero_at`。
     `drain_proof_satisfied` 定义清理门槛：一旦 `draining_started_at` 存在，只接受窗口内记录的零；
     没有窗口的存量行回退到最后观测到的计数，否则存量实例将永远无法清理。

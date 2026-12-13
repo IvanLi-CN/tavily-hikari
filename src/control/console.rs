@@ -156,6 +156,7 @@ async fn get_core(Extension(plane): Extension<Arc<ControlPlane>>) -> Response {
             "minDwellSecs": policy.min_dwell_secs(),
             "warmupTimeoutSecs": policy.warmup_timeout_secs(),
             "drainTimeoutSecs": policy.drain_timeout_secs(),
+            "maxReplicas": fleet.max_replicas(),
         },
         "servingVersion": serving_version(&instances),
         "spool": instances.iter().map(spool_view).collect::<Vec<_>>(),
@@ -188,7 +189,6 @@ fn instance_view(row: &InstanceRow) -> Value {
         "drainingStartedAt": row.draining_started_at,
         "spoolZeroAt": row.spool_zero_at,
         "cleanupBlockedAt": row.cleanup_blocked_at,
-        "lifecycleError": row.lifecycle_error,
         "spoolUnacked": row.spool_unacked,
         "spool": spool_view(row),
     })

@@ -3147,6 +3147,7 @@ function buildNavItems(
         { target: 'system-settings-status', label: strings.systemSettings.subnav.privacyStatus },
         { target: 'system-settings-admin', label: strings.systemSettings.subnav.admin },
         { target: 'system-settings-ha', label: strings.systemSettings.subnav.highAvailability },
+        { target: 'system-settings-core', label: strings.systemSettings.subnav.core },
         { target: 'proxy-settings', label: strings.nav.proxySettings },
       ],
     },
@@ -3264,6 +3265,9 @@ export function AdminPageFrame({
           title: admin.systemSettings.ha.title,
           description: admin.systemSettings.ha.description,
         }
+      case 'system-settings-core':
+        // The page renders its own tab strip and no body description.
+        return { title: language === 'zh' ? '内核' : 'Kernel' }
       case 'proxy-settings':
         return {
           title: admin.proxySettings.title,

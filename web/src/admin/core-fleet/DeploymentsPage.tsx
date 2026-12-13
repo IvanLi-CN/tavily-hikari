@@ -83,12 +83,23 @@ function formatTime(epoch: number): string {
 	return new Date(epoch * 1000).toLocaleString("zh-CN", { hour12: false });
 }
 
-function weightLine(weights: Record<string, number> | null): string {
+/**
+ * One line of `version: weight` pairs.
+ *
+ * The keys are instance ids (`{version}-{nanoid}`) and the nanoid alphabet includes `-`,
+ * so splitting the id can return a fragment that appears nowhere else in the console.
+ * Resolve the key through the live instance list instead, and fall back to the raw id for
+ * rows that have already been pruned.
+ */
+function weightLine(
+	weights: Record<string, number> | null,
+	versionOf: Map<string, string>,
+): string {
 	if (!weights) return "—";
 	const entries = Object.entries(weights);
 	if (entries.length === 0) return "—";
 	return entries
-		.map(([id, weight]) => `${id.split("-").slice(-1)[0]}: ${weight}`)
+		.map(([id, weight]) => `${versionOf.get(id) ?? id}: ${weight}`)
 		.join(" · ");
 }
 
@@ -119,6 +130,8 @@ export default function CoreDeploymentsPage({
 	async function run(id: string, action: () => Promise<string>) {
 		setPending(id);
 		setFailure(null);
+		// A success line from an earlier row would otherwise read as this action's result.
+		setReceipt(null);
 		try {
 			setReceipt(await action());
 			snapshot.reload();
@@ -132,6 +145,13 @@ export default function CoreDeploymentsPage({
 
 	const deployments = useMemo(
 		() => snapshot.data?.deployments ?? [],
+		[snapshot.data],
+	);
+	const versionOf = useMemo(
+		() =>
+			new Map(
+				(snapshot.data?.instances ?? []).map((row) => [row.id, row.version]),
+			),
 		[snapshot.data],
 	);
 	const pageCount = Math.max(1, Math.ceil(deployments.length / PAGE_SIZE));
@@ -242,13 +262,13 @@ export default function CoreDeploymentsPage({
 										</TableCell>
 										<TableCell>
 											<div className="core-fleet-subtext">
-												{weightLine(deployment.targetWeights)}
+												{weightLine(deployment.targetWeights, versionOf)}
 											</div>
 											<div className="muted core-fleet-subtext">
-												{weightLine(deployment.nextWeights)}
+												{weightLine(deployment.nextWeights, versionOf)}
 											</div>
 										</TableCell>
-										<TableCell>
+										<TableCell className="break-all">
 											{deployment.error ??
 												deployment.reason ??
 												waitingLabel(deployment.state)}

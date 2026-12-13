@@ -30,7 +30,6 @@ function instance(
 		drainingStartedAt: null,
 		spoolZeroAt: null,
 		cleanupBlockedAt: null,
-		lifecycleError: null,
 		spoolUnacked: 0,
 		spool: {
 			instanceId: id,
@@ -127,6 +126,7 @@ export function demoCoreSnapshot(): DemoCoreSnapshot {
 			minDwellSecs: 60,
 			warmupTimeoutSecs: 1800,
 			drainTimeoutSecs: 1800,
+			maxReplicas: 8,
 		},
 		servingVersion: "1.3.2",
 		spool: [
@@ -196,6 +196,20 @@ function postedVersion(init?: RequestInit): string | null {
 	}
 }
 
+function postedInstanceIds(init?: RequestInit): string[] {
+	if (typeof init?.body !== "string") return [];
+	try {
+		const parsed: unknown = JSON.parse(init.body);
+		if (typeof parsed !== "object" || parsed === null) return [];
+		const ids = (parsed as { instance_ids?: unknown }).instance_ids;
+		return Array.isArray(ids)
+			? ids.filter((id): id is string => typeof id === "string")
+			: [];
+	} catch {
+		return [];
+	}
+}
+
 function jsonResponse(payload: unknown, status = 200): Response {
 	return new Response(JSON.stringify(payload), {
 		status,
@@ -221,8 +235,11 @@ export function handleDemoCoreRoute(
 	}
 	if (path.endsWith("/drain")) return jsonResponse({ status: "accepted" }, 202);
 	if (path.endsWith("/prune")) {
+		// Echo the ids the caller named: a receipt in which the requested instance appears
+		// in neither `pruned` nor `retained` is something no real backend can answer.
+		const requested = postedInstanceIds(init);
 		return jsonResponse(
-			{ pruned: [], retained: [], stateDirsRetained: [] },
+			{ pruned: requested, retained: [], stateDirsRetained: [] },
 			202,
 		);
 	}

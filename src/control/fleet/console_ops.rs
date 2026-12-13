@@ -71,12 +71,19 @@ impl Fleet {
             state_dirs_retained: Vec::new(),
         };
         for instance_id in instance_ids {
-            let Ok(row) = self.load_instance(instance_id).await else {
-                // Already gone: report it as retained so the caller never claims a prune
-                // it did not observe.
-                report.retained.push(instance_id.clone());
-                continue;
+            let row = match self.load_instance(instance_id).await {
+                Ok(row) => row,
+                Err(error) if error.is_not_found() => {
+                    // Already gone: report it as retained so the caller never claims a prune
+                    // it did not observe.
+                    report.retained.push(instance_id.clone());
+                    continue;
+                }
+                // A storage failure is not a retention: the operator must see the outage
+                // instead of a receipt saying the predicates were not met.
+                Err(error) => return Err(error),
             };
+
             // The same grace period the sweep applies: a final heartbeat reporting a
             // non-zero spool may still be in flight right after `docker stop`, and deleting
             // the row first would destroy the evidence of those unacked events.
