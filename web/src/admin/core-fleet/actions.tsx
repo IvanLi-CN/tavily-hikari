@@ -11,7 +11,7 @@ import {
 	DialogTitle,
 } from "../../components/ui/dialog";
 import { Input } from "../../components/ui/input";
-import { Switch } from "../../components/ui/switch";
+
 import type { CoreVersion } from "./api";
 import { coreApi } from "./api";
 
@@ -83,7 +83,6 @@ export default function CoreActionDialog({
 	const [validation, setValidation] = useState("");
 	// Force drain is destructive and irreversible mid-flight: confirm it in two steps.
 	const [review, setReview] = useState<string | null>(null);
-	const [autoAdvance, setAutoAdvance] = useState(true);
 
 	async function submit(event: FormEvent<HTMLFormElement>) {
 		event.preventDefault();
@@ -135,7 +134,6 @@ export default function CoreActionDialog({
 					receipt = await coreApi.deploy({
 						toVersion: action.version.version,
 						replicas: Math.max(1, Number(form.get("replicas") ?? 1)),
-						autoAdvance,
 					});
 					break;
 				case "drain":
@@ -263,27 +261,17 @@ export default function CoreActionDialog({
 							</>
 						)}
 						{action.kind === "deploy" && (
-							<>
-								<label htmlFor="core-replicas">
-									副本数
-									<Input
-										id="core-replicas"
-										name="replicas"
-										type="number"
-										min={1}
-										max={32}
-										defaultValue={1}
-									/>
-								</label>
-								<div className="core-fleet-dialog-switch">
-									<span>自动推进权重</span>
-									<Switch
-										checked={autoAdvance}
-										aria-label="自动推进权重"
-										onCheckedChange={setAutoAdvance}
-									/>
-								</div>
-							</>
+							<label htmlFor="core-replicas">
+								副本数
+								<Input
+									id="core-replicas"
+									name="replicas"
+									type="number"
+									min={1}
+									max={32}
+									defaultValue={1}
+								/>
+							</label>
 						)}
 						{action.kind === "force" && review === null && (
 							<label htmlFor="core-drain-reason">

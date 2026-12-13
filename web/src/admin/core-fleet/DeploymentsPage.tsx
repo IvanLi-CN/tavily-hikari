@@ -13,7 +13,12 @@ import {
 import { systemSettingsCorePath } from "../routes";
 import { coreError } from "./actions";
 import type { CoreDeployment } from "./api";
-import { type CoreSnapshot, corePollingMs, fetchCoreSnapshot } from "./api";
+import {
+	type CoreSnapshot,
+	coreApi,
+	corePollingMs,
+	fetchCoreSnapshot,
+} from "./api";
 import { isTerminalDeployment } from "./status";
 import { useCorePolling } from "./useCorePolling";
 import "./core-fleet.css";
@@ -106,6 +111,25 @@ export default function CoreDeploymentsPage({
 		corePollingMs,
 	);
 	const [page, setPage] = useState(1);
+	const [pending, setPending] = useState<string | null>(null);
+	const [confirming, setConfirming] = useState<string | null>(null);
+	const [receipt, setReceipt] = useState<string | null>(null);
+	const [failure, setFailure] = useState<string | null>(null);
+
+	async function run(id: string, action: () => Promise<string>) {
+		setPending(id);
+		setFailure(null);
+		try {
+			setReceipt(await action());
+			snapshot.reload();
+		} catch (error) {
+			setFailure(coreError(error));
+		} finally {
+			setPending(null);
+			setConfirming(null);
+		}
+	}
+
 	const deployments = useMemo(
 		() => snapshot.data?.deployments ?? [],
 		[snapshot.data],
@@ -161,6 +185,16 @@ export default function CoreDeploymentsPage({
 					刷新失败，显示的是上次成功的数据。
 				</p>
 			) : null}
+			{receipt ? (
+				<p className="core-fleet-receipt" role="status">
+					{receipt}
+				</p>
+			) : null}
+			{failure ? (
+				<Alert title="操作未完成" variant="destructive">
+					{failure}
+				</Alert>
+			) : null}
 
 			<section className="core-fleet-inventory">
 				<div className="core-fleet-inventory-toolbar">
@@ -182,6 +216,7 @@ export default function CoreDeploymentsPage({
 									<TableHead>权重：目标 → 下一阶段</TableHead>
 									<TableHead>阻塞 / 最近错误</TableHead>
 									<TableHead>最近更新</TableHead>
+									<TableHead>操作</TableHead>
 								</TableRow>
 							</TableHeader>
 							<TableBody>
@@ -200,7 +235,7 @@ export default function CoreDeploymentsPage({
 												{stateLabel(deployment.state)}
 											</StatusBadge>
 											<div className="muted core-fleet-subtext">
-												{deployment.autoAdvance ? "自动推进" : "手动推进"}
+												阶段 {deployment.stage}
 											</div>
 										</TableCell>
 										<TableCell>
@@ -217,6 +252,60 @@ export default function CoreDeploymentsPage({
 												waitingLabel(deployment.state)}
 										</TableCell>
 										<TableCell>{formatTime(deployment.updatedAt)}</TableCell>
+										<TableCell>
+											<div className="core-fleet-row-actions">
+												{deployment.state === "ready" ||
+												deployment.state === "shifting" ? (
+													<Button
+														size="sm"
+														variant="secondary"
+														disabled={pending === deployment.id}
+														onClick={() =>
+															void run(deployment.id, () =>
+																coreApi.shift(deployment.id),
+															)
+														}
+													>
+														推进
+													</Button>
+												) : null}
+												{isTerminalDeployment(
+													deployment.state,
+												) ? null : confirming === deployment.id ? (
+													<>
+														<Button
+															size="sm"
+															disabled={pending === deployment.id}
+															onClick={() =>
+																void run(deployment.id, () =>
+																	coreApi.rollback(
+																		deployment.id,
+																		"运维从部署记录回滚",
+																	),
+																)
+															}
+														>
+															确认回滚
+														</Button>
+														<Button
+															size="sm"
+															variant="ghost"
+															onClick={() => setConfirming(null)}
+														>
+															取消
+														</Button>
+													</>
+												) : (
+													<Button
+														size="sm"
+														variant="secondary"
+														onClick={() => setConfirming(deployment.id)}
+													>
+														回滚
+													</Button>
+												)}
+											</div>
+										</TableCell>
 									</TableRow>
 								))}
 							</TableBody>

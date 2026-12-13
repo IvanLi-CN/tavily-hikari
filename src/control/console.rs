@@ -24,7 +24,9 @@ use serde_json::{Value, json};
 
 use super::ControlError;
 use super::ControlPlane;
-use super::deployment::{CreateDeployment, DeploymentRow};
+use super::deployment::{
+    CreateDeployment, DeploymentRow, WeightSnapshot, deployment_state_is_terminal,
+};
 use super::fleet::{DrainRequest, InstanceRow, ReleaseRequest};
 
 /// Body limits: a register or deploy request is a handful of scalars.
@@ -209,16 +211,52 @@ fn deployment_view(row: &DeploymentRow) -> Value {
         "toVersion": row.to_version,
         "state": row.state,
         "stage": row.stage,
-        "autoAdvance": row.auto_advance,
         "targetWeights": row.target_weights,
         "nextWeights": row.next_weights,
-        "weightHistory": row.history(),
+        "weightHistory": recent_history(row),
         "stageNotBefore": row.stage_not_before,
         "error": row.error,
         "reason": row.reason,
         "createdAt": row.created_at,
         "updatedAt": row.updated_at,
     })
+}
+
+/// Default window for the configured-weight series.
+const WEIGHT_WINDOW_SECS: i64 = 24 * 60 * 60;
+/// Hard cap on how far an in-flight deployment may reach back.
+const WEIGHT_WINDOW_CAP_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Weight snapshots the console may draw.
+///
+/// The window is the last 24 hours. A deployment still in flight may reach back to its
+/// own start so an in-progress cutover is never cut in half, capped at seven days so a
+/// stuck deployment cannot make the series unbounded.
+fn recent_history(row: &DeploymentRow) -> Vec<WeightSnapshot> {
+    let now = chrono::Utc::now().timestamp();
+    let mut start = now - WEIGHT_WINDOW_SECS;
+    if !deployment_state_is_terminal(&row.state) {
+        start = start.min(row.created_at.max(now - WEIGHT_WINDOW_CAP_SECS));
+    }
+    row.history()
+        .into_iter()
+        .filter(|snapshot| snapshot.at >= start)
+        .collect()
+}
+
+/// Emits one audit record for a console mutation.
+///
+/// The audit sink is the structured log: action, target and reason are separate fields
+/// so an operator can query destructive actions by target without parsing prose.
+fn audit(action: &str, target: &str, reason: Option<&str>) {
+    tracing::info!(
+        component = "core_console",
+        event = "core_audit",
+        action,
+        target,
+        reason = reason.unwrap_or("-"),
+        "core console mutation"
+    );
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,12 +334,15 @@ async fn post_register_version(
         build: None,
     };
     match fleet.register_release(release).await {
-        Ok(row) => Json(json!({
-            "version": row.version,
-            "image": row.image,
-            "imageDigest": row.image_digest,
-        }))
-        .into_response(),
+        Ok(row) => {
+            audit("register", &row.version, None);
+            Json(json!({
+                "version": row.version,
+                "image": row.image,
+                "imageDigest": row.image_digest,
+            }))
+            .into_response()
+        }
         Err(error) => console_error(error),
     }
 }
@@ -314,12 +355,15 @@ async fn post_pull_version(
         return unavailable_fleet();
     };
     match fleet.pull_release(&version).await {
-        Ok(row) => Json(json!({
-            "version": row.version,
-            "image": row.image,
-            "imageDigest": row.image_digest,
-        }))
-        .into_response(),
+        Ok(row) => {
+            audit("pull", &row.version, None);
+            Json(json!({
+                "version": row.version,
+                "image": row.image,
+                "imageDigest": row.image_digest,
+            }))
+            .into_response()
+        }
         Err(error) => console_error(error),
     }
 }
@@ -336,7 +380,10 @@ async fn post_deploy(
         return unavailable_fleet();
     };
     match fleet.create_deployment(body).await {
-        Ok(row) => (StatusCode::ACCEPTED, Json(deployment_view(&row))).into_response(),
+        Ok(row) => {
+            audit("deploy", &row.to_version, None);
+            (StatusCode::ACCEPTED, Json(deployment_view(&row))).into_response()
+        }
         Err(error) => console_error(error),
     }
 }
@@ -349,7 +396,10 @@ async fn post_shift(
         return unavailable_fleet();
     };
     match fleet.shift_deployment(&deployment_id).await {
-        Ok(row) => (StatusCode::ACCEPTED, Json(deployment_view(&row))).into_response(),
+        Ok(row) => {
+            audit("shift", &row.deployment_id, None);
+            (StatusCode::ACCEPTED, Json(deployment_view(&row))).into_response()
+        }
         Err(error) => console_error(error),
     }
 }
@@ -373,7 +423,10 @@ async fn post_rollback(
         .rollback_deployment(&deployment_id, reason.as_deref())
         .await
     {
-        Ok(row) => (StatusCode::ACCEPTED, Json(deployment_view(&row))).into_response(),
+        Ok(row) => {
+            audit("rollback", &row.deployment_id, reason.as_deref());
+            (StatusCode::ACCEPTED, Json(deployment_view(&row))).into_response()
+        }
         Err(error) => console_error(error),
     }
 }
@@ -404,17 +457,24 @@ async fn post_drain(
     };
     let request = DrainRequest {
         instance_id,
-        reason: body.reason,
+        reason: body.reason.clone(),
         deadline: None,
         force: body.force,
     };
     match fleet.drain(request).await {
-        Ok(outcome) => Json(json!({
-            "status": "accepted",
-            "instance": instance_view(&outcome.instance),
-            "drainDelivered": outcome.drain_delivered,
-        }))
-        .into_response(),
+        Ok(outcome) => {
+            audit(
+                if body.force { "force_drain" } else { "drain" },
+                &outcome.instance.instance_id,
+                body.reason.as_deref(),
+            );
+            Json(json!({
+                "status": "accepted",
+                "instance": instance_view(&outcome.instance),
+                "drainDelivered": outcome.drain_delivered,
+            }))
+            .into_response()
+        }
         Err(error) => console_error(error),
     }
 }
@@ -435,13 +495,17 @@ async fn post_prune(
     let Ok(fleet) = plane.fleet() else {
         return unavailable_fleet();
     };
+    let target = body.instance_ids.join(",");
     match fleet.prune_instances(&body.instance_ids).await {
-        Ok(report) => Json(json!({
-            "pruned": report.pruned,
-            "retained": report.retained,
-            "stateDirsRetained": report.state_dirs_retained,
-        }))
-        .into_response(),
+        Ok(report) => {
+            audit("prune", &target, None);
+            Json(json!({
+                "pruned": report.pruned,
+                "retained": report.retained,
+                "stateDirsRetained": report.state_dirs_retained,
+            }))
+            .into_response()
+        }
         Err(error) => console_error(error),
     }
 }

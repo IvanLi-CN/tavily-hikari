@@ -55,7 +55,6 @@ export interface CoreDeployment {
 	toVersion: string;
 	state: string;
 	stage: number;
-	autoAdvance: boolean;
 	targetWeights: Record<string, number>;
 	nextWeights: Record<string, number> | null;
 	weightHistory: WeightSnapshot[];
@@ -189,7 +188,6 @@ export interface RegisterVersionInput {
 export interface DeployInput {
 	toVersion: string;
 	replicas: number;
-	autoAdvance: boolean;
 }
 
 /** Every mutating call returns a receipt line the page shows above the lists. */
@@ -226,7 +224,6 @@ export const coreApi = {
 		const result = await postJson<CoreDeployment>("/api/admin/core/deploy", {
 			to_version: input.toVersion,
 			replicas: input.replicas,
-			auto_advance: input.autoAdvance,
 		});
 		if (!result?.id || !result.state) throw invalid("未收到有效的部署回执。");
 		return `部署 ${result.id} · ${result.state}`;

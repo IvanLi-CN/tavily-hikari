@@ -164,7 +164,6 @@ pub(crate) struct DeploymentRow {
     pub next_weights: Option<Value>,
     pub weight_history: Value,
     pub stage: i32,
-    pub auto_advance: bool,
     pub stage_not_before: Option<i64>,
     pub error: Option<String>,
     pub reason: Option<String>,
@@ -187,7 +186,7 @@ impl DeploymentRow {
 }
 
 const DEPLOYMENT_COLUMNS: &str = "deployment_id, from_version, to_version, state, \
-     target_weights, next_weights, weight_history, stage, auto_advance, stage_not_before, \
+     target_weights, next_weights, weight_history, stage, stage_not_before, \
      error, reason, created_at, updated_at";
 
 /// Request body for creating a deployment.
@@ -196,18 +195,10 @@ pub(crate) struct CreateDeployment {
     pub to_version: String,
     #[serde(default = "default_replicas")]
     pub replicas: usize,
-    #[serde(default = "default_auto_advance")]
-    pub auto_advance: bool,
 }
 
 fn default_replicas() -> usize {
     1
-}
-
-/// Automatic advance is the documented default: an operator who starts a deployment
-/// expects it to reach full traffic unless they deliberately hold it at a stage.
-fn default_auto_advance() -> bool {
-    true
 }
 
 /// Outcome of one engine tick, for logging and tests.
@@ -261,13 +252,12 @@ impl Fleet {
         sqlx::query(
             "INSERT INTO control.core_deployments \
              (deployment_id, from_version, to_version, state, target_weights, next_weights, \
-              weight_history, stage, auto_advance, stage_not_before, created_at, updated_at) \
-             VALUES ($1, $2, $3, 'pending', '{}'::jsonb, NULL, '[]'::jsonb, 0, $4, NULL, $5, $5)",
+              weight_history, stage, stage_not_before, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'pending', '{}'::jsonb, NULL, '[]'::jsonb, 0, NULL, $4, $4)",
         )
         .bind(&deployment_id)
         .bind(&from_version)
         .bind(&request.to_version)
-        .bind(request.auto_advance)
         .bind(now)
         .execute(self.pg())
         .await
@@ -378,7 +368,46 @@ impl Fleet {
             reason,
             "core deployment failed"
         );
+        // A failure mid-ramp must not leave the new version serving a partial weight:
+        // the previous version takes the traffic back before the failure is reported.
+        if let Err(error) = self.quiesce_failed_deployment(deployment_id).await {
+            tracing::warn!(
+                component = "deployment",
+                event = "deployment_quiesce_failed",
+                deployment_id,
+                error = %error.message(),
+                "failed to restore weights after a deployment failure"
+            );
+        }
         Ok(())
+    }
+
+    /// Returns traffic to the pre-deployment version after a failure.
+    ///
+    /// Instances placed by the failed deployment drop to zero, so a broken build cannot
+    /// keep serving; the source version owns the pool. A no-op when nothing was placed
+    /// or the ramp never left weight zero.
+    async fn quiesce_failed_deployment(&self, deployment_id: &str) -> Result<(), ControlError> {
+        let row = self.load_deployment(deployment_id).await?;
+        let instances = self.list_instances().await?;
+        let placed: Vec<&InstanceRow> = instances
+            .iter()
+            .filter(|instance| instance.deployment_id.as_deref() == Some(deployment_id))
+            .collect();
+        if placed.iter().all(|instance| instance.weight == 0) {
+            return Ok(());
+        }
+        let source = row.from_version.clone();
+        let weights: BTreeMap<String, i32> = instances
+            .iter()
+            .map(|instance| {
+                let weight = i32::from(source.as_deref() == Some(instance.version.as_str())) * 100;
+                (instance.instance_id.clone(), weight)
+            })
+            .collect();
+        self.set_weights_locked(WeightsRequest { weights })
+            .await
+            .map(|_| ())
     }
 
     /// Advances the open deployment by at most one stage.
@@ -417,6 +446,14 @@ impl Fleet {
                         )
                         .await;
                 }
+                // `pending` means placement has not finished writing the instance rows
+                // yet. An empty target there is expected, not a placement failure.
+                if row.state == "pending" {
+                    return Ok(Tick::Waiting {
+                        deployment_id: row.deployment_id,
+                        state: "pending".to_string(),
+                    });
+                }
                 if target.is_empty() {
                     return self
                         .fail_tick(
@@ -440,13 +477,6 @@ impl Fleet {
                 })
             }
             "ready" | "shifting" => {
-                if !row.auto_advance && row.state == "ready" {
-                    // Manual deployments wait here for an operator shift.
-                    return Ok(Tick::Waiting {
-                        deployment_id: row.deployment_id,
-                        state: row.state,
-                    });
-                }
                 if row
                     .stage_not_before
                     .is_some_and(|not_before| now < not_before)
@@ -580,8 +610,8 @@ impl Fleet {
         })
     }
 
-    /// Operator-driven stage advance. Works with auto-advance on or off: an operator
-    /// watching a canary must be able to move it without waiting out the dwell timer.
+    /// Operator-driven stage advance: an operator watching a canary must be able to move
+    /// it without waiting out the dwell timer.
     pub(crate) async fn shift_deployment(
         &self,
         deployment_id: &str,

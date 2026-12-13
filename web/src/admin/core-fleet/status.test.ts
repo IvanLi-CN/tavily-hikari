@@ -48,7 +48,6 @@ function deployment(overrides: Partial<CoreDeployment> = {}): CoreDeployment {
 		toVersion: "1.0.0",
 		state: "warming",
 		stage: 0,
-		autoAdvance: true,
 		targetWeights: {},
 		nextWeights: null,
 		weightHistory: [],

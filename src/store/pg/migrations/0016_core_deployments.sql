@@ -34,7 +34,6 @@ CREATE TABLE control.core_deployments (
     -- Append-only stage snapshots: [{"at": <epoch>, "weights": {...}, "stage": <int>}].
     weight_history jsonb NOT NULL DEFAULT '[]'::jsonb,
     stage integer NOT NULL DEFAULT 0 CHECK (stage >= 0),
-    auto_advance boolean NOT NULL DEFAULT true,
     -- Earliest instant the next stage may start, enforcing the minimum dwell time.
     stage_not_before bigint,
     error text,

@@ -79,12 +79,13 @@ Interfaces:
 
 ### REQ-CF-005：部署编排状态机
 
-- `Core deployment` MUST 是持久记录，包含 ID、来源版本、目标版本、状态、目标权重、下一阶段权重、权重历史、自动推进开关、错误文本、创建与更新时间。
+- `Core deployment` MUST 是持久记录，包含 ID、来源版本、目标版本、状态、目标权重、下一阶段权重、权重历史、错误文本、创建与更新时间。
 - 状态集合 MUST 为 `pending`、`warming`、`ready`、`shifting`、`draining_old`、`completed`、`failed`、`rolling_back`、`rolled_back`；`completed`、`failed`、`rolled_back` 是终态。
 - 状态推进 MUST 为 `pending → warming → ready → shifting → draining_old → completed`；`failed` 与 `rolling_back → rolled_back` 为旁支。
 - 阶段 MUST 默认为 `0 → 10 → 50 → 100`，每阶段 MUST 有最短停留时间，默认 60 秒；阶段权重与最短停留时间 MUST 可配置。
-- `auto_advance` MUST 默认开启；开启时控制面按阶段自动推进，关闭时 MUST 停在 `ready` 等待人工切换权重。
-- `pending`/`warming` 超过超时阈值 MUST 进入 `failed`；排水阶段 MUST 有截止时间。
+- 控制面 MUST 按阶段自动推进权重：发起部署本身就是操作者的决策，不提供停在 `ready` 的人工闸门。需要中止时使用回滚，而不是冻结阶段。
+- `pending`/`warming` 超过超时阈值 MUST 进入 `failed`；`pending` 表示放置尚未写入实例行，此时目标为空 MUST NOT 判为失败。排水阶段 MUST 有截止时间。
+- 部署进入 `failed` 时 MUST 把该部署放置的实例权重归零，并把流量交回来源版本，避免失败的版本继续承接流量。
 - 同一时刻 MUST 最多存在一条非终态部署；存在非终态部署时新的部署请求 MUST 被拒绝。
 - Inputs：部署请求、阶段推进结果、实例就绪与权重变化、排水结果。
 - Outputs：部署记录、下一阶段权重、权重历史条目、审计事件。

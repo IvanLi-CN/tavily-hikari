@@ -89,7 +89,6 @@ export function demoCoreSnapshot(): DemoCoreSnapshot {
 				toVersion: "1.4.0",
 				state: "shifting",
 				stage: 2,
-				autoAdvance: true,
 				targetWeights: { a1: 50, b2: 50 },
 				nextWeights: { a1: 10, b2: 90 },
 				weightHistory: [
@@ -110,7 +109,6 @@ export function demoCoreSnapshot(): DemoCoreSnapshot {
 			toVersion: "1.4.0",
 			state: "shifting",
 			stage: 2,
-			autoAdvance: true,
 			targetWeights: { a1: 50, b2: 50 },
 			nextWeights: { a1: 10, b2: 90 },
 			weightHistory: [

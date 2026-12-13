@@ -1,7 +1,6 @@
 import {
 	Area,
 	AreaChart,
-	AreaRevealShape,
 	type AreaRevealShapeProps,
 	CartesianGrid,
 	ResponsiveContainer,
@@ -62,45 +61,90 @@ function bottomAt(baseLine: Baseline, index: number, fallback: number): number {
 	return typeof y === "number" ? y : fallback;
 }
 
-/**
- * Step outline for one stacked track, skipping buckets that hold no value.
- *
- * A stacked area draws `0` as a flat segment sitting on top of the series below it, so a
- * bucket with no traffic repaints that boundary and hides the neighbour's stroke. Emitting
- * the path only across non-empty runs keeps each version's edge continuous.
- */
-function stepStrokePath(points: Point[], baseLine: Baseline): string {
-	let path = "";
-	let open = false;
-	for (let index = 0; index < points.length; index += 1) {
-		const point = points[index];
-		const previous = points[index - 1];
-		const next = points[index + 1];
-		const empty =
-			Math.abs(point.y - bottomAt(baseLine, index, point.y)) <= 0.01;
-		if (empty) {
-			open = false;
+/** Corner radius of the stepped outline, in pixels. */
+const STEP_RADIUS = 4;
+
+interface Vertex {
+	x: number;
+	y: number;
+}
+
+/** Rounds every interior corner of an axis-aligned polyline. */
+function roundedPath(vertices: Vertex[]): string {
+	if (vertices.length === 0) return "";
+	const [first] = vertices;
+	if (vertices.length === 1) return `M ${first.x} ${first.y}`;
+	let path = `M ${first.x} ${first.y}`;
+	for (let index = 1; index < vertices.length - 1; index += 1) {
+		const previous = vertices[index - 1];
+		const corner = vertices[index];
+		const next = vertices[index + 1];
+		const before = Math.hypot(corner.x - previous.x, corner.y - previous.y);
+		const after = Math.hypot(next.x - corner.x, next.y - corner.y);
+		const radius = Math.min(STEP_RADIUS, before / 2, after / 2);
+		if (radius <= 0.01) {
+			path += ` L ${corner.x} ${corner.y}`;
 			continue;
 		}
-		if (!open) {
-			// Enter from the previous value at this x, then step to this bucket's value.
-			path += previous
-				? `M ${point.x} ${previous.y} L ${point.x} ${point.y}`
-				: `M ${point.x} ${point.y}`;
-			open = true;
-		} else {
-			// Hold the previous value across the gap, then jump: stepAfter, not a ramp.
-			path += ` L ${point.x} ${previous.y} L ${point.x} ${point.y}`;
-		}
-		if (
-			next &&
-			Math.abs(next.y - bottomAt(baseLine, index + 1, next.y)) <= 0.01
-		) {
-			path += ` L ${next.x} ${point.y}`;
-			open = false;
-		}
+		const enterX = corner.x + ((previous.x - corner.x) / before) * radius;
+		const enterY = corner.y + ((previous.y - corner.y) / before) * radius;
+		const leaveX = corner.x + ((next.x - corner.x) / after) * radius;
+		const leaveY = corner.y + ((next.y - corner.y) / after) * radius;
+		path += ` L ${enterX} ${enterY} Q ${corner.x} ${corner.y} ${leaveX} ${leaveY}`;
 	}
-	return path;
+	const last = vertices[vertices.length - 1];
+	return `${path} L ${last.x} ${last.y}`;
+}
+
+interface Band {
+	x: number;
+	top: number;
+	bottom: number;
+}
+
+/**
+ * Splits one stacked track into the runs of buckets that actually hold a value.
+ *
+ * A stacked area draws `0` as a flat segment sitting on top of the series below it, so a
+ * bucket with no traffic would repaint that boundary and hide the neighbour's stroke.
+ * Drawing one band per non-empty run keeps every version's edge continuous.
+ */
+function trackRuns(points: Point[], baseLine: Baseline): Band[][] {
+	const runs: Band[][] = [];
+	let current: Band[] = [];
+	for (let index = 0; index < points.length; index += 1) {
+		const point = points[index];
+		const bottom = bottomAt(baseLine, index, point.y);
+		if (Math.abs(point.y - bottom) <= 0.01) {
+			if (current.length > 0) runs.push(current);
+			current = [];
+			continue;
+		}
+		current.push({ x: point.x, top: point.y, bottom });
+	}
+	if (current.length > 0) runs.push(current);
+	return runs;
+}
+
+/** Stepped outline and the closed band underneath it for one run. */
+function runPaths(run: Band[]): { outline: string; area: string } {
+	const top: Vertex[] = [{ x: run[0].x, y: run[0].top }];
+	for (let index = 1; index < run.length; index += 1) {
+		top.push({ x: run[index].x, y: run[index - 1].top });
+		top.push({ x: run[index].x, y: run[index].top });
+	}
+	// The baseline is stepped the same way, walked right to left so the band closes.
+	const bottom: Vertex[] = [];
+	for (let index = run.length - 1; index >= 1; index -= 1) {
+		bottom.push({ x: run[index].x, y: run[index].bottom });
+		bottom.push({ x: run[index].x, y: run[index - 1].bottom });
+	}
+	bottom.push({ x: run[0].x, y: run[0].bottom });
+	const outline = roundedPath(top);
+	const area = `${outline} ${bottom
+		.map((vertex) => `L ${vertex.x} ${vertex.y}`)
+		.join(" ")} Z`;
+	return { outline, area };
 }
 
 interface AreaShapeProps {
@@ -108,27 +152,38 @@ interface AreaShapeProps {
 	baseLine?: Baseline;
 	stroke?: string;
 	strokeWidth?: number;
+	fill?: string;
+	fillOpacity?: number;
 }
 
-/** Area fill, plus the step stroke redrawn so empty buckets cannot erase it. */
+/** Rounded stepped area: fill and stroke share one path, so no corner pokes out. */
 function DeploymentAreaShape(props: AreaShapeProps): JSX.Element {
 	const points = props.points ?? [];
 	const baseLine = props.baseLine ?? 0;
-	const path = stepStrokePath(points, baseLine);
 	return (
 		<g>
-			<AreaRevealShape {...props} stroke="none" />
-			{path ? (
-				<path
-					className="recharts-curve recharts-area-curve"
-					d={path}
-					fill="none"
-					stroke={props.stroke}
-					strokeWidth={props.strokeWidth}
-					strokeLinecap="round"
-					strokeLinejoin="round"
-				/>
-			) : null}
+			{trackRuns(points, baseLine).map((run) => {
+				const { outline, area } = runPaths(run);
+				return (
+					<g key={run[0].x}>
+						<path
+							d={area}
+							fill={props.fill}
+							fillOpacity={props.fillOpacity}
+							stroke="none"
+						/>
+						<path
+							className="recharts-curve recharts-area-curve"
+							d={outline}
+							fill="none"
+							stroke={props.stroke}
+							strokeWidth={props.strokeWidth}
+							strokeLinecap="round"
+							strokeLinejoin="round"
+						/>
+					</g>
+				);
+			})}
 		</g>
 	);
 }
