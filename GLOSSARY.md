@@ -49,8 +49,8 @@ _Avoid_: public API token、Grafana 登录凭据
 ## Storage
 
 **Core database**:
-承载业务真值的存储，包括键、令牌、配额、账本、会话与任务。
-_Avoid_: 主库、业务库、primary database；本词条指数据库，不指数据面核心进程
+承载业务真值的存储，包括键、令牌、配额、账本、会话与任务；本词条指数据库，不指数据面核心进程。
+_Avoid_: 主库、业务库、primary database
 
 **Observability database**:
 承载派生观测数据的存储，包括请求日志、统计桶、完整性台账与告警投影。
@@ -83,7 +83,7 @@ _Avoid_: 内核（指进程时）、kernel、业务库
 _Avoid_: 主服务、backend
 
 **Core version**:
-已登记、可用于部署的核心制品身份，由精确版本号、镜像、协议范围与配置 Schema 范围标识。
+已登记、可用于部署的核心制品身份，由精确版本号、镜像、镜像 digest、协议范围与配置 Schema 范围标识。
 _Avoid_: 内核版本、latest 版本
 
 **Core instance**:

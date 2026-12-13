@@ -20,6 +20,14 @@ const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Layer pulls are slow on a cold host; the image pull must not be cut short.
 const PULL_TIMEOUT: Duration = Duration::from_secs(600);
 const CORE_LABEL: &str = "hikari.core";
+
+/// Whether `value` is a `sha256:<64 hex>` digest. Both the header and the progress stream are
+/// external input, so neither is trusted to carry a well-formed digest.
+fn is_digest(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.chars().all(|character| character.is_ascii_hexdigit())
+    })
+}
 const CORE_ROLE_LABEL_VALUE: &str = "1";
 const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
 const COMPOSE_SERVICE_LABEL: &str = "com.docker.compose.service";
@@ -290,19 +298,35 @@ impl DockerClient {
             ));
         }
         // `/images/create` streams newline-delimited progress JSON and reports layer
-        // failures inside a 200 body. The digest header is written once the manifest
-        // resolves, so without this check a failed pull would be recorded as a success.
+        // failures inside a 200 body. Parse each line structurally: a substring search for
+        // `error` also matches a status line for a tag literally named `error`.
         let body = response.body_text();
-        if let Some(line) = body
-            .lines()
-            .find(|line| line.contains("\"error\"") || line.contains("\"errorDetail\""))
-        {
+        if let Some(line) = body.lines().find(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|event| {
+                event.get("error").is_some() || event.get("errorDetail").is_some()
+            })
+        }) {
             return Err(format!("docker pull failed: {line}"));
         }
+        // The Engine does not send `Docker-Content-Digest` on `/images/create`; that is a
+        // registry header. The daemon reports the resolved digest in the progress stream as
+        // `{"status":"Digest: sha256:…"}`, so read the header when a proxy adds one and
+        // fall back to the stream. Without the fallback every pull fails and no release is
+        // ever pinned.
         let digest = response
             .header("docker-content-digest")
             .map(str::to_owned)
-            .filter(|digest| digest.starts_with("sha256:"))
+            .or_else(|| {
+                body.lines().find_map(|line| {
+                    let event: Value = serde_json::from_str(line).ok()?;
+                    event
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .and_then(|status| status.strip_prefix("Digest: "))
+                        .map(str::to_owned)
+                })
+            })
+            .filter(|digest| is_digest(digest))
             .ok_or_else(|| "docker pull returned no repository digest".to_string())?;
         Ok(digest)
     }
@@ -338,17 +362,20 @@ impl DockerClient {
 /// Splits `registry/repo:tag` into `(repository, tag)`.
 ///
 /// A registry port uses the same `:` as the tag separator, so only a colon after the last
-/// `/` introduces the tag. An image registered with a digest reference has no pullable tag
-/// of its own and is rejected rather than silently pulled from `latest`.
+/// `/` introduces the tag. A digest reference is returned as the `tag` parameter because the
+/// Engine documents that parameter as "tag or digest".
 fn split_image_reference(image: &str) -> Result<(String, String), String> {
     let image = image.trim();
     if image.is_empty() {
         return Err("image reference is empty".to_string());
     }
-    if image.contains('@') {
-        return Err(format!(
-            "image {image} is already digest-pinned; nothing to pull"
-        ));
+    if let Some((repository, digest)) = image.split_once('@') {
+        let repository = repository.trim();
+        let digest = digest.trim();
+        if repository.is_empty() || !is_digest(digest) {
+            return Err(format!("image {image} has an invalid digest reference"));
+        }
+        return Ok((repository.to_string(), digest.to_string()));
     }
     let last_slash = image.rfind('/').map(|index| index + 1).unwrap_or(0);
     match image[last_slash..].rfind(':') {

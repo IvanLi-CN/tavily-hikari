@@ -221,6 +221,25 @@ pub(crate) enum Tick {
     },
 }
 
+/// Splits `total` across `count` replicas so the parts sum to `total`.
+///
+/// The remainder goes to the earliest replicas, which keeps the pool exactly at 100 for any
+/// replica count while differing by at most one unit between replicas.
+fn distribute(total: i32, count: usize) -> Vec<i32> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let count_i32 = i32::try_from(count).unwrap_or(i32::MAX).max(1);
+    let base = total.div_euclid(count_i32);
+    let remainder = total.rem_euclid(count_i32);
+    (0..count)
+        .map(|index| {
+            let position = i32::try_from(index).unwrap_or(i32::MAX);
+            base + i32::from(position < remainder)
+        })
+        .collect()
+}
+
 impl Fleet {
     pub(crate) async fn create_deployment(
         &self,
@@ -351,6 +370,10 @@ impl Fleet {
     }
 
     async fn fail_deployment(&self, deployment_id: &str, reason: &str) -> Result<(), ControlError> {
+        // Restore the weights before the record turns terminal: nothing retries a terminal
+        // deployment, so failing first would leave the new version serving a partial weight
+        // for good.
+        self.quiesce_failed_deployment(deployment_id).await?;
         sqlx::query(
             "UPDATE control.core_deployments SET state = 'failed', error = $2, \
              next_weights = NULL, updated_at = $3 WHERE deployment_id = $1",
@@ -368,17 +391,6 @@ impl Fleet {
             reason,
             "core deployment failed"
         );
-        // A failure mid-ramp must not leave the new version serving a partial weight:
-        // the previous version takes the traffic back before the failure is reported.
-        if let Err(error) = self.quiesce_failed_deployment(deployment_id).await {
-            tracing::warn!(
-                component = "deployment",
-                event = "deployment_quiesce_failed",
-                deployment_id,
-                error = %error.message(),
-                "failed to restore weights after a deployment failure"
-            );
-        }
         Ok(())
     }
 
@@ -400,6 +412,9 @@ impl Fleet {
         let source = row.from_version.clone();
         let weights: BTreeMap<String, i32> = instances
             .iter()
+            // Draining and retired rows already hold no traffic, and the weight API rejects
+            // any request naming one, so including them would fail the whole restore.
+            .filter(|instance| instance.desired_state == "active")
             .map(|instance| {
                 let weight = i32::from(source.as_deref() == Some(instance.version.as_str())) * 100;
                 (instance.instance_id.clone(), weight)
@@ -415,6 +430,9 @@ impl Fleet {
     /// Called from the periodic reconcile loop. Every decision re-reads the instance rows,
     /// so a stale stage cannot outlive a restart.
     pub(crate) async fn advance_deployment(&self) -> Result<Tick, ControlError> {
+        // Hold the gate across the decision, the database write and the Caddy load so a
+        // concurrent manual weight change cannot land in between.
+        let _gate = self.lock_weight_gate().await;
         let Some(row) = self.open_deployment().await? else {
             return Ok(Tick::Idle);
         };
@@ -540,10 +558,39 @@ impl Fleet {
     ) -> Result<Tick, ControlError> {
         let policy = self.deployment_policy.clone();
         let current = row.stage.max(0) as usize;
+        // Only active rows may appear in a weight request, and a replica that was drained
+        // mid-rollout must not keep a stale share.
+        let active_target: Vec<&InstanceRow> = target
+            .iter()
+            .copied()
+            .filter(|instance| instance.desired_state == "active")
+            .collect();
+        let active_source: Vec<&InstanceRow> = source
+            .iter()
+            .copied()
+            .filter(|instance| instance.desired_state == "active")
+            .collect();
         let Some(next) = policy.next_stage(current) else {
             let state = if source.is_empty() {
                 "completed"
             } else {
+                // Nothing else opens a drain window for the old version, and without one
+                // the post-drain proof never exists: `draining_old` would wait out its
+                // timeout and fail every deployment at the final stage.
+                let now = now_ts();
+                for instance in &active_source {
+                    sqlx::query(
+                        "UPDATE control.core_instances SET weight = 0, \
+                         desired_state = 'draining', updated_at = $2, \
+                         draining_started_at = COALESCE(draining_started_at, $2) \
+                         WHERE instance_id = $1",
+                    )
+                    .bind(&instance.instance_id)
+                    .bind(now)
+                    .execute(self.pg())
+                    .await
+                    .map_err(|error| ControlError::database("deployment_drain_source", error))?;
+                }
                 "draining_old"
             };
             self.transition(&row.deployment_id, state, None).await?;
@@ -554,16 +601,34 @@ impl Fleet {
         };
         let target_weight = policy.stage_weight(next);
         let mut weights = row.weights();
-        for instance in target {
-            weights.insert(instance.instance_id.clone(), target_weight);
+        // Only active rows may appear in a weight request, and a replica that was drained
+        // mid-rollout must not keep a stale share. Rebuild from the rows this stage owns.
+        let allowed: std::collections::BTreeSet<&str> = target
+            .iter()
+            .chain(source.iter())
+            .filter(|instance| instance.desired_state == "active")
+            .map(|instance| instance.instance_id.as_str())
+            .collect();
+        weights.retain(|instance_id, _| allowed.contains(instance_id.as_str()));
+        // `stage_weight` is the share the target *version* holds, so it must be spread over
+        // that version's replicas: writing the whole share per replica would multiply the
+        // pool by the replica count and hand the target more traffic than the stage says.
+        for (instance, share) in active_target
+            .iter()
+            .zip(distribute(target_weight, active_target.len()))
+        {
+            weights.insert(instance.instance_id.clone(), share);
         }
         // Keep the previous version at `100 - target`, so the pool always sums to 100 and
         // Caddy never sees a partial cutover.
-        for instance in source {
+        for (instance, share) in active_source
+            .iter()
+            .zip(distribute(100 - target_weight, active_source.len()))
+        {
             // Overwrite, never `or_insert`: the source key is already present from the
             // previous stage, and keeping it would freeze the old version at its first
             // stage weight so the pool no longer sums to 100.
-            weights.insert(instance.instance_id.clone(), 100 - target_weight);
+            weights.insert(instance.instance_id.clone(), share);
         }
         self.set_weights_locked(WeightsRequest {
             weights: weights.clone(),
@@ -579,12 +644,18 @@ impl Fleet {
         let next_weights = policy.next_stage(next).map(|stage| {
             let mut ahead = weights.clone();
             let ahead_target = policy.stage_weight(stage);
-            for instance in target {
-                ahead.insert(instance.instance_id.clone(), ahead_target);
+            for (instance, share) in active_target
+                .iter()
+                .zip(distribute(ahead_target, active_target.len()))
+            {
+                ahead.insert(instance.instance_id.clone(), share);
             }
             // The preview must describe the next pool, so the source moves with the target.
-            for instance in source {
-                ahead.insert(instance.instance_id.clone(), 100 - ahead_target);
+            for (instance, share) in active_source
+                .iter()
+                .zip(distribute(100 - ahead_target, active_source.len()))
+            {
+                ahead.insert(instance.instance_id.clone(), share);
             }
             serde_json::to_value(ahead).unwrap_or(Value::Null)
         });
@@ -616,6 +687,8 @@ impl Fleet {
         &self,
         deployment_id: &str,
     ) -> Result<DeploymentRow, ControlError> {
+        // Shifting rewrites weights, so it shares the transition gate with the tick.
+        let _gate = self.lock_weight_gate().await;
         let row = self.load_deployment(deployment_id).await?;
         if !matches!(row.state.as_str(), "ready" | "shifting") {
             return Err(ControlError::conflict(format!(
@@ -661,6 +734,8 @@ impl Fleet {
         deployment_id: &str,
         reason: Option<&str>,
     ) -> Result<DeploymentRow, ControlError> {
+        // Rollback rewrites weights, so it shares the transition gate with the tick.
+        let _gate = self.lock_weight_gate().await;
         let row = self.load_deployment(deployment_id).await?;
         if deployment_state_is_terminal(&row.state) {
             return Err(ControlError::conflict(format!(
@@ -698,6 +773,9 @@ impl Fleet {
         let instances = self.list_instances().await?;
         let weights: BTreeMap<String, i32> = instances
             .iter()
+            // Same rule as quiesce: the weight API rejects inactive rows, and rollback runs
+            // most often while the source is still draining.
+            .filter(|instance| instance.desired_state == "active")
             .map(|instance| {
                 let weight = i32::from(instance.version == from_version) * 100;
                 (instance.instance_id.clone(), weight)
@@ -743,6 +821,7 @@ impl Fleet {
         let weights: BTreeMap<String, i32> = instances
             .iter()
             .filter(|instance| instance.deployment_id.as_deref() == Some(&row.deployment_id))
+            .filter(|instance| instance.desired_state == "active")
             .map(|instance| (instance.instance_id.clone(), 0))
             .collect();
         if weights.is_empty() {
@@ -801,6 +880,22 @@ fn parse_stages_for_tests(raw: &str) -> Result<Vec<i32>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stage weight is a version share, so the replicas of one version must split it
+    /// rather than each taking the whole thing.
+    #[test]
+    fn a_version_share_is_split_across_its_replicas() {
+        assert_eq!(distribute(100, 1), vec![100]);
+        assert_eq!(distribute(10, 2), vec![5, 5]);
+        assert_eq!(distribute(10, 3), vec![4, 3, 3]);
+        assert_eq!(distribute(0, 4), vec![0, 0, 0, 0]);
+        assert!(distribute(50, 0).is_empty());
+        for count in 1..=8 {
+            let parts = distribute(50, count);
+            assert_eq!(parts.len(), count);
+            assert_eq!(parts.iter().sum::<i32>(), 50, "count {count}");
+        }
+    }
 
     #[test]
     fn default_policy_matches_the_documented_ramp() {

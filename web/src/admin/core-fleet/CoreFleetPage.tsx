@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 
-import { Alert } from "../../components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "../../components/ui/alert";
 import { Button } from "../../components/ui/button";
 import SegmentedTabs from "../../components/ui/SegmentedTabs";
 import type { CoreTab } from "../routes";
@@ -49,12 +49,14 @@ export default function CoreFleetPage({
 		snapshot.data?.fleetAvailable === true,
 	);
 	const [action, setAction] = useState<CoreAction | null>(null);
+	const [actionBlock, setActionBlock] = useState<string | undefined>(undefined);
 	const [receipt, setReceipt] = useState("");
 	const opener = useRef<HTMLButtonElement | null>(null);
 
 	function open(next: CoreAction, button: HTMLButtonElement) {
 		opener.current = button;
 		setReceipt("");
+		setActionBlock(blockFor(next));
 		setAction(next);
 	}
 
@@ -108,8 +110,9 @@ export default function CoreFleetPage({
 	}
 	if (snapshot.error && !data) {
 		return (
-			<Alert title="内核状态加载失败" variant="destructive">
-				{coreError(snapshot.error)}
+			<Alert variant="destructive">
+				<AlertTitle>内核状态加载失败</AlertTitle>
+				<AlertDescription>{coreError(snapshot.error)}</AlertDescription>
 				<Button variant="secondary" size="sm" onClick={snapshot.reload}>
 					重试
 				</Button>
@@ -118,7 +121,7 @@ export default function CoreFleetPage({
 	}
 	if (data && !data.fleetAvailable) {
 		return (
-			<div className="core-fleet-unavailable">
+			<div className="surface panel core-fleet-unavailable">
 				<h2>当前角色不支持内核运维</h2>
 				<p className="muted">
 					控制面没有配置核心实例编排能力。请以 control 角色启动，并配置 Docker
@@ -148,8 +151,15 @@ export default function CoreFleetPage({
 				</p>
 			)}
 			{snapshot.error && (
-				<Alert title="刷新失败，显示的是上次成功的数据" variant="warning">
-					{coreError(snapshot.error)}
+				<Alert variant="warning">
+					<AlertTitle>刷新失败，显示的是上次成功的数据</AlertTitle>
+					<AlertDescription>{coreError(snapshot.error)}</AlertDescription>
+				</Alert>
+			)}
+			{traffic.error && (
+				<Alert variant="warning">
+					<AlertTitle>实际流量加载失败</AlertTitle>
+					<AlertDescription>{coreError(traffic.error)}</AlertDescription>
 				</Alert>
 			)}
 
@@ -177,7 +187,7 @@ export default function CoreFleetPage({
 			{action && (
 				<CoreActionDialog
 					action={action}
-					block={blockFor(action)}
+					block={actionBlock}
 					onClose={() => setAction(null)}
 					onRestoreFocus={restoreFocus}
 					onReceipt={(next) => {

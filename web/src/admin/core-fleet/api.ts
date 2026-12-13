@@ -266,7 +266,7 @@ export const coreApi = {
 		if (!Array.isArray(result?.pruned)) throw invalid("未收到有效的清理回执。");
 		return result.pruned.length === instanceIds.length
 			? `已清理 ${result.pruned.length} 个实例`
-			: `已清理 ${result.pruned.length} 个实例，保留 ${result.retained.length} 个（缺少排水后 spool 清零证明）`;
+			: `已清理 ${result.pruned.length} 个实例，保留 ${result.retained.length} 个（服务端未满足清理条件，原因见实例行与审计记录）`;
 	},
 };
 

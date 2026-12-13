@@ -72,7 +72,20 @@ export default function VersionInventory({
 	onAction,
 }: VersionInventoryProps): JSX.Element {
 	const [page, setPage] = useState(1);
-	const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+	// REQ-CF-003: only versions that currently carry traffic open on first render. Seeding
+	// from the props keeps a first load from dumping every historical instance row.
+	const [collapsed, setCollapsed] = useState<Set<string>>(() => {
+		const active = new Set(
+			instances
+				.filter((instance) => instance.weight > 0)
+				.map((instance) => instance.version),
+		);
+		return new Set(
+			versions
+				.filter((version) => !active.has(version.version))
+				.map((version) => version.version),
+		);
+	});
 	const seenActive = useRef<Set<string>>(new Set());
 	const spoolByInstance = useMemo(
 		() => new Map(spool.map((row) => [row.instanceId, row])),
@@ -160,7 +173,7 @@ export default function VersionInventory({
 	}
 
 	return (
-		<div className="core-fleet-inventory">
+		<div className="surface panel core-fleet-inventory">
 			<div className="core-fleet-inventory-toolbar">
 				<span className="muted">{ordered.length} 个版本</span>
 				<Button
@@ -452,18 +465,18 @@ export default function VersionInventory({
 					<Button
 						size="sm"
 						variant="secondary"
-						disabled={page <= 1}
+						disabled={currentPage <= 1}
 						onClick={() => setPage((current) => Math.max(1, current - 1))}
 					>
 						上一页
 					</Button>
 					<span className="muted">
-						第 {page} / {pageCount} 页
+						第 {currentPage} / {pageCount} 页
 					</span>
 					<Button
 						size="sm"
 						variant="secondary"
-						disabled={page >= pageCount}
+						disabled={currentPage >= pageCount}
 						onClick={() =>
 							setPage((current) => Math.min(pageCount, current + 1))
 						}

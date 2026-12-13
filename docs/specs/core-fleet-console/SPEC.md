@@ -84,7 +84,7 @@ Interfaces:
 - 状态推进 MUST 为 `pending → warming → ready → shifting → draining_old → completed`；`failed` 与 `rolling_back → rolled_back` 为旁支。
 - 阶段 MUST 默认为 `0 → 10 → 50 → 100`，每阶段 MUST 有最短停留时间，默认 60 秒；阶段权重与最短停留时间 MUST 可配置。
 - 控制面 MUST 按阶段自动推进权重：发起部署本身就是操作者的决策，不提供停在 `ready` 的人工闸门。需要中止时使用回滚，而不是冻结阶段。
-- `pending`/`warming` 超过超时阈值 MUST 进入 `failed`；`pending` 表示放置尚未写入实例行，此时目标为空 MUST NOT 判为失败。排水阶段 MUST 有截止时间。
+- `pending`/`warming`/`ready` 超过超时阈值 MUST 进入 `failed`；失败只由超时或明确的启动/健康检查错误触发，`pending` 尚未写入实例行、目标为空本身 MUST NOT 被当作失败。排水阶段 MUST 有截止时间。
 - 部署进入 `failed` 时 MUST 把该部署放置的实例权重归零，并把流量交回来源版本，避免失败的版本继续承接流量。
 - 同一时刻 MUST 最多存在一条非终态部署；存在非终态部署时新的部署请求 MUST 被拒绝。
 - Inputs：部署请求、阶段推进结果、实例就绪与权重变化、排水结果。
@@ -244,7 +244,7 @@ stateDiagram-v2
 
 ### VER-CF-005
 
-- Method：对编排状态机做单元与集成测试，覆盖自动推进、人工推进、超时失败、回滚、并发部署拒绝与部署期间设置写入拒绝。
+- Method：对编排状态机做单元与集成测试，覆盖自动推进、阶段最短停留、超时失败、回滚与并发部署拒绝。
 - covers: `REQ-CF-005`
 - Pass condition：状态只沿允许的边推进；阶段权重与最短停留生效；非终态部署唯一；冲突路径返回可识别错误。
 

@@ -152,6 +152,10 @@ export function coreStatusForVersion({
 		return "shifting";
 
 	if (active) return "serving";
+	// Drain and warm-up are still in flight, so they outrank the stop/prune phases that a
+	// sibling replica may already have entered. The composite table orders them that way.
+	if (mine.some((instance) => instance.state === "draining")) return "draining";
+	if (mine.some((instance) => instance.state === "pending")) return "warming";
 	if (mine.some((instance) => stopPendingStates.has(instance.state)))
 		return "stopping";
 	if (mine.some((instance) => prunePendingStates.has(instance.state)))
@@ -159,10 +163,6 @@ export function coreStatusForVersion({
 	if (mine.length === 0) return "unused";
 	if (mine.every((instance) => instance.state === "stopped")) return "stopped";
 	if (mine.every((instance) => instance.state === "pruned")) return "pruned";
-	if (!active && mine.some((instance) => instance.state === "draining"))
-		return "draining";
-	if (!active && mine.some((instance) => instance.state === "pending"))
-		return "warming";
 	return "historical";
 }
 
@@ -171,10 +171,14 @@ export function coreStatusForVersion({
  *
  * A single zero reading is not a proof: the instance may have been empty all along, or it
  * may have accepted new events after. The proof is a zero observed after the drain began.
+ *
+ * Rows that predate the drain window carry no `drainingStartedAt`; the control plane treats
+ * their zero unacked counter as the proof, and the console must agree or those rows could
+ * never be pruned.
  */
 export function hasSpoolDrainProof(instance: CoreInstance): boolean {
-	if (instance.drainingStartedAt == null || instance.spoolZeroAt == null)
-		return false;
+	if (instance.drainingStartedAt == null) return instance.spoolUnacked === 0;
+	if (instance.spoolZeroAt == null) return false;
 	return instance.spoolZeroAt >= instance.drainingStartedAt;
 }
 

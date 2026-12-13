@@ -161,10 +161,16 @@ describe("spool drain proof", () => {
 				instance({ drainingStartedAt: 200, spoolZeroAt: 200 }),
 			),
 		).toBe(true);
-		expect(hasSpoolDrainProof(instance({ spoolZeroAt: 300 }))).toBe(false);
 		expect(hasSpoolDrainProof(instance({ drainingStartedAt: 200 }))).toBe(
 			false,
 		);
+	});
+
+	it("treats a pre-window zero counter as the proof, like the control plane", () => {
+		// Rows stopped before the drain window exist have no `drainingStartedAt`; the server
+		// accepts their zero unacked counter, so the console must not block them forever.
+		expect(hasSpoolDrainProof(instance({ spoolZeroAt: 300 }))).toBe(true);
+		expect(hasSpoolDrainProof(instance({ spoolUnacked: 2 }))).toBe(false);
 	});
 
 	it("blocks prune on residual events, on a live instance and on a missing proof", () => {

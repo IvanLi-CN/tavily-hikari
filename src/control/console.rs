@@ -246,14 +246,18 @@ fn recent_history(row: &DeploymentRow) -> Vec<WeightSnapshot> {
 
 /// Emits one audit record for a console mutation.
 ///
-/// The audit sink is the structured log: action, target and reason are separate fields
-/// so an operator can query destructive actions by target without parsing prose.
-fn audit(action: &str, target: &str, reason: Option<&str>) {
+/// The audit sink is the structured log: action, subject and reason are separate fields
+/// so an operator can query destructive actions by subject without parsing prose.
+///
+/// The entity field is `subject`, not `target`: the JSON log formatter writes its own
+/// `target` (the module path) after the flattened event fields, so a field named `target`
+/// would be shadowed and the audit record would lose the entity it exists to identify.
+fn audit(action: &str, subject: &str, reason: Option<&str>) {
     tracing::info!(
         component = "core_console",
         event = "core_audit",
         action,
-        target,
+        subject,
         reason = reason.unwrap_or("-"),
         "core console mutation"
     );
@@ -326,10 +330,17 @@ async fn post_register_version(
         version: body.version,
         image: body.image,
         image_digest: body.image_digest,
-        protocol_min: body.protocol_min.unwrap_or_default(),
-        protocol_max: body.protocol_max.unwrap_or_default(),
-        config_schema_min: body.config_schema_min.unwrap_or_default(),
-        config_schema_max: body.config_schema_max.unwrap_or_default(),
+        // Omission must mean "this control's own protocol and schema", not `0..=0`: a zero
+        // range never intersects the control plane, so a registration carrying only
+        // `version` and `image` would be rejected as incompatible.
+        protocol_min: body
+            .protocol_min
+            .unwrap_or(hikari_protocol::PROTOCOL_VERSION as i32),
+        protocol_max: body
+            .protocol_max
+            .unwrap_or(hikari_protocol::PROTOCOL_VERSION as i32),
+        config_schema_min: body.config_schema_min.unwrap_or(1),
+        config_schema_max: body.config_schema_max.unwrap_or(1),
         features: body.features,
         build: None,
     };
@@ -413,12 +424,19 @@ struct RollbackBody {
 async fn post_rollback(
     Extension(plane): Extension<Arc<ControlPlane>>,
     Path(deployment_id): Path<String>,
-    payload: Option<Json<RollbackBody>>,
+    payload: Result<Json<RollbackBody>, JsonRejection>,
 ) -> Response {
+    // `Option<Json<_>>` would turn an unparseable body into `None` and run the destructive
+    // rollback anyway, dropping the operator's reason. Reject the request instead, exactly
+    // as the drain handler does.
+    let Json(body) = match payload {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
     let Ok(fleet) = plane.fleet() else {
         return unavailable_fleet();
     };
-    let reason = payload.and_then(|Json(body)| body.reason);
+    let reason = body.reason;
     match fleet
         .rollback_deployment(&deployment_id, reason.as_deref())
         .await

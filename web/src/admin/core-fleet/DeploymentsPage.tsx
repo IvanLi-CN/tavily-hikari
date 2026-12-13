@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { StatusBadge } from "../../components/StatusBadge";
-import { Alert } from "../../components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "../../components/ui/alert";
 import { Button } from "../../components/ui/button";
 import {
 	Table,
@@ -147,8 +147,9 @@ export default function CoreDeploymentsPage({
 	}
 	if (snapshot.error && !snapshot.data) {
 		return (
-			<Alert title="部署记录加载失败" variant="destructive">
-				{coreError(snapshot.error)}
+			<Alert variant="destructive">
+				<AlertTitle>部署记录加载失败</AlertTitle>
+				<AlertDescription>{coreError(snapshot.error)}</AlertDescription>
 				<Button variant="secondary" size="sm" onClick={snapshot.reload}>
 					重试
 				</Button>
@@ -157,7 +158,7 @@ export default function CoreDeploymentsPage({
 	}
 	if (snapshot.data && !snapshot.data.fleetAvailable) {
 		return (
-			<div className="core-fleet-unavailable">
+			<div className="surface panel core-fleet-unavailable">
 				<h2>当前角色不支持内核运维</h2>
 				<p className="muted">
 					控制面没有配置核心实例编排能力。请以 control 角色启动，并配置 Docker
@@ -191,12 +192,13 @@ export default function CoreDeploymentsPage({
 				</p>
 			) : null}
 			{failure ? (
-				<Alert title="操作未完成" variant="destructive">
-					{failure}
+				<Alert variant="destructive">
+					<AlertTitle>操作未完成</AlertTitle>
+					<AlertDescription>{failure}</AlertDescription>
 				</Alert>
 			) : null}
 
-			<section className="core-fleet-inventory">
+			<section className="surface panel core-fleet-inventory">
 				<div className="core-fleet-inventory-toolbar">
 					<span className="muted">完整部署阶段、权重与阻塞记录。</span>
 					<StatusBadge tone="neutral">{deployments.length} 条</StatusBadge>

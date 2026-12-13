@@ -90,7 +90,7 @@ export function demoCoreSnapshot(): DemoCoreSnapshot {
 				state: "shifting",
 				stage: 2,
 				targetWeights: { a1: 50, b2: 50 },
-				nextWeights: { a1: 10, b2: 90 },
+				nextWeights: { a1: 0, b2: 100 },
 				weightHistory: [
 					{ at: created, stage: 0, weights: { a1: 100, b2: 0 } },
 					{ at: created + 300, stage: 1, weights: { a1: 90, b2: 10 } },
@@ -110,7 +110,7 @@ export function demoCoreSnapshot(): DemoCoreSnapshot {
 			state: "shifting",
 			stage: 2,
 			targetWeights: { a1: 50, b2: 50 },
-			nextWeights: { a1: 10, b2: 90 },
+			nextWeights: { a1: 0, b2: 100 },
 			weightHistory: [
 				{ at: created, stage: 0, weights: { a1: 100, b2: 0 } },
 				{ at: created + 300, stage: 1, weights: { a1: 90, b2: 10 } },
@@ -141,7 +141,7 @@ export function demoCoreSnapshot(): DemoCoreSnapshot {
 			{
 				instanceId: "b2",
 				attached: true,
-				bytes: 2048,
+				bytes: 4096,
 				unackedEvents: 0,
 				droppedTotal: 0,
 				oldestUnackedAt: null,

@@ -17,11 +17,12 @@ pub struct TrafficPoint {
 }
 
 /// `occurred_at` is a protocol string, not a database type: nothing validates it at
-/// ingest, so a single malformed value would fail the whole read on a cast. Only parse
-/// values that look like a timestamp and fall back to ingestion time otherwise.
+/// ingest, so a single malformed value would fail the whole read on a cast.
+/// `pg_input_is_valid` runs the type's own input function instead of matching a pattern, so
+/// an in-range-looking value such as `2026-13-45T99:99:99` cannot reach the cast and abort
+/// the read; such values fall back to ingestion time.
 const COMPLETED_AT: &str = "COALESCE( \
-     CASE WHEN e.payload->>'occurred_at' ~ \
-          '[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}' \
+     CASE WHEN pg_input_is_valid(e.payload->>'occurred_at', 'timestamptz') \
           THEN (e.payload->>'occurred_at')::timestamptz END, \
      to_timestamp(e.received_at))";
 
@@ -54,6 +55,7 @@ impl KeyStore {
              FROM control.core_usage_events e \
              JOIN control.core_usage_batches b ON b.batch_id = e.batch_id \
              WHERE e.kind = 'request_event' \
+               AND e.payload->>'operational_class' IS NULL \
                AND e.received_at >= $1 \
                AND {COMPLETED_AT} >= to_timestamp($2) \
                AND {COMPLETED_AT} < to_timestamp($4) \

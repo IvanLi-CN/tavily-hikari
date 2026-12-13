@@ -1,6 +1,6 @@
 import { type FormEvent, useState } from "react";
 
-import { Alert } from "../../components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "../../components/ui/alert";
 import { Button } from "../../components/ui/button";
 import {
 	Dialog,
@@ -51,6 +51,15 @@ function target(action: CoreAction): string {
 	if ("instance" in action) return action.instance.containerName;
 	if ("version" in action) return action.version.version;
 	return "";
+}
+
+/// Reads a numeric field, treating a cleared input as the default rather than `0`:
+/// `Number("")` is `0`, which the server rejects as an invalid protocol or schema range.
+function numberField(form: FormData, name: string, fallback: number): number {
+	const raw = String(form.get(name) ?? "").trim();
+	if (!raw) return fallback;
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) ? parsed : fallback;
 }
 
 /** Message shown when the call fails; the server's error text is the useful part. */
@@ -106,8 +115,8 @@ export default function CoreActionDialog({
 			let receipt: string;
 			switch (action.kind) {
 				case "register": {
-					const configSchemaMin = Number(form.get("configSchemaMin") ?? 1);
-					const configSchemaMax = Number(form.get("configSchemaMax") ?? 1);
+					const configSchemaMin = numberField(form, "configSchemaMin", 1);
+					const configSchemaMax = numberField(form, "configSchemaMax", 1);
 					if (configSchemaMin > configSchemaMax) {
 						// Release the dialog: `pending` disables every control and blocks both
 						// dismiss paths, so returning with it set would strand the operator.
@@ -120,8 +129,8 @@ export default function CoreActionDialog({
 						image: String(form.get("image") ?? "").trim(),
 						imageDigest:
 							String(form.get("imageDigest") ?? "").trim() || undefined,
-						protocolMin: Number(form.get("protocolMin") ?? 1),
-						protocolMax: Number(form.get("protocolMax") ?? 1),
+						protocolMin: numberField(form, "protocolMin", 1),
+						protocolMax: numberField(form, "protocolMax", 1),
 						configSchemaMin,
 						configSchemaMax,
 					});
@@ -133,7 +142,7 @@ export default function CoreActionDialog({
 				case "deploy":
 					receipt = await coreApi.deploy({
 						toVersion: action.version.version,
-						replicas: Math.max(1, Number(form.get("replicas") ?? 1)),
+						replicas: Math.max(1, numberField(form, "replicas", 1)),
 					});
 					break;
 				case "drain":
@@ -294,8 +303,9 @@ export default function CoreActionDialog({
 						</p>
 					)}
 					{failure && (
-						<Alert title="操作失败" variant="destructive">
-							{failure}
+						<Alert variant="destructive">
+							<AlertTitle>操作失败</AlertTitle>
+							<AlertDescription>{failure}</AlertDescription>
 						</Alert>
 					)}
 					<DialogFooter className="core-fleet-dialog-actions">

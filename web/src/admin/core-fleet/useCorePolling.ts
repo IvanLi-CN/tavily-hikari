@@ -38,22 +38,29 @@ export function useCorePolling<T>(
 		let cancelled = false;
 		const controller = new AbortController();
 
+		// Every request carries the generation it started in. A poll that resolves after a
+		// newer one already landed must not overwrite it, and a late failure must not raise
+		// an error over a newer success.
+		let generation = 0;
+		setLoading(true);
 		async function load() {
 			if (document.visibilityState === "hidden") return;
+			const mine = ++generation;
 			try {
 				const next = await readRef.current(controller.signal);
-				if (cancelled) return;
+				if (cancelled || mine !== generation) return;
 				setData(next);
 				setError(undefined);
 			} catch (cause) {
 				if (
 					cancelled ||
+					mine !== generation ||
 					(cause instanceof DOMException && cause.name === "AbortError")
 				)
 					return;
 				setError(cause instanceof Error ? cause : new Error(String(cause)));
 			} finally {
-				if (!cancelled) setLoading(false);
+				if (!cancelled && mine === generation) setLoading(false);
 			}
 		}
 

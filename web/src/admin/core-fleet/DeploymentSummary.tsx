@@ -147,7 +147,9 @@ export default function DeploymentSummary({
 				if (key <= at) found = shares;
 				else break;
 			}
-			return found ?? sorted[0]?.[1] ?? new Map<string, number>();
+			// Nothing is known yet: returning the earliest snapshot would present a later
+			// weight change as the setting that was in force for this bucket.
+			return found ?? new Map<string, number>();
 		};
 	}, [sharesByAt]);
 
@@ -212,7 +214,7 @@ export default function DeploymentSummary({
 			const latest = rows.at(-1)?.values[version] ?? 0;
 			const value =
 				effectiveMetric === "actual"
-					? `${displayNumber(total)} 请求 / ${interval}s`
+					? `${displayNumber(total)} 请求`
 					: `${displayNumber(latest)}%`;
 			return `${version} ${value}`;
 		})
@@ -221,7 +223,7 @@ export default function DeploymentSummary({
 	const empty = rows.length === 0;
 
 	return (
-		<section className="core-fleet-summary">
+		<section className="surface panel core-fleet-summary">
 			<header className="core-fleet-summary-header">
 				<div>
 					<h2>部署进度</h2>

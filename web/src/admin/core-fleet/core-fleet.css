@@ -30,8 +30,6 @@
 	flex-direction: column;
 	gap: 8px;
 	padding: 32px;
-	border-radius: var(--radius-xl, 24px);
-	background: hsl(var(--card));
 }
 
 .core-fleet-summary,
@@ -40,9 +38,19 @@
 	flex-direction: column;
 	gap: 16px;
 	padding: 20px;
-	border-radius: var(--radius-xl, 24px);
-	background: hsl(var(--card));
-	box-shadow: var(--shadow-clay-card, none);
+}
+
+/* The card already provides the clay surface. The generic table shell would nest a second
+   one inside it, and its larger radius then reads as a hard rectangle against the card's
+   rounded corners. Flatten the shell so rows belong to the card. */
+.core-fleet-inventory .table-scroll-shell {
+	background: transparent;
+	box-shadow: none;
+	border-radius: 0;
+}
+
+.core-fleet-inventory .table-scroll-shell tr {
+	border-color: hsl(var(--border) / 0.62);
 }
 
 .core-fleet-summary-header {
@@ -71,8 +79,7 @@
 }
 
 .core-fleet-summary-hint,
-.core-fleet-summary-empty,
-.core-fleet-frozen {
+.core-fleet-summary-empty {
 	margin: 0;
 	font-size: 0.8125rem;
 }
@@ -123,7 +130,7 @@
 .deploy-tooltip {
 	min-inline-size: 11rem;
 	padding: 0.5rem 0.65rem;
-	border: 1px solid var(--border);
+	border: 1px solid hsl(var(--border));
 	border-radius: 0.75rem;
 	background: hsl(var(--card));
 	box-shadow: 0 8px 24px rgb(0 0 0 / 0.12);
@@ -155,25 +162,6 @@
 	.deploy-legend {
 		gap: 8px 14px;
 	}
-}
-
-.core-fleet-timeline-table summary {
-	cursor: pointer;
-	font-size: 0.8125rem;
-}
-
-.core-fleet-timeline-table table {
-	inline-size: 100%;
-	margin-block-start: 8px;
-	border-collapse: collapse;
-	font-size: 0.75rem;
-}
-
-.core-fleet-timeline-table th,
-.core-fleet-timeline-table td {
-	padding: 4px 8px;
-	text-align: start;
-	border-block-end: 1px solid var(--border, rgba(0, 0, 0, 0.08));
 }
 
 .core-fleet-inventory-toolbar {
@@ -280,7 +268,7 @@
 	align-items: center;
 	gap: 12px 20px;
 	padding-inline-start: 20px;
-	border-inline-start: 2px solid var(--border, rgba(0, 0, 0, 0.08));
+	border-inline-start: 2px solid hsl(var(--border) / 0.62);
 }
 
 .core-fleet-instance-identity {

@@ -77,7 +77,14 @@ impl Fleet {
                 report.retained.push(instance_id.clone());
                 continue;
             };
-            let candidate = row.state == "stopped" && row.weight == 0 && row.inflight == 0;
+            // The same grace period the sweep applies: a final heartbeat reporting a
+            // non-zero spool may still be in flight right after `docker stop`, and deleting
+            // the row first would destroy the evidence of those unacked events.
+            let cutoff = now_ts() - self.config.prune_grace_secs;
+            let candidate = row.state == "stopped"
+                && row.weight == 0
+                && row.inflight == 0
+                && row.updated_at < cutoff;
             if !candidate {
                 report.retained.push(instance_id.clone());
                 continue;

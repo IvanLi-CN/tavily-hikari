@@ -116,13 +116,34 @@ function trackRuns(points: Point[], baseLine: Baseline): Band[][] {
 		const point = points[index];
 		const bottom = bottomAt(baseLine, index, point.y);
 		if (Math.abs(point.y - bottom) <= 0.01) {
-			if (current.length > 0) runs.push(current);
+			if (current.length > 0) {
+				// Step geometry: a bucket's value spans to the next bucket's x, so closing the
+				// run on the bucket itself would hide its final value and collapse a lone
+				// non-zero bucket to a zero-width band.
+				const last = current[current.length - 1];
+				runs.push([
+					...current,
+					{ x: point.x, top: last.top, bottom: last.bottom },
+				]);
+			}
 			current = [];
 			continue;
 		}
 		current.push({ x: point.x, top: point.y, bottom });
 	}
-	if (current.length > 0) runs.push(current);
+	if (current.length > 0) {
+		// The last run has no following bucket to stop at, so carry it one bucket width to
+		// the right edge.
+		const last = current[current.length - 1];
+		const step =
+			points.length > 1
+				? points[points.length - 1].x - points[points.length - 2].x
+				: 0;
+		runs.push([
+			...current,
+			{ x: last.x + step, top: last.top, bottom: last.bottom },
+		]);
+	}
 	return runs;
 }
 
@@ -367,6 +388,9 @@ export default function DeploymentTimeline({
 							fill={trackColor(index)}
 							fillOpacity={0.35}
 							strokeWidth={2}
+							// Recharts only runs the Area shape for more than one point, so a single
+							// bucket needs a mark of its own or the chart renders empty.
+							dot={chartData.length === 1 ? { r: 3 } : false}
 							shape={<DeploymentAreaShape />}
 							isAnimationActive={false}
 						/>
