@@ -1340,6 +1340,115 @@ use super::upstream_support_and_manual_jobs::*;
     }
 
     #[tokio::test]
+    async fn admin_user_sorted_listing_serves_every_paged_sort() {
+        use chrono::{Datelike as _, TimeZone as _};
+
+        let db_path = temp_db_path("admin-users-sorted-paging");
+        let db_str = db_path.to_string_lossy().to_string();
+        let proxy = TavilyProxy::with_endpoint(Vec::<String>::new(), DEFAULT_UPSTREAM, &db_str)
+            .await
+            .expect("proxy created");
+        let mut users = Vec::new();
+        for (slug, name) in [("alice", "Alice"), ("bob", "Bob")] {
+            let user = proxy
+                .upsert_oauth_account(&OAuthAccountProfile {
+                    provider: "linuxdo".to_string(),
+                    provider_user_id: format!("admin-users-sorted-{slug}"),
+                    username: Some(slug.to_string()),
+                    name: Some(name.to_string()),
+                    avatar_template: None,
+                    active: true,
+                    trust_level: Some(1),
+                    raw_payload_json: None,
+                })
+                .await
+                .expect("upsert sorted user");
+            users.push(user);
+        }
+
+        let pool = connect_test_pool(&db_str).await;
+        let now = Utc::now();
+        let month_start = Utc
+            .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+            .single()
+            .expect("current month start")
+            .timestamp();
+        for (user, monthly_used) in users.iter().zip([15_i64, 90_i64]) {
+            sqlx::query(
+                r#"
+                INSERT INTO account_monthly_quota (user_id, month_start, month_count)
+                VALUES ($1, $2, $3)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    month_start = excluded.month_start,
+                    month_count = excluded.month_count
+                "#,
+            )
+            .bind(&user.user_id)
+            .bind(month_start)
+            .bind(monthly_used)
+            .execute(&pool)
+            .await
+            .expect("seed account monthly quota");
+        }
+
+        let addr = spawn_admin_users_server(proxy, true).await;
+        let client = Client::new();
+        for (sort, order) in [
+            ("dailyCreditsUsed", "desc"),
+            ("monthlyCreditsUsed", "desc"),
+            ("dailySuccessRate", "desc"),
+            ("monthlySuccessRate", "desc"),
+            ("monthlyBrokenCount", "desc"),
+            ("recentIpCount7d", "desc"),
+            ("lastActivity", "desc"),
+            ("lastLoginAt", "asc"),
+        ] {
+            let resp = client
+                .get(format!(
+                    "http://{}/api/users?page=1&per_page=20&sort={}&order={}",
+                    addr, sort, order
+                ))
+                .send()
+                .await
+                .expect("sorted admin users request");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "sorted admin users request failed for sort={sort} order={order}"
+            );
+        }
+
+        let resp = client
+            .get(format!(
+                "http://{}/api/users?page=1&per_page=20&sort=monthlyCreditsUsed&order=desc",
+                addr
+            ))
+            .send()
+            .await
+            .expect("monthly credits sort request");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.expect("monthly credits sort json");
+        let items = body
+            .get("items")
+            .and_then(|value| value.as_array())
+            .expect("monthly credits sort items");
+        let ordered_user_ids = items
+            .iter()
+            .filter_map(|item| item.get("userId").and_then(|value| value.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ordered_user_ids,
+            vec![users[1].user_id.as_str(), users[0].user_id.as_str()]
+        );
+        let first = items.first().expect("monthly credits sort first item");
+        assert_eq!(
+            first.get("monthlyCreditsUsed").and_then(|value| value.as_i64()),
+            Some(90)
+        );
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[tokio::test]
     async fn admin_user_tag_crud_and_system_guards_work() {
         let db_path = temp_db_path("admin-user-tags");
         let db_str = db_path.to_string_lossy().to_string();
