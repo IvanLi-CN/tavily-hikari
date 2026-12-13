@@ -482,9 +482,10 @@ impl Drop for SharedXrayProcess {
     /// Last-resort cleanup for a supervisor that is dropped without a graceful shutdown.
     ///
     /// The graceful path takes this struct out and terminates the child itself, so this only
-    /// fires when the owner goes away early: a panicking test, an error return between spawn
-    /// and ready, or a dropped proxy. Without it the child keeps its loopback ports for the
-    /// lifetime of the machine, which is how a failed test run leaked six processes.
+    /// fires when the owner goes away early: a panicking test, or a dropped proxy. Without it
+    /// the child keeps its loopback ports for the lifetime of the machine, which is how a
+    /// failed test run leaked six processes. The window between spawn and the assignment
+    /// that creates this struct is covered by `kill_on_drop` on the spawned command.
     fn drop(&mut self) {
         let _ = self.child.start_kill();
     }
@@ -1142,6 +1143,10 @@ impl XraySupervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
+            // The handle only reaches `self.shared` after the API answers. A panic in
+            // that window would drop a bare `Child`, which does not kill on drop, and
+            // the process would outlive the test that started it.
+            .kill_on_drop(true)
             .spawn()
             .map_err(|err| {
                 ProxyError::Other(format!(
