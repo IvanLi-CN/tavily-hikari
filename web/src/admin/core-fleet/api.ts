@@ -247,11 +247,20 @@ export const coreApi = {
 		instanceId: string,
 		options?: { force?: boolean; reason?: string },
 	): Promise<string> {
-		const result = await postJson<{ status?: string; instance?: CoreInstance }>(
+		const result = await postJson<{
+			status?: string;
+			instance?: CoreInstance;
+			drainDelivered?: boolean;
+		}>(
 			`/api/admin/core/instances/${encodeURIComponent(instanceId)}/drain`,
 			options ?? {},
 		);
 		if (result?.status === "accepted" || result?.instance) {
+			// Weight is already zero either way, but a core that never acknowledged the drain
+			// keeps serving in-flight work: reporting plain success would hide that.
+			if (result.drainDelivered === false) {
+				return `权重已归零，但核心未确认排水：${instanceId}`;
+			}
 			return options?.force
 				? `已强制排水实例 ${instanceId}`
 				: `已排水实例 ${instanceId}`;

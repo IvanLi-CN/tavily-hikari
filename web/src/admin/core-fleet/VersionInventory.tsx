@@ -30,8 +30,8 @@ import {
 	coreStatusLabels,
 	coreStatusTone,
 	hasSpoolDrainProof,
+	isDrainable,
 	pruneBlock,
-	stoppableInstanceStates,
 } from "./status";
 
 const PAGE_SIZE = 10;
@@ -315,9 +315,17 @@ export default function VersionInventory({
 										<div className="core-fleet-actions">
 											<Button
 												size="sm"
-												disabled={openDeployment !== null}
+												// Deploying a version that already serves is rejected by the control plane:
+												// it would open a second cutover to the same release.
+												disabled={
+													openDeployment !== null || status === "serving"
+												}
 												title={
-													openDeployment ? "已有部署正在进行。" : undefined
+													openDeployment
+														? "已有部署正在进行。"
+														: status === "serving"
+															? "该版本已在接流。"
+															: undefined
 												}
 												onClick={(event) =>
 													onAction(
@@ -412,13 +420,11 @@ export default function VersionInventory({
 																size="sm"
 																variant="secondary"
 																title={
-																	stoppableInstanceStates.has(instance.state)
+																	isDrainable(instance)
 																		? undefined
 																		: "实例已不能排水。"
 																}
-																disabled={
-																	!stoppableInstanceStates.has(instance.state)
-																}
+																disabled={!isDrainable(instance)}
 																onClick={(event) =>
 																	onAction(
 																		{ kind: "drain", instance },
@@ -431,9 +437,11 @@ export default function VersionInventory({
 															<Button
 																size="sm"
 																variant="secondary"
-																disabled={instance.state !== "draining"}
+																// `draining` is a desired state, never a container state: gating on
+																// `state` left the button permanently unreachable.
+																disabled={instance.desiredState !== "draining"}
 																title={
-																	instance.state !== "draining"
+																	instance.desiredState !== "draining"
 																		? "实例已不在排水状态。"
 																		: undefined
 																}

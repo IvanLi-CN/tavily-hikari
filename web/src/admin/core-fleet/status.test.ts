@@ -97,7 +97,9 @@ describe("coreStatusForVersion", () => {
 		expect(
 			coreStatusForVersion({
 				version: "1.0.0",
-				instances: [instance({ state: "failed" })],
+				// `dead` is what the runtime reports for a container that died; `failed` is
+				// control's deployment word and never appears in `state`.
+				instances: [instance({ state: "dead" })],
 				deployments,
 			}),
 		).toBe("failed");
@@ -114,10 +116,44 @@ describe("coreStatusForVersion", () => {
 		expect(
 			coreStatusForVersion({
 				version: "0.9.0",
-				instances: [instance({ version: "0.9.0", state: "draining" })],
+				instances: [
+					instance({
+						version: "0.9.0",
+						state: "running",
+						desiredState: "draining",
+					}),
+				],
 				deployments: [deployment({ state: "draining_old" })],
 			}),
 		).toBe("draining");
+	});
+
+	it("reports a dead source as failed instead of historical", () => {
+		// The source is drained at the final stage, so a crash there lands while the
+		// deployment still looks healthy. Reading it as history would hide an outage.
+		expect(
+			coreStatusForVersion({
+				version: "0.9.0",
+				instances: [
+					instance({
+						version: "0.9.0",
+						state: "dead",
+						desiredState: "draining",
+					}),
+				],
+				deployments: [deployment({ state: "draining_old" })],
+			}),
+		).toBe("failed");
+	});
+
+	it("reports a stopped container as stopped for the runtime's own word", () => {
+		expect(
+			coreStatusForVersion({
+				version: "0.9.0",
+				instances: [instance({ version: "0.9.0", state: "exited" })],
+				deployments: [],
+			}),
+		).toBe("stopped");
 	});
 
 	it("reports unused for a version with no instance and historical for an unknown lifecycle", () => {

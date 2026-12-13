@@ -65,11 +65,34 @@ function numberField(form: FormData, name: string, fallback: number): number {
 
 /** Message shown when the call fails; the server's error text is the useful part. */
 export function coreError(error: unknown): string {
-	if (error && typeof error === "object" && "message" in error) {
-		const message = String((error as { message: unknown }).message);
-		if (message.trim()) return message;
+	const raw =
+		error && typeof error === "object" && "message" in error
+			? String((error as { message: unknown }).message).trim()
+			: "";
+	if (!raw) return "操作失败，请重试。";
+	// Control answers with an ErrorEnvelope and the transport surfaces the raw body, so a
+	// plain string return would put JSON in front of the operator.
+	let body: unknown;
+	try {
+		body = JSON.parse(raw);
+	} catch {
+		return raw;
 	}
-	return "操作失败，请重试。";
+	if (!body || typeof body !== "object") return raw;
+	const { message, details } = body as { message?: unknown; details?: unknown };
+	const text =
+		typeof message === "string" && message.trim() ? message.trim() : raw;
+	const reasons = Array.isArray(details)
+		? details.flatMap((detail) => {
+				if (!detail || typeof detail !== "object") return [];
+				const { path, reason } = detail as { path?: unknown; reason?: unknown };
+				const parts = [path, reason].filter(
+					(value): value is string => typeof value === "string" && value !== "",
+				);
+				return parts.length > 0 ? [parts.join(" · ")] : [];
+			})
+		: [];
+	return reasons.length > 0 ? `${text}（${reasons.join("；")}）` : text;
 }
 
 interface CoreActionDialogProps {

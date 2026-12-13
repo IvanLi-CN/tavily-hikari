@@ -17,10 +17,7 @@ export type CoreStatus =
 	| "ready"
 	| "shifting"
 	| "serving"
-	| "stopping"
-	| "pruning"
 	| "stopped"
-	| "pruned"
 	| "unused"
 	| "historical";
 
@@ -36,10 +33,7 @@ export const coreStatusLabels: Record<CoreStatus, string> = {
 	ready: "待切换",
 	shifting: "切换中",
 	serving: "接流中",
-	stopping: "停止中",
-	pruning: "清理中",
 	stopped: "已停止",
-	pruned: "已清理",
 	unused: "未部署",
 	historical: "历史",
 };
@@ -52,8 +46,6 @@ export function coreStatusTone(status: CoreStatus): CoreStatusTone {
 		case "rolled_back":
 		case "draining":
 		case "warming":
-		case "stopping":
-		case "pruning":
 			return "warning";
 		case "serving":
 			return "success";
@@ -65,24 +57,34 @@ export function coreStatusTone(status: CoreStatus): CoreStatusTone {
 	}
 }
 
-const terminalDeploymentStates = new Set([
-	"completed",
-	"failed",
-	"rolled_back",
-]);
-const stopPendingStates = new Set(["stopping"]);
-const prunePendingStates = new Set(["pruning"]);
+const terminalDeploymentStates: Record<string, true> = {
+	completed: true,
+	failed: true,
+	rolled_back: true,
+};
+/**
+ * Container states control writes into `state`.
+ *
+ * The field holds whatever the runtime reports, plus `stopped` when control stopped the
+ * container itself. The console's own vocabulary (`draining`, `retired`) lives in
+ * `desiredState`, and `pruned` never exists at all because prune deletes the row.
+ */
+const stoppedContainerStates: Record<string, true> = {
+	stopped: true,
+	exited: true,
+	created: true,
+};
+/** Container states that mean the process died rather than being stopped on purpose. */
+const failedContainerStates: Record<string, true> = { dead: true };
 
 export function isTerminalDeployment(state: string): boolean {
-	return terminalDeploymentStates.has(state);
+	return terminalDeploymentStates[state] === true;
 }
 
-/** An instance may be drained only while it can still serve. */
-export const stoppableInstanceStates = new Set([
-	"running",
-	"ready",
-	"draining",
-]);
+/** An instance may be drained only while it is still in rotation. */
+export function isDrainable(instance: CoreInstance): boolean {
+	return instance.desiredState === "active" && instance.state === "running";
+}
 
 interface VersionInputs {
 	version: CoreVersion | string;
@@ -129,10 +131,11 @@ export function coreStatusForVersion({
 		: "none";
 
 	if (latest?.state === "failed" && role === "target") return "failed";
+	// A dead container is a failure whoever owns it: a source that died mid-drain must not
+	// be reported as history, or an operator reads a real outage as a finished rollout.
 	if (
-		!latest &&
 		mine.length > 0 &&
-		mine.every((instance) => instance.state === "failed")
+		mine.every((instance) => failedContainerStates[instance.state] === true)
 	) {
 		return "failed";
 	}
@@ -154,15 +157,11 @@ export function coreStatusForVersion({
 	if (active) return "serving";
 	// Drain and warm-up are still in flight, so they outrank the stop/prune phases that a
 	// sibling replica may already have entered. The composite table orders them that way.
-	if (mine.some((instance) => instance.state === "draining")) return "draining";
-	if (mine.some((instance) => instance.state === "pending")) return "warming";
-	if (mine.some((instance) => stopPendingStates.has(instance.state)))
-		return "stopping";
-	if (mine.some((instance) => prunePendingStates.has(instance.state)))
-		return "pruning";
+	if (mine.some((instance) => instance.desiredState === "draining"))
+		return "draining";
 	if (mine.length === 0) return "unused";
-	if (mine.every((instance) => instance.state === "stopped")) return "stopped";
-	if (mine.every((instance) => instance.state === "pruned")) return "pruned";
+	if (mine.every((instance) => stoppedContainerStates[instance.state] === true))
+		return "stopped";
 	return "historical";
 }
 

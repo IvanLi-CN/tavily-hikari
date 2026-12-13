@@ -195,6 +195,8 @@ pub(crate) struct InstanceRow {
     pub spool_bytes: i64,
     pub spool_oldest_unacked_at: Option<i64>,
     pub spool_attached: Option<bool>,
+    /// A forced drain may stop the container without waiting for in-flight work.
+    pub drain_forced: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -386,7 +388,7 @@ impl Fleet {
              spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at, \
              deployment_id, draining_started_at, spool_zero_at, cleanup_blocked_at, \
              lifecycle_error, spool_dropped_total, spool_bytes, spool_oldest_unacked_at, \
-             spool_attached \
+             spool_attached, drain_forced \
              FROM control.core_instances ORDER BY version, instance_id",
         )
         .fetch_all(&self.pg)
@@ -449,6 +451,7 @@ impl Fleet {
         build: Value,
     ) -> Result<ReleaseRow, ControlError> {
         validate_release(version, image)?;
+        validate_image_digest(image_digest)?;
         ensure_range_intersects_control(
             protocol_min,
             protocol_max,
@@ -606,6 +609,7 @@ impl Fleet {
                     spool_bytes: 0,
                     spool_oldest_unacked_at: None,
                     spool_attached: None,
+                    drain_forced: false,
                 },
                 runtime_ref,
             ));
@@ -754,12 +758,14 @@ impl Fleet {
         sqlx::query(
             "UPDATE control.core_instances SET weight = 0, desired_state = 'draining', \
              drain_deadline = $2, updated_at = $3, \
-             draining_started_at = COALESCE(draining_started_at, $3) \
+             draining_started_at = COALESCE(draining_started_at, $3), \
+             drain_forced = $4 \
              WHERE instance_id = $1",
         )
         .bind(&request.instance_id)
         .bind(deadline)
         .bind(now)
+        .bind(request.force)
         .execute(&self.pg)
         .await
         .map_err(|error| ControlError::database("fleet_drain", error))?;
@@ -841,8 +847,14 @@ impl Fleet {
                     )));
                 }
                 sqlx::query(
+                    // The loop above just observed an empty spool inside the drain window,
+                    // which is exactly the proof prune needs. Retiring the row without
+                    // recording it would leave the state directory unprunable forever:
+                    // heartbeats can only stamp `spool_zero_at` while `desired_state` is
+                    // still `draining`.
                     "UPDATE control.core_instances SET state = 'stopped', \
-                     desired_state = 'retired', weight = 0, updated_at = $2 \
+                     desired_state = 'retired', weight = 0, updated_at = $2, \
+                     spool_zero_at = COALESCE(spool_zero_at, $2) \
                      WHERE instance_id = $1",
                 )
                 .bind(&current.instance_id)
@@ -925,7 +937,7 @@ impl Fleet {
              spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at, \
              deployment_id, draining_started_at, spool_zero_at, cleanup_blocked_at, \
              lifecycle_error, spool_dropped_total, spool_bytes, spool_oldest_unacked_at, \
-             spool_attached \
+             spool_attached, drain_forced \
              FROM control.core_instances \
              WHERE state = 'stopped' AND weight = 0 AND inflight = 0 AND spool_unacked = 0 \
                AND updated_at < $1 ORDER BY updated_at",
@@ -1038,7 +1050,10 @@ impl Fleet {
                 // Stop a draining/retired instance only after its deadline and with no
                 // in-flight request reported by the last heartbeat.
                 let drained = row.desired_state != "active"
-                    && (row.inflight == 0
+                    // A forced drain was an explicit operator decision to interrupt
+                    // in-flight work, so it must not wait for the counter to reach zero.
+                    && (row.drain_forced
+                        || row.inflight == 0
                         || row
                             .last_heartbeat
                             .is_none_or(|ts| now.saturating_sub(ts) > HEARTBEAT_STALE_SECS))
@@ -1390,7 +1405,7 @@ impl Fleet {
              spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at, \
              deployment_id, draining_started_at, spool_zero_at, cleanup_blocked_at, \
              lifecycle_error, spool_dropped_total, spool_bytes, spool_oldest_unacked_at, \
-             spool_attached \
+             spool_attached, drain_forced \
              FROM control.core_instances WHERE instance_id = $1",
         )
         .bind(instance_id)
@@ -1806,6 +1821,29 @@ fn mask(prefix: u8) -> u32 {
         0
     } else {
         u32::MAX << (32 - u32::from(prefix))
+    }
+}
+
+/// Rejects a digest the release table cannot store.
+///
+/// The column carries a `^sha256:[0-9a-f]{64}$` constraint, so an operator typo would
+/// otherwise surface as a database failure and a 503 instead of a rejected payload.
+fn validate_image_digest(digest: Option<&str>) -> Result<(), ControlError> {
+    let Some(digest) = digest.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let shape_ok = digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    if shape_ok {
+        Ok(())
+    } else {
+        Err(ControlError::invalid_payload(
+            "image digest must be sha256: followed by 64 lowercase hex characters",
+        ))
     }
 }
 

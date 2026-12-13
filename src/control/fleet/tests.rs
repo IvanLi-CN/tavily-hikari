@@ -651,6 +651,7 @@ fn instance_row(instance_id: &str, version: &str, desired_state: &str) -> Instan
         spool_bytes: 0,
         spool_oldest_unacked_at: None,
         spool_attached: None,
+        drain_forced: false,
     }
 }
 

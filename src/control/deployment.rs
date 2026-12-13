@@ -240,6 +240,28 @@ fn distribute(total: i32, count: usize) -> Vec<i32> {
         .collect()
 }
 
+/// Builds the weight vector that puts `serving_version` back in front of the pool.
+///
+/// Used by the failure cleanup and by rollback, both of which run after the engine has
+/// already drained the source. Only `active` rows may appear — the weight API rejects any
+/// request naming a draining or retired row — and only a running replica of the serving
+/// version may carry a non-zero weight, because a non-zero weight on a stopped container
+/// fails the whole request.
+fn restore_weights(
+    instances: &[InstanceRow],
+    serving_version: Option<&str>,
+) -> BTreeMap<String, i32> {
+    instances
+        .iter()
+        .filter(|instance| instance.desired_state == "active")
+        .map(|instance| {
+            let serves =
+                serving_version == Some(instance.version.as_str()) && instance.state == "running";
+            (instance.instance_id.clone(), i32::from(serves) * 100)
+        })
+        .collect()
+}
+
 impl Fleet {
     pub(crate) async fn create_deployment(
         &self,
@@ -410,19 +432,48 @@ impl Fleet {
             return Ok(());
         }
         let source = row.from_version.clone();
-        let weights: BTreeMap<String, i32> = instances
-            .iter()
-            // Draining and retired rows already hold no traffic, and the weight API rejects
-            // any request naming one, so including them would fail the whole restore.
-            .filter(|instance| instance.desired_state == "active")
-            .map(|instance| {
-                let weight = i32::from(source.as_deref() == Some(instance.version.as_str())) * 100;
-                (instance.instance_id.clone(), weight)
-            })
-            .collect();
+        // The final stage drains the source, so a restore built only from `active` rows
+        // would put every replica at zero and load an empty pool. Reactivate the version
+        // that should serve before reading the rows back.
+        if let Some(version) = source.as_deref() {
+            self.reactivate_version(version).await?;
+        }
+        let instances = self.list_instances().await?;
+        let weights = restore_weights(&instances, source.as_deref());
         self.set_weights_locked(WeightsRequest { weights })
             .await
             .map(|_| ())
+    }
+
+    /// Puts a version's still-running replicas back into rotation.
+    ///
+    /// Returns how many replicas can take traffic. Draining and retired rows keep their
+    /// drain timeline: only the routing intent changes, so the drain proof history stays
+    /// intact for the next cutover.
+    async fn reactivate_version(&self, version: &str) -> Result<usize, ControlError> {
+        let instances = self.list_instances().await?;
+        let now = now_ts();
+        let mut serving = 0;
+        for instance in instances.iter().filter(|row| row.version == version) {
+            if instance.state != "running" {
+                continue;
+            }
+            serving += 1;
+            if instance.desired_state == "active" {
+                continue;
+            }
+            sqlx::query(
+                "UPDATE control.core_instances SET desired_state = 'active', \
+                 drain_deadline = NULL, drain_forced = false, updated_at = $2 \
+                 WHERE instance_id = $1",
+            )
+            .bind(&instance.instance_id)
+            .bind(now)
+            .execute(self.pg())
+            .await
+            .map_err(|error| ControlError::database("deployment_reactivate", error))?;
+        }
+        Ok(serving)
     }
 
     /// Advances the open deployment by at most one stage.
@@ -530,6 +581,16 @@ impl Fleet {
                 Ok(Tick::Advanced {
                     deployment_id: row.deployment_id,
                     state: "completed".to_string(),
+                })
+            }
+            // A crash between recording the rollback intent and loading Caddy leaves the
+            // record non-terminal, which blocks every later deployment. Replaying the
+            // restore is idempotent, so the tick can finish it.
+            "rolling_back" => {
+                self.finish_rollback(&row, row.reason.as_deref()).await?;
+                Ok(Tick::Advanced {
+                    deployment_id: row.deployment_id,
+                    state: "rolled_back".to_string(),
                 })
             }
             other => Ok(Tick::Waiting {
@@ -743,22 +804,6 @@ impl Fleet {
                 row.state
             )));
         }
-        let Some(from_version) = row.from_version.clone() else {
-            // A first deployment has no previous version to restore: the only safe
-            // rollback is to take the new version out of rotation entirely.
-            self.drain_target_instances(&row).await?;
-            sqlx::query(
-                "UPDATE control.core_deployments SET state = 'rolled_back', \
-                 next_weights = NULL, reason = $2, updated_at = $3 WHERE deployment_id = $1",
-            )
-            .bind(deployment_id)
-            .bind(reason)
-            .bind(now_ts())
-            .execute(self.pg())
-            .await
-            .map_err(|error| ControlError::database("deployment_rolled_back", error))?;
-            return self.load_deployment(deployment_id).await;
-        };
         sqlx::query(
             "UPDATE control.core_deployments SET state = 'rolling_back', reason = $2, \
              updated_at = $3 WHERE deployment_id = $1",
@@ -769,18 +814,42 @@ impl Fleet {
         .execute(self.pg())
         .await
         .map_err(|error| ControlError::database("deployment_rolling_back", error))?;
+        self.finish_rollback(&row, reason).await
+    }
 
+    /// Applies the restore vector and closes a rollback that is already `rolling_back`.
+    ///
+    /// Takes no gate: the operator path and the reconcile tick both already hold it. Sharing
+    /// the body means a crash between recording the intent and loading Caddy is repaired by
+    /// the next tick instead of leaving a record that blocks every later deployment.
+    async fn finish_rollback(
+        &self,
+        row: &DeploymentRow,
+        reason: Option<&str>,
+    ) -> Result<DeploymentRow, ControlError> {
+        let deployment_id = row.deployment_id.as_str();
+        let Some(from_version) = row.from_version.as_deref() else {
+            // A first deployment has no previous version to restore: the only safe
+            // rollback is to take the new version out of rotation entirely.
+            self.drain_target_instances(row).await?;
+            sqlx::query(
+                "UPDATE control.core_deployments SET state = 'rolled_back', \
+                 next_weights = NULL, reason = COALESCE($2, reason), updated_at = $3 \
+                 WHERE deployment_id = $1",
+            )
+            .bind(deployment_id)
+            .bind(reason)
+            .bind(now_ts())
+            .execute(self.pg())
+            .await
+            .map_err(|error| ControlError::database("deployment_rolled_back", error))?;
+            return self.load_deployment(deployment_id).await;
+        };
+        // Rollback almost always runs while the source is draining, so the source has to be
+        // put back into rotation before the restore vector is built.
+        self.reactivate_version(from_version).await?;
         let instances = self.list_instances().await?;
-        let weights: BTreeMap<String, i32> = instances
-            .iter()
-            // Same rule as quiesce: the weight API rejects inactive rows, and rollback runs
-            // most often while the source is still draining.
-            .filter(|instance| instance.desired_state == "active")
-            .map(|instance| {
-                let weight = i32::from(instance.version == from_version) * 100;
-                (instance.instance_id.clone(), weight)
-            })
-            .collect();
+        let weights = restore_weights(&instances, Some(from_version));
         if let Err(error) = self
             .set_weights_locked(WeightsRequest {
                 weights: weights.clone(),
@@ -897,6 +966,75 @@ mod tests {
         }
     }
 
+    fn instance_row(id: &str, version: &str, state: &str, desired_state: &str) -> InstanceRow {
+        InstanceRow {
+            instance_id: id.to_string(),
+            version: version.to_string(),
+            image: format!("hikari:{version}"),
+            placement_id: "placement".to_string(),
+            host_id: "host".to_string(),
+            runtime_ref: None,
+            data_endpoint: None,
+            desired_state: desired_state.to_string(),
+            weight: 0,
+            state: state.to_string(),
+            config_revision: 0,
+            inflight: 0,
+            spool_unacked: 0,
+            last_heartbeat: None,
+            drain_deadline: None,
+            created_at: 0,
+            updated_at: 0,
+            deployment_id: None,
+            draining_started_at: None,
+            spool_zero_at: None,
+            cleanup_blocked_at: None,
+            lifecycle_error: None,
+            spool_dropped_total: 0,
+            spool_bytes: 0,
+            spool_oldest_unacked_at: None,
+            spool_attached: None,
+            drain_forced: false,
+        }
+    }
+
+    /// The engine drains the source at the final stage, so a restore built from `active`
+    /// rows alone would load an empty pool. Reactivation happens before this vector is
+    /// built; the vector's own job is to give the serving version the pool and everyone
+    /// else zero.
+    #[test]
+    fn a_restore_hands_the_whole_pool_back_to_the_serving_version() {
+        let rows = vec![
+            instance_row("old-a", "1.3.2", "running", "active"),
+            instance_row("new-a", "1.4.0", "running", "active"),
+        ];
+        let weights = restore_weights(&rows, Some("1.3.2"));
+        assert_eq!(weights.get("old-a"), Some(&100));
+        assert_eq!(weights.get("new-a"), Some(&0));
+        assert_eq!(weights.values().sum::<i32>(), 100);
+    }
+
+    /// The weight API rejects a request that names a draining or retired row, and a
+    /// non-zero weight on a stopped container. Either mistake fails the whole restore, so
+    /// a crashed source must not be named at all rather than named at zero.
+    #[test]
+    fn a_restore_never_names_a_row_the_weight_api_would_reject() {
+        let rows = vec![
+            instance_row("old-a", "1.3.2", "stopped", "active"),
+            instance_row("old-b", "1.3.2", "running", "draining"),
+            instance_row("new-a", "1.4.0", "running", "active"),
+        ];
+        let weights = restore_weights(&rows, Some("1.3.2"));
+        // `old-a` is active but not running, so it is named at zero rather than 100.
+        assert_eq!(weights.get("old-a"), Some(&0));
+        // `old-b` is draining, so it must not appear at all.
+        assert!(!weights.contains_key("old-b"));
+        assert_eq!(weights.get("new-a"), Some(&0));
+        // No positive weight remains: the caller sees an empty pool rather than a rejected
+        // request, which is the honest outcome when the source cannot serve.
+        assert_eq!(weights.values().copied().max(), Some(0));
+    }
+
     #[test]
     fn default_policy_matches_the_documented_ramp() {
         let policy = DeploymentPolicy::default();
@@ -955,6 +1093,7 @@ mod tests {
             spool_bytes: 0,
             spool_oldest_unacked_at: None,
             spool_attached: None,
+            drain_forced: false,
         };
         assert_eq!(serving_version(&[]), None);
         assert_eq!(

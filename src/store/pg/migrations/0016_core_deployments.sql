@@ -65,7 +65,9 @@ ALTER TABLE control.core_instances
     ADD COLUMN spool_dropped_total bigint NOT NULL DEFAULT 0,
     ADD COLUMN spool_bytes bigint NOT NULL DEFAULT 0,
     ADD COLUMN spool_oldest_unacked_at bigint,
-    ADD COLUMN spool_attached boolean;
+    ADD COLUMN spool_attached boolean,
+    -- A forced drain ignores in-flight work when deciding the container may stop.
+    ADD COLUMN drain_forced boolean NOT NULL DEFAULT false;
 
 CREATE INDEX core_instances_deployment_idx
     ON control.core_instances (deployment_id)

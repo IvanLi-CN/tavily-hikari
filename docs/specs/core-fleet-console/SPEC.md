@@ -57,7 +57,7 @@ Interfaces:
 ### REQ-CF-003：版本清单
 
 - `Version inventory` MUST 用一张列表取代分离的版本表与实例表：每个 `Core version` 只占一个主行，实例只出现在该版本的展开子行中。
-- 版本 MUST 按语义版本数值降序排列；版本号相同时按登记时间降序，再按版本号稳定排序；MUST NOT 使用字典序。
+- 版本 MUST 按语义版本数值降序排列；版本号相同时按登记时间降序；MUST NOT 使用字典序。
 - 版本清单 MUST 每页显示 10 个版本并提供页码与总数；分页 MUST 在已获取数据上完成。
 - 首次渲染 MUST 自动展开所有 `Active version`；其余版本默认折叠；操作者可逐行展开或折叠。
 - 轮询刷新 MUST 保留当前页码；仅在版本总数缩小导致越界时钳制到最后一页；排序集合变化时回到第 1 页。
@@ -82,7 +82,7 @@ Interfaces:
 - `Core deployment` MUST 是持久记录，包含 ID、来源版本、目标版本、状态、目标权重、下一阶段权重、权重历史、错误文本、创建与更新时间。
 - 状态集合 MUST 为 `pending`、`warming`、`ready`、`shifting`、`draining_old`、`completed`、`failed`、`rolling_back`、`rolled_back`；`completed`、`failed`、`rolled_back` 是终态。
 - 状态推进 MUST 为 `pending → warming → ready → shifting → draining_old → completed`；`failed` 与 `rolling_back → rolled_back` 为旁支。
-- 阶段 MUST 默认为 `0 → 10 → 50 → 100`，每阶段 MUST 有最短停留时间，默认 60 秒；阶段权重与最短停留时间 MUST 可配置。
+- 阶段 MUST 默认为 `0 → 10 → 50 → 100`，每阶段 MUST 有最短停留时间，默认 60 秒；阶段权重与最短停留时间 MUST 可配置。操作者手动切换权重时 MUST 清除剩余最短停留时间：那是显式要求立即推进。
 - 控制面 MUST 按阶段自动推进权重：发起部署本身就是操作者的决策，不提供停在 `ready` 的人工闸门。需要中止时使用回滚，而不是冻结阶段。
 - `pending`/`warming`/`ready` 超过超时阈值 MUST 进入 `failed`；失败只由超时或明确的启动/健康检查错误触发，`pending` 尚未写入实例行、目标为空本身 MUST NOT 被当作失败。排水阶段 MUST 有截止时间。
 - 部署进入 `failed` 时 MUST 把该部署放置的实例权重归零，并把流量交回来源版本，避免失败的版本继续承接流量。
@@ -113,10 +113,10 @@ Interfaces:
 
 ### REQ-CF-008：核心动作与阻塞规则
 
-- 内核页 MUST 提供 8 个动作：登记版本、拉取镜像、开始部署、切换权重、回滚、排水、强制排水、清理。
+- 内核页与部署记录页合计 MUST 提供 8 个动作：登记版本、拉取镜像、开始部署、排水、强制排水、清理在内核页；切换权重、回滚在部署记录页。
 - 每个动作 MUST 在打开前计算并冻结阻塞原因；被阻塞的按钮 MUST 可聚焦但禁用，并 MUST 可读地说明原因。
 - 阻塞规则 MUST 至少覆盖：无法确认最新状态、存在进行中部署、实例已不存在、实例不可排水、强制排水目标已不在排水状态、部署阶段已更新导致复核失效、清理缺少 spool 清零证明。
-- 清理 MUST 仅在不满足条件的实例被排除时放行；排水开始后 MUST 观测到 spool 清零才构成证明；最后一次上报为 0 MUST NOT 替代该证明。
+- 清理 MUST 仅在不满足条件的实例被排除时放行。对已记录排水开始时间的实例，排水开始后 MUST 观测到 spool 清零才构成证明，排水前的清零 MUST NOT 替代该证明；没有排水开始时间的存量行以未确认计数为证据，否则它们将永远无法清理。
 - 强制排水 MUST 要求填写原因，并 MUST 采用两段式确认：先核对原因，再确认执行。
 - 动作提交中 MUST 禁止关闭对话框与重复提交；提交完成后 MUST 显示服务端回执并刷新列表；关闭后 MUST 把焦点还原到触发按钮。
 - 服务端对缺少清零证明的清理 MUST 返回可识别的冲突错误码；对状态已变化的部署操作 MUST 返回冲突错误。
@@ -158,26 +158,23 @@ Interfaces:
 - `relevant deployment`：若存在涉及该版本的非终态部署，取最新一条；否则取最近一条涉及该版本的终态部署。
 - `role`：该版本在 `relevant deployment` 中是 `target`、`source` 或 `none`。
 - `active`：该版本至少一个实例 `weight > 0`。
-- `instance states`：该版本全部实例的生命周期状态集合。
+- `instance states`：该版本全部实例的容器状态集合。该字段承载运行时自己的词汇（`running`、`exited`、`dead` 等）与控制面写入的 `stopped`；`draining`、`retired` 属于 `desired_state`，不在其中。
 
 ### 复合状态列表（按优先级从上到下）
 
-| #  | 状态           | chip   | 适用角色        | 判定                                                                                         |
-| -- | -------------- | ------ | --------------- | -------------------------------------------------------------------------------------------- |
-| 1  | `failed`       | 失败   | target / 无部署 | 相关部署为 `failed` 且版本是 target；或没有相关部署、存在至少一个实例且全部实例均为 `failed` |
-| 2  | `rolling_back` | 回滚中 | target / source | 相关部署为 `rolling_back`                                                                    |
-| 3  | `rolled_back`  | 已回滚 | target          | 最近相关部署为 `rolled_back`，且该版本没有正权重实例                                         |
-| 4  | `draining`     | 排水中 | source / 无部署 | 相关部署为 `draining_old` 且版本是 source；或没有正权重实例且存在 `draining` 实例            |
-| 5  | `warming`      | 预热中 | target / 无部署 | 相关部署为 `pending` / `warming` 且版本是 target；或没有正权重实例且存在 `pending` 实例      |
-| 6  | `ready`        | 待切换 | target          | 相关部署为 `ready`，版本是 target，且没有正权重实例                                          |
-| 7  | `shifting`     | 切换中 | target / source | 相关部署为 `shifting`，且版本是 target 或 source                                             |
-| 8  | `serving`      | 接流中 | any             | 存在正权重实例                                                                               |
-| 9  | `stopping`     | 停止中 | any             | 没有正权重实例，且存在 `stopping` 实例                                                       |
-| 10 | `pruning`      | 清理中 | any             | 没有正权重实例，且存在 `pruning` 实例                                                        |
-| 11 | `stopped`      | 已停止 | any             | 存在至少一个实例，没有正权重实例，且全部实例均为 `stopped`                                   |
-| 12 | `pruned`       | 已清理 | any             | 存在至少一个实例，且全部实例均为 `pruned`                                                    |
-| 13 | `unused`       | 未部署 | any             | 该版本没有任何实例                                                                           |
-| 14 | `historical`   | 历史   | any             | 未命中以上状态（包括未知后端值与没有正权重的遗留版本）                                       |
+| #  | 状态           | chip   | 适用角色        | 判定                                                                                                               |
+| -- | -------------- | ------ | --------------- | ------------------------------------------------------------------------------------------------------------------ |
+| 1  | `failed`       | 失败   | any             | 相关部署为 `failed` 且版本是 target；或全部实例的容器状态为 `dead`。来源版本在排水期崩溃 MUST 报失败，不得归入历史 |
+| 2  | `rolling_back` | 回滚中 | target / source | 相关部署为 `rolling_back`                                                                                          |
+| 3  | `rolled_back`  | 已回滚 | target          | 最近相关部署为 `rolled_back`，且该版本没有正权重实例                                                               |
+| 4  | `draining`     | 排水中 | source / 无部署 | 相关部署为 `draining_old` 且版本是 source；或没有正权重实例且存在 `desired_state` 为 `draining` 的实例             |
+| 5  | `warming`      | 预热中 | target          | 相关部署为 `pending` / `warming` 且版本是 target                                                                   |
+| 6  | `ready`        | 待切换 | target          | 相关部署为 `ready`，版本是 target，且没有正权重实例                                                                |
+| 7  | `shifting`     | 切换中 | target / source | 相关部署为 `shifting`，且版本是 target 或 source                                                                   |
+| 8  | `serving`      | 接流中 | any             | 存在正权重实例                                                                                                     |
+| 9  | `stopped`      | 已停止 | any             | 存在至少一个实例，没有正权重实例，且全部实例容器状态属于 `stopped` / `exited` / `created`                          |
+| 10 | `unused`       | 未部署 | any             | 该版本没有任何实例                                                                                                 |
+| 11 | `historical`   | 历史   | any             | 未命中以上状态（包括未知后端值）                                                                                   |
 
 ### 组合规则
 
@@ -238,15 +235,15 @@ stateDiagram-v2
 
 ### VER-CF-004
 
-- Method：构造覆盖 14 个复合状态优先级的组合，断言每个版本恰好一个 chip。
+- Method：构造覆盖 11 个复合状态优先级的组合，断言每个版本恰好一个 chip。
 - covers: `REQ-CF-004`
 - Pass condition：每个版本只渲染一个 chip；未知值归入“历史”；chip 色调与状态匹配。
 
 ### VER-CF-005
 
-- Method：对编排状态机做单元与集成测试，覆盖自动推进、阶段最短停留、超时失败、回滚与并发部署拒绝。
+- Method：对编排状态机做单元与集成测试，覆盖自动推进、阶段最短停留、超时失败、失败清理、回滚与并发部署拒绝。
 - covers: `REQ-CF-005`
-- Pass condition：状态只沿允许的边推进；阶段权重与最短停留生效；非终态部署唯一；冲突路径返回可识别错误。
+- Pass condition：状态只沿允许的边推进；阶段权重与最短停留生效；非终态部署唯一；失败或回滚后目标实例权重为 0 且来源版本重新接流；`rolling_back` 崩溃可由 tick 收敛；冲突路径返回可识别错误。
 
 ### VER-CF-006
 

@@ -25,7 +25,12 @@ const CORE_LABEL: &str = "hikari.core";
 /// external input, so neither is trusted to carry a well-formed digest.
 fn is_digest(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64 && hex.chars().all(|character| character.is_ascii_hexdigit())
+        // Lowercase only: the database constraint that guards a pinned release accepts
+        // `[0-9a-f]`, so an uppercase digest would pass this check and then fail the insert.
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     })
 }
 const CORE_ROLE_LABEL_VALUE: &str = "1";

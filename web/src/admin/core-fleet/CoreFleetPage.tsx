@@ -15,6 +15,7 @@ import {
 	type TrafficSeries,
 } from "./api";
 import DeploymentSummary from "./DeploymentSummary";
+import { pruneBlock } from "./status";
 import { useCorePolling } from "./useCorePolling";
 import VersionInventory from "./VersionInventory";
 import "./core-fleet.css";
@@ -80,17 +81,10 @@ export default function CoreFleetPage({
 			);
 			if (!row) return "目标实例已不存在。";
 			if (active.kind === "prune") {
-				if (row.spoolUnacked > 0)
-					return `Spool 仍有 ${row.spoolUnacked} 条未确认事件。`;
-				if (row.state !== "stopped" || row.weight !== 0)
-					return "仅可清理已停止且权重为 0 的实例。";
-				if (
-					row.drainingStartedAt == null ||
-					row.spoolZeroAt == null ||
-					row.spoolZeroAt < row.drainingStartedAt
-				) {
-					return "尚未取得排水后的 spool 清零证明。";
-				}
+				// One rule for the button, the dialog and the server: a local copy here had
+				// drifted stricter and made legacy rows impossible to prune from the console.
+				const blocked = pruneBlock(row);
+				if (blocked) return blocked;
 			}
 			if (
 				active.kind === "drain" &&
