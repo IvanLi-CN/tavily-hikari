@@ -352,6 +352,20 @@ async function main() {
     await waitForInputValue(page, "#system-settings-request-rate-limit", "75");
     await waitForInputValue(page, "#system-settings-affinity-count", "3");
 
+    log("Opening the kernel page");
+    await page.goto(`${baseUrl}/admin/system-settings/core`, { waitUntil: "domcontentloaded" });
+    // The system settings tree carries exactly one kernel entry.
+    const kernelNav = page.locator(".admin-nav-subitem", { hasText: "内核" });
+    if ((await kernelNav.count()) !== 1) {
+      throw new Error("expected exactly one kernel entry in the system settings nav");
+    }
+    // This harness boots the combined role without Docker/Caddy, so the page must say so
+    // rather than render empty tables as if the fleet were simply idle.
+    await page.getByText("当前角色不支持内核运维").waitFor({ state: "visible", timeout: 10_000 });
+    // The tab is part of the path, so a deep link must keep the settings tab selected.
+    await page.goto(`${baseUrl}/admin/system-settings/core/settings`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("radio", { name: "数据面设置" }).first().waitFor({ state: "visible" });
+
     log("Browser E2E passed");
     success = true;
   } catch (error) {

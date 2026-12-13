@@ -10,6 +10,7 @@ import { createDemoHaStatus, handleDemoHaRoute } from './demoHa'
 import { createDemoUpstreamPrivacyStatus } from './upstreamPrivacyStatusFixtures'
 import { rankingsStorySnapshot } from '../admin/rankingsStoryData'
 import { buildDemoAnalysisPressureSnapshot } from './demoAnalysisPressure'
+import { handleDemoCoreRoute } from './demoCoreFleet'
 import type { RechargeQuote } from './recharge'
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 type DemoListener = EventListenerOrEventListenerObject
@@ -1972,6 +1973,8 @@ async function demoFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
 async function handleDemoRoute(url: URL, method: string, init?: RequestInit): Promise<Response> {
   const path = url.pathname
   if (path === '/health') return jsonResponse({ ok: true, mode: 'demo' })
+  const coreResponse = handleDemoCoreRoute(path)
+  if (coreResponse) return coreResponse
   if (path === '/mcp') return handleMcpDemo(init)
 
   if (path === '/api/version') return jsonResponse(demoState.version)

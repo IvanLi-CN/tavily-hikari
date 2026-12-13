@@ -16,6 +16,8 @@ mod api;
 mod auth;
 mod caddy;
 mod config;
+pub mod console;
+mod deployment;
 mod docker;
 mod error;
 pub(crate) mod fleet;
@@ -26,6 +28,7 @@ mod transport;
 
 pub use api::router as internal_router;
 pub(crate) use auth::is_authorized;
+pub use console::router as console_router;
 pub(crate) use error::ControlError;
 pub(crate) use ingest::UsageMaterializer;
 
@@ -221,15 +224,33 @@ impl ControlPlane {
                         tokio::spawn(async move {
                             loop {
                                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                                if let Ok(fleet) = reconcile_plane.fleet()
-                                    && let Err(error) = fleet.reconcile().await
-                                {
-                                    tracing::warn!(
-                                        component = "fleet",
-                                        event = "fleet_reconcile_failed",
-                                        err = ?error,
-                                        "periodic core fleet reconciliation failed"
-                                    );
+                                if let Ok(fleet) = reconcile_plane.fleet() {
+                                    if let Err(error) = fleet.reconcile().await {
+                                        tracing::warn!(
+                                            component = "fleet",
+                                            event = "fleet_reconcile_failed",
+                                            err = ?error,
+                                            "periodic core fleet reconciliation failed"
+                                        );
+                                    }
+                                    // The cutover clock rides on the reconcile tick: a
+                                    // deployment advances at most one stage per tick and
+                                    // its dwell timer keeps the ramp gradual.
+                                    match fleet.advance_deployment().await {
+                                        Ok(crate::control::deployment::Tick::Idle) => {}
+                                        Ok(outcome) => tracing::info!(
+                                            component = "deployment",
+                                            event = "deployment_tick",
+                                            outcome = ?outcome,
+                                            "advanced a core deployment"
+                                        ),
+                                        Err(error) => tracing::warn!(
+                                            component = "deployment",
+                                            event = "deployment_tick_failed",
+                                            err = ?error,
+                                            "core deployment tick failed"
+                                        ),
+                                    }
                                 }
                             }
                         });

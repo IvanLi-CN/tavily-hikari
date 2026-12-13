@@ -153,6 +153,7 @@ import {
   parseAdminPath,
   rankingsPath,
   systemSettingsAdminPath,
+  systemSettingsCorePath,
   systemSettingsMcpSessionBindingsPath,
   systemSettingsStatusPath,
   systemSettingsHaPath,
@@ -370,6 +371,8 @@ const LazyAnnouncementsModule = lazy(() => import('./AnnouncementsModule'))
 const LazySystemSettingsModule = lazy(() => import('./SystemSettingsModule'))
 const LazyUpstreamPrivacyStatusModule = lazy(() => import('./UpstreamPrivacyStatusModule'))
 const LazyMcpSessionBindingsModule = lazy(() => import('./McpSessionBindingsModule'))
+const LazyCoreFleetPage = lazy(() => import('./core-fleet/CoreFleetPage'))
+const LazyCoreDeploymentsPage = lazy(() => import('./core-fleet/DeploymentsPage'))
 const LazyAdminSecuritySettingsModule = lazy(() => import('./AdminSecuritySettingsModule'))
 const LazyAdminRechargeRecordsModule = lazy(() => import('./AdminRechargeRecordsModule'))
 const LazyUserDetailSharedUsagePanel = lazy(async () =>
@@ -4774,6 +4777,10 @@ function AdminDashboard(): JSX.Element {
         navigateToPath(alertsPath({ view: 'groups' }))
         return
       }
+      if (target === 'system-settings-core') {
+        navigateToPath(systemSettingsCorePath())
+        return
+      }
       if (target === 'system-settings-ha') {
         navigateToPath(systemSettingsHaPath())
         return
@@ -7872,6 +7879,7 @@ function AdminDashboard(): JSX.Element {
       icon: <Icon icon="mdi:cog-outline" width={18} height={18} />,
       children: [
         { target: 'system-settings', label: systemSettingsStrings.subnav.general },
+        { target: 'system-settings-core', label: systemSettingsStrings.subnav.core },
         { target: 'system-settings-status', label: systemSettingsStrings.subnav.privacyStatus },
         { target: 'system-settings-admin', label: systemSettingsStrings.subnav.admin },
         { target: 'system-settings-ha', label: systemSettingsStrings.subnav.highAvailability },
@@ -7882,7 +7890,9 @@ function AdminDashboard(): JSX.Element {
   const activeNavItem: AdminNavTarget =
     route.name === 'module'
       ? route.module === 'system-settings'
-        ? (route.systemSettingsView ?? 'general') === 'ha'
+        ? (route.systemSettingsView ?? 'general') === 'core'
+          ? 'system-settings-core'
+          : (route.systemSettingsView ?? 'general') === 'ha'
           ? 'system-settings-ha'
           : (route.systemSettingsView ?? 'general') === 'status'
             ? 'system-settings-status'
@@ -7898,7 +7908,9 @@ function AdminDashboard(): JSX.Element {
           : route.module
       : route.name === 'ha-node'
         ? 'system-settings-ha'
-        : route.name === 'mcp-session-bindings'
+        : route.name === 'core-deployments'
+          ? 'system-settings-core'
+          : route.name === 'mcp-session-bindings'
           ? 'system-settings-status'
           : route.name === 'key'
             ? 'keys'
@@ -7916,7 +7928,9 @@ function AdminDashboard(): JSX.Element {
       ? route.module
       : route.name === 'ha-node'
         ? 'system-settings'
-        : route.name === 'mcp-session-bindings'
+        : route.name === 'core-deployments'
+          ? 'system-settings'
+          : route.name === 'mcp-session-bindings'
           ? 'system-settings'
           : route.name === 'key'
             ? 'keys'
@@ -9115,11 +9129,15 @@ function AdminDashboard(): JSX.Element {
     ? route.systemSettingsView ?? 'general'
     : route.name === 'ha-node'
       ? 'ha'
-      : 'general'
+      : route.name === 'core-deployments'
+        ? 'core'
+        : 'general'
   const showMcpSessionBindings = route.name === 'mcp-session-bindings'
   const showSystemSettingsHa = showSystemSettings && systemSettingsView === 'ha'
   const showSystemSettingsStatus = showSystemSettings && systemSettingsView === 'status'
   const showSystemSettingsAdmin = showSystemSettings && systemSettingsView === 'admin'
+  const showSystemSettingsCore = showSystemSettings && systemSettingsView === 'core'
+  const showCoreDeployments = route.name === 'core-deployments'
 
   const renderMcpSessionBindingsHeaderTabs = (): JSX.Element => (
     <McpSessionBindingsStatusTabs
@@ -10099,6 +10117,15 @@ function AdminDashboard(): JSX.Element {
             description: language === 'zh'
               ? '查看仍绑定旧 `upstream_mcp` 链路的会话记录，并按当前筛选结果执行单条、批量或全部释放。'
               : 'Inspect session records that still bind to the legacy `upstream_mcp` path, then release individual, selected, or all active matches.',
+          }
+        }
+        if (systemSettingsView === 'core' || route.name === 'core-deployments') {
+          // The kernel page owns its heading and tab strip.
+          return {
+            title: route.name === 'core-deployments'
+              ? (language === 'zh' ? '部署记录' : 'Deployment records')
+              : (language === 'zh' ? '内核' : 'Kernel'),
+            description: undefined,
           }
         }
         if (systemSettingsView === 'ha') {
@@ -12488,6 +12515,18 @@ function AdminDashboard(): JSX.Element {
             headerActionSlotId={ANNOUNCEMENTS_HEADER_ACTION_SLOT_ID}
             showListCreateAction={false}
           />
+        </AdminLazyBoundary>
+      )}
+
+      {showSystemSettingsCore && route.name === 'module' && (
+        <AdminLazyBoundary loadingLabel={loadingStateStrings.switching} minHeight={260}>
+          <LazyCoreFleetPage tab={route.coreTab ?? 'instances'} onNavigate={navigateToPath} />
+        </AdminLazyBoundary>
+      )}
+
+      {showCoreDeployments && (
+        <AdminLazyBoundary loadingLabel={loadingStateStrings.switching} minHeight={260}>
+          <LazyCoreDeploymentsPage onNavigate={navigateToPath} />
         </AdminLazyBoundary>
       )}
 

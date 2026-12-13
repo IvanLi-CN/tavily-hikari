@@ -478,6 +478,18 @@ struct SharedXrayProcess {
     child: Child,
 }
 
+impl Drop for SharedXrayProcess {
+    /// Last-resort cleanup for a supervisor that is dropped without a graceful shutdown.
+    ///
+    /// The graceful path takes this struct out and terminates the child itself, so this only
+    /// fires when the owner goes away early: a panicking test, an error return between spawn
+    /// and ready, or a dropped proxy. Without it the child keeps its loopback ports for the
+    /// lifetime of the machine, which is how a failed test run leaked six processes.
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
 #[derive(Debug)]
 struct ReservedLocalPort {
     port: u16,

@@ -1,0 +1,844 @@
+//! Staged core traffic cutover.
+//!
+//! A deployment is the durable identity of one smooth rollout: it introduces a new core
+//! version at weight zero, waits for the new instances to become ready, then raises their
+//! weight stage by stage while the previous version is drained. Before this module the
+//! control plane only placed instances and set raw Caddy weights, so an in-flight cutover
+//! had no stage, no next stage and no attributable history: an operator could not tell
+//! "warm-up stuck" from "we are between stages".
+//!
+//! This module owns *when* weights change. It never talks to Docker or Caddy itself: it
+//! calls [`Fleet::deploy_for`] and [`Fleet::set_weights_locked`], which keep their
+//! write-PostgreSQL-then-load-Caddy contract and roll back on Caddy failure.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::fleet::{self, DeployRequest, Fleet, InstanceRow, ReleaseRow, WeightsRequest};
+use super::{ControlError, env_non_empty};
+
+const DEPLOYMENT_ID_PREFIX: &str = "dep-";
+const DEFAULT_STAGES: [i32; 4] = [0, 10, 50, 100];
+const DEFAULT_MIN_DWELL_SECS: i64 = 60;
+const DEFAULT_WARMUP_TIMEOUT_SECS: i64 = 1800;
+const DEFAULT_DRAIN_TIMEOUT_SECS: i64 = 1800;
+const MAX_STAGES: usize = 8;
+/// Deployments kept for the console; older rows are dropped on new deployment creation.
+const RETAINED_DEPLOYMENTS: i64 = 100;
+
+/// Stage plan read once from the control environment.
+///
+/// Stages and dwell are configuration rather than constants: how gradual a cutover has to
+/// be depends on the deployment, and a hard-coded ramp cannot be made safer where it
+/// matters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeploymentPolicy {
+    /// Strictly increasing weights, starting at 0 and ending at 100.
+    stages: Vec<i32>,
+    min_dwell_secs: i64,
+    warmup_timeout_secs: i64,
+    drain_timeout_secs: i64,
+}
+
+impl Default for DeploymentPolicy {
+    fn default() -> Self {
+        Self {
+            stages: DEFAULT_STAGES.to_vec(),
+            min_dwell_secs: DEFAULT_MIN_DWELL_SECS,
+            warmup_timeout_secs: DEFAULT_WARMUP_TIMEOUT_SECS,
+            drain_timeout_secs: DEFAULT_DRAIN_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl DeploymentPolicy {
+    pub(crate) fn from_env() -> Result<Self, String> {
+        let default = Self::default();
+        let stages = match env_non_empty("HIKARI_DEPLOY_STAGES") {
+            Some(raw) => parse_stages(&raw)?,
+            None => default.stages.clone(),
+        };
+        Ok(Self {
+            stages,
+            min_dwell_secs: read_secs("HIKARI_DEPLOY_MIN_DWELL_SECS", default.min_dwell_secs)?,
+            warmup_timeout_secs: read_secs(
+                "HIKARI_DEPLOY_WARMUP_TIMEOUT_SECS",
+                default.warmup_timeout_secs,
+            )?,
+            drain_timeout_secs: read_secs(
+                "HIKARI_DEPLOY_DRAIN_TIMEOUT_SECS",
+                default.drain_timeout_secs,
+            )?,
+        })
+    }
+
+    pub(crate) fn stages(&self) -> &[i32] {
+        &self.stages
+    }
+
+    pub(crate) fn min_dwell_secs(&self) -> i64 {
+        self.min_dwell_secs
+    }
+
+    pub(crate) fn warmup_timeout_secs(&self) -> i64 {
+        self.warmup_timeout_secs
+    }
+
+    pub(crate) fn drain_timeout_secs(&self) -> i64 {
+        self.drain_timeout_secs
+    }
+
+    /// Weight the target version holds at `stage`.
+    fn stage_weight(&self, stage: usize) -> i32 {
+        self.stages
+            .get(stage)
+            .copied()
+            .unwrap_or_else(|| *self.stages.last().unwrap_or(&100))
+    }
+
+    fn next_stage(&self, stage: usize) -> Option<usize> {
+        (stage + 1 < self.stages.len()).then_some(stage + 1)
+    }
+}
+
+fn read_secs(name: &str, default: i64) -> Result<i64, String> {
+    match env_non_empty(name) {
+        Some(raw) => raw
+            .trim()
+            .parse::<i64>()
+            .map(|value| value.clamp(0, 86_400))
+            .map_err(|error| format!("{name} is not a whole number of seconds: {error}")),
+        None => Ok(default),
+    }
+}
+
+fn parse_stages(raw: &str) -> Result<Vec<i32>, String> {
+    let mut stages = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let weight = part
+            .parse::<i32>()
+            .map_err(|error| format!("HIKARI_DEPLOY_STAGES has a non-integer stage: {error}"))?;
+        if !(0..=100).contains(&weight) {
+            return Err(format!("stage weight {weight} is outside 0..=100"));
+        }
+        if stages.last().is_some_and(|previous| weight <= *previous) {
+            return Err("HIKARI_DEPLOY_STAGES must increase strictly".to_string());
+        }
+        stages.push(weight);
+    }
+    if stages.len() < 2 {
+        return Err("HIKARI_DEPLOY_STAGES needs at least two stages".to_string());
+    }
+    if stages.len() > MAX_STAGES {
+        return Err(format!(
+            "HIKARI_DEPLOY_STAGES allows at most {MAX_STAGES} stages"
+        ));
+    }
+    if stages[0] != 0 || *stages.last().unwrap_or(&0) != 100 {
+        return Err("HIKARI_DEPLOY_STAGES must start at 0 and end at 100".to_string());
+    }
+    Ok(stages)
+}
+
+/// One stage snapshot: the weight vector Caddy was told to apply, and when.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct WeightSnapshot {
+    pub at: i64,
+    pub stage: usize,
+    pub weights: BTreeMap<String, i32>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub(crate) struct DeploymentRow {
+    pub deployment_id: String,
+    pub from_version: Option<String>,
+    pub to_version: String,
+    pub state: String,
+    pub target_weights: Value,
+    pub next_weights: Option<Value>,
+    pub weight_history: Value,
+    pub stage: i32,
+    pub auto_advance: bool,
+    pub stage_not_before: Option<i64>,
+    pub error: Option<String>,
+    pub reason: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub(crate) fn deployment_state_is_terminal(state: &str) -> bool {
+    matches!(state, "completed" | "failed" | "rolled_back")
+}
+
+impl DeploymentRow {
+    pub(crate) fn weights(&self) -> BTreeMap<String, i32> {
+        serde_json::from_value(self.target_weights.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn history(&self) -> Vec<WeightSnapshot> {
+        serde_json::from_value(self.weight_history.clone()).unwrap_or_default()
+    }
+}
+
+const DEPLOYMENT_COLUMNS: &str = "deployment_id, from_version, to_version, state, \
+     target_weights, next_weights, weight_history, stage, auto_advance, stage_not_before, \
+     error, reason, created_at, updated_at";
+
+/// Request body for creating a deployment.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CreateDeployment {
+    pub to_version: String,
+    #[serde(default = "default_replicas")]
+    pub replicas: usize,
+    #[serde(default = "default_auto_advance")]
+    pub auto_advance: bool,
+}
+
+fn default_replicas() -> usize {
+    1
+}
+
+/// Automatic advance is the documented default: an operator who starts a deployment
+/// expects it to reach full traffic unless they deliberately hold it at a stage.
+fn default_auto_advance() -> bool {
+    true
+}
+
+/// Outcome of one engine tick, for logging and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Tick {
+    /// No deployment is in flight.
+    Idle,
+    Advanced {
+        deployment_id: String,
+        state: String,
+    },
+    /// Nothing to do yet: the dwell timer or the readiness gate has not opened.
+    Waiting {
+        deployment_id: String,
+        state: String,
+    },
+    Failed {
+        deployment_id: String,
+        reason: String,
+    },
+}
+
+impl Fleet {
+    pub(crate) async fn create_deployment(
+        &self,
+        request: CreateDeployment,
+    ) -> Result<DeploymentRow, ControlError> {
+        let to_release: ReleaseRow = self.release(&request.to_version).await?;
+        if let Some(open) = self.open_deployment().await? {
+            return Err(ControlError::conflict(format!(
+                "deployment {} is still {}; finish or roll it back first",
+                open.deployment_id, open.state
+            )));
+        }
+        let active_instances = self.list_instances().await?;
+        if active_instances
+            .iter()
+            .any(|row| row.version == request.to_version && row.desired_state == "active")
+        {
+            return Err(ControlError::conflict(format!(
+                "core version {} already has active instances; a deployment introduces a new version",
+                request.to_version
+            )));
+        }
+        let from_version = serving_version(&active_instances);
+        let now = now_ts();
+        let deployment_id = format!("{DEPLOYMENT_ID_PREFIX}{}", nanoid::nanoid!(10));
+        // Persist the record before any container exists: a placement failure must land on
+        // a visible `failed` deployment rather than leave orphan containers behind an
+        // empty page.
+        sqlx::query(
+            "INSERT INTO control.core_deployments \
+             (deployment_id, from_version, to_version, state, target_weights, next_weights, \
+              weight_history, stage, auto_advance, stage_not_before, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'pending', '{}'::jsonb, NULL, '[]'::jsonb, 0, $4, NULL, $5, $5)",
+        )
+        .bind(&deployment_id)
+        .bind(&from_version)
+        .bind(&request.to_version)
+        .bind(request.auto_advance)
+        .bind(now)
+        .execute(self.pg())
+        .await
+        .map_err(|error| ControlError::database("deployment_create", error))?;
+        self.retain_recent_deployments().await?;
+
+        let placed = self
+            .deploy_for(
+                DeployRequest {
+                    version: to_release.version.clone(),
+                    image: to_release.image.clone(),
+                    replicas: request.replicas,
+                    weight: 0,
+                },
+                &deployment_id,
+            )
+            .await;
+        match placed {
+            Ok(_) => {
+                // Enter `warming`: the instances exist at weight 0 and the next tick
+                // decides whether they became ready inside the warm-up window.
+                sqlx::query(
+                    "UPDATE control.core_deployments SET state = 'warming', updated_at = $2 \
+                     WHERE deployment_id = $1",
+                )
+                .bind(&deployment_id)
+                .bind(now_ts())
+                .execute(self.pg())
+                .await
+                .map_err(|error| ControlError::database("deployment_warming", error))?;
+                self.load_deployment(&deployment_id).await
+            }
+            Err(error) => {
+                self.fail_deployment(
+                    &deployment_id,
+                    &format!("placement failed: {}", error.message()),
+                )
+                .await?;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) async fn load_deployment(
+        &self,
+        deployment_id: &str,
+    ) -> Result<DeploymentRow, ControlError> {
+        sqlx::query_as::<_, DeploymentRow>(&format!(
+            "SELECT {DEPLOYMENT_COLUMNS} FROM control.core_deployments WHERE deployment_id = $1"
+        ))
+        .bind(deployment_id)
+        .fetch_optional(self.pg())
+        .await
+        .map_err(|error| ControlError::database("deployment_load", error))?
+        .ok_or_else(|| ControlError::not_found(format!("unknown deployment {deployment_id}")))
+    }
+
+    pub(crate) async fn list_deployments(&self) -> Result<Vec<DeploymentRow>, ControlError> {
+        sqlx::query_as::<_, DeploymentRow>(&format!(
+            "SELECT {DEPLOYMENT_COLUMNS} FROM control.core_deployments \
+             ORDER BY created_at DESC, deployment_id DESC LIMIT {RETAINED_DEPLOYMENTS}"
+        ))
+        .fetch_all(self.pg())
+        .await
+        .map_err(|error| ControlError::database("deployment_list", error))
+    }
+
+    pub(crate) async fn open_deployment(&self) -> Result<Option<DeploymentRow>, ControlError> {
+        sqlx::query_as::<_, DeploymentRow>(&format!(
+            "SELECT {DEPLOYMENT_COLUMNS} FROM control.core_deployments \
+             WHERE state NOT IN ('completed', 'failed', 'rolled_back') \
+             ORDER BY created_at DESC LIMIT 1"
+        ))
+        .fetch_optional(self.pg())
+        .await
+        .map_err(|error| ControlError::database("deployment_open", error))
+    }
+
+    async fn retain_recent_deployments(&self) -> Result<(), ControlError> {
+        sqlx::query(
+            "DELETE FROM control.core_deployments WHERE deployment_id IN ( \
+                 SELECT deployment_id FROM control.core_deployments \
+                 WHERE state IN ('completed', 'failed', 'rolled_back') \
+                 ORDER BY created_at DESC OFFSET $1)",
+        )
+        .bind(RETAINED_DEPLOYMENTS)
+        .execute(self.pg())
+        .await
+        .map_err(|error| ControlError::database("deployment_retention", error))?;
+        Ok(())
+    }
+
+    async fn fail_deployment(&self, deployment_id: &str, reason: &str) -> Result<(), ControlError> {
+        sqlx::query(
+            "UPDATE control.core_deployments SET state = 'failed', error = $2, \
+             next_weights = NULL, updated_at = $3 WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .bind(reason)
+        .bind(now_ts())
+        .execute(self.pg())
+        .await
+        .map_err(|error| ControlError::database("deployment_fail", error))?;
+        tracing::warn!(
+            component = "deployment",
+            event = "deployment_failed",
+            deployment_id,
+            reason,
+            "core deployment failed"
+        );
+        Ok(())
+    }
+
+    /// Advances the open deployment by at most one stage.
+    ///
+    /// Called from the periodic reconcile loop. Every decision re-reads the instance rows,
+    /// so a stale stage cannot outlive a restart.
+    pub(crate) async fn advance_deployment(&self) -> Result<Tick, ControlError> {
+        let Some(row) = self.open_deployment().await? else {
+            return Ok(Tick::Idle);
+        };
+        let instances = self.list_instances().await?;
+        let target: Vec<&InstanceRow> = instances
+            .iter()
+            .filter(|instance| instance.version == row.to_version)
+            .collect();
+        let source: Vec<&InstanceRow> = row
+            .from_version
+            .as_deref()
+            .map(|version| {
+                instances
+                    .iter()
+                    .filter(|instance| instance.version == version)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let now = now_ts();
+        let policy = self.deployment_policy.clone();
+
+        match row.state.as_str() {
+            "pending" | "warming" => {
+                if now - row.created_at > policy.warmup_timeout_secs {
+                    return self
+                        .fail_tick(
+                            &row.deployment_id,
+                            "warm-up timeout: new instances never became ready",
+                        )
+                        .await;
+                }
+                if target.is_empty() {
+                    return self
+                        .fail_tick(
+                            &row.deployment_id,
+                            "no instances were placed for the target version",
+                        )
+                        .await;
+                }
+                for instance in &target {
+                    if instance.state != "running" || !self.instance_ready(instance).await {
+                        return Ok(Tick::Waiting {
+                            deployment_id: row.deployment_id,
+                            state: "warming".to_string(),
+                        });
+                    }
+                }
+                self.transition(&row.deployment_id, "ready", None).await?;
+                Ok(Tick::Advanced {
+                    deployment_id: row.deployment_id,
+                    state: "ready".to_string(),
+                })
+            }
+            "ready" | "shifting" => {
+                if !row.auto_advance && row.state == "ready" {
+                    // Manual deployments wait here for an operator shift.
+                    return Ok(Tick::Waiting {
+                        deployment_id: row.deployment_id,
+                        state: row.state,
+                    });
+                }
+                if row
+                    .stage_not_before
+                    .is_some_and(|not_before| now < not_before)
+                {
+                    return Ok(Tick::Waiting {
+                        deployment_id: row.deployment_id,
+                        state: row.state,
+                    });
+                }
+                self.advance_stage(&row, &target, &source).await
+            }
+            "draining_old" => {
+                if now - row.updated_at > policy.drain_timeout_secs {
+                    return self
+                        .fail_tick(
+                            &row.deployment_id,
+                            "drain timeout: the previous version did not drain",
+                        )
+                        .await;
+                }
+                let drained = source.iter().all(|instance| {
+                    instance.weight == 0
+                        && (instance.state == "stopped" || fleet::post_drain_zero_proven(instance))
+                });
+                if !drained {
+                    return Ok(Tick::Waiting {
+                        deployment_id: row.deployment_id,
+                        state: row.state,
+                    });
+                }
+                self.transition(&row.deployment_id, "completed", None)
+                    .await?;
+                Ok(Tick::Advanced {
+                    deployment_id: row.deployment_id,
+                    state: "completed".to_string(),
+                })
+            }
+            other => Ok(Tick::Waiting {
+                deployment_id: row.deployment_id,
+                state: other.to_string(),
+            }),
+        }
+    }
+
+    async fn fail_tick(&self, deployment_id: &str, reason: &str) -> Result<Tick, ControlError> {
+        self.fail_deployment(deployment_id, reason).await?;
+        Ok(Tick::Failed {
+            deployment_id: deployment_id.to_string(),
+            reason: reason.to_string(),
+        })
+    }
+
+    /// Applies the next stage's weights. Holding the fleet gate for the whole transition
+    /// keeps a concurrent manual weight change out from between the database write and
+    /// the Caddy load.
+    async fn advance_stage(
+        &self,
+        row: &DeploymentRow,
+        target: &[&InstanceRow],
+        source: &[&InstanceRow],
+    ) -> Result<Tick, ControlError> {
+        let policy = self.deployment_policy.clone();
+        let current = row.stage.max(0) as usize;
+        let Some(next) = policy.next_stage(current) else {
+            let state = if source.is_empty() {
+                "completed"
+            } else {
+                "draining_old"
+            };
+            self.transition(&row.deployment_id, state, None).await?;
+            return Ok(Tick::Advanced {
+                deployment_id: row.deployment_id.clone(),
+                state: state.to_string(),
+            });
+        };
+        let target_weight = policy.stage_weight(next);
+        let mut weights = row.weights();
+        for instance in target {
+            weights.insert(instance.instance_id.clone(), target_weight);
+        }
+        // Keep the previous version at `100 - target`, so the pool always sums to 100 and
+        // Caddy never sees a partial cutover.
+        for instance in source {
+            weights
+                .entry(instance.instance_id.clone())
+                .or_insert(100 - target_weight);
+        }
+        self.set_weights_locked(WeightsRequest {
+            weights: weights.clone(),
+        })
+        .await?;
+
+        let mut history = row.history();
+        history.push(WeightSnapshot {
+            at: now_ts(),
+            stage: next,
+            weights: weights.clone(),
+        });
+        let next_weights = policy.next_stage(next).map(|stage| {
+            let mut ahead = weights.clone();
+            for instance in target {
+                ahead.insert(instance.instance_id.clone(), policy.stage_weight(stage));
+            }
+            serde_json::to_value(ahead).unwrap_or(Value::Null)
+        });
+        let now = now_ts();
+        sqlx::query(
+            "UPDATE control.core_deployments SET state = 'shifting', stage = $2, \
+             target_weights = $3, next_weights = $4, weight_history = $5, \
+             stage_not_before = $6, updated_at = $7 WHERE deployment_id = $1",
+        )
+        .bind(&row.deployment_id)
+        .bind(next as i32)
+        .bind(json!(weights))
+        .bind(next_weights)
+        .bind(json!(history))
+        .bind(now + policy.min_dwell_secs)
+        .bind(now)
+        .execute(self.pg())
+        .await
+        .map_err(|error| ControlError::database("deployment_shift", error))?;
+        Ok(Tick::Advanced {
+            deployment_id: row.deployment_id.clone(),
+            state: "shifting".to_string(),
+        })
+    }
+
+    /// Operator-driven stage advance. Works with auto-advance on or off: an operator
+    /// watching a canary must be able to move it without waiting out the dwell timer.
+    pub(crate) async fn shift_deployment(
+        &self,
+        deployment_id: &str,
+    ) -> Result<DeploymentRow, ControlError> {
+        let row = self.load_deployment(deployment_id).await?;
+        if !matches!(row.state.as_str(), "ready" | "shifting") {
+            return Err(ControlError::conflict(format!(
+                "deployment {deployment_id} is {}; weights shift only from ready or shifting",
+                row.state
+            )));
+        }
+        let instances = self.list_instances().await?;
+        let target: Vec<&InstanceRow> = instances
+            .iter()
+            .filter(|instance| instance.version == row.to_version)
+            .collect();
+        if target.is_empty() {
+            return Err(ControlError::conflict(
+                "the target version has no instances to shift",
+            ));
+        }
+        let source: Vec<&InstanceRow> = row
+            .from_version
+            .as_deref()
+            .map(|version| {
+                instances
+                    .iter()
+                    .filter(|instance| instance.version == version)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // The operator has explicitly decided to move now, so clear the dwell gate.
+        sqlx::query(
+            "UPDATE control.core_deployments SET stage_not_before = NULL WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .execute(self.pg())
+        .await
+        .map_err(|error| ControlError::database("deployment_shift_gate", error))?;
+        self.advance_stage(&row, &target, &source).await?;
+        self.load_deployment(deployment_id).await
+    }
+
+    /// Rolls a deployment back to its source version.
+    pub(crate) async fn rollback_deployment(
+        &self,
+        deployment_id: &str,
+        reason: Option<&str>,
+    ) -> Result<DeploymentRow, ControlError> {
+        let row = self.load_deployment(deployment_id).await?;
+        if deployment_state_is_terminal(&row.state) {
+            return Err(ControlError::conflict(format!(
+                "deployment {deployment_id} is already {}",
+                row.state
+            )));
+        }
+        let Some(from_version) = row.from_version.clone() else {
+            // A first deployment has no previous version to restore: the only safe
+            // rollback is to take the new version out of rotation entirely.
+            self.drain_target_instances(&row).await?;
+            sqlx::query(
+                "UPDATE control.core_deployments SET state = 'rolled_back', \
+                 next_weights = NULL, reason = $2, updated_at = $3 WHERE deployment_id = $1",
+            )
+            .bind(deployment_id)
+            .bind(reason)
+            .bind(now_ts())
+            .execute(self.pg())
+            .await
+            .map_err(|error| ControlError::database("deployment_rolled_back", error))?;
+            return self.load_deployment(deployment_id).await;
+        };
+        sqlx::query(
+            "UPDATE control.core_deployments SET state = 'rolling_back', reason = $2, \
+             updated_at = $3 WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .bind(reason)
+        .bind(now_ts())
+        .execute(self.pg())
+        .await
+        .map_err(|error| ControlError::database("deployment_rolling_back", error))?;
+
+        let instances = self.list_instances().await?;
+        let weights: BTreeMap<String, i32> = instances
+            .iter()
+            .map(|instance| {
+                let weight = i32::from(instance.version == from_version) * 100;
+                (instance.instance_id.clone(), weight)
+            })
+            .collect();
+        if let Err(error) = self
+            .set_weights_locked(WeightsRequest {
+                weights: weights.clone(),
+            })
+            .await
+        {
+            // A Caddy failure mid-rollback must not leave the record claiming progress.
+            self.fail_deployment(
+                deployment_id,
+                &format!("rollback could not apply weights: {}", error.message()),
+            )
+            .await?;
+            return Err(error);
+        }
+        sqlx::query(
+            "UPDATE control.core_deployments SET state = 'rolled_back', next_weights = NULL, \
+             updated_at = $2 WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .bind(now_ts())
+        .execute(self.pg())
+        .await
+        .map_err(|error| ControlError::database("deployment_rolled_back", error))?;
+        tracing::info!(
+            component = "deployment",
+            event = "deployment_rolled_back",
+            deployment_id,
+            from_version = %from_version,
+            "rolled a core deployment back to the previous version"
+        );
+        self.load_deployment(deployment_id).await
+    }
+
+    /// Takes every target instance to weight 0 and requests a drain, for a rollback that
+    /// has no previous version to restore.
+    async fn drain_target_instances(&self, row: &DeploymentRow) -> Result<(), ControlError> {
+        let instances = self.list_instances().await?;
+        let weights: BTreeMap<String, i32> = instances
+            .iter()
+            .filter(|instance| instance.deployment_id.as_deref() == Some(&row.deployment_id))
+            .map(|instance| (instance.instance_id.clone(), 0))
+            .collect();
+        if weights.is_empty() {
+            return Ok(());
+        }
+        self.set_weights_locked(WeightsRequest { weights }).await?;
+        Ok(())
+    }
+
+    async fn transition(
+        &self,
+        deployment_id: &str,
+        state: &str,
+        error: Option<&str>,
+    ) -> Result<(), ControlError> {
+        sqlx::query(
+            "UPDATE control.core_deployments SET state = $2, error = COALESCE($3, error), \
+             updated_at = $4 WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .bind(state)
+        .bind(error)
+        .bind(now_ts())
+        .execute(self.pg())
+        .await
+        .map_err(|error| ControlError::database("deployment_transition", error))?;
+        Ok(())
+    }
+}
+
+/// Version currently holding the most traffic, if any: the rollback target of a new
+/// deployment.
+fn serving_version(instances: &[InstanceRow]) -> Option<String> {
+    let mut per_version: BTreeMap<&str, i32> = BTreeMap::new();
+    for instance in instances {
+        if instance.weight > 0 && instance.desired_state == "active" {
+            *per_version.entry(instance.version.as_str()).or_default() += instance.weight;
+        }
+    }
+    per_version
+        .into_iter()
+        .max_by_key(|(_, weight)| *weight)
+        .map(|(version, _)| version.to_string())
+}
+
+fn now_ts() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// Parses a stage list; exposed for the environment contract test.
+#[cfg(test)]
+fn parse_stages_for_tests(raw: &str) -> Result<Vec<i32>, String> {
+    parse_stages(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_policy_matches_the_documented_ramp() {
+        let policy = DeploymentPolicy::default();
+        assert_eq!(policy.stages(), &[0, 10, 50, 100]);
+        assert_eq!(policy.min_dwell_secs(), 60);
+        assert_eq!(policy.stage_weight(0), 0);
+        assert_eq!(policy.stage_weight(3), 100);
+        assert_eq!(policy.next_stage(0), Some(1));
+        assert_eq!(policy.next_stage(3), None);
+    }
+
+    #[test]
+    fn stage_lists_must_start_at_zero_end_at_hundred_and_increase() {
+        assert_eq!(
+            parse_stages_for_tests("0,10,50,100").unwrap(),
+            vec![0, 10, 50, 100]
+        );
+        assert_eq!(
+            parse_stages_for_tests(" 0 , 25 , 100 ").unwrap(),
+            vec![0, 25, 100]
+        );
+        assert!(parse_stages_for_tests("10,50,100").is_err());
+        assert!(parse_stages_for_tests("0,50,90").is_err());
+        assert!(parse_stages_for_tests("0,50,50,100").is_err());
+        assert!(parse_stages_for_tests("0,100").is_ok());
+        assert!(parse_stages_for_tests("100").is_err());
+        assert!(parse_stages_for_tests("0,10").is_err());
+    }
+
+    #[test]
+    fn serving_version_picks_the_version_with_the_most_weight() {
+        let row = |version: &str, weight: i32, desired: &str| InstanceRow {
+            instance_id: format!("{version}-a"),
+            version: version.to_string(),
+            image: "img".to_string(),
+            placement_id: "p".to_string(),
+            host_id: "h".to_string(),
+            runtime_ref: None,
+            data_endpoint: None,
+            desired_state: desired.to_string(),
+            weight,
+            state: "running".to_string(),
+            config_revision: 0,
+            inflight: 0,
+            spool_unacked: 0,
+            last_heartbeat: None,
+            drain_deadline: None,
+            created_at: 0,
+            updated_at: 0,
+            deployment_id: None,
+            draining_started_at: None,
+            spool_zero_at: None,
+            cleanup_blocked_at: None,
+            lifecycle_error: None,
+            spool_dropped_total: 0,
+            spool_bytes: 0,
+            spool_oldest_unacked_at: None,
+            spool_attached: None,
+        };
+        assert_eq!(serving_version(&[]), None);
+        assert_eq!(
+            serving_version(&[row("1.0.0", 0, "active")]),
+            None,
+            "a zero-weight pool is not serving"
+        );
+        assert_eq!(
+            serving_version(&[row("1.0.0", 40, "active"), row("0.9.0", 60, "active")]),
+            Some("0.9.0".to_string())
+        );
+        assert_eq!(
+            serving_version(&[row("1.0.0", 100, "draining")]),
+            None,
+            "draining instances are not the rollback target"
+        );
+    }
+}

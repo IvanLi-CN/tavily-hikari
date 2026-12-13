@@ -1,0 +1,393 @@
+/* Kernel console: tabs, deployment summary, version inventory and data plane settings. */
+
+.core-fleet-page {
+	display: flex;
+	flex-direction: column;
+	gap: 20px;
+}
+
+.core-fleet-header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+}
+
+.core-fleet-header h1 {
+	margin: 0;
+	font-family: var(--font-heading, inherit);
+	font-size: 1.25rem;
+}
+
+.core-fleet-receipt {
+	margin: 0;
+	word-break: break-all;
+}
+
+.core-fleet-unavailable {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 32px;
+	border-radius: var(--radius-xl, 24px);
+	background: var(--surface, transparent);
+}
+
+.core-fleet-summary,
+.core-fleet-inventory {
+	display: flex;
+	flex-direction: column;
+	gap: 16px;
+	padding: 20px;
+	border-radius: var(--radius-xl, 24px);
+	background: var(--surface, transparent);
+	box-shadow: var(--shadow-clay-card, none);
+}
+
+.core-fleet-summary-header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 12px;
+}
+
+.core-fleet-summary-header h2 {
+	margin: 0 0 4px;
+	font-size: 1rem;
+}
+
+.core-fleet-summary-header p {
+	margin: 0;
+	font-size: 0.8125rem;
+}
+
+.core-fleet-summary-controls {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+
+.core-fleet-summary-hint,
+.core-fleet-summary-empty,
+.core-fleet-frozen {
+	margin: 0;
+	font-size: 0.8125rem;
+}
+
+/* The legend describes the chart, so the two travel together: one tight gap inside the
+   group, the card's normal spacing outside it. */
+.deploy-timeline {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.deploy-legend {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: center;
+	gap: 10px 18px;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.deploy-legend-item {
+	display: flex;
+	min-width: 0;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	font-size: 0.8125rem;
+}
+
+.deploy-legend-swatch {
+	inline-size: 10px;
+	block-size: 10px;
+	flex: none;
+	border-radius: 3px;
+}
+
+.core-fleet-legend-version {
+	font-family: var(--font-mono, monospace);
+}
+
+.deploy-chart {
+	inline-size: 100%;
+	block-size: 220px;
+}
+
+.deploy-tooltip {
+	min-inline-size: 11rem;
+	padding: 0.5rem 0.65rem;
+	border: 1px solid var(--border);
+	border-radius: 0.75rem;
+	background: var(--surface);
+	box-shadow: 0 8px 24px rgb(0 0 0 / 0.12);
+}
+
+.deploy-tooltip p {
+	margin: 0 0 0.35rem;
+}
+
+.deploy-tooltip ul {
+	display: grid;
+	gap: 0.25rem;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.deploy-tooltip li {
+	display: flex;
+	align-items: center;
+	gap: 0.35rem;
+}
+
+@media (max-width: 767px) {
+	.deploy-chart {
+		block-size: 190px;
+	}
+
+	.deploy-legend {
+		gap: 8px 14px;
+	}
+}
+
+.core-fleet-timeline-table summary {
+	cursor: pointer;
+	font-size: 0.8125rem;
+}
+
+.core-fleet-timeline-table table {
+	inline-size: 100%;
+	margin-block-start: 8px;
+	border-collapse: collapse;
+	font-size: 0.75rem;
+}
+
+.core-fleet-timeline-table th,
+.core-fleet-timeline-table td {
+	padding: 4px 8px;
+	text-align: start;
+	border-block-end: 1px solid var(--border, rgba(0, 0, 0, 0.08));
+}
+
+.core-fleet-inventory-toolbar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	font-size: 0.8125rem;
+}
+
+.core-fleet-row-toggle {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 0;
+	border: 0;
+	background: none;
+	color: inherit;
+	cursor: pointer;
+	font: inherit;
+	border-radius: 6px;
+}
+
+.core-fleet-row-toggle:focus-visible {
+	outline: none;
+	box-shadow: 0 0 0 3px var(--ring, hsl(var(--ring) / 0.3));
+}
+
+/* A fixed optical size: the chevron must not stretch with the row or shrink in flex. */
+.core-fleet-row-toggle-icon {
+	flex: none;
+	inline-size: 16px;
+	block-size: 16px;
+	color: hsl(var(--muted-foreground));
+	transition: color 150ms ease;
+}
+
+.core-fleet-row-toggle:hover .core-fleet-row-toggle-icon,
+.core-fleet-row-toggle:focus-visible .core-fleet-row-toggle-icon {
+	color: hsl(var(--foreground));
+}
+
+.core-fleet-version {
+	font-family: var(--font-mono, monospace);
+	font-weight: 600;
+}
+
+.core-fleet-subtext {
+	font-size: 0.75rem;
+}
+
+/* Fixed columns: the image reference and digest are unbounded strings, so without an
+   explicit table layout the browser sizes the whole table to the longest digest. */
+.core-fleet-versions-table {
+	inline-size: 100%;
+	table-layout: fixed;
+}
+
+.core-fleet-col-version {
+	width: 12%;
+}
+.core-fleet-col-image {
+	width: 32%;
+}
+.core-fleet-col-protocol {
+	width: 14%;
+}
+.core-fleet-col-instances {
+	width: 10%;
+}
+.core-fleet-col-status {
+	width: 14%;
+}
+.core-fleet-col-actions {
+	width: 18%;
+}
+
+.core-fleet-versions-table td,
+.core-fleet-versions-table th {
+	overflow: hidden;
+}
+
+.core-fleet-image {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-family: var(--font-mono, monospace);
+	font-size: 0.75rem;
+}
+
+.core-fleet-digest {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.core-fleet-instance-row {
+	background: color-mix(in oklab, var(--surface, transparent) 70%, transparent);
+}
+
+.core-fleet-instance {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 12px 20px;
+	padding-inline-start: 20px;
+	border-inline-start: 2px solid var(--border, rgba(0, 0, 0, 0.08));
+}
+
+.core-fleet-instance-identity {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-inline-size: 140px;
+}
+
+.core-fleet-instance-fields {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px 20px;
+	margin: 0;
+	font-size: 0.75rem;
+}
+
+.core-fleet-instance-fields dt {
+	color: var(--muted, inherit);
+	font-size: 0.6875rem;
+}
+
+.core-fleet-instance-fields dd {
+	margin: 0;
+}
+
+.core-fleet-instance-name {
+	font-size: 0.75rem;
+}
+
+.core-fleet-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.core-fleet-pager {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 12px;
+	font-size: 0.8125rem;
+}
+
+.core-fleet-empty {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 12px;
+	padding: 48px 24px;
+	border-radius: var(--radius-xl, 24px);
+	background: var(--surface, transparent);
+	text-align: center;
+}
+
+.core-fleet-empty h3 {
+	margin: 0;
+	font-size: 1rem;
+}
+
+.core-fleet-dialog-target {
+	margin: 0;
+	font-family: var(--font-mono, monospace);
+	font-size: 0.75rem;
+	word-break: break-all;
+}
+
+.core-fleet-dialog-form {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+
+.core-fleet-dialog-fields {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	border: 0;
+	padding: 0;
+	margin: 0;
+}
+
+.core-fleet-dialog-fields label {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	font-size: 0.8125rem;
+}
+
+.core-fleet-dialog-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 12px;
+}
+
+.core-fleet-dialog-fields .core-fleet-dialog-switch {
+	flex-direction: row;
+	align-items: center;
+	justify-content: space-between;
+}
+
+.core-fleet-dialog-review {
+	margin: 0;
+	font-size: 0.875rem;
+	word-break: break-word;
+}
+
+.core-fleet-dialog-actions {
+	gap: 8px;
+}

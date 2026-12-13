@@ -15,6 +15,7 @@ export type AdminNavTarget =
   | 'system-settings-status'
   | 'system-settings-admin'
   | 'system-settings-ha'
+  | 'system-settings-core'
 
 export interface AdminNavSubItem {
   target: AdminNavTarget

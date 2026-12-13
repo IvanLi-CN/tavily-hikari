@@ -50,12 +50,23 @@ impl Endpoint {
 #[derive(Debug)]
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
+    /// Response headers, lower-cased names. Kept because Docker reports the resolved
+    /// image digest on a header, not in the body.
+    pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
 }
 
 impl HttpResponse {
     pub(crate) fn body_text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// First value of `name`, matched case-insensitively.
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(candidate, _)| candidate == name)
+            .map(|(_, value)| value.as_str())
     }
 }
 
@@ -184,12 +195,14 @@ fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
 
     let mut content_length = None;
     let mut chunked = false;
+    let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
         let name = name.trim().to_ascii_lowercase();
         let value = value.trim();
+        headers.push((name.clone(), value.to_string()));
         match name.as_str() {
             "content-length" => {
                 content_length = value.parse::<usize>().ok();
@@ -211,7 +224,11 @@ fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
     } else {
         body.to_vec()
     };
-    Ok(HttpResponse { status, body })
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
 }
 
 fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {

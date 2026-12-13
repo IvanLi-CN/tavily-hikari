@@ -807,6 +807,17 @@ async fn core_admission_gate(
     next.run(request).await
 }
 
+/// Administrator predicate handed to the fleet console router.
+///
+/// The console router lives in the library, which cannot see the host state, so session
+/// validation stays here: the router only receives the answer.
+async fn console_admin(
+    state: Arc<AppState>,
+    headers: axum::http::HeaderMap,
+) -> bool {
+    is_admin_request(state.as_ref(), &headers).await
+}
+
 /// Internal core/control endpoints belong to the dedicated control role only; the
 /// combined `all` role intentionally keeps them unmounted.
 fn mounts_internal_control_plane(role: Role) -> bool {
@@ -842,6 +853,17 @@ fn build_app_router(
             postgresql_attached = control_plane.postgresql_attached(),
             "mounted control internal protocol routes"
         );
+        // The console router is the only browser-facing surface over the fleet; it
+        // authenticates the administrator session instead of the internal fleet token.
+        let console_plane = Arc::clone(&control_plane);
+        let guard_state: Arc<AppState> = state.clone();
+        router = router.merge(tavily_hikari::control::console_router(
+            console_plane.clone(),
+            move |headers| {
+                let state = guard_state.clone();
+                async move { console_admin(state, headers).await }
+            },
+        ));
         router = router.merge(tavily_hikari::control::internal_router(control_plane));
     }
     if mounts_core_plane(role) {

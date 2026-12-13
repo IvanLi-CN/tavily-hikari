@@ -1,0 +1,228 @@
+import { describe, expect, it } from "bun:test";
+
+import type { CoreDeployment, CoreInstance } from "./api";
+import {
+	activeVersions,
+	compareVersionsDesc,
+	coreStatusForVersion,
+	hasSpoolDrainProof,
+	pruneBlock,
+	shiftBlock,
+	weightShares,
+} from "./status";
+
+function instance(overrides: Partial<CoreInstance> = {}): CoreInstance {
+	return {
+		id: "inst-a",
+		version: "1.0.0",
+		containerName: "hikari-core-1",
+		weight: 0,
+		state: "running",
+		desiredState: "active",
+		inflight: 0,
+		configRevision: 1,
+		configSource: null,
+		deploymentId: null,
+		lastHeartbeatAt: 100,
+		drainingStartedAt: null,
+		spoolZeroAt: null,
+		cleanupBlockedAt: null,
+		lifecycleError: null,
+		spoolUnacked: 0,
+		spool: {
+			instanceId: "inst-a",
+			attached: true,
+			bytes: 0,
+			unackedEvents: 0,
+			droppedTotal: 0,
+			oldestUnackedAt: null,
+		},
+		...overrides,
+	};
+}
+
+function deployment(overrides: Partial<CoreDeployment> = {}): CoreDeployment {
+	return {
+		id: "dep-1",
+		fromVersion: "0.9.0",
+		toVersion: "1.0.0",
+		state: "warming",
+		stage: 0,
+		autoAdvance: true,
+		targetWeights: {},
+		nextWeights: null,
+		weightHistory: [],
+		stageNotBefore: null,
+		error: null,
+		reason: null,
+		createdAt: 100,
+		updatedAt: 100,
+		...overrides,
+	};
+}
+
+describe("coreStatusForVersion", () => {
+	it("reports an in-flight rollout instead of the instance lifecycle it is orchestrating", () => {
+		// The new version's instance is already running at weight 0. Without the deployment
+		// priority, this would read as a plain instance state and lose "warming".
+		const status = coreStatusForVersion({
+			version: "1.0.0",
+			instances: [instance({ state: "running" })],
+			deployments: [deployment({ state: "warming" })],
+		});
+		expect(status).toBe("warming");
+	});
+
+	it("marks the source version as shifting while the target takes weight", () => {
+		const deployments = [deployment({ state: "shifting", stage: 1 })];
+		expect(
+			coreStatusForVersion({
+				version: "1.0.0",
+				instances: [instance({ weight: 10 })],
+				deployments,
+			}),
+		).toBe("shifting");
+		expect(
+			coreStatusForVersion({
+				version: "0.9.0",
+				instances: [instance({ id: "inst-b", version: "0.9.0", weight: 90 })],
+				deployments,
+			}),
+		).toBe("shifting");
+	});
+
+	it("reports a failed target as failed while the old version keeps serving", () => {
+		const deployments = [
+			deployment({ state: "failed", error: "warm-up timeout" }),
+		];
+		expect(
+			coreStatusForVersion({
+				version: "1.0.0",
+				instances: [instance({ state: "failed" })],
+				deployments,
+			}),
+		).toBe("failed");
+		expect(
+			coreStatusForVersion({
+				version: "0.9.0",
+				instances: [instance({ id: "inst-b", version: "0.9.0", weight: 100 })],
+				deployments,
+			}),
+		).toBe("serving");
+	});
+
+	it("reports a drained source as draining, never as serving", () => {
+		expect(
+			coreStatusForVersion({
+				version: "0.9.0",
+				instances: [instance({ version: "0.9.0", state: "draining" })],
+				deployments: [deployment({ state: "draining_old" })],
+			}),
+		).toBe("draining");
+	});
+
+	it("reports unused for a version with no instance and historical for an unknown lifecycle", () => {
+		expect(
+			coreStatusForVersion({
+				version: "2.0.0",
+				instances: [],
+				deployments: [],
+			}),
+		).toBe("unused");
+		// An unknown backend value must not surface as a raw English chip.
+		expect(
+			coreStatusForVersion({
+				version: "1.0.0",
+				instances: [instance({ state: "some_new_state" })],
+				deployments: [],
+			}),
+		).toBe("historical");
+	});
+
+	it("keeps serving when the pool holds weight, regardless of a finished deployment", () => {
+		expect(
+			coreStatusForVersion({
+				version: "1.0.0",
+				instances: [instance({ weight: 100, state: "running" })],
+				deployments: [deployment({ state: "completed" })],
+			}),
+		).toBe("serving");
+	});
+});
+
+describe("spool drain proof", () => {
+	it("requires a zero observed after the drain began", () => {
+		expect(
+			hasSpoolDrainProof(
+				instance({ drainingStartedAt: 200, spoolZeroAt: 150 }),
+			),
+		).toBe(false);
+		expect(
+			hasSpoolDrainProof(
+				instance({ drainingStartedAt: 200, spoolZeroAt: 200 }),
+			),
+		).toBe(true);
+		expect(hasSpoolDrainProof(instance({ spoolZeroAt: 300 }))).toBe(false);
+		expect(hasSpoolDrainProof(instance({ drainingStartedAt: 200 }))).toBe(
+			false,
+		);
+	});
+
+	it("blocks prune on residual events, on a live instance and on a missing proof", () => {
+		expect(
+			pruneBlock(instance({ state: "stopped", spoolUnacked: 3 })),
+		).toContain("未确认事件");
+		expect(pruneBlock(instance({ state: "running", weight: 0 }))).toContain(
+			"已停止",
+		);
+		expect(
+			pruneBlock(
+				instance({ state: "stopped", weight: 0, drainingStartedAt: 10 }),
+			),
+		).toContain("清零证明");
+		expect(
+			pruneBlock(
+				instance({
+					state: "stopped",
+					weight: 0,
+					drainingStartedAt: 10,
+					spoolZeroAt: 20,
+				}),
+			),
+		).toBeUndefined();
+	});
+});
+
+describe("shiftBlock", () => {
+	it("allows shifting only from ready or shifting with a target", () => {
+		expect(shiftBlock(deployment({ state: "warming" }))).toBeTruthy();
+		expect(
+			shiftBlock(deployment({ state: "ready", targetWeights: {} })),
+		).toBeTruthy();
+		expect(
+			shiftBlock(
+				deployment({ state: "ready", targetWeights: { "inst-a": 10 } }),
+			),
+		).toBeUndefined();
+	});
+});
+
+describe("version ordering and weights", () => {
+	it("orders versions numerically, not lexically", () => {
+		const ordered = ["0.9.0", "0.10.0", "0.2.0"].sort(compareVersionsDesc);
+		expect(ordered).toEqual(["0.10.0", "0.9.0", "0.2.0"]);
+	});
+
+	it("counts only positive weights as active and normalises shares", () => {
+		const instances = [
+			instance({ id: "a", version: "1.0.0", weight: 30 }),
+			instance({ id: "b", version: "0.9.0", weight: 70 }),
+			instance({ id: "c", version: "0.8.0", weight: 0 }),
+		];
+		expect(activeVersions(instances)).toEqual(["1.0.0", "0.9.0"]);
+		const shares = weightShares(instances);
+		expect(shares.get("1.0.0")).toBeCloseTo(0.3);
+		expect(shares.get("0.9.0")).toBeCloseTo(0.7);
+		expect(shares.get("0.8.0")).toBeUndefined();
+	});
+});

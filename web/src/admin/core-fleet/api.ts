@@ -1,0 +1,233 @@
+import { requestJson } from "../../api/runtime";
+
+/** One registered core version, as the inventory's parent row renders it. */
+export interface CoreVersion {
+	version: string;
+	image: string;
+	image_digest: string | null;
+	protocol_min: number;
+	protocol_max: number;
+	config_schema_min: number;
+	config_schema_max: number;
+	features: string[];
+	registered_at: number;
+}
+
+/** Spool counters a core reports in its heartbeat. */
+export interface CoreSpool {
+	instanceId: string;
+	attached: boolean | null;
+	bytes: number;
+	unackedEvents: number;
+	droppedTotal: number;
+	oldestUnackedAt: number | null;
+}
+
+export interface CoreInstance {
+	id: string;
+	version: string;
+	containerName: string;
+	weight: number;
+	state: string;
+	desiredState: string;
+	inflight: number;
+	configRevision: number;
+	configSource: string | null;
+	deploymentId: string | null;
+	lastHeartbeatAt: number | null;
+	drainingStartedAt: number | null;
+	spoolZeroAt: number | null;
+	cleanupBlockedAt: number | null;
+	lifecycleError: string | null;
+	spoolUnacked: number;
+	spool: CoreSpool;
+}
+
+export interface WeightSnapshot {
+	at: number;
+	stage: number;
+	weights: Record<string, number>;
+}
+
+export interface CoreDeployment {
+	id: string;
+	fromVersion: string | null;
+	toVersion: string;
+	state: string;
+	stage: number;
+	autoAdvance: boolean;
+	targetWeights: Record<string, number>;
+	nextWeights: Record<string, number> | null;
+	weightHistory: WeightSnapshot[];
+	stageNotBefore: number | null;
+	error: string | null;
+	reason: string | null;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export interface CoreSnapshot {
+	fleetAvailable: boolean;
+	versions: CoreVersion[];
+	instances: CoreInstance[];
+	deployments: CoreDeployment[];
+	openDeployment: CoreDeployment | null;
+	deploymentPolicy: {
+		stages: number[];
+		minDwellSecs: number;
+		warmupTimeoutSecs: number;
+		drainTimeoutSecs: number;
+	} | null;
+	servingVersion: string | null;
+	spool: CoreSpool[];
+}
+
+export interface TrafficPoint {
+	at: number;
+	requests: Record<string, number>;
+}
+
+export interface TrafficSeries {
+	minutes: number;
+	intervalSeconds: number;
+	points: TrafficPoint[];
+}
+
+const invalid = (message: string) =>
+	Object.assign(new Error(message), { code: "invalid_response" });
+
+function hasShape<T extends object>(
+	value: unknown,
+	keys: (keyof T)[],
+): value is T {
+	if (!value || typeof value !== "object") return false;
+	return keys.every((key) => key in (value as Record<string, unknown>));
+}
+
+export async function fetchCoreSnapshot(
+	signal: AbortSignal,
+): Promise<CoreSnapshot> {
+	const body = await requestJson<CoreSnapshot>("/api/admin/core", { signal });
+	if (
+		!hasShape<CoreSnapshot>(body, [
+			"fleetAvailable",
+			"versions",
+			"instances",
+			"deployments",
+		])
+	) {
+		throw invalid("内核接口返回的数据格式无效。");
+	}
+	return body;
+}
+
+export async function fetchCoreTraffic(
+	signal: AbortSignal,
+): Promise<TrafficSeries> {
+	const body = await requestJson<TrafficSeries>(
+		"/api/admin/core/traffic?minutes=15&interval=5",
+		{
+			signal,
+		},
+	);
+	if (!Array.isArray(body?.points) || typeof body.minutes !== "number") {
+		throw invalid("流量接口返回的数据格式无效。");
+	}
+	return body;
+}
+
+function postJson<T>(path: string, body?: unknown): Promise<T> {
+	return requestJson<T>(path, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: body === undefined ? undefined : JSON.stringify(body),
+	});
+}
+
+export interface RegisterVersionInput {
+	version: string;
+	image: string;
+	imageDigest?: string;
+	protocolMin: number;
+	protocolMax: number;
+	configSchemaMin: number;
+	configSchemaMax: number;
+}
+
+export interface DeployInput {
+	toVersion: string;
+	replicas: number;
+	autoAdvance: boolean;
+}
+
+/** Every mutating call returns a receipt line the page shows above the lists. */
+export const coreApi = {
+	async registerVersion(input: RegisterVersionInput): Promise<string> {
+		const result = await postJson<{ version: string }>(
+			"/api/admin/core/versions",
+			input,
+		);
+		if (!result?.version) throw invalid("未收到有效的登记回执。");
+		return `已登记版本 ${result.version}`;
+	},
+	async pullVersion(version: string): Promise<string> {
+		const result = await postJson<{
+			version: string;
+			imageDigest: string | null;
+		}>(`/api/admin/core/versions/${encodeURIComponent(version)}/pull`);
+		if (result?.version !== version)
+			throw invalid("未收到有效的镜像拉取回执。");
+		return `已拉取版本 ${result.version} 的镜像${result.imageDigest ? ` · ${result.imageDigest}` : ""}`;
+	},
+	async deploy(input: DeployInput): Promise<string> {
+		const result = await postJson<CoreDeployment>(
+			"/api/admin/core/deploy",
+			input,
+		);
+		if (!result?.id || !result.state) throw invalid("未收到有效的部署回执。");
+		return `部署 ${result.id} · ${result.state}`;
+	},
+	async shift(deploymentId: string): Promise<string> {
+		const result = await postJson<CoreDeployment>(
+			`/api/admin/core/deployments/${encodeURIComponent(deploymentId)}/shift`,
+		);
+		if (result?.id !== deploymentId) throw invalid("未收到有效的切流回执。");
+		return `部署 ${result.id} · ${result.state}`;
+	},
+	async rollback(deploymentId: string, reason?: string): Promise<string> {
+		const result = await postJson<CoreDeployment>(
+			`/api/admin/core/deployments/${encodeURIComponent(deploymentId)}/rollback`,
+			reason ? { reason } : {},
+		);
+		if (result?.id !== deploymentId) throw invalid("未收到有效的回滚回执。");
+		return `部署 ${result.id} · ${result.state}`;
+	},
+	async drain(
+		instanceId: string,
+		options?: { force?: boolean; reason?: string },
+	): Promise<string> {
+		const result = await postJson<{ status?: string; instance?: CoreInstance }>(
+			`/api/admin/core/instances/${encodeURIComponent(instanceId)}/drain`,
+			options ?? {},
+		);
+		if (result?.status === "accepted" || result?.instance) {
+			return options?.force
+				? `已强制排水实例 ${instanceId}`
+				: `已排水实例 ${instanceId}`;
+		}
+		throw invalid("未收到有效的排水回执。");
+	},
+	async prune(instanceIds: string[]): Promise<string> {
+		const result = await postJson<{ pruned: string[]; retained: string[] }>(
+			"/api/admin/core/instances/prune",
+			{ instanceIds },
+		);
+		if (!Array.isArray(result?.pruned)) throw invalid("未收到有效的清理回执。");
+		return result.pruned.length === instanceIds.length
+			? `已清理 ${result.pruned.length} 个实例`
+			: `已清理 ${result.pruned.length} 个实例，保留 ${result.retained.length} 个（缺少排水后 spool 清零证明）`;
+	},
+};
+
+export const corePollingMs = 20_000;
+export const coreTrafficPollingMs = 5_000;

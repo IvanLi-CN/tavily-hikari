@@ -1,0 +1,220 @@
+import { useEffect, useMemo, useState } from "react";
+import { StatusBadge } from "../../components/StatusBadge";
+import { Alert } from "../../components/ui/alert";
+import { Button } from "../../components/ui/button";
+import {
+	Table,
+	TableBody,
+	TableCell,
+	TableHead,
+	TableHeader,
+	TableRow,
+} from "../../components/ui/table";
+import { systemSettingsCorePath } from "../routes";
+import { coreError } from "./actions";
+import type { CoreDeployment } from "./api";
+import { type CoreSnapshot, corePollingMs, fetchCoreSnapshot } from "./api";
+import { isTerminalDeployment } from "./status";
+import { useCorePolling } from "./useCorePolling";
+import "./core-fleet.css";
+
+const PAGE_SIZE = 10;
+
+function stateLabel(state: string): string {
+	switch (state) {
+		case "pending":
+			return "待启动";
+		case "warming":
+			return "预热中";
+		case "ready":
+			return "待切换";
+		case "shifting":
+			return "切换中";
+		case "draining_old":
+			return "排空旧版本";
+		case "completed":
+			return "已完成";
+		case "failed":
+			return "失败";
+		case "rolling_back":
+			return "回滚中";
+		case "rolled_back":
+			return "已回滚";
+		default:
+			return state;
+	}
+}
+
+function stateTone(
+	state: string,
+): "success" | "warning" | "error" | "neutral" | "info" {
+	if (state === "failed") return "error";
+	if (state === "completed") return "success";
+	if (state === "rolled_back") return "warning";
+	if (state === "ready" || state === "shifting") return "info";
+	return "neutral";
+}
+
+function formatTime(epoch: number): string {
+	return new Date(epoch * 1000).toLocaleString("zh-CN", { hour12: false });
+}
+
+function weightLine(weights: Record<string, number> | null): string {
+	if (!weights) return "—";
+	const entries = Object.entries(weights);
+	if (entries.length === 0) return "—";
+	return entries
+		.map(([id, weight]) => `${id.split("-").slice(-1)[0]}: ${weight}`)
+		.join(" · ");
+}
+
+interface CoreDeploymentsPageProps {
+	onNavigate: (path: string) => void;
+}
+
+/**
+ * Deployment records: the full stage history behind the summary.
+ *
+ * Reached only from the summary. It is not a tab, because the summary already answers
+ * "where is the rollout now"; this page is for the one question the summary cannot
+ * answer without becoming a table again - what happened, stage by stage.
+ */
+export default function CoreDeploymentsPage({
+	onNavigate,
+}: CoreDeploymentsPageProps): JSX.Element {
+	const snapshot = useCorePolling<CoreSnapshot>(
+		fetchCoreSnapshot,
+		corePollingMs,
+	);
+	const [page, setPage] = useState(1);
+	const deployments = useMemo(
+		() => snapshot.data?.deployments ?? [],
+		[snapshot.data],
+	);
+	const pageCount = Math.max(1, Math.ceil(deployments.length / PAGE_SIZE));
+
+	useEffect(() => {
+		if (page > pageCount) setPage(pageCount);
+	}, [page, pageCount]);
+
+	const visible = deployments.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+
+	if (snapshot.loading && !snapshot.data) {
+		return <p className="muted">正在加载部署记录…</p>;
+	}
+	if (snapshot.error && !snapshot.data) {
+		return (
+			<Alert title="部署记录加载失败" variant="destructive">
+				{coreError(snapshot.error)}
+				<Button variant="secondary" size="sm" onClick={snapshot.reload}>
+					重试
+				</Button>
+			</Alert>
+		);
+	}
+
+	return (
+		<div className="core-fleet-page">
+			<header className="core-fleet-header">
+				<p className="muted">按创建时间倒序，仅保留最近 100 条部署记录。</p>
+				<Button
+					variant="secondary"
+					size="sm"
+					onClick={() => onNavigate(systemSettingsCorePath("instances"))}
+				>
+					返回内核
+				</Button>
+			</header>
+
+			<section className="core-fleet-inventory">
+				<div className="core-fleet-inventory-toolbar">
+					<span className="muted">完整部署阶段、权重与阻塞记录。</span>
+					<StatusBadge tone="neutral">{deployments.length} 条</StatusBadge>
+				</div>
+				{deployments.length === 0 ? (
+					<div className="core-fleet-empty">
+						<h3>暂无部署记录</h3>
+						<p className="muted">登记版本后可开始部署。</p>
+					</div>
+				) : (
+					<>
+						<Table density="compact">
+							<TableHeader>
+								<TableRow>
+									<TableHead>部署</TableHead>
+									<TableHead>阶段</TableHead>
+									<TableHead>权重：目标 → 下一阶段</TableHead>
+									<TableHead>阻塞 / 最近错误</TableHead>
+									<TableHead>最近更新</TableHead>
+								</TableRow>
+							</TableHeader>
+							<TableBody>
+								{visible.map((deployment: CoreDeployment) => (
+									<TableRow key={deployment.id}>
+										<TableCell>
+											<div>
+												{deployment.fromVersion ?? "—"} → {deployment.toVersion}
+											</div>
+											<div className="muted core-fleet-subtext">
+												{deployment.id}
+											</div>
+										</TableCell>
+										<TableCell>
+											<StatusBadge tone={stateTone(deployment.state)}>
+												{stateLabel(deployment.state)}
+											</StatusBadge>
+											<div className="muted core-fleet-subtext">
+												{deployment.autoAdvance ? "自动推进" : "手动推进"}
+											</div>
+										</TableCell>
+										<TableCell>
+											<div className="core-fleet-subtext">
+												{weightLine(deployment.targetWeights)}
+											</div>
+											<div className="muted core-fleet-subtext">
+												{weightLine(deployment.nextWeights)}
+											</div>
+										</TableCell>
+										<TableCell>
+											{deployment.error ??
+												deployment.reason ??
+												(isTerminalDeployment(deployment.state)
+													? "—"
+													: "等待实例就绪")}
+										</TableCell>
+										<TableCell>{formatTime(deployment.updatedAt)}</TableCell>
+									</TableRow>
+								))}
+							</TableBody>
+						</Table>
+						{pageCount > 1 && (
+							<nav className="core-fleet-pager" aria-label="部署记录分页">
+								<Button
+									size="sm"
+									variant="secondary"
+									disabled={page <= 1}
+									onClick={() => setPage((current) => Math.max(1, current - 1))}
+								>
+									上一页
+								</Button>
+								<span className="muted">
+									第 {page} / {pageCount} 页
+								</span>
+								<Button
+									size="sm"
+									variant="secondary"
+									disabled={page >= pageCount}
+									onClick={() =>
+										setPage((current) => Math.min(pageCount, current + 1))
+									}
+								>
+									下一页
+								</Button>
+							</nav>
+						)}
+					</>
+				)}
+			</section>
+		</div>
+	);
+}

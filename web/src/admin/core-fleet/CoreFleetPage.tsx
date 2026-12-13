@@ -1,0 +1,191 @@
+import { useCallback, useRef, useState } from "react";
+
+import { Alert } from "../../components/ui/alert";
+import { Button } from "../../components/ui/button";
+import SegmentedTabs from "../../components/ui/SegmentedTabs";
+import type { CoreTab } from "../routes";
+import { systemSettingsCorePath } from "../routes";
+import CoreActionDialog, { type CoreAction, coreError } from "./actions";
+import {
+	type CoreSnapshot,
+	corePollingMs,
+	coreTrafficPollingMs,
+	fetchCoreSnapshot,
+	fetchCoreTraffic,
+	type TrafficSeries,
+} from "./api";
+import DeploymentSummary from "./DeploymentSummary";
+import { useCorePolling } from "./useCorePolling";
+import VersionInventory from "./VersionInventory";
+import "./core-fleet.css";
+
+interface CoreFleetPageProps {
+	tab: CoreTab;
+	onNavigate: (path: string) => void;
+}
+
+const tabOptions: ReadonlyArray<{ value: CoreTab; label: string }> = [
+	{ value: "instances", label: "部署进度" },
+	{ value: "inventory", label: "核心实例与版本" },
+];
+
+/**
+ * The kernel console: deployment progress and the version inventory.
+ *
+ * The reference layout stacked all three as anchored cards on one page; here they are
+ * tabs, so the tab is part of the path and a link can point at one of them.
+ */
+export default function CoreFleetPage({
+	tab,
+	onNavigate,
+}: CoreFleetPageProps): JSX.Element {
+	const snapshot = useCorePolling<CoreSnapshot>(
+		fetchCoreSnapshot,
+		corePollingMs,
+	);
+	const traffic = useCorePolling<TrafficSeries>(
+		fetchCoreTraffic,
+		coreTrafficPollingMs,
+		snapshot.data?.fleetAvailable === true,
+	);
+	const [action, setAction] = useState<CoreAction | null>(null);
+	const [receipt, setReceipt] = useState("");
+	const opener = useRef<HTMLButtonElement | null>(null);
+
+	function open(next: CoreAction, button: HTMLButtonElement) {
+		opener.current = button;
+		setReceipt("");
+		setAction(next);
+	}
+
+	const restoreFocus = useCallback(() => {
+		const target = opener.current;
+		if (target?.isConnected && !target.disabled) target.focus();
+		else document.getElementById("page-title")?.focus();
+	}, []);
+
+	const data = snapshot.data;
+	const openDeployment = data?.openDeployment ?? null;
+
+	// The block reason is frozen when the dialog opens: a poll landing between opening and
+	// confirming must not silently change what the operator is about to approve.
+	function blockFor(active: CoreAction): string | undefined {
+		if (!data) return "无法确认最新核心状态。请刷新后重试。";
+		if (active.kind === "deploy" && openDeployment) return "已有部署正在进行。";
+		if ("instance" in active) {
+			const row = data.instances.find(
+				(instance) => instance.id === active.instance.id,
+			);
+			if (!row) return "目标实例已不存在。";
+			if (active.kind === "prune") {
+				if (row.spoolUnacked > 0)
+					return `Spool 仍有 ${row.spoolUnacked} 条未确认事件。`;
+				if (row.state !== "stopped" || row.weight !== 0)
+					return "仅可清理已停止且权重为 0 的实例。";
+				if (
+					row.drainingStartedAt == null ||
+					row.spoolZeroAt == null ||
+					row.spoolZeroAt < row.drainingStartedAt
+				) {
+					return "尚未取得排水后的 spool 清零证明。";
+				}
+			}
+			if (
+				active.kind === "drain" &&
+				!["running", "ready", "draining"].includes(row.state)
+			) {
+				return "实例已不能排水。";
+			}
+			if (active.kind === "force" && row.state !== "draining") {
+				return "实例已不在排水状态，无法强制排水。";
+			}
+		}
+		return undefined;
+	}
+
+	if (snapshot.loading && !data) {
+		return <p className="muted">正在加载内核状态…</p>;
+	}
+	if (snapshot.error && !data) {
+		return (
+			<Alert title="内核状态加载失败" variant="destructive">
+				{coreError(snapshot.error)}
+				<Button variant="secondary" size="sm" onClick={snapshot.reload}>
+					重试
+				</Button>
+			</Alert>
+		);
+	}
+	if (data && !data.fleetAvailable) {
+		return (
+			<div className="core-fleet-unavailable">
+				<h2>当前角色不支持内核运维</h2>
+				<p className="muted">
+					控制面没有配置核心实例编排能力。请以 control 角色启动，并配置 Docker
+					与 Caddy 的连接。
+				</p>
+			</div>
+		);
+	}
+
+	return (
+		<div className="core-fleet-page">
+			<header className="core-fleet-header">
+				{/* The module header already renders the page title; this strip only adds tabs. */}
+				<SegmentedTabs
+					value={tab}
+					onChange={(next) =>
+						onNavigate(systemSettingsCorePath(next as CoreTab))
+					}
+					ariaLabel="内核子界面"
+					options={tabOptions}
+				/>
+			</header>
+
+			{receipt && (
+				<p role="status" className="muted core-fleet-receipt">
+					{receipt}
+				</p>
+			)}
+			{snapshot.error && (
+				<Alert title="刷新失败，显示的是上次成功的数据" variant="warning">
+					{coreError(snapshot.error)}
+				</Alert>
+			)}
+
+			{tab === "instances" && data && (
+				<DeploymentSummary
+					onNavigate={onNavigate}
+					instances={data.instances}
+					deployments={data.deployments}
+					traffic={traffic.data}
+					trafficLoaded={!traffic.loading}
+				/>
+			)}
+
+			{tab === "inventory" && data && (
+				<VersionInventory
+					versions={data.versions}
+					instances={data.instances}
+					deployments={data.deployments}
+					spool={data.spool}
+					openDeployment={openDeployment}
+					onAction={open}
+				/>
+			)}
+
+			{action && (
+				<CoreActionDialog
+					action={action}
+					block={blockFor(action)}
+					onClose={() => setAction(null)}
+					onRestoreFocus={restoreFocus}
+					onReceipt={(next) => {
+						setReceipt(next);
+						snapshot.reload();
+					}}
+				/>
+			)}
+		</div>
+	);
+}

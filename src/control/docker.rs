@@ -17,6 +17,8 @@ use super::transport::{Endpoint, HttpResponse, request};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Layer pulls are slow on a cold host; the image pull must not be cut short.
+const PULL_TIMEOUT: Duration = Duration::from_secs(600);
 const CORE_LABEL: &str = "hikari.core";
 const CORE_ROLE_LABEL_VALUE: &str = "1";
 const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
@@ -260,6 +262,42 @@ impl DockerClient {
         expect_status(response, &[204, 404], "docker remove")
     }
 
+    /// Pulls `image` and returns the repository digest the daemon resolved it to.
+    ///
+    /// Pinning the registry digest is what makes a registered version immutable: a
+    /// mutable tag can be rebuilt upstream, but the digest cannot. Docker reports it on
+    /// the `Digest` header of the pull response, and the registered image keeps its tag
+    /// so placement still names a human-readable reference.
+    pub(crate) async fn pull_image(&self, image: &str) -> Result<String, String> {
+        let (repository, tag) = split_image_reference(image)?;
+        let response = self
+            .request(
+                "POST",
+                &format!(
+                    "/images/create?fromImage={}&tag={}",
+                    encode(&repository),
+                    encode(&tag)
+                ),
+                None,
+                PULL_TIMEOUT,
+            )
+            .await?;
+        if response.status != 200 {
+            return Err(format!(
+                "docker pull failed with status {}: {}",
+                response.status,
+                response.body_text()
+            ));
+        }
+        let digest = response
+            .header("docker-content-digest")
+            .or_else(|| response.header("Docker-Content-Digest"))
+            .map(str::to_owned)
+            .filter(|digest| digest.starts_with("sha256:"))
+            .ok_or_else(|| "docker pull returned no repository digest".to_string())?;
+        Ok(digest)
+    }
+
     async fn connect_network(&self, id: &str, network: &str) -> Result<(), String> {
         let body = json!({ "Container": id }).to_string();
         let response = self
@@ -285,6 +323,66 @@ impl DockerClient {
         timeout: Duration,
     ) -> Result<HttpResponse, String> {
         request(&self.endpoint, method, path, body, timeout).await
+    }
+}
+
+/// Splits `registry/repo:tag` into `(repository, tag)`.
+///
+/// A registry port uses the same `:` as the tag separator, so only a colon after the last
+/// `/` introduces the tag. An image registered with a digest reference has no pullable tag
+/// of its own and is rejected rather than silently pulled from `latest`.
+fn split_image_reference(image: &str) -> Result<(String, String), String> {
+    let image = image.trim();
+    if image.is_empty() {
+        return Err("image reference is empty".to_string());
+    }
+    if image.contains('@') {
+        return Err(format!(
+            "image {image} is already digest-pinned; nothing to pull"
+        ));
+    }
+    let last_slash = image.rfind('/').map(|index| index + 1).unwrap_or(0);
+    match image[last_slash..].rfind(':') {
+        Some(offset) => {
+            let colon = last_slash + offset;
+            let tag = &image[colon + 1..];
+            if tag == "latest" {
+                return Err(format!(
+                    "image {image} uses the latest tag; register an exact version tag"
+                ));
+            }
+            Ok((image[..colon].to_string(), tag.to_string()))
+        }
+        None => Err(format!("image {image} has no tag")),
+    }
+}
+
+#[cfg(test)]
+mod image_reference_tests {
+    use super::split_image_reference;
+
+    #[test]
+    fn tag_separator_is_the_last_colon_after_the_last_slash() {
+        assert_eq!(
+            split_image_reference("ghcr.io/ivan/hikari:1.2.3").unwrap(),
+            ("ghcr.io/ivan/hikari".to_string(), "1.2.3".to_string())
+        );
+        assert_eq!(
+            split_image_reference("registry:5000/hikari:0.9.0").unwrap(),
+            ("registry:5000/hikari".to_string(), "0.9.0".to_string())
+        );
+        assert_eq!(
+            split_image_reference("hikari:1.0.0").unwrap(),
+            ("hikari".to_string(), "1.0.0".to_string())
+        );
+    }
+
+    #[test]
+    fn latest_and_digest_references_are_rejected() {
+        assert!(split_image_reference("hikari:latest").is_err());
+        assert!(split_image_reference("hikari").is_err());
+        assert!(split_image_reference("hikari@sha256:abc").is_err());
+        assert!(split_image_reference("").is_err());
     }
 }
 

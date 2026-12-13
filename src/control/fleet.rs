@@ -126,6 +126,8 @@ pub(crate) struct Fleet {
     docker: DockerClient,
     caddy: CaddyClient,
     config: FleetConfig,
+    /// Stage plan for deployments; read once at construction.
+    pub(crate) deployment_policy: super::deployment::DeploymentPolicy,
     gate: Mutex<()>,
     #[cfg(test)]
     skip_readiness_probe: bool,
@@ -145,6 +147,8 @@ impl std::fmt::Debug for Fleet {
 pub(crate) struct ReleaseRow {
     pub version: String,
     pub image: String,
+    /// `sha256:` digest the image was pulled at; `None` until a pull pins it.
+    pub image_digest: Option<String>,
     pub protocol_min: i32,
     pub protocol_max: i32,
     pub config_schema_min: i32,
@@ -173,12 +177,30 @@ pub(crate) struct InstanceRow {
     pub drain_deadline: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Deployment that placed this instance; `None` for startup reconcile instances.
+    pub deployment_id: Option<String>,
+    /// When the instance entered `draining`. A spool zero observed before this point is
+    /// a leftover from active serving and cannot stand as a drain proof.
+    pub draining_started_at: Option<i64>,
+    /// First instant after `draining_started_at` at which the spool reported zero
+    /// unacknowledged events. This, and only this, is the prune proof.
+    pub spool_zero_at: Option<i64>,
+    /// Why prune refused to remove this instance's state directory.
+    pub cleanup_blocked_at: Option<i64>,
+    pub lifecycle_error: Option<String>,
+    pub spool_dropped_total: i64,
+    pub spool_bytes: i64,
+    pub spool_oldest_unacked_at: Option<i64>,
+    pub spool_attached: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ReleaseRequest {
     pub version: String,
     pub image: String,
+    /// Digest supplied by the operator; a pull replaces it with the registry's answer.
+    #[serde(default)]
+    pub image_digest: Option<String>,
     #[serde(default = "default_protocol")]
     pub protocol_min: i32,
     #[serde(default = "default_protocol")]
@@ -214,6 +236,13 @@ pub(crate) struct DrainRequest {
     pub reason: Option<String>,
     #[serde(default)]
     pub deadline: Option<String>,
+    /// Force drain: stop waiting for in-flight work and take the instance down now.
+    ///
+    /// A forced drain can cut live streams, so it requires a reason and is confirmed
+    /// separately in the console. It never skips the spool proof: an instance whose spool
+    /// still holds events is drained but not prunable.
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -311,11 +340,13 @@ impl Fleet {
             FleetConfig::caddy_socket(),
             FleetConfig::caddy_base_config(),
         );
+        let deployment_policy = super::deployment::DeploymentPolicy::from_env()?;
         Ok(Some(Arc::new(Self {
             pg,
             docker,
             caddy,
             config,
+            deployment_policy,
             gate: Mutex::new(()),
             #[cfg(test)]
             skip_readiness_probe: false,
@@ -334,21 +365,143 @@ impl Fleet {
             docker,
             caddy,
             config,
+            deployment_policy: super::deployment::DeploymentPolicy::default(),
             gate: Mutex::new(()),
             skip_readiness_probe: true,
         }
+    }
+
+    /// Registry pool for the deployment engine's own statements.
+    pub(crate) fn pg(&self) -> &PgPool {
+        &self.pg
     }
 
     pub(crate) async fn list_instances(&self) -> Result<Vec<InstanceRow>, ControlError> {
         sqlx::query_as::<_, InstanceRow>(
             "SELECT instance_id, version, image, placement_id, host_id, runtime_ref, \
              data_endpoint, desired_state, weight, state, config_revision, inflight, \
-             spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at \
+             spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at, \
+             deployment_id, draining_started_at, spool_zero_at, cleanup_blocked_at, \
+             lifecycle_error, spool_dropped_total, spool_bytes, spool_oldest_unacked_at, \
+             spool_attached \
              FROM control.core_instances ORDER BY version, instance_id",
         )
         .fetch_all(&self.pg)
         .await
         .map_err(|error| ControlError::database("fleet_list_instances", error))
+    }
+
+    /// Every registered release, newest first: the version inventory source.
+    pub(crate) async fn list_releases(&self) -> Result<Vec<ReleaseRow>, ControlError> {
+        sqlx::query_as::<_, ReleaseRow>(
+            "SELECT version, image, image_digest, protocol_min, protocol_max, config_schema_min, \
+             config_schema_max, features, build, registered_at \
+             FROM control.core_releases ORDER BY registered_at DESC, version DESC",
+        )
+        .fetch_all(&self.pg)
+        .await
+        .map_err(|error| ControlError::database("fleet_list_releases", error))
+    }
+
+    /// Pulls a registered release's image and pins the digest Docker resolved.
+    ///
+    /// A tag can be rebuilt upstream; the digest cannot. Recording it turns a registered
+    /// version into an immutable identity the console can show and compare.
+    pub(crate) async fn pull_release(&self, version: &str) -> Result<ReleaseRow, ControlError> {
+        let release = self.load_release(version).await?;
+        let digest = self
+            .docker
+            .pull_image(&release.image)
+            .await
+            .map_err(|error| {
+                ControlError::unavailable(format!(
+                    "image pull failed for {}: {error}",
+                    release.image
+                ))
+            })?;
+        sqlx::query("UPDATE control.core_releases SET image_digest = $2 WHERE version = $1")
+            .bind(version)
+            .bind(&digest)
+            .execute(&self.pg)
+            .await
+            .map_err(|error| ControlError::database("fleet_pin_digest", error))?;
+        info!(
+            component = "control",
+            event = "fleet_release_pulled",
+            version,
+            digest = %digest,
+            "pulled and pinned a core release image"
+        );
+        self.load_release(version).await
+    }
+
+    /// Prunes an explicit instance set, refusing any instance without a drain proof.
+    ///
+    /// The console offers this per instance, so it must report per-instance outcomes
+    /// instead of the all-or-nothing report of the untargeted prune.
+    pub(crate) async fn prune_instances(
+        &self,
+        instance_ids: &[String],
+    ) -> Result<PruneReport, ControlError> {
+        if instance_ids.is_empty() {
+            return Err(ControlError::invalid_payload(
+                "instance_ids must not be empty",
+            ));
+        }
+        let _gate = self.gate.lock().await;
+        let mut report = PruneReport {
+            pruned: Vec::new(),
+            retained: Vec::new(),
+            state_dirs_retained: Vec::new(),
+        };
+        for instance_id in instance_ids {
+            let Ok(row) = self.load_instance(instance_id).await else {
+                // Already gone: report it as retained so the caller never claims a prune
+                // it did not observe.
+                report.retained.push(instance_id.clone());
+                continue;
+            };
+            let candidate = row.state == "stopped" && row.weight == 0 && row.inflight == 0;
+            if !candidate {
+                report.retained.push(instance_id.clone());
+                continue;
+            }
+            let proven = post_drain_zero_proven(&row) && row.spool_unacked == 0;
+            if !proven {
+                // Record why, so the instance row can explain a permanent block.
+                sqlx::query(
+                    "UPDATE control.core_instances SET cleanup_blocked_at = $2 WHERE instance_id = $1",
+                )
+                .bind(instance_id)
+                .bind(now_ts())
+                .execute(&self.pg)
+                .await
+                .map_err(|error| ControlError::database("fleet_prune_blocked", error))?;
+                report.retained.push(instance_id.clone());
+                continue;
+            }
+            if let Some(runtime_ref) = row.runtime_ref.as_deref()
+                && let Err(error) = self.docker.remove(runtime_ref).await
+            {
+                warn!(
+                    component = "control",
+                    event = "fleet_prune_remove_failed",
+                    instance_id = %instance_id,
+                    err = %error,
+                    "keeping an instance whose container could not be removed"
+                );
+                report.retained.push(instance_id.clone());
+                continue;
+            }
+            sqlx::query("DELETE FROM control.core_instances WHERE instance_id = $1")
+                .bind(instance_id)
+                .execute(&self.pg)
+                .await
+                .map_err(|error| ControlError::database("fleet_prune_delete", error))?;
+            self.remove_state_dir(instance_id).await;
+            report.pruned.push(instance_id.clone());
+        }
+        Ok(report)
     }
 
     pub(crate) async fn register_release(
@@ -359,6 +512,7 @@ impl Fleet {
         self.ensure_release(
             &request.version,
             &request.image,
+            request.image_digest.as_deref(),
             request.protocol_min,
             request.protocol_max,
             request.config_schema_min,
@@ -369,9 +523,14 @@ impl Fleet {
         .await
     }
 
+    /// Registered release by version; shared with the deployment engine.
+    pub(crate) async fn release(&self, version: &str) -> Result<ReleaseRow, ControlError> {
+        self.load_release(version).await
+    }
+
     async fn load_release(&self, version: &str) -> Result<ReleaseRow, ControlError> {
         sqlx::query_as::<_, ReleaseRow>(
-            "SELECT version, image, protocol_min, protocol_max, config_schema_min, \
+            "SELECT version, image, image_digest, protocol_min, protocol_max, config_schema_min, \
              config_schema_max, features, build, registered_at \
              FROM control.core_releases WHERE version = $1",
         )
@@ -391,6 +550,7 @@ impl Fleet {
         &self,
         version: &str,
         image: &str,
+        image_digest: Option<&str>,
         protocol_min: i32,
         protocol_max: i32,
         config_schema_min: i32,
@@ -408,13 +568,14 @@ impl Fleet {
         let now = now_ts();
         sqlx::query(
             "INSERT INTO control.core_releases \
-             (version, image, protocol_min, protocol_max, config_schema_min, \
+             (version, image, image_digest, protocol_min, protocol_max, config_schema_min, \
               config_schema_max, features, build, registered_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT (version) DO NOTHING",
         )
         .bind(version)
         .bind(image)
+        .bind(image_digest.filter(|digest| !digest.trim().is_empty()))
         .bind(protocol_min)
         .bind(protocol_max)
         .bind(config_schema_min)
@@ -429,7 +590,7 @@ impl Fleet {
         .map_err(|error| ControlError::database("fleet_register_release", error))?;
 
         let row = sqlx::query_as::<_, ReleaseRow>(
-            "SELECT version, image, protocol_min, protocol_max, config_schema_min, \
+            "SELECT version, image, image_digest, protocol_min, protocol_max, config_schema_min, \
              config_schema_max, features, build, registered_at \
              FROM control.core_releases WHERE version = $1",
         )
@@ -451,10 +612,25 @@ impl Fleet {
         request: DeployRequest,
     ) -> Result<Vec<InstanceRow>, ControlError> {
         let _gate = self.gate.lock().await;
-        self.deploy_inner(request).await
+        self.deploy_inner(request, None).await
     }
 
-    async fn deploy_inner(&self, request: DeployRequest) -> Result<Vec<InstanceRow>, ControlError> {
+    /// Places instances on behalf of a deployment. The deployment id is recorded on each
+    /// instance so the console can attribute weights and drain state to one cutover.
+    pub(crate) async fn deploy_for(
+        &self,
+        request: DeployRequest,
+        deployment_id: &str,
+    ) -> Result<Vec<InstanceRow>, ControlError> {
+        let _gate = self.gate.lock().await;
+        self.deploy_inner(request, Some(deployment_id)).await
+    }
+
+    async fn deploy_inner(
+        &self,
+        request: DeployRequest,
+        deployment_id: Option<&str>,
+    ) -> Result<Vec<InstanceRow>, ControlError> {
         validate_release(&request.version, &request.image)?;
         if request.weight != 0 {
             return Err(ControlError::invalid_payload(
@@ -531,6 +707,15 @@ impl Fleet {
                     drain_deadline: None,
                     created_at: now,
                     updated_at: now,
+                    deployment_id: deployment_id.map(str::to_owned),
+                    draining_started_at: None,
+                    spool_zero_at: None,
+                    cleanup_blocked_at: None,
+                    lifecycle_error: None,
+                    spool_dropped_total: 0,
+                    spool_bytes: 0,
+                    spool_oldest_unacked_at: None,
+                    spool_attached: None,
                 },
                 runtime_ref,
             ));
@@ -573,6 +758,16 @@ impl Fleet {
         request: WeightsRequest,
     ) -> Result<Vec<InstanceRow>, ControlError> {
         let _gate = self.gate.lock().await;
+        self.set_weights_locked(request).await
+    }
+
+    /// Applies weights from a caller that already holds the fleet gate. The deployment
+    /// engine takes the gate around a whole stage transition so a concurrent manual
+    /// weight change cannot land between the database write and the Caddy load.
+    pub(crate) async fn set_weights_locked(
+        &self,
+        request: WeightsRequest,
+    ) -> Result<Vec<InstanceRow>, ControlError> {
         if request.weights.is_empty() {
             return Err(ControlError::invalid_payload("weights must not be empty"));
         }
@@ -630,15 +825,29 @@ impl Fleet {
 
     pub(crate) async fn drain(&self, request: DrainRequest) -> Result<DrainOutcome, ControlError> {
         let _gate = self.gate.lock().await;
+        if request.force && request.reason.as_deref().unwrap_or("").trim().is_empty() {
+            return Err(ControlError::invalid_payload(
+                "a forced drain must record a reason",
+            ));
+        }
+        // A forced drain takes the instance out of rotation now: weight 0, a 503 on the
+        // data route, and a zero-length grace period. An ordinary drain keeps the
+        // deadline it was given and waits for in-flight work.
         let deadline = match request.deadline.as_deref() {
             Some(raw) => Some(parse_deadline(raw)?),
+            None if request.force => Some(now_ts()),
             None => None,
         };
         let previous = self.load_instance(&request.instance_id).await?;
         let now = now_ts();
+        // `draining_started_at` opens the window in which a zero spool observation
+        // becomes a proof. Restarting a drain on an already-draining instance keeps the
+        // original instant: the proof must cover the whole drain, not just the retry.
         sqlx::query(
             "UPDATE control.core_instances SET weight = 0, desired_state = 'draining', \
-             drain_deadline = $2, updated_at = $3 WHERE instance_id = $1",
+             drain_deadline = $2, updated_at = $3, \
+             draining_started_at = COALESCE(draining_started_at, $3) \
+             WHERE instance_id = $1",
         )
         .bind(&request.instance_id)
         .bind(deadline)
@@ -653,10 +862,11 @@ impl Fleet {
         }
 
         let drain_delivered = self
-            .deliver_drain(
+            .deliver_drain_with(
                 &previous,
                 request.reason.as_deref(),
                 request.deadline.as_deref(),
+                request.force,
             )
             .await;
         let instance = self.load_instance(&request.instance_id).await?;
@@ -802,7 +1012,10 @@ impl Fleet {
         let candidates = sqlx::query_as::<_, InstanceRow>(
             "SELECT instance_id, version, image, placement_id, host_id, runtime_ref, \
              data_endpoint, desired_state, weight, state, config_revision, inflight, \
-             spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at \
+             spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at, \
+             deployment_id, draining_started_at, spool_zero_at, cleanup_blocked_at, \
+             lifecycle_error, spool_dropped_total, spool_bytes, spool_oldest_unacked_at, \
+             spool_attached \
              FROM control.core_instances \
              WHERE state = 'stopped' AND weight = 0 AND inflight = 0 AND spool_unacked = 0 \
                AND updated_at < $1 ORDER BY updated_at",
@@ -999,6 +1212,7 @@ impl Fleet {
             self.ensure_release(
                 &version,
                 &image,
+                None,
                 default_protocol(),
                 default_protocol(),
                 default_schema(),
@@ -1029,12 +1243,15 @@ impl Fleet {
                 .await
                 .map_err(|error| ControlError::database("fleet_startup_active", error))?;
                 let rows = self
-                    .deploy_inner(DeployRequest {
-                        version: version.clone(),
-                        image,
-                        replicas: 1,
-                        weight: 0,
-                    })
+                    .deploy_inner(
+                        DeployRequest {
+                            version: version.clone(),
+                            image,
+                            replicas: 1,
+                            weight: 0,
+                        },
+                        None,
+                    )
                     .await?;
                 deployed = rows.into_iter().map(|row| row.instance_id).collect();
                 if active_instances == 0
@@ -1100,29 +1317,53 @@ impl Fleet {
     }
 
     /// Records the latest heartbeat counters for the fleet registry view.
+    ///
+    /// Also records the spool drain proof. `spool_zero_at` is stamped the first time a
+    /// heartbeat reports zero unacknowledged events while (and after) `draining_started_at`
+    /// is set. Stamp it once: a later heartbeat that reports a non-zero spool must not
+    /// erase the proof, and an instance that was never drained never earns one, so a
+    /// long-lived zero level during active serving cannot stand in for it.
     pub(crate) async fn observe_heartbeat(
         &self,
         heartbeat: &Heartbeat,
     ) -> Result<(), ControlError> {
         let now = now_ts();
+        let spool = &heartbeat.payload.spool;
+        let oldest_unacked_at = spool
+            .oldest_unacked_at
+            .as_deref()
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .map(|at| at.timestamp())
+            .or((spool.unacked_events > 0).then_some(now));
         sqlx::query(
             "UPDATE control.core_instances SET config_revision = $2, inflight = $3, \
              spool_unacked = $4, last_heartbeat = $5, updated_at = $5, \
-             state = CASE WHEN state = 'starting' THEN 'running' ELSE state END \
+             state = CASE WHEN state = 'starting' THEN 'running' ELSE state END, \
+             spool_dropped_total = $6, spool_bytes = $7, spool_attached = $8, \
+             spool_oldest_unacked_at = CASE WHEN $4 > 0 THEN $9 ELSE NULL END, \
+             spool_zero_at = CASE \
+                 WHEN $4 = 0 AND draining_started_at IS NOT NULL AND spool_zero_at IS NULL \
+                 THEN $5 ELSE spool_zero_at END \
              WHERE instance_id = $1",
         )
         .bind(&heartbeat.instance_id)
         .bind(heartbeat.payload.config_revision as i64)
         .bind(heartbeat.payload.inflight as i64)
-        .bind(heartbeat.payload.spool.unacked_events as i64)
+        .bind(spool.unacked_events as i64)
         .bind(now)
+        .bind(spool.dropped_total as i64)
+        .bind(spool.bytes as i64)
+        .bind(spool.attached)
+        .bind(oldest_unacked_at)
         .execute(&self.pg)
         .await
         .map_err(|error| ControlError::database("fleet_heartbeat", error))?;
         Ok(())
     }
 
-    async fn instance_ready(&self, instance: &InstanceRow) -> bool {
+    /// Readiness probe shared with the deployment engine: a new instance may only take
+    /// weight once control can reach it and it reports ready.
+    pub(crate) async fn instance_ready(&self, instance: &InstanceRow) -> bool {
         #[cfg(test)]
         if self.skip_readiness_probe {
             return instance.state == "running" && instance.data_endpoint.is_some();
@@ -1187,8 +1428,10 @@ impl Fleet {
                 "INSERT INTO control.core_instances \
                  (instance_id, version, image, placement_id, host_id, runtime_ref, \
                   data_endpoint, desired_state, weight, state, config_revision, inflight, \
-                  spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+                  spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at, \
+                  deployment_id, spool_dropped_total, spool_bytes, spool_attached) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
+                         $16, $17, $18, $19, $20, $21)",
             )
             .bind(&row.instance_id)
             .bind(&row.version)
@@ -1207,6 +1450,10 @@ impl Fleet {
             .bind(row.drain_deadline)
             .bind(row.created_at)
             .bind(row.updated_at)
+            .bind(&row.deployment_id)
+            .bind(row.spool_dropped_total)
+            .bind(row.spool_bytes)
+            .bind(row.spool_attached)
             .execute(&mut *transaction)
             .await
             .map_err(|error| ControlError::database("fleet_insert_instance", error))?;
@@ -1221,7 +1468,10 @@ impl Fleet {
         sqlx::query_as::<_, InstanceRow>(
             "SELECT instance_id, version, image, placement_id, host_id, runtime_ref, \
              data_endpoint, desired_state, weight, state, config_revision, inflight, \
-             spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at \
+             spool_unacked, last_heartbeat, drain_deadline, created_at, updated_at, \
+             deployment_id, draining_started_at, spool_zero_at, cleanup_blocked_at, \
+             lifecycle_error, spool_dropped_total, spool_bytes, spool_oldest_unacked_at, \
+             spool_attached \
              FROM control.core_instances WHERE instance_id = $1",
         )
         .bind(instance_id)
@@ -1365,6 +1615,18 @@ impl Fleet {
         reason: Option<&str>,
         deadline: Option<&str>,
     ) -> bool {
+        self.deliver_drain_with(row, reason, deadline, false).await
+    }
+
+    /// Sends the drain fast path. A forced drain also carries `state: retired` so core
+    /// stops accepting at all, rather than only finishing in-flight work.
+    async fn deliver_drain_with(
+        &self,
+        row: &InstanceRow,
+        reason: Option<&str>,
+        deadline: Option<&str>,
+        force: bool,
+    ) -> bool {
         let Some(endpoint) = row.data_endpoint.as_deref() else {
             return false;
         };
@@ -1375,6 +1637,7 @@ impl Fleet {
             "request_id": format!("drain-{}", nanoid::nanoid!(12)),
             "reason": reason,
             "deadline": deadline,
+            "state": if force { "retired" } else { "draining" },
         })
         .to_string();
         let result = request_with_headers(
@@ -1422,8 +1685,20 @@ impl Fleet {
     /// the spool is empty, so the drain/status fast path is asked first and a deliberately
     /// retired instance is accepted only with its final drained heartbeat.
     async fn spool_drain_proof(&self, row: &InstanceRow) -> SpoolDrainProof {
+        // A live empty spool says nothing about provenance: the same instance could have
+        // been empty all along. Require the recorded post-drain zero as well.
+        let proven = post_drain_zero_proven(row);
         match self.probe_spool(row).await {
-            SpoolProbe::Drained => SpoolDrainProof::StatusFastPath,
+            SpoolProbe::Drained if proven => SpoolDrainProof::StatusFastPath,
+            SpoolProbe::Drained => {
+                warn!(
+                    component = "control",
+                    event = "fleet_prune_spool_proof_missing",
+                    instance_id = %row.instance_id,
+                    "spool is empty but the drain window never observed a zero"
+                );
+                SpoolDrainProof::Unknown
+            }
             SpoolProbe::Residual(unacked) => {
                 warn!(
                     component = "control",
@@ -1718,7 +1993,22 @@ fn ensure_release_compatible_values(
 /// unacknowledged event, so a retired row with a recorded heartbeat and an empty spool is
 /// control's own acknowledgement that the spool drained before the instance stopped.
 fn final_heartbeat_ack_proves_drained(row: &InstanceRow) -> bool {
-    row.desired_state == "retired" && row.spool_unacked == 0 && row.last_heartbeat.is_some()
+    row.desired_state == "retired"
+        && row.spool_unacked == 0
+        && row.last_heartbeat.is_some()
+        && post_drain_zero_proven(row)
+}
+
+/// Whether the registry recorded a spool zero *after* this instance entered draining.
+///
+/// The proof is a recorded observation, not a level: an instance that served traffic at
+/// weight zero forever would look drained at any single instant, and a zero written
+/// before `draining_started_at` belongs to the serving phase, not to the drain.
+pub(crate) fn post_drain_zero_proven(row: &InstanceRow) -> bool {
+    match (row.draining_started_at, row.spool_zero_at) {
+        (Some(started), Some(zero)) => zero >= started,
+        _ => false,
+    }
 }
 
 /// Whether an instance id may be joined onto the configured state root for removal.
@@ -2186,6 +2476,7 @@ mod tests {
             .register_release(ReleaseRequest {
                 version: "0.2.0".to_string(),
                 image: "hikari:0.2.0".to_string(),
+                image_digest: None,
                 protocol_min: 1,
                 protocol_max: 1,
                 config_schema_min: 1,
@@ -2262,6 +2553,7 @@ mod tests {
                 instance_id: first.clone(),
                 reason: Some("rollout".to_string()),
                 deadline: Some("2026-12-05T00:00:00Z".to_string()),
+                force: false,
             })
             .await
             .expect("drain");
@@ -2273,6 +2565,7 @@ mod tests {
             .register_release(ReleaseRequest {
                 version: "0.3.0".to_string(),
                 image: "hikari:0.3.0".to_string(),
+                image_digest: None,
                 protocol_min: 1,
                 protocol_max: 1,
                 config_schema_min: 1,
@@ -2397,6 +2690,15 @@ mod tests {
             drain_deadline: None,
             created_at: 0,
             updated_at: 0,
+            deployment_id: None,
+            draining_started_at: None,
+            spool_zero_at: None,
+            cleanup_blocked_at: None,
+            lifecycle_error: None,
+            spool_dropped_total: 0,
+            spool_bytes: 0,
+            spool_oldest_unacked_at: None,
+            spool_attached: None,
         }
     }
 
@@ -2404,6 +2706,7 @@ mod tests {
         ReleaseRow {
             version: version.to_string(),
             image: format!("hikari:{version}"),
+            image_digest: None,
             protocol_min: default_protocol(),
             protocol_max: default_protocol(),
             config_schema_min: default_schema(),
@@ -2543,7 +2846,21 @@ mod tests {
     fn only_a_final_drained_heartbeat_acknowledges_the_spool() {
         let mut retired = instance_row("i-1", "0.2.0", "retired");
         retired.last_heartbeat = Some(1_796_428_800);
+        // A final zero still needs the recorded drain window: without it the zero could
+        // be a left-over from the serving phase.
+        assert!(
+            !final_heartbeat_ack_proves_drained(&retired),
+            "a final zero without a post-drain observation is not a proof"
+        );
+
+        retired.draining_started_at = Some(1_796_428_700);
+        retired.spool_zero_at = Some(1_796_428_800);
         assert!(final_heartbeat_ack_proves_drained(&retired));
+
+        // A zero observed before the drain began belongs to the serving phase.
+        retired.spool_zero_at = Some(1_796_428_600);
+        assert!(!final_heartbeat_ack_proves_drained(&retired));
+        retired.spool_zero_at = Some(1_796_428_800);
 
         retired.spool_unacked = 1;
         assert!(!final_heartbeat_ack_proves_drained(&retired));
@@ -2604,12 +2921,26 @@ mod tests {
         retired.last_heartbeat = Some(1_796_428_800);
         assert_eq!(
             fleet.spool_drain_proof(&retired).await,
+            SpoolDrainProof::Unknown,
+            "a retired instance with no drain observations proves nothing"
+        );
+        retired.draining_started_at = Some(1_796_428_700);
+        retired.spool_zero_at = Some(1_796_428_800);
+        assert_eq!(
+            fleet.spool_drain_proof(&retired).await,
             SpoolDrainProof::FinalHeartbeatAck
         );
 
         let drained = start_fake_core_status(0, true).await;
         let mut probed = instance_row("i-3", "0.2.0", "active");
         probed.data_endpoint = Some(drained.endpoint.clone());
+        assert_eq!(
+            fleet.spool_drain_proof(&probed).await,
+            SpoolDrainProof::Unknown,
+            "an empty spool without a drain observation is not proof of a drain"
+        );
+        probed.draining_started_at = Some(1_796_428_700);
+        probed.spool_zero_at = Some(1_796_428_800);
         assert_eq!(
             fleet.spool_drain_proof(&probed).await,
             SpoolDrainProof::StatusFastPath
@@ -2673,6 +3004,7 @@ mod tests {
             .register_release(ReleaseRequest {
                 version: "0.2.0".to_string(),
                 image: "hikari:0.2.0".to_string(),
+                image_digest: None,
                 protocol_min: default_protocol(),
                 protocol_max: default_protocol(),
                 config_schema_min: default_schema(),
@@ -2750,6 +3082,7 @@ mod tests {
             .register_release(ReleaseRequest {
                 version: "9.0.0".to_string(),
                 image: "hikari:9.0.0".to_string(),
+                image_digest: None,
                 protocol_min: 9,
                 protocol_max: 9,
                 config_schema_min: default_schema(),
@@ -2764,6 +3097,7 @@ mod tests {
             .register_release(ReleaseRequest {
                 version: "9.1.0".to_string(),
                 image: "hikari:9.1.0".to_string(),
+                image_digest: None,
                 protocol_min: default_protocol(),
                 protocol_max: default_protocol(),
                 config_schema_min: 9,
