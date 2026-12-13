@@ -269,14 +269,26 @@ mod tests {
             let (mut socket, _) = listener.accept().await.expect("accept");
             let mut request = Vec::new();
             let mut buffer = [0_u8; 4096];
+            // Consume the declared body before answering. Stopping at the head terminator
+            // would answer while the client is still writing: closing the socket with body
+            // bytes in flight resets the peer's write, so the client reports a broken pipe
+            // instead of the response.
+            let mut framing: Option<(usize, usize)> = None;
             loop {
+                if let Some((head_end, body_len)) = framing
+                    && request.len() >= head_end + 4 + body_len
+                {
+                    break;
+                }
                 let read = socket.read(&mut buffer).await.expect("read");
                 if read == 0 {
                     break;
                 }
                 request.extend_from_slice(&buffer[..read]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
+                if framing.is_none()
+                    && let Some(head_end) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    framing = Some((head_end, declared_content_length(&request[..head_end])));
                 }
             }
             socket.write_all(response).await.expect("write");
@@ -284,6 +296,20 @@ mod tests {
             request
         });
         (address, handle)
+    }
+
+    /// `Content-Length` of a request head, matched case-insensitively; absent means no body.
+    fn declared_content_length(head: &[u8]) -> usize {
+        String::from_utf8_lossy(head)
+            .split("\r\n")
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if !name.eq_ignore_ascii_case("content-length") {
+                    return None;
+                }
+                value.trim().parse::<usize>().ok()
+            })
+            .unwrap_or(0)
     }
 
     #[tokio::test]
@@ -308,6 +334,36 @@ mod tests {
         assert!(sent.starts_with("POST /containers/create HTTP/1.1\r\n"));
         assert!(sent.contains("Content-Length: 2\r\n"));
         assert!(sent.ends_with("\r\n\r\n{}"));
+    }
+
+    /// A body larger than one socket read must be fully consumed before the answer.
+    ///
+    /// This is the regression guard for the harness closing on a half-written request: the
+    /// client's remaining body write then fails with a broken pipe instead of returning the
+    /// response, which surfaced as an intermittent failure whenever parallel tests widened
+    /// the window.
+    #[tokio::test]
+    async fn serves_a_request_body_larger_than_one_read() {
+        let (address, handle) =
+            serve_once(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok").await;
+        let endpoint = Endpoint::parse(&format!("tcp://{address}")).expect("endpoint");
+        let body = vec![b'x'; 4 * 1024 * 1024];
+        let response = request(
+            &endpoint,
+            "POST",
+            "/containers/create",
+            Some(&body),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("response");
+        assert_eq!(response.status, 201);
+        let sent = handle.await.expect("join");
+        let head_end = sent
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("head terminator");
+        assert_eq!(sent.len() - (head_end + 4), body.len());
     }
 
     #[tokio::test]
