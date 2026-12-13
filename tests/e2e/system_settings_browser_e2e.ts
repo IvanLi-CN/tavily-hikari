@@ -354,17 +354,25 @@ async function main() {
 
     log("Opening the kernel page");
     await page.goto(`${baseUrl}/admin/system-settings/core`, { waitUntil: "domcontentloaded" });
-    // The system settings tree carries exactly one kernel entry.
-    const kernelNav = page.locator(".admin-nav-subitem", { hasText: "内核" });
-    if ((await kernelNav.count()) !== 1) {
-      throw new Error("expected exactly one kernel entry in the system settings nav");
+    // The system settings tree carries exactly one kernel entry. This harness runs in
+    // en-US, so match the label in either language.
+    const kernelNav = page.locator(".admin-nav-subitem", { hasText: /^(Kernel|内核)$/ });
+    await kernelNav.first().waitFor({ state: "visible", timeout: 10_000 });
+    const kernelNavCount = await kernelNav.count();
+    if (kernelNavCount !== 1) {
+      throw new Error(
+        `expected exactly one kernel entry in the system settings nav, found ${kernelNavCount} at ${page.url()}`,
+      );
     }
-    // This harness boots the combined role without Docker/Caddy, so the page must say so
-    // rather than render empty tables as if the fleet were simply idle.
+    // The console routes are mounted only on the control role and this harness boots the
+    // combined role, so the page must report the unsupported role rather than render
+    // empty tables as if the fleet were simply idle.
     await page.getByText("当前角色不支持内核运维").waitFor({ state: "visible", timeout: 10_000 });
-    // The tab is part of the path, so a deep link must keep the settings tab selected.
-    await page.goto(`${baseUrl}/admin/system-settings/core/settings`, { waitUntil: "domcontentloaded" });
-    await page.getByRole("radio", { name: "数据面设置" }).first().waitFor({ state: "visible" });
+    // The tab is part of the path, so the sub-route must resolve to the same page rather
+    // than fall through to another module. The tab strip itself is not asserted here: the
+    // unavailable state returns before the tabs exist.
+    await page.goto(`${baseUrl}/admin/system-settings/core/inventory`, { waitUntil: "domcontentloaded" });
+    await page.getByText("当前角色不支持内核运维").waitFor({ state: "visible", timeout: 10_000 });
 
     log("Browser E2E passed");
     success = true;

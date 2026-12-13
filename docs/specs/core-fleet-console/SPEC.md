@@ -26,8 +26,8 @@ Interfaces:
 
 - `/admin/system-settings/core/instances`：内核页默认 tab，展示部署进度与版本清单。
 - `/admin/system-settings/core/deployments`：部署记录二级页；只从部署进度摘要进入，不进入 tab 条。
-- `GET /api/admin/core`：返回 `versions`、`instances`、`deployments`、`spool`、`dataPlane`、`fleetAvailable` 的合并只读快照。
-- `GET /api/admin/core/traffic?minutes=15&interval=5`：按完成时间返回每个核心版本的完成请求数时间桶。
+- `GET /api/admin/core`：返回 `versions`、`instances`、`deployments`、`spool`、`fleetAvailable` 的合并只读快照。
+- `GET /api/admin/core/traffic?minutes=15`：按完成时间返回每个核心版本的完成请求数时间桶，桶宽固定 5 秒。
 - `POST /api/admin/core/versions`、`POST /api/admin/core/versions/:version/pull`：登记版本与拉取镜像。
 - `POST /api/admin/core/deploy`：创建 `Core deployment`，实例以权重 0 入池。
 - `POST /api/admin/core/deployments/:id/{shift,rollback}`：推进或回滚一次部署。
@@ -40,7 +40,7 @@ Interfaces:
 
 - 系统设置 MUST 在二级导航中增加一项“内核”，路径前缀 `/admin/system-settings/core`；默认进入 `instances` tab。
 - 内核页 MUST 使用页内标签切换两张子界面，顺序依次为“部署进度”“核心实例与版本”。
-- 当前 tab MUST 写入子路径（`/core/instances`、`/core/settings`），刷新与深链 MUST 保持所选 tab。
+- 当前 tab MUST 写入子路径（`/core/instances`、`/core/inventory`），刷新与深链 MUST 保持所选 tab。
 - 页内标签 MUST 使用项目既有标签原语，小视口 MUST 降级为下拉选择，不得另造第二套 tab 视觉。
 - `部署记录` MUST NOT 出现在 tab 条或侧栏二级导航中；只能从部署进度摘要的“查看全部部署记录”进入，且该页 MUST 提供返回内核页的入口。
 - Inputs：侧栏点击、页内标签点击、URL 路径。

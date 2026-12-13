@@ -289,9 +289,18 @@ impl DockerClient {
                 response.body_text()
             ));
         }
+        // `/images/create` streams newline-delimited progress JSON and reports layer
+        // failures inside a 200 body. The digest header is written once the manifest
+        // resolves, so without this check a failed pull would be recorded as a success.
+        let body = response.body_text();
+        if let Some(line) = body
+            .lines()
+            .find(|line| line.contains("\"error\"") || line.contains("\"errorDetail\""))
+        {
+            return Err(format!("docker pull failed: {line}"));
+        }
         let digest = response
             .header("docker-content-digest")
-            .or_else(|| response.header("Docker-Content-Digest"))
             .map(str::to_owned)
             .filter(|digest| digest.starts_with("sha256:"))
             .ok_or_else(|| "docker pull returned no repository digest".to_string())?;
@@ -346,6 +355,11 @@ fn split_image_reference(image: &str) -> Result<(String, String), String> {
         Some(offset) => {
             let colon = last_slash + offset;
             let tag = &image[colon + 1..];
+            // An empty tag is not "no tag": the Engine defaults it to `latest`, which is
+            // exactly the floating reference this function refuses below.
+            if tag.is_empty() {
+                return Err(format!("image {image} has an empty tag"));
+            }
             if tag == "latest" {
                 return Err(format!(
                     "image {image} uses the latest tag; register an exact version tag"

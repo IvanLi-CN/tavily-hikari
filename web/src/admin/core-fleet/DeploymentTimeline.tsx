@@ -2,6 +2,7 @@ import {
 	Area,
 	AreaChart,
 	AreaRevealShape,
+	type AreaRevealShapeProps,
 	CartesianGrid,
 	ResponsiveContainer,
 	Tooltip,
@@ -22,21 +23,43 @@ const seriesColors = [
 	["--dashboard-chart-result-secondary-failure", "#f59e0b"],
 ] as const;
 
-export function trackColor(index: number): string {
-	const [token, fallback] = seriesColors[index % seriesColors.length];
+/**
+ * Resolves a theme token to a concrete colour.
+ *
+ * Theme tokens hold bare HSL components (`214 88% 56%`), and `var()` does not resolve in
+ * an SVG presentation attribute, so both forms have to be normalised before they reach
+ * `fill`/`stroke`.
+ */
+function tokenColor(token: string, fallback: string): string {
 	if (typeof window === "undefined") return fallback;
 	const value = getComputedStyle(document.documentElement)
 		.getPropertyValue(token)
 		.trim();
 	if (!value) return fallback;
-	// Theme tokens hold bare HSL components (`214 88% 56%`), which an SVG attribute cannot
-	// parse; wrap them so the canvas and SVG both resolve the same colour.
 	return /^\d/.test(value) ? `hsl(${value})` : value;
+}
+
+export function trackColor(index: number): string {
+	const [token, fallback] = seriesColors[index % seriesColors.length];
+	return tokenColor(token, fallback);
 }
 
 interface Point {
 	x: number;
 	y: number;
+}
+
+/**
+ * A stacked area's baseline is one bottom coordinate per point, not a single value, so an
+ * empty bucket is "top meets its own bottom" rather than "top is zero". The shape comes
+ * from recharts so the custom renderer cannot drift from what it is handed.
+ */
+type Baseline = NonNullable<AreaRevealShapeProps["baseLine"]>;
+
+function bottomAt(baseLine: Baseline, index: number, fallback: number): number {
+	if (typeof baseLine === "number") return baseLine;
+	const y = baseLine[index]?.y;
+	return typeof y === "number" ? y : fallback;
 }
 
 /**
@@ -46,14 +69,15 @@ interface Point {
  * bucket with no traffic repaints that boundary and hides the neighbour's stroke. Emitting
  * the path only across non-empty runs keeps each version's edge continuous.
  */
-function stepStrokePath(points: Point[], baseLine: number): string {
+function stepStrokePath(points: Point[], baseLine: Baseline): string {
 	let path = "";
 	let open = false;
 	for (let index = 0; index < points.length; index += 1) {
 		const point = points[index];
 		const previous = points[index - 1];
 		const next = points[index + 1];
-		const empty = Math.abs(point.y - baseLine) <= 0.01;
+		const empty =
+			Math.abs(point.y - bottomAt(baseLine, index, point.y)) <= 0.01;
 		if (empty) {
 			open = false;
 			continue;
@@ -68,7 +92,10 @@ function stepStrokePath(points: Point[], baseLine: number): string {
 			// Hold the previous value across the gap, then jump: stepAfter, not a ramp.
 			path += ` L ${point.x} ${previous.y} L ${point.x} ${point.y}`;
 		}
-		if (next && Math.abs(next.y - baseLine) <= 0.01) {
+		if (
+			next &&
+			Math.abs(next.y - bottomAt(baseLine, index + 1, next.y)) <= 0.01
+		) {
 			path += ` L ${next.x} ${point.y}`;
 			open = false;
 		}
@@ -78,7 +105,7 @@ function stepStrokePath(points: Point[], baseLine: number): string {
 
 interface AreaShapeProps {
 	points?: Point[];
-	baseLine?: number;
+	baseLine?: Baseline;
 	stroke?: string;
 	strokeWidth?: number;
 }
@@ -231,16 +258,28 @@ export default function DeploymentTimeline({
 					data={chartData}
 					margin={{ left: 4, right: 14, top: 6, bottom: 4 }}
 				>
-					<CartesianGrid vertical={false} stroke="var(--border)" />
+					<CartesianGrid
+						vertical={false}
+						stroke={tokenColor(
+							"--dashboard-chart-grid",
+							"hsl(215 16% 78% / 0.18)",
+						)}
+					/>
 					<XAxis
 						dataKey="label"
-						tick={{ fontSize: 11, fill: "var(--muted)" }}
+						tick={{
+							fontSize: 11,
+							fill: tokenColor("--dashboard-chart-tick", "#64748b"),
+						}}
 						minTickGap={24}
 					/>
 					<YAxis
 						domain={metric === "actual" ? [0, "auto"] : [0, 100]}
 						width={52}
-						tick={{ fontSize: 11, fill: "var(--muted)" }}
+						tick={{
+							fontSize: 11,
+							fill: tokenColor("--dashboard-chart-tick", "#64748b"),
+						}}
 						tickFormatter={(value: number) =>
 							metric === "actual" ? displayNumber(value) : `${value}%`
 						}

@@ -378,21 +378,36 @@ async fn post_rollback(
     }
 }
 
+/// The console names the instance in the path, so the body only carries the options.
+///
+/// Parsed strictly: `Option<Json<_>>` would swallow a rejection and silently fall back to
+/// a plain drain, turning a confirmed force drain into a different action.
+#[derive(Deserialize, Default)]
+struct DrainBody {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
 async fn post_drain(
     Extension(plane): Extension<Arc<ControlPlane>>,
     Path(instance_id): Path<String>,
-    payload: Option<Json<DrainRequest>>,
+    payload: Result<Json<DrainBody>, JsonRejection>,
 ) -> Response {
+    let Json(body) = match payload {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
     let Ok(fleet) = plane.fleet() else {
         return unavailable_fleet();
     };
-    let Json(mut request) = payload.unwrap_or(Json(DrainRequest {
-        instance_id: instance_id.clone(),
-        reason: None,
+    let request = DrainRequest {
+        instance_id,
+        reason: body.reason,
         deadline: None,
-        force: false,
-    }));
-    request.instance_id = instance_id;
+        force: body.force,
+    };
     match fleet.drain(request).await {
         Ok(outcome) => Json(json!({
             "status": "accepted",

@@ -110,6 +110,9 @@ export default function CoreActionDialog({
 					const configSchemaMin = Number(form.get("configSchemaMin") ?? 1);
 					const configSchemaMax = Number(form.get("configSchemaMax") ?? 1);
 					if (configSchemaMin > configSchemaMax) {
+						// Release the dialog: `pending` disables every control and blocks both
+						// dismiss paths, so returning with it set would strand the operator.
+						setPending(false);
 						setValidation("配置 schema 下限不能高于上限。");
 						return;
 					}

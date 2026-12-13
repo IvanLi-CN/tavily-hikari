@@ -40,8 +40,9 @@ const MAX_INSTANCE_ID_LEN: usize = 128;
 /// A heartbeat older than this cannot keep a drained instance from being stopped.
 const HEARTBEAT_STALE_SECS: i64 = 300;
 
-/// Static placement settings read once from the control environment.
 mod console_ops;
+
+/// Static placement settings read once from the control environment.
 
 #[derive(Debug, Clone)]
 pub(crate) struct FleetConfig {
@@ -1231,7 +1232,9 @@ impl Fleet {
              spool_dropped_total = $6, spool_bytes = $7, spool_attached = $8, \
              spool_oldest_unacked_at = CASE WHEN $4 > 0 THEN $9 ELSE NULL END, \
              spool_zero_at = CASE \
-                 WHEN $4 = 0 AND draining_started_at IS NOT NULL AND spool_zero_at IS NULL \
+                 WHEN $4 = 0 AND $8 AND desired_state = 'draining' \
+                  AND draining_started_at IS NOT NULL AND spool_zero_at IS NULL \
+                  AND $5 >= draining_started_at \
                  THEN $5 ELSE spool_zero_at END \
              WHERE instance_id = $1",
         )

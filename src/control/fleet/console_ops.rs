@@ -82,8 +82,11 @@ impl Fleet {
                 report.retained.push(instance_id.clone());
                 continue;
             }
-            let proven = drain_proof_satisfied(&row);
-            if !proven {
+            // The same evidence the untargeted prune demands: a live empty spool or the
+            // retired final heartbeat. A bare `spool_unacked == 0` is only the last
+            // reported counter and would delete a directory that still holds events.
+            let drain_proof = self.spool_drain_proof(&row).await;
+            if drain_proof == SpoolDrainProof::Unknown {
                 // Record why, so the instance row can explain a permanent block.
                 sqlx::query(
                     "UPDATE control.core_instances SET cleanup_blocked_at = $2 WHERE instance_id = $1",
@@ -96,18 +99,38 @@ impl Fleet {
                 report.retained.push(instance_id.clone());
                 continue;
             }
-            if let Some(runtime_ref) = row.runtime_ref.as_deref()
-                && let Err(error) = self.docker.remove(runtime_ref).await
-            {
-                warn!(
-                    component = "control",
-                    event = "fleet_prune_remove_failed",
-                    instance_id = %instance_id,
-                    err = %error,
-                    "keeping an instance whose container could not be removed"
-                );
-                report.retained.push(instance_id.clone());
-                continue;
+            if let Some(runtime_ref) = row.runtime_ref.as_deref() {
+                // The registry can lag a restart, so confirm the container is not running
+                // before removing it.
+                match self.docker.inspect(runtime_ref).await {
+                    Ok(Some(container)) if container.state == "running" => {
+                        report.retained.push(instance_id.clone());
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        warn!(
+                            component = "control",
+                            event = "fleet_prune_inspect_failed",
+                            instance_id = %instance_id,
+                            err = %error,
+                            "keeping a stopped instance because Docker could not be inspected"
+                        );
+                        report.retained.push(instance_id.clone());
+                        continue;
+                    }
+                }
+                if let Err(error) = self.docker.remove(runtime_ref).await {
+                    warn!(
+                        component = "control",
+                        event = "fleet_prune_remove_failed",
+                        instance_id = %instance_id,
+                        err = %error,
+                        "keeping an instance whose container could not be removed"
+                    );
+                    report.retained.push(instance_id.clone());
+                    continue;
+                }
             }
             sqlx::query("DELETE FROM control.core_instances WHERE instance_id = $1")
                 .bind(instance_id)

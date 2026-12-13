@@ -53,7 +53,7 @@ CREATE INDEX core_deployments_created_idx
     ON control.core_deployments (created_at DESC);
 
 ALTER TABLE control.core_instances
-    ADD COLUMN deployment_id text REFERENCES control.core_deployments (deployment_id),
+    ADD COLUMN deployment_id text REFERENCES control.core_deployments (deployment_id) ON DELETE SET NULL,
     -- Set when the instance entered `draining`; the proof below is only valid after it.
     ADD COLUMN draining_started_at bigint,
     -- First instant after `draining_started_at` at which the spool reported zero unacked

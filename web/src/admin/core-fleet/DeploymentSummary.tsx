@@ -96,7 +96,10 @@ export default function DeploymentSummary({
 		(weights: Record<string, number>): Record<string, number> => {
 			const merged: Record<string, number> = {};
 			for (const [instanceId, value] of Object.entries(weights)) {
-				const version = instanceVersion.get(instanceId) ?? instanceId;
+				// A weight key whose instance row is gone (pruned, or a stale target map) is
+				// not a version: folding it in would put an instance id on the version axis.
+				const version = instanceVersion.get(instanceId);
+				if (!version) continue;
 				merged[version] = (merged[version] ?? 0) + value;
 			}
 			return merged;
@@ -205,10 +208,12 @@ export default function DeploymentSummary({
 				(sum, row) => sum + (row.values[version] ?? 0),
 				0,
 			);
+			// Requests accumulate across buckets; shares do not, so report the latest.
+			const latest = rows.at(-1)?.values[version] ?? 0;
 			const value =
 				effectiveMetric === "actual"
 					? `${displayNumber(total)} 请求 / ${interval}s`
-					: `${displayNumber(total)}%`;
+					: `${displayNumber(latest)}%`;
 			return `${version} ${value}`;
 		})
 		.join("，")}`;

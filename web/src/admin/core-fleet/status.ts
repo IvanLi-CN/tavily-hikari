@@ -25,11 +25,7 @@ export type CoreStatus =
 	| "historical";
 
 export type CoreStatusTone =
-	| "success"
-	| "warning"
-	| "error"
-	| "neutral"
-	| "info";
+	"success" | "warning" | "error" | "neutral" | "info";
 
 export const coreStatusLabels: Record<CoreStatus, string> = {
 	failed: "失败",

@@ -79,8 +79,8 @@ export function demoCoreSnapshot(): DemoCoreSnapshot {
 			},
 		],
 		instances: [
-			instance("a1", "1.3.2", 90, "running"),
-			instance("b2", "1.4.0", 10, "running", { deploymentId: "dep-demo0001" }),
+			instance("a1", "1.3.2", 50, "running"),
+			instance("b2", "1.4.0", 50, "running", { deploymentId: "dep-demo0001" }),
 		],
 		deployments: [
 			{
@@ -88,17 +88,16 @@ export function demoCoreSnapshot(): DemoCoreSnapshot {
 				fromVersion: "1.3.2",
 				toVersion: "1.4.0",
 				state: "shifting",
-				stage: 1,
+				stage: 2,
 				autoAdvance: true,
-				targetWeights: { a1: 90, b2: 10 },
-				nextWeights: { a1: 50, b2: 50 },
+				targetWeights: { a1: 50, b2: 50 },
+				nextWeights: { a1: 10, b2: 90 },
 				weightHistory: [
-					{ at: created + 360, stage: 3, weights: { a1: 10, b2: 90 } },
-					{ at: created + 240, stage: 2, weights: { a1: 50, b2: 50 } },
-					{ at: created + 120, stage: 1, weights: { a1: 90, b2: 10 } },
 					{ at: created, stage: 0, weights: { a1: 100, b2: 0 } },
+					{ at: created + 300, stage: 1, weights: { a1: 90, b2: 10 } },
+					{ at: now() - 30, stage: 2, weights: { a1: 50, b2: 50 } },
 				],
-				stageNotBefore: now() + 20,
+				stageNotBefore: now() + 30,
 				error: null,
 				reason: null,
 				createdAt: created,
@@ -110,17 +109,16 @@ export function demoCoreSnapshot(): DemoCoreSnapshot {
 			fromVersion: "1.3.2",
 			toVersion: "1.4.0",
 			state: "shifting",
-			stage: 1,
+			stage: 2,
 			autoAdvance: true,
-			targetWeights: { a1: 90, b2: 10 },
-			nextWeights: { a1: 50, b2: 50 },
+			targetWeights: { a1: 50, b2: 50 },
+			nextWeights: { a1: 10, b2: 90 },
 			weightHistory: [
-				{ at: created + 360, stage: 3, weights: { a1: 10, b2: 90 } },
-				{ at: created + 240, stage: 2, weights: { a1: 50, b2: 50 } },
-				{ at: created + 120, stage: 1, weights: { a1: 90, b2: 10 } },
 				{ at: created, stage: 0, weights: { a1: 100, b2: 0 } },
+				{ at: created + 300, stage: 1, weights: { a1: 90, b2: 10 } },
+				{ at: now() - 30, stage: 2, weights: { a1: 50, b2: 50 } },
 			],
-			stageNotBefore: now() + 20,
+			stageNotBefore: now() + 30,
 			error: null,
 			reason: null,
 			createdAt: created,
@@ -158,19 +156,18 @@ export function demoCoreTraffic(): unknown {
 	const start = now() - 900;
 	// A cutover steps through fixed weights and holds each one, so the timeline is a
 	// staircase, not a ramp: 0 → 10 → 50 → 100, each resting several buckets.
-	const stages = [0, 10, 50, 100];
-	// 15 minutes at the advertised 5-second bucket: 180 points, 45 per stage.
+	// 15 minutes at the advertised 5-second bucket. The cutover is at stage 2, so the
+	// series ends at 50/50 rather than showing a completed rollout the fleet has not
+	// reached.
 	const intervalSeconds = 5;
 	const total = 180;
-	const bucketsPerStage = total / stages.length;
 	const points = [];
+	const stageOneAt = now() - 300;
+	const stageTwoAt = now() - 30;
 	for (let index = 0; index < total; index += 1) {
 		const at = start + index * intervalSeconds;
-		const stageIndex = Math.min(
-			stages.length - 1,
-			Math.floor(index / bucketsPerStage),
-		);
-		const share = stages[stageIndex] / 100;
+		// Mirrors the deployment's own weight history: 100/0, then 90/10, then 50/50.
+		const share = at < stageOneAt ? 0 : at < stageTwoAt ? 0.1 : 0.5;
 		points.push({
 			at,
 			requests: {
@@ -180,6 +177,25 @@ export function demoCoreTraffic(): unknown {
 		});
 	}
 	return { minutes: 15, intervalSeconds, points };
+}
+
+/** The version the caller asked to register, so the receipt matches the request. */
+function postedVersion(init?: RequestInit): string | null {
+	if (typeof init?.body !== "string") return null;
+	try {
+		const parsed: unknown = JSON.parse(init.body);
+		if (
+			typeof parsed !== "object" ||
+			parsed === null ||
+			!("version" in parsed)
+		) {
+			return null;
+		}
+		const version = parsed.version;
+		return typeof version === "string" ? version : null;
+	} catch {
+		return null;
+	}
 }
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -193,7 +209,10 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 /** Kernel console routes: the demo fleet and its traffic series. */
-export function handleDemoCoreRoute(path: string): Response | null {
+export function handleDemoCoreRoute(
+	path: string,
+	init?: RequestInit,
+): Response | null {
 	if (path === "/api/admin/core") return jsonResponse(demoCoreSnapshot());
 	if (path === "/api/admin/core/traffic")
 		return jsonResponse(demoCoreTraffic());
@@ -211,12 +230,17 @@ export function handleDemoCoreRoute(path: string): Response | null {
 	}
 	if (path === "/api/admin/core/versions") {
 		return jsonResponse(
-			{ version: "1.5.0", image: "", imageDigest: null },
+			{ version: postedVersion(init) ?? "1.5.0", image: "", imageDigest: null },
 			201,
 		);
 	}
-	if (path.endsWith("/pull")) {
-		return jsonResponse({ version: "1.4.0", image: "", imageDigest: null });
+	const pull = path.match(/^\/api\/admin\/core\/versions\/([^/]+)\/pull$/);
+	if (pull) {
+		return jsonResponse({
+			version: decodeURIComponent(pull[1]),
+			image: "",
+			imageDigest: null,
+		});
 	}
 	if (path.startsWith("/api/admin/core/")) return jsonResponse({}, 202);
 	return null;

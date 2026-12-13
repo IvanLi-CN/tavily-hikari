@@ -31,7 +31,7 @@
 	gap: 8px;
 	padding: 32px;
 	border-radius: var(--radius-xl, 24px);
-	background: var(--surface, transparent);
+	background: hsl(var(--card));
 }
 
 .core-fleet-summary,
@@ -41,7 +41,7 @@
 	gap: 16px;
 	padding: 20px;
 	border-radius: var(--radius-xl, 24px);
-	background: var(--surface, transparent);
+	background: hsl(var(--card));
 	box-shadow: var(--shadow-clay-card, none);
 }
 
@@ -125,7 +125,7 @@
 	padding: 0.5rem 0.65rem;
 	border: 1px solid var(--border);
 	border-radius: 0.75rem;
-	background: var(--surface);
+	background: hsl(var(--card));
 	box-shadow: 0 8px 24px rgb(0 0 0 / 0.12);
 }
 
@@ -199,7 +199,7 @@
 
 .core-fleet-row-toggle:focus-visible {
 	outline: none;
-	box-shadow: 0 0 0 3px var(--ring, hsl(var(--ring) / 0.3));
+	box-shadow: 0 0 0 3px hsl(var(--ring) / 0.35);
 }
 
 /* A fixed optical size: the chevron must not stretch with the row or shrink in flex. */
@@ -271,7 +271,7 @@
 }
 
 .core-fleet-instance-row {
-	background: color-mix(in oklab, var(--surface, transparent) 70%, transparent);
+	background: color-mix(in oklab, hsl(var(--card)) 70%, transparent);
 }
 
 .core-fleet-instance {
@@ -299,7 +299,7 @@
 }
 
 .core-fleet-instance-fields dt {
-	color: var(--muted, inherit);
+	color: hsl(var(--muted-foreground));
 	font-size: 0.6875rem;
 }
 
@@ -332,7 +332,7 @@
 	gap: 12px;
 	padding: 48px 24px;
 	border-radius: var(--radius-xl, 24px);
-	background: var(--surface, transparent);
+	background: hsl(var(--card));
 	text-align: center;
 }
 

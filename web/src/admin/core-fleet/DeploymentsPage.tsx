@@ -18,6 +18,25 @@ import { isTerminalDeployment } from "./status";
 import { useCorePolling } from "./useCorePolling";
 import "./core-fleet.css";
 
+/** What a record with no error is waiting on, or "—" when nothing is pending. */
+function waitingLabel(state: string): string {
+	switch (state) {
+		case "pending":
+		case "warming":
+			return "等待实例就绪";
+		case "ready":
+			return "等待切换权重";
+		case "shifting":
+			return "等待阶段驻留结束";
+		case "draining_old":
+			return "等待旧版本排水";
+		case "rolling_back":
+			return "正在回滚";
+		default:
+			return "—";
+	}
+}
+
 const PAGE_SIZE = 10;
 
 function stateLabel(state: string): string {
@@ -112,6 +131,17 @@ export default function CoreDeploymentsPage({
 			</Alert>
 		);
 	}
+	if (snapshot.data && !snapshot.data.fleetAvailable) {
+		return (
+			<div className="core-fleet-unavailable">
+				<h2>当前角色不支持内核运维</h2>
+				<p className="muted">
+					控制面没有配置核心实例编排能力。请以 control 角色启动，并配置 Docker
+					与 Caddy 的连接。
+				</p>
+			</div>
+		);
+	}
 
 	return (
 		<div className="core-fleet-page">
@@ -125,6 +155,12 @@ export default function CoreDeploymentsPage({
 					返回内核
 				</Button>
 			</header>
+
+			{snapshot.error ? (
+				<p className="muted core-fleet-summary-hint">
+					刷新失败，显示的是上次成功的数据。
+				</p>
+			) : null}
 
 			<section className="core-fleet-inventory">
 				<div className="core-fleet-inventory-toolbar">
@@ -178,9 +214,7 @@ export default function CoreDeploymentsPage({
 										<TableCell>
 											{deployment.error ??
 												deployment.reason ??
-												(isTerminalDeployment(deployment.state)
-													? "—"
-													: "等待实例就绪")}
+												waitingLabel(deployment.state)}
 										</TableCell>
 										<TableCell>{formatTime(deployment.updatedAt)}</TableCell>
 									</TableRow>

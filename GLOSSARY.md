@@ -70,9 +70,13 @@ _Avoid_: 校验日志、diff 报告
 
 ## Control plane and fleet
 
+**Kernel console**:
+系统设置下管理核心版本、实例与部署的控制台区域，中文界面标签为“内核”。
+_Avoid_: 核心管理台、Cores 页
+
 **Data-plane core**:
 只承接客户端业务流量、按配置快照认证与转发、把用量事件写入本地 spool 的进程。
-_Avoid_: 内核、kernel、业务库
+_Avoid_: 内核（指进程时）、kernel、业务库
 
 **Control plane**:
 提供管理面、配置快照签发、配额账本、用量摄入与核心实例编排的进程。

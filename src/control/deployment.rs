@@ -530,9 +530,10 @@ impl Fleet {
         // Keep the previous version at `100 - target`, so the pool always sums to 100 and
         // Caddy never sees a partial cutover.
         for instance in source {
-            weights
-                .entry(instance.instance_id.clone())
-                .or_insert(100 - target_weight);
+            // Overwrite, never `or_insert`: the source key is already present from the
+            // previous stage, and keeping it would freeze the old version at its first
+            // stage weight so the pool no longer sums to 100.
+            weights.insert(instance.instance_id.clone(), 100 - target_weight);
         }
         self.set_weights_locked(WeightsRequest {
             weights: weights.clone(),
@@ -547,8 +548,13 @@ impl Fleet {
         });
         let next_weights = policy.next_stage(next).map(|stage| {
             let mut ahead = weights.clone();
+            let ahead_target = policy.stage_weight(stage);
             for instance in target {
-                ahead.insert(instance.instance_id.clone(), policy.stage_weight(stage));
+                ahead.insert(instance.instance_id.clone(), ahead_target);
+            }
+            // The preview must describe the next pool, so the source moves with the target.
+            for instance in source {
+                ahead.insert(instance.instance_id.clone(), 100 - ahead_target);
             }
             serde_json::to_value(ahead).unwrap_or(Value::Null)
         });

@@ -107,7 +107,16 @@ function hasShape<T extends object>(
 export async function fetchCoreSnapshot(
 	signal: AbortSignal,
 ): Promise<CoreSnapshot> {
-	const body = await requestJson<CoreSnapshot>("/api/admin/core", { signal });
+	let body: CoreSnapshot;
+	try {
+		body = await requestJson<CoreSnapshot>("/api/admin/core", { signal });
+	} catch (error) {
+		// The console routes are mounted only on the control role, so every other role
+		// answers 404. That means "this process runs no fleet", not "the read broke", and
+		// the page must say so instead of showing a load failure.
+		if (httpStatus(error) === 404) return unavailableSnapshot();
+		throw error;
+	}
 	if (
 		!hasShape<CoreSnapshot>(body, [
 			"fleetAvailable",
@@ -119,6 +128,29 @@ export async function fetchCoreSnapshot(
 		throw invalid("内核接口返回的数据格式无效。");
 	}
 	return body;
+}
+
+/** HTTP status carried by `requestJson` failures, read without asserting a shape. */
+function httpStatus(error: unknown): number | undefined {
+	if (typeof error !== "object" || error === null || !("status" in error)) {
+		return undefined;
+	}
+	const status = error.status;
+	return typeof status === "number" ? status : undefined;
+}
+
+/** The projection a process without a control plane would have served. */
+function unavailableSnapshot(): CoreSnapshot {
+	return {
+		fleetAvailable: false,
+		versions: [],
+		instances: [],
+		deployments: [],
+		openDeployment: null,
+		deploymentPolicy: null,
+		servingVersion: null,
+		spool: [],
+	};
 }
 
 export async function fetchCoreTraffic(
@@ -163,9 +195,20 @@ export interface DeployInput {
 /** Every mutating call returns a receipt line the page shows above the lists. */
 export const coreApi = {
 	async registerVersion(input: RegisterVersionInput): Promise<string> {
+		// The admin API takes snake_case bodies (serde structs on the control plane), while
+		// this module speaks camelCase. Translate at the boundary: posting the interface
+		// directly makes serde drop every optional field and register protocol 0.
 		const result = await postJson<{ version: string }>(
 			"/api/admin/core/versions",
-			input,
+			{
+				version: input.version,
+				image: input.image,
+				image_digest: input.imageDigest ?? null,
+				protocol_min: input.protocolMin,
+				protocol_max: input.protocolMax,
+				config_schema_min: input.configSchemaMin,
+				config_schema_max: input.configSchemaMax,
+			},
 		);
 		if (!result?.version) throw invalid("未收到有效的登记回执。");
 		return `已登记版本 ${result.version}`;
@@ -180,10 +223,11 @@ export const coreApi = {
 		return `已拉取版本 ${result.version} 的镜像${result.imageDigest ? ` · ${result.imageDigest}` : ""}`;
 	},
 	async deploy(input: DeployInput): Promise<string> {
-		const result = await postJson<CoreDeployment>(
-			"/api/admin/core/deploy",
-			input,
-		);
+		const result = await postJson<CoreDeployment>("/api/admin/core/deploy", {
+			to_version: input.toVersion,
+			replicas: input.replicas,
+			auto_advance: input.autoAdvance,
+		});
 		if (!result?.id || !result.state) throw invalid("未收到有效的部署回执。");
 		return `部署 ${result.id} · ${result.state}`;
 	},
@@ -220,7 +264,7 @@ export const coreApi = {
 	async prune(instanceIds: string[]): Promise<string> {
 		const result = await postJson<{ pruned: string[]; retained: string[] }>(
 			"/api/admin/core/instances/prune",
-			{ instanceIds },
+			{ instance_ids: instanceIds },
 		);
 		if (!Array.isArray(result?.pruned)) throw invalid("未收到有效的清理回执。");
 		return result.pruned.length === instanceIds.length

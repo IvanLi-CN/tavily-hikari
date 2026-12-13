@@ -10,7 +10,7 @@
 
 ## Implementation Coverage
 
-- Requirement coverage：`REQ-CF-001..012` 均有实现；单测覆盖复合状态派生、排水证明、阶段解析与设置回退。
+- Requirement coverage：`REQ-CF-001..008`、`REQ-CF-010..012` 已实现；`REQ-CF-009` 未定义。单测覆盖复合状态派生、排水证明与阶段解析。切换权重与回滚的服务端路由已就绪，但控制台尚无入口。
 
 - 后端落点：
   - `src/store/pg/migrations/0016_core_deployments.sql`：新增 `control.core_deployments`（阶段状态机、`target_weights`、`next_weights`、`weight_history`、`auto_advance`、`stage_not_before`）；`core_releases.image_digest`；`core_instances` 新增 `deployment_id`、`draining_started_at`、`spool_zero_at`、`cleanup_blocked_at`、`lifecycle_error` 与 spool 观测列。
