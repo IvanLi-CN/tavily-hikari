@@ -963,9 +963,11 @@ async fn affinity_observe_and_rebalance_audit_events_materialize() {
 
     let audit_id = format!("evt-audit-{}", uuid::Uuid::new_v4().simple());
     let mut audit = request_event(&audit_id, None, Vec::new());
+    let audit_session = format!("sess-audit-{}", uuid::Uuid::new_v4().simple());
     audit.operational_class = Some("rebalance_audit".to_string());
     audit.path = Some("/mcp".to_string());
-    audit.request_kind = None;
+    audit.request_kind = Some("mcp:ping".to_string());
+    audit.proxy_session_id = Some(audit_session.clone());
     audit.outcome = "success".to_string();
     let audit_batch = envelope(
         &format!("batch-audit-{}", uuid::Uuid::new_v4().simple()),
@@ -981,6 +983,18 @@ async fn affinity_observe_and_rebalance_audit_events_materialize() {
         )
         .await
             >= 1
+    );
+    let audit_kind: String = sqlx::query_scalar(
+        "SELECT request_kind_key FROM observability.request_logs \
+         WHERE proxy_session_id = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&audit_session)
+    .fetch_one(&pool)
+    .await
+    .expect("rebalance audit request log");
+    assert_eq!(
+        audit_kind, "mcp:ping",
+        "the carried request kind must survive materialization"
     );
     let before = count(
         &pool,
