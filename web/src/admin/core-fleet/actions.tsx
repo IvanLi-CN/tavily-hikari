@@ -44,7 +44,8 @@ const descriptions: Record<CoreAction["kind"], string> = {
 	deploy: "为目标版本创建实例，并以权重 0 开始分阶段切流。",
 	drain: "权重归零并等待在途请求与 spool 清零；最后一个实例排水可能返回 503。",
 	force: "立即中断在途请求并摘流。原因会写入审计记录。",
-	prune: "删除已停止实例的容器；宿主上的状态目录保留。",
+	prune:
+		"删除已停止实例的容器与宿主状态目录，仅在取得排水后 spool 清零证明后允许。",
 };
 
 function target(action: CoreAction): string {
@@ -233,6 +234,7 @@ export default function CoreActionDialog({
 											name="protocolMin"
 											type="number"
 											min={1}
+											required
 											defaultValue={1}
 										/>
 									</label>
@@ -243,6 +245,7 @@ export default function CoreActionDialog({
 											name="protocolMax"
 											type="number"
 											min={1}
+											required
 											defaultValue={1}
 										/>
 									</label>
@@ -253,6 +256,7 @@ export default function CoreActionDialog({
 											name="configSchemaMin"
 											type="number"
 											min={1}
+											required
 											defaultValue={1}
 										/>
 									</label>
@@ -263,6 +267,7 @@ export default function CoreActionDialog({
 											name="configSchemaMax"
 											type="number"
 											min={1}
+											required
 											defaultValue={1}
 										/>
 									</label>

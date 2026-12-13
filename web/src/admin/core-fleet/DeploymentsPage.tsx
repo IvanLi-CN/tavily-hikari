@@ -277,6 +277,9 @@ export default function CoreDeploymentsPage({
 													<>
 														<Button
 															size="sm"
+															// The 回滚 button unmounts when the pair swaps in, so focus would
+															// fall to the body; land it on the confirm control instead.
+															autoFocus
 															disabled={pending === deployment.id}
 															onClick={() =>
 																void run(deployment.id, () =>

@@ -141,7 +141,13 @@ export default function VersionInventory({
 		}
 	}, [ordered, instances]);
 
-	const visible = ordered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+	// Clamp for this render: the shrink effect runs after commit, and slicing with a stale
+	// page would paint one empty table and an out-of-range pager label first.
+	const currentPage = Math.min(page, pageCount);
+	const visible = ordered.slice(
+		(currentPage - 1) * PAGE_SIZE,
+		currentPage * PAGE_SIZE,
+	);
 
 	function toggle(version: string) {
 		setCollapsed((current) => {
@@ -405,6 +411,11 @@ export default function VersionInventory({
 															<Button
 																size="sm"
 																variant="secondary"
+																title={
+																	stoppableInstanceStates.has(instance.state)
+																		? undefined
+																		: "实例已不能排水。"
+																}
 																disabled={
 																	!stoppableInstanceStates.has(instance.state)
 																}
