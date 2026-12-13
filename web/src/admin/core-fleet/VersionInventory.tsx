@@ -97,8 +97,8 @@ export default function VersionInventory({
 			[...versions].sort((left, right) => {
 				const byVersion = compareVersionsDesc(left.version, right.version);
 				if (byVersion !== 0) return byVersion;
-				if (right.registered_at !== left.registered_at) {
-					return right.registered_at - left.registered_at;
+				if (right.registeredAt !== left.registeredAt) {
+					return right.registeredAt - left.registeredAt;
 				}
 				return left.version.localeCompare(right.version);
 			}),
@@ -221,6 +221,9 @@ export default function VersionInventory({
 						const activeCount = mine.filter(
 							(instance) => instance.weight > 0,
 						).length;
+						const alreadyActive = mine.some(
+							(instance) => instance.desiredState === "active",
+						);
 						const status = coreStatusForVersion({
 							version,
 							instances,
@@ -262,7 +265,7 @@ export default function VersionInventory({
 											</span>
 										</button>
 										<div className="muted core-fleet-subtext">
-											{formatTime(version.registered_at)}
+											{formatTime(version.registeredAt)}
 										</div>
 									</TableCell>
 									<TableCell>
@@ -278,22 +281,21 @@ export default function VersionInventory({
 											<Tooltip>
 												<TooltipTrigger asChild>
 													<div className="muted core-fleet-subtext core-fleet-digest truncate">
-														{version.image_digest ?? "未登记 digest"}
+														{version.imageDigest ?? "未登记 digest"}
 													</div>
 												</TooltipTrigger>
 												<TooltipContent>
-													{version.image_digest ?? "未登记 digest"}
+													{version.imageDigest ?? "未登记 digest"}
 												</TooltipContent>
 											</Tooltip>
 										</TooltipProvider>
 									</TableCell>
 									<TableCell>
-										{version.protocol_min === version.protocol_max
-											? `协议 ${version.protocol_min}`
-											: `协议 ${version.protocol_min}–${version.protocol_max}`}
+										{version.protocolMin === version.protocolMax
+											? `协议 ${version.protocolMin}`
+											: `协议 ${version.protocolMin}–${version.protocolMax}`}
 										<div className="muted core-fleet-subtext">
-											Schema {version.config_schema_min}–
-											{version.config_schema_max}
+											Schema {version.configSchemaMin}–{version.configSchemaMax}
 										</div>
 									</TableCell>
 									<TableCell>
@@ -315,16 +317,16 @@ export default function VersionInventory({
 										<div className="core-fleet-actions">
 											<Button
 												size="sm"
-												// Deploying a version that already serves is rejected by the control plane:
-												// it would open a second cutover to the same release.
-												disabled={
-													openDeployment !== null || status === "serving"
-												}
+												// The control plane rejects a second cutover to a version that still
+												// owns active replicas, whatever their weight: a version left at
+												// weight zero by a failed warm-up is refused too, so the button must
+												// follow the routing intent rather than the weight.
+												disabled={openDeployment !== null || alreadyActive}
 												title={
 													openDeployment
 														? "已有部署正在进行。"
-														: status === "serving"
-															? "该版本已在接流。"
+														: alreadyActive
+															? "该版本仍有活跃实例。"
 															: undefined
 												}
 												onClick={(event) =>

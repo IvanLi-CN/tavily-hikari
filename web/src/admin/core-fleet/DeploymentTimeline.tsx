@@ -132,17 +132,27 @@ function trackRuns(points: Point[], baseLine: Baseline): Band[][] {
 		current.push({ x: point.x, top: point.y, bottom });
 	}
 	if (current.length > 0) {
-		// The last run has no following bucket to stop at, so carry it one bucket width to
-		// the right edge.
+		// The last run has no following bucket to stop at. On a category axis the final tick
+		// already sits on the plot's right edge, so carrying the band forward by one step
+		// draws it outside the surface — a run that only covers the final bucket would be
+		// invisible. Give that case its bucket width to the left instead; longer runs keep
+		// the forward step, whose off-canvas tail the surface clips.
 		const last = current[current.length - 1];
 		const step =
 			points.length > 1
 				? points[points.length - 1].x - points[points.length - 2].x
 				: 0;
-		runs.push([
-			...current,
-			{ x: last.x + step, top: last.top, bottom: last.bottom },
-		]);
+		if (current.length === 1 && step > 0) {
+			runs.push([
+				{ x: last.x - step, top: last.top, bottom: last.bottom },
+				{ x: last.x, top: last.top, bottom: last.bottom },
+			]);
+		} else {
+			runs.push([
+				...current,
+				{ x: last.x + step, top: last.top, bottom: last.bottom },
+			]);
+		}
 	}
 	return runs;
 }

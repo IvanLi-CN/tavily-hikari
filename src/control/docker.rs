@@ -278,9 +278,11 @@ impl DockerClient {
     /// Pulls `image` and returns the repository digest the daemon resolved it to.
     ///
     /// Pinning the registry digest is what makes a registered version immutable: a
-    /// mutable tag can be rebuilt upstream, but the digest cannot. Docker reports it on
-    /// the `Digest` header of the pull response, and the registered image keeps its tag
-    /// so placement still names a human-readable reference.
+    /// mutable tag can be rebuilt upstream, but the digest cannot. The Engine API reports
+    /// the digest inside the pull's progress stream (`{"status":"Digest: sha256:…"}`), so
+    /// the stream is scanned for it; the registry-style `Docker-Content-Digest` header is
+    /// only a fallback for a daemon that happens to send one. The registered image keeps
+    /// its tag so placement still names a human-readable reference.
     pub(crate) async fn pull_image(&self, image: &str) -> Result<String, String> {
         let (repository, tag) = split_image_reference(image)?;
         let response = self

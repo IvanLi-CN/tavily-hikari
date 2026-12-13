@@ -14,12 +14,6 @@
 	gap: 12px;
 }
 
-.core-fleet-header h1 {
-	margin: 0;
-	font-family: var(--font-heading, inherit);
-	font-size: 1.25rem;
-}
-
 .core-fleet-receipt {
 	margin: 0;
 	word-break: break-all;
@@ -79,7 +73,8 @@
 }
 
 .core-fleet-summary-hint,
-.core-fleet-summary-empty {
+.core-fleet-summary-empty,
+.core-fleet-summary-footnote {
 	margin: 0;
 	font-size: 0.8125rem;
 }

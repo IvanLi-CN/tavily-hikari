@@ -27,7 +27,7 @@ use super::ControlPlane;
 use super::deployment::{
     CreateDeployment, DeploymentRow, WeightSnapshot, deployment_state_is_terminal,
 };
-use super::fleet::{DrainRequest, InstanceRow, ReleaseRequest};
+use super::fleet::{DrainRequest, InstanceRow, ReleaseRequest, ReleaseRow};
 
 /// Body limits: a register or deploy request is a handful of scalars.
 const CONSOLE_BODY_LIMIT: usize = 64 * 1024;
@@ -124,6 +124,7 @@ async fn get_core(Extension(plane): Extension<Arc<ControlPlane>>) -> Response {
             "openDeployment": null,
             "deploymentPolicy": null,
             "servingVersion": null,
+            "spool": [],
         }))
         .into_response();
     };
@@ -146,7 +147,7 @@ async fn get_core(Extension(plane): Extension<Arc<ControlPlane>>) -> Response {
     let policy = &fleet.deployment_policy;
     Json(json!({
         "fleetAvailable": true,
-        "versions": versions,
+        "versions": versions.iter().map(version_view).collect::<Vec<_>>(),
         "instances": instances.iter().map(instance_view).collect::<Vec<_>>(),
         "deployments": deployments.iter().map(deployment_view).collect::<Vec<_>>(),
         "openDeployment": open.as_ref().map(deployment_view),
@@ -201,6 +202,22 @@ fn spool_view(row: &InstanceRow) -> Value {
         "unackedEvents": row.spool_unacked,
         "droppedTotal": row.spool_dropped_total,
         "oldestUnackedAt": row.spool_oldest_unacked_at,
+    })
+}
+
+/// One registered core version, in the same camelCase dialect as the rest of the console.
+fn version_view(row: &ReleaseRow) -> Value {
+    json!({
+        "version": row.version,
+        "image": row.image,
+        "imageDigest": row.image_digest,
+        "protocolMin": row.protocol_min,
+        "protocolMax": row.protocol_max,
+        "configSchemaMin": row.config_schema_min,
+        "configSchemaMax": row.config_schema_max,
+        "features": row.features,
+        "build": row.build,
+        "registeredAt": row.registered_at,
     })
 }
 
@@ -298,6 +315,7 @@ async fn get_traffic(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RegisterVersionBody {
     version: String,
     image: String,
@@ -339,8 +357,12 @@ async fn post_register_version(
         protocol_max: body
             .protocol_max
             .unwrap_or(hikari_protocol::PROTOCOL_VERSION as i32),
-        config_schema_min: body.config_schema_min.unwrap_or(1),
-        config_schema_max: body.config_schema_max.unwrap_or(1),
+        config_schema_min: body
+            .config_schema_min
+            .unwrap_or_else(super::fleet::default_schema),
+        config_schema_max: body
+            .config_schema_max
+            .unwrap_or_else(super::fleet::default_schema),
         features: body.features,
         build: None,
     };
@@ -392,7 +414,9 @@ async fn post_deploy(
     };
     match fleet.create_deployment(body).await {
         Ok(row) => {
-            audit("deploy", &row.to_version, None);
+            // The deployment id is what an operator joins on; the version is shared by
+            // every retry of the same cutover.
+            audit("deploy", &row.deployment_id, None);
             (StatusCode::ACCEPTED, Json(deployment_view(&row))).into_response()
         }
         Err(error) => console_error(error),

@@ -24,6 +24,8 @@ const DEFAULT_STAGES: [i32; 4] = [0, 10, 50, 100];
 const DEFAULT_MIN_DWELL_SECS: i64 = 60;
 const DEFAULT_WARMUP_TIMEOUT_SECS: i64 = 1800;
 const DEFAULT_DRAIN_TIMEOUT_SECS: i64 = 1800;
+/// A stage that cannot be applied must fail rather than hold the open-deployment slot.
+const DEFAULT_STAGE_TIMEOUT_SECS: i64 = 1800;
 const MAX_STAGES: usize = 8;
 /// Deployments kept for the console; older rows are dropped on new deployment creation.
 const RETAINED_DEPLOYMENTS: i64 = 100;
@@ -40,6 +42,7 @@ pub(crate) struct DeploymentPolicy {
     min_dwell_secs: i64,
     warmup_timeout_secs: i64,
     drain_timeout_secs: i64,
+    stage_timeout_secs: i64,
 }
 
 impl Default for DeploymentPolicy {
@@ -49,6 +52,7 @@ impl Default for DeploymentPolicy {
             min_dwell_secs: DEFAULT_MIN_DWELL_SECS,
             warmup_timeout_secs: DEFAULT_WARMUP_TIMEOUT_SECS,
             drain_timeout_secs: DEFAULT_DRAIN_TIMEOUT_SECS,
+            stage_timeout_secs: DEFAULT_STAGE_TIMEOUT_SECS,
         }
     }
 }
@@ -70,6 +74,10 @@ impl DeploymentPolicy {
             drain_timeout_secs: read_secs(
                 "HIKARI_DEPLOY_DRAIN_TIMEOUT_SECS",
                 default.drain_timeout_secs,
+            )?,
+            stage_timeout_secs: read_secs(
+                "HIKARI_DEPLOY_STAGE_TIMEOUT_SECS",
+                default.stage_timeout_secs,
             )?,
         })
     }
@@ -191,6 +199,7 @@ const DEPLOYMENT_COLUMNS: &str = "deployment_id, from_version, to_version, state
 
 /// Request body for creating a deployment.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct CreateDeployment {
     pub to_version: String,
     #[serde(default = "default_replicas")]
@@ -320,15 +329,30 @@ impl Fleet {
             Ok(_) => {
                 // Enter `warming`: the instances exist at weight 0 and the next tick
                 // decides whether they became ready inside the warm-up window.
-                sqlx::query(
+                // `pending` is the only state this write may leave: a rollback that
+                // landed while placement ran must not be resurrected into a cutover the
+                // operator already cancelled.
+                let entered = sqlx::query(
                     "UPDATE control.core_deployments SET state = 'warming', updated_at = $2 \
-                     WHERE deployment_id = $1",
+                     WHERE deployment_id = $1 AND state = 'pending'",
                 )
                 .bind(&deployment_id)
                 .bind(now_ts())
                 .execute(self.pg())
                 .await
                 .map_err(|error| ControlError::database("deployment_warming", error))?;
+                if entered.rows_affected() == 0 {
+                    // Hand the placed replicas back to the previous version before
+                    // reporting the race, so they cannot linger as an active target.
+                    self.fail_deployment(
+                        &deployment_id,
+                        "deployment left pending while its instances were placed",
+                    )
+                    .await?;
+                    return Err(ControlError::conflict(format!(
+                        "deployment {deployment_id} left pending while its instances were placed"
+                    )));
+                }
                 self.load_deployment(&deployment_id).await
             }
             Err(error) => {
@@ -396,9 +420,12 @@ impl Fleet {
         // deployment, so failing first would leave the new version serving a partial weight
         // for good.
         self.quiesce_failed_deployment(deployment_id).await?;
+        // A rollback or a concurrent failure may already have taken the record terminal.
+        // The predicate keeps a stale caller from rewriting a decision that was made.
         sqlx::query(
             "UPDATE control.core_deployments SET state = 'failed', error = $2, \
-             next_weights = NULL, updated_at = $3 WHERE deployment_id = $1",
+             next_weights = NULL, updated_at = $3 \
+             WHERE deployment_id = $1 AND state NOT IN ('completed', 'failed', 'rolled_back')",
         )
         .bind(deployment_id)
         .bind(reason)
@@ -419,8 +446,9 @@ impl Fleet {
     /// Returns traffic to the pre-deployment version after a failure.
     ///
     /// Instances placed by the failed deployment drop to zero, so a broken build cannot
-    /// keep serving; the source version owns the pool. A no-op when nothing was placed
-    /// or the ramp never left weight zero.
+    /// keep serving; the source version owns the pool. Only a deployment with no previous
+    /// version can skip the restore: the final stage zeroes the source, so "nothing this
+    /// deployment placed is serving" does not mean there is nothing to undo.
     async fn quiesce_failed_deployment(&self, deployment_id: &str) -> Result<(), ControlError> {
         let row = self.load_deployment(deployment_id).await?;
         let instances = self.list_instances().await?;
@@ -428,10 +456,13 @@ impl Fleet {
             .iter()
             .filter(|instance| instance.deployment_id.as_deref() == Some(deployment_id))
             .collect();
-        if placed.iter().all(|instance| instance.weight == 0) {
+        let source = row.from_version.clone();
+        // Only a deployment with no previous version can skip the restore. The final
+        // stage zeroes the source rows, so "nothing this deployment placed is serving"
+        // does not mean "nothing to undo": the source still has to be put back.
+        if source.is_none() && placed.iter().all(|instance| instance.weight == 0) {
             return Ok(());
         }
-        let source = row.from_version.clone();
         // The final stage drains the source, so a restore built only from `active` rows
         // would put every replica at zero and load an empty pool. Reactivate the version
         // that should serve before reading the rows back.
@@ -447,9 +478,10 @@ impl Fleet {
 
     /// Puts a version's still-running replicas back into rotation.
     ///
-    /// Returns how many replicas can take traffic. Draining and retired rows keep their
-    /// drain timeline: only the routing intent changes, so the drain proof history stays
-    /// intact for the next cutover.
+    /// Returns how many replicas can take traffic. The drain timeline is cleared with the
+    /// routing intent: a proof earned in the previous drain says nothing about the next
+    /// one, and keeping it would let the following cutover report a still-full spool as
+    /// drained.
     async fn reactivate_version(&self, version: &str) -> Result<usize, ControlError> {
         let instances = self.list_instances().await?;
         let now = now_ts();
@@ -464,7 +496,8 @@ impl Fleet {
             }
             sqlx::query(
                 "UPDATE control.core_instances SET desired_state = 'active', \
-                 drain_deadline = NULL, drain_forced = false, updated_at = $2 \
+                 drain_deadline = NULL, drain_forced = false, \
+                 draining_started_at = NULL, spool_zero_at = NULL, updated_at = $2 \
                  WHERE instance_id = $1",
             )
             .bind(&instance.instance_id)
@@ -490,7 +523,9 @@ impl Fleet {
         let instances = self.list_instances().await?;
         let target: Vec<&InstanceRow> = instances
             .iter()
-            .filter(|instance| instance.version == row.to_version)
+            .filter(|instance| {
+                instance.deployment_id.as_deref() == Some(row.deployment_id.as_str())
+            })
             .collect();
         let source: Vec<&InstanceRow> = row
             .from_version
@@ -546,6 +581,18 @@ impl Fleet {
                 })
             }
             "ready" | "shifting" => {
+                // A stage that cannot be applied (no replica able to take traffic, a
+                // weight request the API refuses) must not leave the record open for
+                // ever: nothing else moves `ready` or `shifting` out of the way, and an
+                // open deployment blocks every later cutover.
+                if now - row.updated_at > policy.stage_timeout_secs {
+                    return self
+                        .fail_tick(
+                            &row.deployment_id,
+                            "stage timeout: the next weight stage could not be applied",
+                        )
+                        .await;
+                }
                 if row
                     .stage_not_before
                     .is_some_and(|not_before| now < not_before)
@@ -566,9 +613,20 @@ impl Fleet {
                         )
                         .await;
                 }
+                // The target must still be carrying the pool. Draining the last target
+                // replica after 100 % would otherwise let the cutover complete with no
+                // version serving at all.
+                if !target.iter().any(|instance| instance.weight > 0) {
+                    return self
+                        .fail_tick(
+                            &row.deployment_id,
+                            "the target version stopped carrying traffic before the cutover finished",
+                        )
+                        .await;
+                }
                 let drained = source.iter().all(|instance| {
                     instance.weight == 0
-                        && (instance.state == "stopped" || fleet::post_drain_zero_proven(instance))
+                        && (instance.state == "stopped" || fleet::drain_proof_satisfied(instance))
                 });
                 if !drained {
                     return Ok(Tick::Waiting {
@@ -631,6 +689,19 @@ impl Fleet {
             .copied()
             .filter(|instance| instance.desired_state == "active")
             .collect();
+        // A non-zero weight on a stopped container fails the whole request, so only a
+        // running replica may carry one. Every other active row is named at zero instead
+        // of being dropped from the request, which would leave its old weight in place.
+        let running_target: Vec<&InstanceRow> = active_target
+            .iter()
+            .copied()
+            .filter(|instance| instance.state == "running")
+            .collect();
+        let running_source: Vec<&InstanceRow> = active_source
+            .iter()
+            .copied()
+            .filter(|instance| instance.state == "running")
+            .collect();
         let Some(next) = policy.next_stage(current) else {
             let state = if source.is_empty() {
                 "completed"
@@ -661,6 +732,24 @@ impl Fleet {
             });
         };
         let target_weight = policy.stage_weight(next);
+        // A version with no running replica cannot take traffic: applying the stage would
+        // move the target's share onto nothing and leave the pool short of 100.
+        if target_weight > 0 && running_target.is_empty() {
+            return self
+                .fail_tick(
+                    &row.deployment_id,
+                    "the target version has no replica able to take traffic",
+                )
+                .await;
+        }
+        if target_weight < 100 && running_source.is_empty() {
+            return self
+                .fail_tick(
+                    &row.deployment_id,
+                    "the previous version has no replica able to keep the rest of the pool",
+                )
+                .await;
+        }
         let mut weights = row.weights();
         // Only active rows may appear in a weight request, and a replica that was drained
         // mid-rollout must not keep a stale share. Rebuild from the rows this stage owns.
@@ -671,20 +760,25 @@ impl Fleet {
             .map(|instance| instance.instance_id.as_str())
             .collect();
         weights.retain(|instance_id, _| allowed.contains(instance_id.as_str()));
+        // Name every active row this stage owns, at zero. A stopped row then carries an
+        // explicit zero instead of keeping the weight it had before it died.
+        for instance in active_target.iter().chain(active_source.iter()) {
+            weights.insert(instance.instance_id.clone(), 0);
+        }
         // `stage_weight` is the share the target *version* holds, so it must be spread over
         // that version's replicas: writing the whole share per replica would multiply the
         // pool by the replica count and hand the target more traffic than the stage says.
-        for (instance, share) in active_target
+        for (instance, share) in running_target
             .iter()
-            .zip(distribute(target_weight, active_target.len()))
+            .zip(distribute(target_weight, running_target.len()))
         {
             weights.insert(instance.instance_id.clone(), share);
         }
         // Keep the previous version at `100 - target`, so the pool always sums to 100 and
         // Caddy never sees a partial cutover.
-        for (instance, share) in active_source
+        for (instance, share) in running_source
             .iter()
-            .zip(distribute(100 - target_weight, active_source.len()))
+            .zip(distribute(100 - target_weight, running_source.len()))
         {
             // Overwrite, never `or_insert`: the source key is already present from the
             // previous stage, and keeping it would freeze the old version at its first
@@ -705,16 +799,16 @@ impl Fleet {
         let next_weights = policy.next_stage(next).map(|stage| {
             let mut ahead = weights.clone();
             let ahead_target = policy.stage_weight(stage);
-            for (instance, share) in active_target
+            for (instance, share) in running_target
                 .iter()
-                .zip(distribute(ahead_target, active_target.len()))
+                .zip(distribute(ahead_target, running_target.len()))
             {
                 ahead.insert(instance.instance_id.clone(), share);
             }
             // The preview must describe the next pool, so the source moves with the target.
-            for (instance, share) in active_source
+            for (instance, share) in running_source
                 .iter()
-                .zip(distribute(100 - ahead_target, active_source.len()))
+                .zip(distribute(100 - ahead_target, running_source.len()))
             {
                 ahead.insert(instance.instance_id.clone(), share);
             }
@@ -760,7 +854,9 @@ impl Fleet {
         let instances = self.list_instances().await?;
         let target: Vec<&InstanceRow> = instances
             .iter()
-            .filter(|instance| instance.version == row.to_version)
+            .filter(|instance| {
+                instance.deployment_id.as_deref() == Some(row.deployment_id.as_str())
+            })
             .collect();
         if target.is_empty() {
             return Err(ControlError::conflict(

@@ -81,7 +81,11 @@ export default function DeploymentSummary({
 			})),
 		[traffic],
 	);
-	const hasActual = actualPoints.length > 0;
+	// The series carries a bucket for every tick in the window, zeros included, so a
+	// non-empty array says nothing about traffic. Only a bucket with a request does.
+	const hasActual = actualPoints.some((point) =>
+		Object.values(point.requests).some((value) => value > 0),
+	);
 	const effectiveMetric: Metric =
 		metric === "actual" && !hasActual ? "configured" : metric;
 
@@ -200,9 +204,14 @@ export default function DeploymentSummary({
 
 	const metricLabel = effectiveMetric === "actual" ? "实际请求数" : "配置权重";
 	const unit = effectiveMetric === "actual" ? `${interval}s 请求数` : "权重";
-	const subCopy = hasActual
-		? `实际请求数取最近 ${traffic?.minutes ?? 15} 分钟、每 ${interval} 秒桶的完成数量；长请求会跨桶完成。面积为各版本请求数堆叠，顶部是总数。配置权重取最近 24 小时部署阶段。`
-		: "实际流量采样尚未就绪；当前显示最近 24 小时的配置权重。";
+	// The sentence must describe what the chart is drawing, not what is available: an
+	// operator reading the configured view should not be told about request counts.
+	const subCopy =
+		effectiveMetric === "actual"
+			? `实际请求数取最近 ${traffic?.minutes ?? 15} 分钟、每 ${interval} 秒桶的完成数量；长请求会跨桶完成。面积为各版本请求数堆叠，顶部是总数。`
+			: hasActual
+				? "配置权重取最近 24 小时的部署阶段；面积为各版本权重堆叠，顶部是 100%。"
+				: "实际流量采样尚未就绪；当前显示最近 24 小时的配置权重。";
 
 	const ariaLabel = `版本部署时间轴；${metricLabel}；${versions
 		.map((version) => {
@@ -283,11 +292,9 @@ export default function DeploymentSummary({
 					</ul>
 					{empty ? (
 						<p className="muted core-fleet-summary-empty">
-							{hasActual
-								? "暂无实际流量记录。"
-								: trafficLoaded
-									? "实际流量采样尚未就绪；当前显示最近 24 小时的配置权重。"
-									: "正在载入实际流量采样…"}
+							{effectiveMetric === "configured"
+								? "最近窗口内没有部署阶段权重样本；仅显示当前权重。"
+								: "暂无实际流量记录。"}
 						</p>
 					) : (
 						<DeploymentTimeline
@@ -302,11 +309,11 @@ export default function DeploymentSummary({
 				</div>
 			) : (
 				<p className="muted core-fleet-summary-empty">
-					{hasActual
-						? "暂无实际流量记录。"
-						: trafficLoaded
-							? "实际流量采样尚未就绪；当前显示最近 24 小时的配置权重。"
-							: "正在载入实际流量采样…"}
+					{trafficLoaded
+						? effectiveMetric === "actual"
+							? "暂无实际流量记录。"
+							: "最近窗口内没有部署阶段权重样本；仅显示当前权重。"
+						: "正在载入实际流量采样…"}
 				</p>
 			)}
 

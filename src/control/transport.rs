@@ -50,8 +50,9 @@ impl Endpoint {
 #[derive(Debug)]
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
-    /// Response headers, lower-cased names. Kept because Docker reports the resolved
-    /// image digest on a header, not in the body.
+    /// Response headers, lower-cased names. The digest of a pulled image normally arrives
+    /// in the progress stream, not here; the map is kept for the daemons that do send the
+    /// registry-style header.
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
 }

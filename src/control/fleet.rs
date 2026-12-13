@@ -300,7 +300,7 @@ fn default_protocol() -> i32 {
     hikari_protocol::PROTOCOL_VERSION as i32
 }
 
-fn default_schema() -> i32 {
+pub(crate) fn default_schema() -> i32 {
     1
 }
 
@@ -468,7 +468,14 @@ impl Fleet {
         )
         .bind(version)
         .bind(image)
-        .bind(image_digest.filter(|digest| !digest.trim().is_empty()))
+        // Bind the trimmed value the validator approved: storing the raw input would let
+        // surrounding whitespace reach the column's `^sha256:...$` constraint and turn an
+        // operator typo into a 503 instead of a rejected payload.
+        .bind(
+            image_digest
+                .map(str::trim)
+                .filter(|digest| !digest.is_empty()),
+        )
         .bind(protocol_min)
         .bind(protocol_max)
         .bind(config_schema_min)
@@ -1059,9 +1066,17 @@ impl Fleet {
                             .is_none_or(|ts| now.saturating_sub(ts) > HEARTBEAT_STALE_SECS))
                     && row.drain_deadline.is_none_or(|deadline| deadline <= now);
                 let mut state = container.state.clone();
+                // A container that is stopped here will never report again. If its last
+                // known spool was empty, record that observation inside the drain window
+                // now: prune can never earn the proof afterwards, and the state directory
+                // would stay unremovable for good.
+                let mut stop_records_zero = false;
                 if drained && state == "running" {
                     match self.docker.stop(&container.id, 30).await {
-                        Ok(()) => state = "stopped".to_string(),
+                        Ok(()) => {
+                            state = "stopped".to_string();
+                            stop_records_zero = row.spool_unacked == 0;
+                        }
                         Err(error) => warn!(
                             component = "control",
                             event = "fleet_drain_stop_failed",
@@ -1077,13 +1092,17 @@ impl Fleet {
                 if changed {
                     sqlx::query(
                         "UPDATE control.core_instances SET runtime_ref = $2, data_endpoint = $3, \
-                         state = $4, updated_at = $5 WHERE instance_id = $1",
+                         state = $4, updated_at = $5, \
+                         spool_zero_at = CASE WHEN $6 THEN COALESCE(spool_zero_at, $5) \
+                                              ELSE spool_zero_at END \
+                         WHERE instance_id = $1",
                     )
                     .bind(&row.instance_id)
                     .bind(&container.id)
                     .bind(&endpoint)
                     .bind(&state)
                     .bind(now)
+                    .bind(stop_records_zero)
                     .execute(&self.pg)
                     .await
                     .map_err(|error| ControlError::database("fleet_reconcile_update", error))?;
@@ -1479,7 +1498,8 @@ impl Fleet {
         sqlx::query(
             "UPDATE control.core_instances SET weight = $2, desired_state = $3, \
              drain_deadline = $4, updated_at = $5, \
-             draining_started_at = $6, spool_zero_at = $7 WHERE instance_id = $1",
+             draining_started_at = $6, spool_zero_at = $7, drain_forced = $8 \
+             WHERE instance_id = $1",
         )
         .bind(&row.instance_id)
         .bind(row.weight)
@@ -1490,6 +1510,9 @@ impl Fleet {
         // again, and a zero observed during serving must not later satisfy the proof.
         .bind(row.draining_started_at)
         .bind(row.spool_zero_at)
+        // A forced drain must not leave its flag behind: the next ordinary drain on this
+        // instance would otherwise hard-stop it and cut live requests.
+        .bind(row.drain_forced)
         .execute(&self.pg)
         .await
         .map_err(|error| ControlError::database("fleet_restore_instance", error))?;

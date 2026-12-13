@@ -379,21 +379,32 @@ fn fleet_config(state_root: PathBuf) -> FleetConfig {
     }
 }
 
+/// Opens the isolated test database, or `None` when this machine has none configured.
+///
+/// An unset `TAVILY_TEST_PG_URL` is the documented skip: the suite still runs everywhere.
+/// A configured but broken database is not a skip — swallowing that error turned the only
+/// coverage of deploy, rollback and prune into a green no-op in CI.
 async fn test_pool() -> Option<PgPool> {
-    let base = std::env::var("TAVILY_TEST_PG_URL")
+    let Some(base) = std::env::var("TAVILY_TEST_PG_URL")
         .ok()
-        .filter(|url| !url.trim().is_empty())?;
+        .filter(|url| !url.trim().is_empty())
+    else {
+        println!("postgresql test: skipped (TAVILY_TEST_PG_URL unset)");
+        return None;
+    };
     let url = crate::test_database_url_with_isolation(&base);
     crate::ensure_test_database(&url).await;
-    let pool = PgPool::connect(&url).await.ok()?;
+    let pool = PgPool::connect(&url)
+        .await
+        .unwrap_or_else(|error| panic!("connect isolated test database: {error}"));
     sqlx::query("DELETE FROM control.core_instances")
         .execute(&pool)
         .await
-        .ok()?;
+        .expect("clear control.core_instances");
     sqlx::query("DELETE FROM control.core_releases")
         .execute(&pool)
         .await
-        .ok()?;
+        .expect("clear control.core_releases");
     Some(pool)
 }
 
@@ -1049,6 +1060,118 @@ async fn prune_keeps_unproven_state_dirs_and_removes_acknowledged_ones() {
             .await
             .expect("count");
     assert_eq!(remaining, 0, "every pruned instance row is deleted");
+    pool.close().await;
+}
+
+/// The console's per-instance prune is the only operation that deletes evidence, and it
+/// must refuse without a drain proof instead of trusting the last reported counter.
+#[tokio::test]
+async fn console_prune_refuses_an_instance_without_a_drain_proof() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let docker = start_fake_docker().await;
+    let caddy = start_fake_caddy().await;
+    let state_root = tempfile::tempdir().expect("state root");
+    let base_config = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ops/caddy/bootstrap.json");
+    let fleet = Fleet::for_tests(
+        pool.clone(),
+        fleet_config(state_root.path().to_path_buf()),
+        DockerClient::from_host(&docker.endpoint).expect("docker client"),
+        CaddyClient::new(caddy.socket.clone(), base_config),
+    );
+    fleet
+        .register_release(ReleaseRequest {
+            version: "0.2.0".to_string(),
+            image: "hikari:0.2.0".to_string(),
+            image_digest: None,
+            protocol_min: default_protocol(),
+            protocol_max: default_protocol(),
+            config_schema_min: default_schema(),
+            config_schema_max: default_schema(),
+            features: Vec::new(),
+            build: None,
+        })
+        .await
+        .expect("register release");
+    // No heartbeat and no reachable core: the spool state is unknown, so the instance is
+    // stopped and past the grace period but still not provable.
+    insert_stopped_instance(&pool, "0.2.0-blocked", "0.2.0", "active", None, None).await;
+    let dir = state_root.path().join("0.2.0-blocked");
+    std::fs::create_dir_all(&dir).expect("state dir");
+    std::fs::write(dir.join("spool.log"), b"unacked").expect("spool file");
+
+    let report = fleet
+        .prune_instances(&["0.2.0-blocked".to_string()])
+        .await
+        .expect("prune_instances");
+    assert_eq!(
+        report.retained,
+        vec!["0.2.0-blocked".to_string()],
+        "{report:?}"
+    );
+    assert!(report.pruned.is_empty(), "{report:?}");
+    assert!(
+        dir.exists(),
+        "an unproven spool must keep its state directory"
+    );
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM control.core_instances WHERE instance_id = $1")
+            .bind("0.2.0-blocked")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(remaining, 1, "a refused prune must not delete the row");
+    let blocked_at: Option<i64> = sqlx::query_scalar(
+        "SELECT cleanup_blocked_at FROM control.core_instances WHERE instance_id = $1",
+    )
+    .bind("0.2.0-blocked")
+    .fetch_one(&pool)
+    .await
+    .expect("blocked_at");
+    assert!(
+        blocked_at.is_some(),
+        "the refusal must be recorded on the row"
+    );
+
+    // An empty request is a caller error, not a silent no-op.
+    let error = fleet
+        .prune_instances(&[])
+        .await
+        .expect_err("empty prune request");
+    assert_eq!(error.code(), "invalid_payload");
+    pool.close().await;
+}
+
+/// Forced drain is the one action that interrupts in-flight work, so its reason is
+/// mandatory and must be rejected before any state changes.
+#[tokio::test]
+async fn forced_drain_requires_a_reason() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let docker = start_fake_docker().await;
+    let caddy = start_fake_caddy().await;
+    let state_root = tempfile::tempdir().expect("state root");
+    let base_config = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ops/caddy/bootstrap.json");
+    let fleet = Fleet::for_tests(
+        pool.clone(),
+        fleet_config(state_root.path().to_path_buf()),
+        DockerClient::from_host(&docker.endpoint).expect("docker client"),
+        CaddyClient::new(caddy.socket.clone(), base_config),
+    );
+    for reason in [None, Some(""), Some("   ")] {
+        let error = fleet
+            .drain(DrainRequest {
+                instance_id: "0.2.0-a".to_string(),
+                reason: reason.map(str::to_string),
+                deadline: None,
+                force: true,
+            })
+            .await
+            .expect_err("forced drain without a reason");
+        assert_eq!(error.code(), "invalid_payload", "reason {reason:?}");
+    }
     pool.close().await;
 }
 

@@ -92,7 +92,10 @@ export default function CoreFleetPage({
 			) {
 				return "实例已不能排水。";
 			}
-			if (active.kind === "force" && row.state !== "draining") {
+			// `draining` is a routing intent, not a container state: the container keeps
+			// reporting `running` while it drains. Gating on `state` made the one control
+			// that rescues a stuck drain permanently unreachable.
+			if (active.kind === "force" && row.desiredState !== "draining") {
 				return "实例已不在排水状态，无法强制排水。";
 			}
 		}

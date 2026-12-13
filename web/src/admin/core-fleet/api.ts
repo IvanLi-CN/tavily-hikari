@@ -4,13 +4,14 @@ import { requestJson } from "../../api/runtime";
 export interface CoreVersion {
 	version: string;
 	image: string;
-	image_digest: string | null;
-	protocol_min: number;
-	protocol_max: number;
-	config_schema_min: number;
-	config_schema_max: number;
+	imageDigest: string | null;
+	protocolMin: number;
+	protocolMax: number;
+	configSchemaMin: number;
+	configSchemaMax: number;
 	features: string[];
-	registered_at: number;
+	build: string | null;
+	registeredAt: number;
 }
 
 /** Spool counters a core reports in its heartbeat. */
@@ -193,19 +194,16 @@ export interface DeployInput {
 /** Every mutating call returns a receipt line the page shows above the lists. */
 export const coreApi = {
 	async registerVersion(input: RegisterVersionInput): Promise<string> {
-		// The admin API takes snake_case bodies (serde structs on the control plane), while
-		// this module speaks camelCase. Translate at the boundary: posting the interface
-		// directly makes serde drop every optional field and register protocol 0.
 		const result = await postJson<{ version: string }>(
 			"/api/admin/core/versions",
 			{
 				version: input.version,
 				image: input.image,
-				image_digest: input.imageDigest ?? null,
-				protocol_min: input.protocolMin,
-				protocol_max: input.protocolMax,
-				config_schema_min: input.configSchemaMin,
-				config_schema_max: input.configSchemaMax,
+				imageDigest: input.imageDigest ?? null,
+				protocolMin: input.protocolMin,
+				protocolMax: input.protocolMax,
+				configSchemaMin: input.configSchemaMin,
+				configSchemaMax: input.configSchemaMax,
 			},
 		);
 		if (!result?.version) throw invalid("未收到有效的登记回执。");
@@ -222,7 +220,7 @@ export const coreApi = {
 	},
 	async deploy(input: DeployInput): Promise<string> {
 		const result = await postJson<CoreDeployment>("/api/admin/core/deploy", {
-			to_version: input.toVersion,
+			toVersion: input.toVersion,
 			replicas: input.replicas,
 		});
 		if (!result?.id || !result.state) throw invalid("未收到有效的部署回执。");

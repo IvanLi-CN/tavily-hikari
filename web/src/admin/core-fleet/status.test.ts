@@ -146,14 +146,36 @@ describe("coreStatusForVersion", () => {
 		).toBe("failed");
 	});
 
-	it("reports a stopped container as stopped for the runtime's own word", () => {
+	it("reports a deliberately stopped container as stopped", () => {
 		expect(
 			coreStatusForVersion({
 				version: "0.9.0",
-				instances: [instance({ version: "0.9.0", state: "exited" })],
+				instances: [
+					instance({
+						version: "0.9.0",
+						state: "exited",
+						desiredState: "retired",
+					}),
+				],
 				deployments: [],
 			}),
 		).toBe("stopped");
+	});
+
+	it("reports a version whose active replicas all died as failed, not history", () => {
+		// The reconciler records a vanished container as `stopped`; the routing intent is
+		// what separates a crash from a deliberate stop.
+		for (const state of ["stopped", "exited", "dead"]) {
+			expect(
+				coreStatusForVersion({
+					version: "0.9.0",
+					instances: [
+						instance({ version: "0.9.0", state, desiredState: "active" }),
+					],
+					deployments: [],
+				}),
+			).toBe("failed");
+		}
 	});
 
 	it("reports unused for a version with no instance and historical for an unknown lifecycle", () => {

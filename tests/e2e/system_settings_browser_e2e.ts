@@ -367,12 +367,20 @@ async function main() {
     // The console routes are mounted only on the control role and this harness boots the
     // combined role, so the page must report the unsupported role rather than render
     // empty tables as if the fleet were simply idle.
-    await page.getByText("当前角色不支持内核运维").waitFor({ state: "visible", timeout: 10_000 });
+    // Structural hook rather than the visible copy: the page body is Chinese while the
+    // harness runs en-US, so a text match would break the moment the copy is translated.
+    await page
+      .locator(".core-fleet-unavailable")
+      .waitFor({ state: "visible", timeout: 10_000 });
     // The tab is part of the path, so the sub-route must resolve to the same page rather
     // than fall through to another module. The tab strip itself is not asserted here: the
     // unavailable state returns before the tabs exist.
     await page.goto(`${baseUrl}/admin/system-settings/core/inventory`, { waitUntil: "domcontentloaded" });
-    await page.getByText("当前角色不支持内核运维").waitFor({ state: "visible", timeout: 10_000 });
+    // Structural hook rather than the visible copy: the page body is Chinese while the
+    // harness runs en-US, so a text match would break the moment the copy is translated.
+    await page
+      .locator(".core-fleet-unavailable")
+      .waitFor({ state: "visible", timeout: 10_000 });
 
     log("Browser E2E passed");
     success = true;

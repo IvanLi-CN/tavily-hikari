@@ -74,8 +74,28 @@ const stoppedContainerStates: Record<string, true> = {
 	exited: true,
 	created: true,
 };
-/** Container states that mean the process died rather than being stopped on purpose. */
-const failedContainerStates: Record<string, true> = { dead: true };
+/** Container states the engine reports for a process that is no longer up. */
+const notRunningContainerStates: Record<string, true> = {
+	dead: true,
+	stopped: true,
+	exited: true,
+};
+
+/**
+ * Whether an instance died while it was supposed to be serving.
+ *
+ * The reconciler records a vanished container as `stopped`, which is the same word a
+ * deliberate stop produces. The routing intent is what separates them: an instance that
+ * is still `active` but no longer running crashed, and a version whose replicas all did
+ * that must be reported as failed rather than as history.
+ */
+export function isCrashed(instance: CoreInstance): boolean {
+	if (instance.state === "dead") return true;
+	return (
+		instance.desiredState === "active" &&
+		notRunningContainerStates[instance.state] === true
+	);
+}
 
 export function isTerminalDeployment(state: string): boolean {
 	return terminalDeploymentStates[state] === true;
@@ -133,10 +153,7 @@ export function coreStatusForVersion({
 	if (latest?.state === "failed" && role === "target") return "failed";
 	// A dead container is a failure whoever owns it: a source that died mid-drain must not
 	// be reported as history, or an operator reads a real outage as a finished rollout.
-	if (
-		mine.length > 0 &&
-		mine.every((instance) => failedContainerStates[instance.state] === true)
-	) {
+	if (mine.length > 0 && mine.every(isCrashed)) {
 		return "failed";
 	}
 	if (latest?.state === "rolling_back") return "rolling_back";
@@ -177,7 +194,10 @@ export function coreStatusForVersion({
  */
 export function hasSpoolDrainProof(instance: CoreInstance): boolean {
 	if (instance.drainingStartedAt == null) return instance.spoolUnacked === 0;
-	if (instance.spoolZeroAt == null) return false;
+	// The control plane requires both: a zero observed inside the window *and* an empty
+	// unacked counter. Comparing timestamps alone would label a still-draining instance
+	// as proven and show the operator a proof prune will refuse.
+	if (instance.spoolZeroAt == null || instance.spoolUnacked > 0) return false;
 	return instance.spoolZeroAt >= instance.drainingStartedAt;
 }
 
