@@ -15,7 +15,11 @@
 - 后端落点：
   - `src/store/pg/migrations/0016_core_deployments.sql`：新增 `control.core_deployments`（阶段状态机、`target_weights`、`next_weights`、`weight_history`、`auto_advance`、`stage_not_before`）；`core_releases.image_digest`；`core_instances` 新增 `deployment_id`、`draining_started_at`、`spool_zero_at`、`cleanup_blocked_at`、`lifecycle_error` 与 spool 观测列。
   - `src/control/deployment.rs`：阶段编排。默认 `0 → 10 → 50 → 100`、最短停留 60 秒、`auto_advance` 默认开启；阶段与超时由 `HIKARI_DEPLOY_STAGES`、`HIKARI_DEPLOY_MIN_DWELL_SECS`、`HIKARI_DEPLOY_WARMUP_TIMEOUT_SECS`、`HIKARI_DEPLOY_DRAIN_TIMEOUT_SECS` 配置；非终态部署唯一；保留最近 100 条。
-  - `src/control/fleet.rs`：心跳记录 spool 观测与排水后清零证明；`prune` 只接受排水后的零观测；`pull_release` 通过 Docker 拉取并固定 digest；`prune_instances` 按实例返回结果。
+  - `src/control/fleet.rs`：心跳记录 spool 观测，并在排水窗口内盖下 `spool_zero_at`。
+    `drain_proof_satisfied` 定义清理门槛：一旦 `draining_started_at` 存在，只接受窗口内记录的零；
+    没有窗口的存量行回退到最后观测到的计数，否则存量实例将永远无法清理。
+  - `src/control/fleet/console_ops.rs`：`Fleet` 的子模块，承载控制台专用的
+    `list_releases`、`pull_release`（Docker 拉取并固定 digest）与 `prune_instances`（按实例返回结果）。
   - `src/control/console.rs`：`/api/admin/core/*` 投影与写入，全部要求管理员会话。
   - `src/control/mod.rs`：部署推进挂在每 60 秒的 reconcile tick 上。
 

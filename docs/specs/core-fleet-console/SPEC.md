@@ -5,7 +5,7 @@
 ## Context and Scope
 
 - Context：控制面已经拥有核心版本登记、实例放置、Caddy 加权切流与排水编排（`REQ-CCP-008`/`REQ-CCP-009`），但这些能力只暴露在 `/internal/v1/fleet/*` 后面，由 `HIKARI_FLEET_TOKEN` 保护，SPA 完全不可见。运维人员无法在管理台查看核心池状态、发起灰度切流、回滚、排水或清理，只能手工调用内部接口。
-- In scope：系统设置下新增“内核”页，包含 `部署进度`、`核心实例与版本` 两个 tab、一个二级 `部署记录` 页、8 个动作对话框、复合状态模型、排水后 spool 清零证明门槛、部署编排状态机、公共 admin 只读/写入投影接口，以及这些界面和接口的稳定标签与错误语义。
+- In scope：系统设置下新增“内核”页，包含 `部署进度`、`核心实例与版本` 两个 tab、一个二级 `部署记录` 页、8 个动作对话框、复合状态模型、排水窗口内的 spool 清零证明门槛（存量行回退到计数）、部署编排状态机、公共 admin 只读/写入投影接口，以及这些界面和接口的稳定标签与错误语义。
 - Out of scope：修改核心数据路径协议、修改 `/internal/v1/fleet/*` 的鉴权方式、跨主机 placement provider、消息队列、SPA 引入 react-query、以及 `--role all` 单进程回滚模式下的 fleet 能力补齐。
 
 ## Terms and Interfaces

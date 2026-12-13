@@ -41,6 +41,8 @@ const MAX_INSTANCE_ID_LEN: usize = 128;
 const HEARTBEAT_STALE_SECS: i64 = 300;
 
 /// Static placement settings read once from the control environment.
+mod console_ops;
+
 #[derive(Debug, Clone)]
 pub(crate) struct FleetConfig {
     pub core_image: Option<String>,
@@ -389,119 +391,6 @@ impl Fleet {
         .fetch_all(&self.pg)
         .await
         .map_err(|error| ControlError::database("fleet_list_instances", error))
-    }
-
-    /// Every registered release, newest first: the version inventory source.
-    pub(crate) async fn list_releases(&self) -> Result<Vec<ReleaseRow>, ControlError> {
-        sqlx::query_as::<_, ReleaseRow>(
-            "SELECT version, image, image_digest, protocol_min, protocol_max, config_schema_min, \
-             config_schema_max, features, build, registered_at \
-             FROM control.core_releases ORDER BY registered_at DESC, version DESC",
-        )
-        .fetch_all(&self.pg)
-        .await
-        .map_err(|error| ControlError::database("fleet_list_releases", error))
-    }
-
-    /// Pulls a registered release's image and pins the digest Docker resolved.
-    ///
-    /// A tag can be rebuilt upstream; the digest cannot. Recording it turns a registered
-    /// version into an immutable identity the console can show and compare.
-    pub(crate) async fn pull_release(&self, version: &str) -> Result<ReleaseRow, ControlError> {
-        let release = self.load_release(version).await?;
-        let digest = self
-            .docker
-            .pull_image(&release.image)
-            .await
-            .map_err(|error| {
-                ControlError::unavailable(format!(
-                    "image pull failed for {}: {error}",
-                    release.image
-                ))
-            })?;
-        sqlx::query("UPDATE control.core_releases SET image_digest = $2 WHERE version = $1")
-            .bind(version)
-            .bind(&digest)
-            .execute(&self.pg)
-            .await
-            .map_err(|error| ControlError::database("fleet_pin_digest", error))?;
-        info!(
-            component = "control",
-            event = "fleet_release_pulled",
-            version,
-            digest = %digest,
-            "pulled and pinned a core release image"
-        );
-        self.load_release(version).await
-    }
-
-    /// Prunes an explicit instance set, refusing any instance without a drain proof.
-    ///
-    /// The console offers this per instance, so it must report per-instance outcomes
-    /// instead of the all-or-nothing report of the untargeted prune.
-    pub(crate) async fn prune_instances(
-        &self,
-        instance_ids: &[String],
-    ) -> Result<PruneReport, ControlError> {
-        if instance_ids.is_empty() {
-            return Err(ControlError::invalid_payload(
-                "instance_ids must not be empty",
-            ));
-        }
-        let _gate = self.gate.lock().await;
-        let mut report = PruneReport {
-            pruned: Vec::new(),
-            retained: Vec::new(),
-            state_dirs_retained: Vec::new(),
-        };
-        for instance_id in instance_ids {
-            let Ok(row) = self.load_instance(instance_id).await else {
-                // Already gone: report it as retained so the caller never claims a prune
-                // it did not observe.
-                report.retained.push(instance_id.clone());
-                continue;
-            };
-            let candidate = row.state == "stopped" && row.weight == 0 && row.inflight == 0;
-            if !candidate {
-                report.retained.push(instance_id.clone());
-                continue;
-            }
-            let proven = post_drain_zero_proven(&row) && row.spool_unacked == 0;
-            if !proven {
-                // Record why, so the instance row can explain a permanent block.
-                sqlx::query(
-                    "UPDATE control.core_instances SET cleanup_blocked_at = $2 WHERE instance_id = $1",
-                )
-                .bind(instance_id)
-                .bind(now_ts())
-                .execute(&self.pg)
-                .await
-                .map_err(|error| ControlError::database("fleet_prune_blocked", error))?;
-                report.retained.push(instance_id.clone());
-                continue;
-            }
-            if let Some(runtime_ref) = row.runtime_ref.as_deref()
-                && let Err(error) = self.docker.remove(runtime_ref).await
-            {
-                warn!(
-                    component = "control",
-                    event = "fleet_prune_remove_failed",
-                    instance_id = %instance_id,
-                    err = %error,
-                    "keeping an instance whose container could not be removed"
-                );
-                report.retained.push(instance_id.clone());
-                continue;
-            }
-            sqlx::query("DELETE FROM control.core_instances WHERE instance_id = $1")
-                .bind(instance_id)
-                .execute(&self.pg)
-                .await
-                .map_err(|error| ControlError::database("fleet_prune_delete", error))?;
-            self.remove_state_dir(instance_id).await;
-            report.pruned.push(instance_id.clone());
-        }
-        Ok(report)
     }
 
     pub(crate) async fn register_release(
@@ -1687,7 +1576,7 @@ impl Fleet {
     async fn spool_drain_proof(&self, row: &InstanceRow) -> SpoolDrainProof {
         // A live empty spool says nothing about provenance: the same instance could have
         // been empty all along. Require the recorded post-drain zero as well.
-        let proven = post_drain_zero_proven(row);
+        let proven = drain_proof_satisfied(row);
         match self.probe_spool(row).await {
             SpoolProbe::Drained if proven => SpoolDrainProof::StatusFastPath,
             SpoolProbe::Drained => {
@@ -1993,10 +1882,7 @@ fn ensure_release_compatible_values(
 /// unacknowledged event, so a retired row with a recorded heartbeat and an empty spool is
 /// control's own acknowledgement that the spool drained before the instance stopped.
 fn final_heartbeat_ack_proves_drained(row: &InstanceRow) -> bool {
-    row.desired_state == "retired"
-        && row.spool_unacked == 0
-        && row.last_heartbeat.is_some()
-        && post_drain_zero_proven(row)
+    row.desired_state == "retired" && row.last_heartbeat.is_some() && drain_proof_satisfied(row)
 }
 
 /// Whether the registry recorded a spool zero *after* this instance entered draining.
@@ -2008,6 +1894,20 @@ pub(crate) fn post_drain_zero_proven(row: &InstanceRow) -> bool {
     match (row.draining_started_at, row.spool_zero_at) {
         (Some(started), Some(zero)) => zero >= started,
         _ => false,
+    }
+}
+
+/// Whether this row may be treated as having an empty spool.
+///
+/// Once an instance has entered the drain window, only a zero recorded inside that window
+/// counts: a zero from the serving phase says nothing about the drain. Rows that predate
+/// the window carry no timestamps, so their last observed counters are the only evidence
+/// available and must keep working — otherwise pruning would dead-end forever.
+pub(crate) fn drain_proof_satisfied(row: &InstanceRow) -> bool {
+    if row.draining_started_at.is_some() {
+        post_drain_zero_proven(row) && row.spool_unacked == 0
+    } else {
+        row.spool_unacked == 0
     }
 }
 
@@ -2846,19 +2746,20 @@ mod tests {
     fn only_a_final_drained_heartbeat_acknowledges_the_spool() {
         let mut retired = instance_row("i-1", "0.2.0", "retired");
         retired.last_heartbeat = Some(1_796_428_800);
-        // A final zero still needs the recorded drain window: without it the zero could
-        // be a left-over from the serving phase.
-        assert!(
-            !final_heartbeat_ack_proves_drained(&retired),
-            "a final zero without a post-drain observation is not a proof"
-        );
+        // Rows that predate the drain window keep working on their counters alone.
+        assert!(final_heartbeat_ack_proves_drained(&retired));
 
+        // Once the window exists, only a zero recorded inside it counts.
         retired.draining_started_at = Some(1_796_428_700);
         retired.spool_zero_at = Some(1_796_428_800);
         assert!(final_heartbeat_ack_proves_drained(&retired));
 
         // A zero observed before the drain began belongs to the serving phase.
         retired.spool_zero_at = Some(1_796_428_600);
+        assert!(!final_heartbeat_ack_proves_drained(&retired));
+
+        // No recorded zero inside the window is no proof either.
+        retired.spool_zero_at = None;
         assert!(!final_heartbeat_ack_proves_drained(&retired));
         retired.spool_zero_at = Some(1_796_428_800);
 
@@ -2921,10 +2822,17 @@ mod tests {
         retired.last_heartbeat = Some(1_796_428_800);
         assert_eq!(
             fleet.spool_drain_proof(&retired).await,
-            SpoolDrainProof::Unknown,
-            "a retired instance with no drain observations proves nothing"
+            SpoolDrainProof::FinalHeartbeatAck,
+            "a row that predates the drain window falls back to its counters"
         );
+
+        // With a window, a zero outside it proves nothing.
         retired.draining_started_at = Some(1_796_428_700);
+        assert_eq!(
+            fleet.spool_drain_proof(&retired).await,
+            SpoolDrainProof::Unknown,
+            "the drain window never observed a zero"
+        );
         retired.spool_zero_at = Some(1_796_428_800);
         assert_eq!(
             fleet.spool_drain_proof(&retired).await,
@@ -2936,10 +2844,18 @@ mod tests {
         probed.data_endpoint = Some(drained.endpoint.clone());
         assert_eq!(
             fleet.spool_drain_proof(&probed).await,
-            SpoolDrainProof::Unknown,
-            "an empty spool without a drain observation is not proof of a drain"
+            SpoolDrainProof::StatusFastPath,
+            "a live empty spool on a row without a drain window is accepted"
         );
+
+        // Once the window exists, an empty spool that the window never observed as zero
+        // is not proof: the instance may have emptied before the drain began.
         probed.draining_started_at = Some(1_796_428_700);
+        assert_eq!(
+            fleet.spool_drain_proof(&probed).await,
+            SpoolDrainProof::Unknown,
+            "the drain window never observed a zero"
+        );
         probed.spool_zero_at = Some(1_796_428_800);
         assert_eq!(
             fleet.spool_drain_proof(&probed).await,
