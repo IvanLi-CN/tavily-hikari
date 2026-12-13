@@ -1589,7 +1589,7 @@
       "channel": "stable",
       "claim_key": "tavily-hikari:0.92.7",
       "created_at": "2026-12-13T05:32:58.174873Z",
-      "frozen_manifest_digest": null,
+      "frozen_manifest_digest": "44fc9a40e760444aa860a9c6c4b9ec1ef9a0767f0fad3200191479cda6055c8a",
       "history": [
         {
           "actor": "github:IvanLi-CN",
@@ -1605,6 +1605,11 @@
           "actor": "github:IvanLi-CN",
           "at": "2026-12-13T05:48:17.752868Z",
           "event": "merged"
+        },
+        {
+          "actor": "github:IvanLi-CN",
+          "at": "2026-12-13T05:54:05.617059Z",
+          "event": "frozen"
         }
       ],
       "merge_commit_verified": true,
@@ -1618,16 +1623,16 @@
       "preparation_pr": 735,
       "release_url": null,
       "reservation_id": "rel-0.92.7-871240439b1a",
-      "source_archive_digest": null,
+      "source_archive_digest": "95152158182d0ca4b652cdcb15f0fe40d07ade1556a4570ad6c921832816ac0f",
       "source_sha": "871240439b1aa4220a19f386d90ba03a6b1ca940",
-      "state": "merged",
+      "state": "frozen",
       "tag": "v0.92.7",
       "target": "patch",
       "target_kind": "symbolic",
-      "updated_at": "2026-12-13T05:48:17.752868Z",
+      "updated_at": "2026-12-13T05:54:05.617059Z",
       "witness_check_run_id": 150951853028
     }
   ],
-  "revision": 66,
+  "revision": 67,
   "schema_version": 1
 }
