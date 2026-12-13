@@ -203,8 +203,8 @@ impl KeyStore {
                 "INSERT INTO observability.admin_alert_canonical_catalog_payload_items_v2 \
                  (build_generation, facet_kind, facet_value, facet_label, item_count) \
                  VALUES ($1, $2, $3, $4, $5) \
-                 ON CONFLICT (build_generation, facet_kind, facet_value) DO UPDATE SET \
-                     facet_label = excluded.facet_label, item_count = excluded.item_count",
+                 ON CONFLICT (build_generation, facet_kind, facet_value, facet_label) \
+                 DO UPDATE SET item_count = excluded.item_count",
             )
             .bind(build_generation)
             .bind(&facet_kind)
