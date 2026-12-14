@@ -290,6 +290,11 @@
 	margin: 0;
 }
 
+.core-fleet-proof-note {
+	display: block;
+	color: hsl(var(--muted-foreground));
+}
+
 .core-fleet-instance-name {
 	font-size: 0.75rem;
 }
@@ -298,6 +303,7 @@
 	display: flex;
 	flex-wrap: wrap;
 	gap: 6px;
+	margin-inline-start: auto;
 }
 
 .core-fleet-pager {

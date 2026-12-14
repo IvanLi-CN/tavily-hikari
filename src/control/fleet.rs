@@ -854,9 +854,12 @@ impl Fleet {
                     // recording it would leave the state directory unprunable forever:
                     // heartbeats can only stamp `spool_zero_at` while `desired_state` is
                     // still `draining`.
+                    // The proof also clears a recorded prune refusal: that marker only
+                    // explained a block which no longer exists.
                     "UPDATE control.core_instances SET state = 'stopped', \
                      desired_state = 'retired', weight = 0, updated_at = $2, \
                      spool_zero_at = COALESCE(spool_zero_at, $2) \
+                     cleanup_blocked_at = NULL \
                      WHERE instance_id = $1",
                 )
                 .bind(&current.instance_id)
@@ -1108,6 +1111,8 @@ impl Fleet {
                          inflight = CASE WHEN $4 = 'stopped' THEN 0 ELSE inflight END, \
                          spool_zero_at = CASE WHEN $6 THEN COALESCE(spool_zero_at, $5) \
                                               ELSE spool_zero_at END \
+                         cleanup_blocked_at = CASE WHEN $6 THEN NULL \
+                                              ELSE cleanup_blocked_at END \
                          WHERE instance_id = $1",
                     )
                     .bind(&row.instance_id)

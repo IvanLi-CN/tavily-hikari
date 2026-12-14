@@ -62,6 +62,23 @@ function instances(): Record<string, unknown>[] {
 	demoInstances ??= [
 		instance("a1", "1.3.2", 50, "running"),
 		instance("b2", "1.4.0", 50, "running", { deploymentId: "dep-demo0001" }),
+		// A retired instance the prune refused: the row keeps the reason the server
+		// recorded, and the missing heartbeat keeps the action blocked as it would be
+		// against a real control plane.
+		instance("c3", "1.3.2", 0, "stopped", {
+			desiredState: "retired",
+			drainingStartedAt: now() - 1800,
+			lastHeartbeatAt: null,
+			cleanupBlockedAt: now() - 900,
+			spool: {
+				instanceId: "c3",
+				attached: false,
+				bytes: 0,
+				unackedEvents: 0,
+				droppedTotal: 0,
+				oldestUnackedAt: null,
+			},
+		}),
 	];
 	return demoInstances;
 }

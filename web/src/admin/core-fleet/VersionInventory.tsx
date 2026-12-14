@@ -416,6 +416,11 @@ export default function VersionInventory({
 																	{hasSpoolDrainProof(instance)
 																		? "已取得"
 																		: "缺少排水后清零证明"}
+																{instance.cleanupBlockedAt != null ? (
+																	<span className="core-fleet-proof-note">
+																		清理被拒于 {formatTime(instance.cleanupBlockedAt)}
+																	</span>
+																) : null}
 																</dd>
 															</div>
 														</dl>
