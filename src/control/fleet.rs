@@ -858,7 +858,7 @@ impl Fleet {
                     // explained a block which no longer exists.
                     "UPDATE control.core_instances SET state = 'stopped', \
                      desired_state = 'retired', weight = 0, updated_at = $2, \
-                     spool_zero_at = COALESCE(spool_zero_at, $2) \
+                     spool_zero_at = COALESCE(spool_zero_at, $2), \
                      cleanup_blocked_at = NULL \
                      WHERE instance_id = $1",
                 )
@@ -1110,7 +1110,7 @@ impl Fleet {
                          state = $4, updated_at = $5, \
                          inflight = CASE WHEN $4 = 'stopped' THEN 0 ELSE inflight END, \
                          spool_zero_at = CASE WHEN $6 THEN COALESCE(spool_zero_at, $5) \
-                                              ELSE spool_zero_at END \
+                                              ELSE spool_zero_at END, \
                          cleanup_blocked_at = CASE WHEN $6 THEN NULL \
                                               ELSE cleanup_blocked_at END \
                          WHERE instance_id = $1",

@@ -1481,7 +1481,7 @@ async fn the_staged_cutover_walks_every_stage_and_drains_the_source() {
     // would hold the cutover until the warm-up timeout and then fail it.
     sqlx::query(
         "UPDATE control.core_instances SET desired_state = 'draining', state = 'stopped', \
-         weight = 0, draining_started_at = $2 WHERE instance_id = '0.2.0-a'",
+         weight = 0, draining_started_at = $1 WHERE instance_id = '0.2.0-a'",
     )
     .bind(now_ts())
     .execute(&pool)
