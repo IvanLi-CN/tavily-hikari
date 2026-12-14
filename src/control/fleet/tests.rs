@@ -591,7 +591,10 @@ async fn fleet_manages_weights_drain_rollback_and_prune_with_fake_providers() {
         }
     }
     sqlx::query(
-        "UPDATE control.core_instances SET state = 'stopped', weight = 0, updated_at = 0 \
+        // Retired plus a recorded heartbeat is what the prune demands as proof: the row
+        // must show a deliberate stop and one acknowledged, empty spool report.
+        "UPDATE control.core_instances SET state = 'stopped', desired_state = 'retired', \
+         weight = 0, updated_at = 0, last_heartbeat = 1_796_428_800 \
          WHERE instance_id = $1",
     )
     .bind(&victim)
@@ -1178,10 +1181,25 @@ async fn forced_drain_requires_a_reason() {
         DockerClient::from_host(&docker.endpoint).expect("docker client"),
         CaddyClient::new(caddy.socket.clone(), base_config),
     );
+    fleet
+        .register_release(ReleaseRequest {
+            version: "0.2.0".to_string(),
+            image: "hikari:0.2.0".to_string(),
+            image_digest: None,
+            protocol_min: default_protocol(),
+            protocol_max: default_protocol(),
+            config_schema_min: default_schema(),
+            config_schema_max: default_schema(),
+            features: Vec::new(),
+            build: None,
+        })
+        .await
+        .expect("register release");
+    // Seeded once so the request can only fail on the reason: an absent instance would
+    // fail with a different code and the guard would go untested. A rejected request
+    // changes nothing, so the same row serves every case.
+    insert_stopped_instance(&pool, "0.2.0-a", "0.2.0", "active", None, None).await;
     for reason in [None, Some(""), Some("   ")] {
-        // Seeded so the request can only fail on the reason: an absent instance would fail
-        // with a different code and the guard would go untested.
-        insert_stopped_instance(&pool, "0.2.0-a", "0.2.0", "active", None, None).await;
         let error = fleet
             .drain(DrainRequest {
                 instance_id: "0.2.0-a".to_string(),
@@ -1426,6 +1444,9 @@ async fn the_staged_cutover_walks_every_stage_and_drains_the_source() {
         Some("172.31.240.20:8787"),
     )
     .await;
+    // The deployment row owns the cutover, so the instances it placed cannot exist
+    // before it: the registry column is a foreign key.
+    insert_deployment(&pool, "dep-staged", "0.1.0", "0.2.0", "warming").await;
     // One replica is still warming, the other is already serving.
     insert_instance(
         &pool,
@@ -1449,7 +1470,6 @@ async fn the_staged_cutover_walks_every_stage_and_drains_the_source() {
         Some("172.31.240.11:8787"),
     )
     .await;
-    insert_deployment(&pool, "dep-staged", "0.1.0", "0.2.0", "warming").await;
 
     assert_eq!(
         tick(&fleet).await,
