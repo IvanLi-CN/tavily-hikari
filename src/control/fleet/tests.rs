@@ -644,6 +644,111 @@ async fn fleet_manages_weights_drain_rollback_and_prune_with_fake_providers() {
 
     pool.close().await;
 }
+
+/// A zero the core reported before the drain opened is a serving-phase reading, not proof.
+///
+/// The window is what makes the counter an observation: without it a hung core that was
+/// empty an hour before the drain would hand prune a proof the registry never received.
+#[test]
+fn a_zero_from_before_the_drain_window_is_not_a_drain_observation() {
+    let mut row = instance_row("inst-a", "1.0.0", "draining");
+    row.draining_started_at = Some(2_000);
+    assert!(!zero_observed_after_drain(&row, 1_999));
+    assert!(zero_observed_after_drain(&row, 2_000));
+    // A row with no window predates the drain timeline; its counters belong to another
+    // phase and cannot be read as an observation either.
+    row.draining_started_at = None;
+    assert!(!zero_observed_after_drain(&row, 5_000));
+}
+
+/// Auto-advance ends only by failure, a timeout, or an explicit rollback. A warm-up that
+/// never finishes has to terminalize the record and put the source back in front of the
+/// pool, or the site stays on a half-placed version forever.
+#[tokio::test]
+async fn a_warm_up_that_never_finishes_fails_the_deployment_and_restores_the_source() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let docker = start_fake_docker().await;
+    let caddy = start_fake_caddy().await;
+    let state_root = tempfile::tempdir().expect("state root");
+    let base_config = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ops/caddy/bootstrap.json");
+    let fleet = Fleet::for_tests(
+        pool.clone(),
+        fleet_config(state_root.path().to_path_buf()),
+        DockerClient::from_host(&docker.endpoint).expect("docker client"),
+        CaddyClient::new(caddy.socket.clone(), base_config),
+    );
+    for version in ["0.1.0", "0.2.0"] {
+        fleet
+            .register_release(ReleaseRequest {
+                version: version.to_string(),
+                image: format!("hikari:{version}"),
+                image_digest: None,
+                protocol_min: default_protocol(),
+                protocol_max: default_protocol(),
+                config_schema_min: default_schema(),
+                config_schema_max: default_schema(),
+                features: Vec::new(),
+                build: None,
+            })
+            .await
+            .expect("register release");
+    }
+    insert_instance(
+        &pool,
+        "0.1.0-a",
+        "0.1.0",
+        None,
+        "active",
+        100,
+        "running",
+        Some("172.31.240.20:8787"),
+    )
+    .await;
+    insert_deployment(&pool, "dep-warm", "0.1.0", "0.2.0", "warming").await;
+    // The target never leaves `created`: it can never report ready.
+    insert_instance(
+        &pool,
+        "0.2.0-a",
+        "0.2.0",
+        Some("dep-warm"),
+        "active",
+        0,
+        "created",
+        Some("172.31.240.10:8787"),
+    )
+    .await;
+    // Age the record past the warm-up window instead of waiting it out.
+    sqlx::query("UPDATE control.core_deployments SET created_at = $2 WHERE deployment_id = $1")
+        .bind("dep-warm")
+        .bind(now_ts() - 100_000)
+        .execute(&pool)
+        .await
+        .expect("age the deployment");
+
+    let (outcome, reason) = tick(&fleet).await;
+    assert_eq!(
+        outcome, "failed",
+        "a warm-up that never finishes must terminalize the record"
+    );
+    assert!(
+        reason.contains("warm-up timeout"),
+        "unexpected failure reason: {reason}"
+    );
+    assert_eq!(
+        instance_weight(&pool, "0.1.0-a").await,
+        100,
+        "the source must own the pool again"
+    );
+    assert_eq!(
+        instance_weight(&pool, "0.2.0-a").await,
+        0,
+        "the version that never warmed up must not keep a share"
+    );
+
+    pool.close().await;
+}
 fn instance_row(instance_id: &str, version: &str, desired_state: &str) -> InstanceRow {
     InstanceRow {
         instance_id: instance_id.to_string(),

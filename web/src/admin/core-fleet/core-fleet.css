@@ -306,6 +306,12 @@
 	margin-inline-start: auto;
 }
 
+/* A blocked action stays focusable so its reason is reachable without a mouse. */
+.core-fleet-actions .core-fleet-action-blocked {
+	opacity: 0.5;
+	cursor: not-allowed;
+}
+
 .core-fleet-pager {
 	display: flex;
 	align-items: center;

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { StatusBadge } from "../../components/StatusBadge";
 import { Alert, AlertDescription, AlertTitle } from "../../components/ui/alert";
 import { Button } from "../../components/ui/button";
@@ -124,6 +124,9 @@ export default function CoreDeploymentsPage({
 	const [page, setPage] = useState(1);
 	const [pending, setPending] = useState<string | null>(null);
 	const [confirming, setConfirming] = useState<string | null>(null);
+	// The confirm pair replaces the trigger, so the button that opened it is gone by the
+	// time the request settles; keep it to return focus instead of dropping to the body.
+	const rollbackTrigger = useRef<HTMLButtonElement | null>(null);
 	const [receipt, setReceipt] = useState<string | null>(null);
 	const [failure, setFailure] = useState<string | null>(null);
 
@@ -140,6 +143,7 @@ export default function CoreDeploymentsPage({
 		} finally {
 			setPending(null);
 			setConfirming(null);
+			queueMicrotask(() => rollbackTrigger.current?.focus());
 		}
 	}
 
@@ -160,46 +164,69 @@ export default function CoreDeploymentsPage({
 		if (page > pageCount) setPage(pageCount);
 	}, [page, pageCount]);
 
-	const visible = deployments.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+	// Clamp in render: a deployment ageing out shrinks the list, and one commit must not
+	// paint an empty page under a page number that no longer exists.
+	const currentPage = Math.min(page, pageCount);
+	const visible = deployments.slice(
+		(currentPage - 1) * PAGE_SIZE,
+		currentPage * PAGE_SIZE,
+	);
+
+	// Every branch keeps the way back to the kernel page open: the unavailable case is
+	// exactly the one where an operator cannot find it any other way.
+	const header = (
+		<header className="core-fleet-header">
+			<p className="muted">按创建时间倒序，仅保留最近 100 条部署记录。</p>
+			<Button
+				variant="secondary"
+				size="sm"
+				onClick={() => onNavigate(systemSettingsCorePath("instances"))}
+			>
+				返回内核
+			</Button>
+		</header>
+	);
 
 	if (snapshot.loading && !snapshot.data) {
-		return <p className="muted">正在加载部署记录…</p>;
+		return (
+			<div className="core-fleet-page">
+				{header}
+				<p className="muted">正在加载部署记录…</p>
+			</div>
+		);
 	}
 	if (snapshot.error && !snapshot.data) {
 		return (
-			<Alert variant="destructive">
-				<AlertTitle>部署记录加载失败</AlertTitle>
-				<AlertDescription>{coreError(snapshot.error)}</AlertDescription>
-				<Button variant="secondary" size="sm" onClick={snapshot.reload}>
-					重试
-				</Button>
-			</Alert>
+			<div className="core-fleet-page">
+				{header}
+				<Alert variant="destructive">
+					<AlertTitle>部署记录加载失败</AlertTitle>
+					<AlertDescription>{coreError(snapshot.error)}</AlertDescription>
+					<Button variant="secondary" size="sm" onClick={snapshot.reload}>
+						重试
+					</Button>
+				</Alert>
+			</div>
 		);
 	}
 	if (snapshot.data && !snapshot.data.fleetAvailable) {
 		return (
-			<div className="surface panel core-fleet-unavailable">
-				<h2>当前角色不支持内核运维</h2>
-				<p className="muted">
-					控制面没有配置核心实例编排能力。请以 control 角色启动，并配置 Docker
-					与 Caddy 的连接。
-				</p>
+			<div className="core-fleet-page">
+				{header}
+				<div className="surface panel core-fleet-unavailable">
+					<h2>当前角色不支持内核运维</h2>
+					<p className="muted">
+						控制面没有配置核心实例编排能力。请以 control 角色启动，并配置 Docker
+						与 Caddy 的连接。
+					</p>
+				</div>
 			</div>
 		);
 	}
 
 	return (
 		<div className="core-fleet-page">
-			<header className="core-fleet-header">
-				<p className="muted">按创建时间倒序，仅保留最近 100 条部署记录。</p>
-				<Button
-					variant="secondary"
-					size="sm"
-					onClick={() => onNavigate(systemSettingsCorePath("instances"))}
-				>
-					返回内核
-				</Button>
-			</header>
+			{header}
 
 			{snapshot.error ? (
 				<p className="muted core-fleet-summary-hint">
@@ -315,6 +342,7 @@ export default function CoreDeploymentsPage({
 														<Button
 															size="sm"
 															variant="ghost"
+															disabled={pending !== null}
 															onClick={() => setConfirming(null)}
 														>
 															取消
@@ -324,7 +352,10 @@ export default function CoreDeploymentsPage({
 													<Button
 														size="sm"
 														variant="secondary"
-														onClick={() => setConfirming(deployment.id)}
+														onClick={(event) => {
+															rollbackTrigger.current = event.currentTarget;
+															setConfirming(deployment.id);
+														}}
 													>
 														回滚
 													</Button>
@@ -346,7 +377,7 @@ export default function CoreDeploymentsPage({
 									上一页
 								</Button>
 								<span className="muted">
-									第 {page} / {pageCount} 页
+									第 {currentPage} / {pageCount} 页
 								</span>
 								<Button
 									size="sm"

@@ -38,23 +38,23 @@ export const coreStatusLabels: Record<CoreStatus, string> = {
 	historical: "历史",
 };
 
+/** Tone per status. A new status must be given one here, or it will not compile. */
+const tones: Record<CoreStatus, CoreStatusTone> = {
+	failed: "error",
+	rolling_back: "warning",
+	rolled_back: "warning",
+	draining: "warning",
+	warming: "warning",
+	serving: "success",
+	ready: "info",
+	shifting: "info",
+	stopped: "neutral",
+	unused: "neutral",
+	historical: "neutral",
+};
+
 export function coreStatusTone(status: CoreStatus): CoreStatusTone {
-	switch (status) {
-		case "failed":
-			return "error";
-		case "rolling_back":
-		case "rolled_back":
-		case "draining":
-		case "warming":
-			return "warning";
-		case "serving":
-			return "success";
-		case "ready":
-		case "shifting":
-			return "info";
-		default:
-			return "neutral";
-	}
+	return tones[status];
 }
 
 const terminalDeploymentStates: Record<string, true> = {
@@ -76,6 +76,7 @@ const stoppedContainerStates: Record<string, true> = {
 };
 /** Container states the engine reports for a process that is no longer up. */
 const notRunningContainerStates: Record<string, true> = {
+	created: true,
 	dead: true,
 	stopped: true,
 	exited: true,
@@ -90,7 +91,9 @@ const notRunningContainerStates: Record<string, true> = {
  * that must be reported as failed rather than as history.
  */
 export function isCrashed(instance: CoreInstance): boolean {
-	if (instance.state === "dead") return true;
+	// A retired instance is meant to be down: reporting it as a crash would keep the
+	// version red forever after a normal retire.
+	if (instance.state === "dead" && instance.desiredState !== "retired") return true;
 	return (
 		instance.desiredState === "active" &&
 		notRunningContainerStates[instance.state] === true
@@ -224,9 +227,10 @@ export function pruneBlock(instance: CoreInstance): string | undefined {
 	if (instance.inflight > 0) {
 		return `实例仍有 ${instance.inflight} 个在途请求。`;
 	}
-	// The server only deletes an instance it deliberately took out of rotation: a replica
-	// that crashed (`active`, stored as `stopped`) is never prunable however clean its
-	// counters look, and offering the action would only earn a `retained` receipt.
+	// The server's recorded-acknowledgement path (`final_heartbeat_ack_proves_drained`)
+	// only accepts a row it deliberately took out of rotation: a replica that crashed
+	// (`active`, stored as `stopped`) is never prunable however clean its counters look,
+	// and offering the action would only earn a `retained` receipt.
 	if (instance.desiredState !== "draining" && instance.desiredState !== "retired") {
 		return "仅可清理已排水或已退役的实例。";
 	}

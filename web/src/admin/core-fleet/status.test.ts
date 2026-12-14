@@ -319,6 +319,73 @@ describe("spool drain proof", () => {
 	});
 });
 
+describe("coreStatusForVersion transitions the table names", () => {
+	it("reports the target as rolling back while the restore is in flight", () => {
+		expect(
+			coreStatusForVersion({
+				version: "1.0.0",
+				instances: [instance({ weight: 0 })],
+				deployments: [deployment({ state: "rolling_back" })],
+			}),
+		).toBe("rolling_back");
+	});
+
+	it("reports a rolled-back target as rolled back once it holds no weight", () => {
+		expect(
+			coreStatusForVersion({
+				version: "1.0.0",
+				instances: [instance({ weight: 0 })],
+				deployments: [deployment({ state: "rolled_back" })],
+			}),
+		).toBe("rolled_back");
+	});
+
+	it("reports a warmed target at weight zero as ready to shift", () => {
+		expect(
+			coreStatusForVersion({
+				version: "1.0.0",
+				instances: [instance({ weight: 0 })],
+				deployments: [deployment({ state: "ready" })],
+			}),
+		).toBe("ready");
+	});
+
+	it("prefers the open deployment over a newer terminal one", () => {
+		// A finished cutover of another pair must not hide the rollout still running.
+		const deployments = [
+			deployment({ id: "dep-open", state: "shifting", createdAt: 100 }),
+			deployment({
+				id: "dep-done",
+				state: "completed",
+				createdAt: 200,
+				fromVersion: "1.0.0",
+				toVersion: "1.1.0",
+			}),
+		];
+		expect(
+			coreStatusForVersion({
+				version: "1.0.0",
+				instances: [instance({ weight: 50 })],
+				deployments,
+			}),
+		).toBe("shifting");
+	});
+
+	it("falls back to the newest terminal deployment when none is open", () => {
+		const deployments = [
+			deployment({ id: "dep-old", state: "rolled_back", createdAt: 100 }),
+			deployment({ id: "dep-new", state: "failed", createdAt: 200 }),
+		];
+		expect(
+			coreStatusForVersion({
+				version: "1.0.0",
+				instances: [instance({ weight: 0 })],
+				deployments,
+			}),
+		).toBe("failed");
+	});
+});
+
 describe("version ordering and weights", () => {
 	it("orders versions numerically, not lexically", () => {
 		const ordered = ["0.9.0", "0.10.0", "0.2.0"].sort(compareVersionsDesc);
@@ -336,5 +403,22 @@ describe("version ordering and weights", () => {
 		expect(shares.get("1.0.0")).toBeCloseTo(0.3);
 		expect(shares.get("0.9.0")).toBeCloseTo(0.7);
 		expect(shares.get("0.8.0")).toBeUndefined();
+	});
+
+	it("returns no share for an empty or all-zero pool", () => {
+		expect(weightShares([]).size).toBe(0);
+		expect(weightShares([instance({ weight: 0 })]).size).toBe(0);
+	});
+
+	it("sums a version's replicas into its pool share", () => {
+		// The engine spreads a version's stage share across that version's replicas, so a
+		// version's pool share is the sum of its replicas, not the largest one.
+		const shares = weightShares([
+			instance({ id: "a", version: "1.0.0", weight: 25 }),
+			instance({ id: "b", version: "1.0.0", weight: 25 }),
+			instance({ id: "c", version: "0.9.0", weight: 50 }),
+		]);
+		expect(shares.get("1.0.0")).toBeCloseTo(0.5);
+		expect(shares.get("0.9.0")).toBeCloseTo(0.5);
 	});
 });

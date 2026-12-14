@@ -4,7 +4,14 @@ status: accepted
 
 # 核心部署是有 ID 的编排实体
 
-控制面原本只有一次性的实例放置（`/fleet/deploy`）与手工权重设置（`/fleet/weights`）：一次灰度切流只能由操作者记住自己刚才把权重改成了什么，事后无法回答“这次部署现在到哪一阶段、下一阶段权重是多少、卡在什么上”。我们新增 `control.core_deployments` 表，把一次平滑切流建模为有 ID、有状态机、可续可回滚的编排记录。
+把一次平滑切流建模为有 ID、有状态机、可续可回滚的编排记录。
+
+## Decision
+
+`control.core_deployments` 保存来源/目标版本、状态机状态、`stage`、`stage_not_before`、
+`target_weights`、`next_weights`、`weight_history`、`reason` 与错误文本，部署记录保留最近
+100 条；实例行新增 `deployment_id` 关联。`stage` 与 `stage_not_before` 是阶段时间线的
+唯一来源：没有它们只能从权重变化里反推“下一阶段是什么、还要等多久”。
 
 ## Considered Options
 

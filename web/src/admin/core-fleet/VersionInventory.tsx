@@ -224,6 +224,7 @@ export default function VersionInventory({
 						const alreadyActive = mine.some(
 							(instance) => instance.desiredState === "active",
 						);
+						const deployBlocked = openDeployment !== null || alreadyActive;
 						const status = coreStatusForVersion({
 							version,
 							instances,
@@ -322,8 +323,8 @@ export default function VersionInventory({
 												// The control plane rejects a second cutover to a version that still
 												// owns active replicas, whatever their weight: a version left at
 												// weight zero by a failed warm-up is refused too, so the button must
-												// follow the routing intent rather than the weight.
-												disabled={openDeployment !== null || alreadyActive}
+												aria-disabled={deployBlocked}
+												className={deployBlocked ? "core-fleet-action-blocked" : undefined}
 												title={
 													openDeployment
 														? "已有部署正在进行。"
@@ -331,12 +332,13 @@ export default function VersionInventory({
 															? "该版本仍有活跃实例。"
 															: undefined
 												}
-												onClick={(event) =>
+												onClick={(event) => {
+													if (deployBlocked) return;
 													onAction(
 														{ kind: "deploy", version },
 														event.currentTarget,
-													)
-												}
+													);
+												}}
 											>
 												开始部署
 											</Button>
@@ -433,13 +435,15 @@ export default function VersionInventory({
 																		? undefined
 																		: "实例已不能排水。"
 																}
-																disabled={!isDrainable(instance)}
-																onClick={(event) =>
+																aria-disabled={!isDrainable(instance)}
+																className={!isDrainable(instance) ? "core-fleet-action-blocked" : undefined}
+																onClick={(event) => {
+																	if (!isDrainable(instance)) return;
 																	onAction(
 																		{ kind: "drain", instance },
 																		event.currentTarget,
-																	)
-																}
+																	);
+																}}
 															>
 																排水
 															</Button>
@@ -448,32 +452,36 @@ export default function VersionInventory({
 																variant="secondary"
 																// `draining` is a desired state, never a container state: gating on
 																// `state` left the button permanently unreachable.
-																disabled={instance.desiredState !== "draining"}
+																aria-disabled={instance.desiredState !== "draining"}
+															className={instance.desiredState !== "draining" ? "core-fleet-action-blocked" : undefined}
 																title={
 																	instance.desiredState !== "draining"
 																		? "实例已不在排水状态。"
 																		: undefined
 																}
-																onClick={(event) =>
+															onClick={(event) => {
+																if (instance.desiredState !== "draining") return;
 																	onAction(
 																		{ kind: "force", instance },
 																		event.currentTarget,
-																	)
-																}
+																);
+															}}
 															>
 																强制排水
 															</Button>
 															<Button
 																size="sm"
 																variant="secondary"
-																disabled={Boolean(pruned)}
+																aria-disabled={Boolean(pruned)}
+																className={pruned ? "core-fleet-action-blocked" : undefined}
 																title={pruned}
-																onClick={(event) =>
+																onClick={(event) => {
+																if (pruned) return;
 																	onAction(
 																		{ kind: "prune", instance },
 																		event.currentTarget,
-																	)
-																}
+																);
+																}}
 															>
 																清理
 															</Button>

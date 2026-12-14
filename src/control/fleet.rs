@@ -840,7 +840,14 @@ impl Fleet {
         let grace_secs = request.grace_secs.clamp(0, 300);
         for _ in 0..120 {
             let current = self.load_instance(&request.instance_id).await?;
-            if current.inflight == 0 && current.spool_unacked == 0 {
+            // A zero is only evidence of a drained spool when the core reported it inside
+            // the drain window. The counters a serving core sent before `retire` zeroed its
+            // weight say nothing about what it still held when the drain began, and stopping
+            // on those would hand prune a proof the registry never received.
+            let observed_after_drain = current
+                .last_heartbeat
+                .is_some_and(|ts| zero_observed_after_drain(&current, ts));
+            if current.inflight == 0 && current.spool_unacked == 0 && observed_after_drain {
                 if let Some(runtime_ref) = current.runtime_ref.as_deref()
                     && let Err(error) = self.docker.stop(runtime_ref, grace_secs).await
                 {
@@ -872,7 +879,7 @@ impl Fleet {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         Err(ControlError::conflict(
-            "instance still has in-flight requests or unacked spool events",
+            "instance still has in-flight requests, unacked spool events, or no heartbeat since the drain began",
         ))
     }
 
@@ -881,6 +888,15 @@ impl Fleet {
         request: RollbackRequest,
     ) -> Result<Vec<InstanceRow>, ControlError> {
         let _gate = self.gate.lock().await;
+        // A deployment owns the weight vector while it is open, so a manual rollback now
+        // would be silently reverted by the next stage. Make the operator finish the
+        // rollout through the deployment's own rollback instead.
+        if let Some(open) = self.open_deployment().await? {
+            return Err(ControlError::conflict(format!(
+                "deployment {} is still {}; roll it back through the console",
+                open.deployment_id, open.state
+            )));
+        }
         let target: Vec<String> = sqlx::query_scalar(
             "SELECT instance_id FROM control.core_instances \
              WHERE version = $1 AND desired_state = 'active' ORDER BY instance_id",
@@ -1076,6 +1092,9 @@ impl Fleet {
                 // only an observation if the core reported it recently: a stale heartbeat
                 // says nothing about what the spool held at stop time, and prune must never
                 // be handed a proof the registry did not receive.
+                // A zero the core reported before the drain opened belongs to the serving
+                // phase and cannot stand in for the drain, so the observation also has to
+                // postdate `draining_started_at`.
                 let mut stop_records_zero = false;
                 if drained && state == "running" {
                     match self.docker.stop(&container.id, 30).await {
@@ -1084,6 +1103,7 @@ impl Fleet {
                             stop_records_zero = row.spool_unacked == 0
                                 && row.last_heartbeat.is_some_and(|ts| {
                                     now.saturating_sub(ts) <= HEARTBEAT_STALE_SECS
+                                        && zero_observed_after_drain(&row, ts)
                                 });
                         }
                         Err(error) => warn!(
@@ -2006,6 +2026,15 @@ fn final_heartbeat_ack_proves_drained(row: &InstanceRow) -> bool {
     // unprunable. A serving row is never an acknowledgement, whatever columns it carries.
     let deliberate = matches!(row.desired_state.as_str(), "retired" | "draining");
     deliberate && row.last_heartbeat.is_some() && drain_proof_satisfied(row)
+}
+
+/// Whether a heartbeat arrived inside this instance's drain window.
+///
+/// A heartbeat only observes the drain when it arrived inside the window: the counters a
+/// serving core sent before the drain say nothing about what it still held at stop time.
+fn zero_observed_after_drain(row: &InstanceRow, heartbeat: i64) -> bool {
+    row.draining_started_at
+        .is_some_and(|started| heartbeat >= started)
 }
 
 /// Whether the registry recorded a spool zero *after* this instance entered draining.

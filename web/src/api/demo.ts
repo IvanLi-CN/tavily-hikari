@@ -1973,7 +1973,7 @@ async function demoFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
 async function handleDemoRoute(url: URL, method: string, init?: RequestInit): Promise<Response> {
   const path = url.pathname
   if (path === '/health') return jsonResponse({ ok: true, mode: 'demo' })
-  const coreResponse = handleDemoCoreRoute(path, init)
+  const coreResponse = handleDemoCoreRoute(path, method, init)
   if (coreResponse) return coreResponse
   if (path === '/mcp') return handleMcpDemo(init)
 

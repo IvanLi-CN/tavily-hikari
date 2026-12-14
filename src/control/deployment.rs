@@ -304,6 +304,18 @@ impl Fleet {
             )));
         }
         let from_version = serving_version(&active_instances);
+        // Every stage rebuilds the pool from the target and the recorded source alone, so a
+        // third version still holding weight would sit outside the vector: Caddy would serve
+        // it beside a cutover whose own report sums to 100. Require a converged pool first.
+        if let Some(other) = active_instances
+            .iter()
+            .find(|row| row.weight > 0 && from_version.as_deref() != Some(row.version.as_str()))
+        {
+            return Err(ControlError::conflict(format!(
+                "core version {} still holds {} of the pool; converge the weights before deploying",
+                other.version, other.weight
+            )));
+        }
         let now = now_ts();
         let deployment_id = format!("{DEPLOYMENT_ID_PREFIX}{}", nanoid::nanoid!(10));
         // Persist the record before any container exists: a placement failure must land on
@@ -492,11 +504,17 @@ impl Fleet {
         // The final stage drains the source, so a restore built only from `active` rows
         // would put every replica at zero and load an empty pool. Reactivate the version
         // that should serve before reading the rows back.
-        if let Some(version) = source.as_deref() {
-            self.reactivate_version(version).await?;
+        let mut serving_version = source.clone();
+        if let Some(version) = source.as_deref()
+            && self.reactivate_version(version).await? == 0
+        {
+            // The version that should own the pool has no replica left to serve. Loading
+            // its all-zero route would take the site down while the deployment's own
+            // replicas are still running, so the share goes to the version it placed.
+            serving_version = Some(row.to_version.clone());
         }
         let instances = self.list_instances().await?;
-        let weights = restore_weights(&instances, source.as_deref());
+        let weights = restore_weights(&instances, serving_version.as_deref());
         self.set_weights_locked(WeightsRequest { weights })
             .await
             .map(|_| ())
@@ -1023,7 +1041,18 @@ impl Fleet {
         };
         // Rollback almost always runs while the source is draining, so the source has to be
         // put back into rotation before the restore vector is built.
-        self.reactivate_version(from_version).await?;
+        if self.reactivate_version(from_version).await? == 0 {
+            // Rolling back to a version with no running replica cannot do what the operator
+            // asked, and the all-zero vector it would produce takes the whole pool down.
+            self.fail_deployment(
+                deployment_id,
+                "the previous version has no replica able to take traffic",
+            )
+            .await?;
+            return Err(ControlError::conflict(
+                "the previous version has no replica able to take traffic",
+            ));
+        }
         let instances = self.list_instances().await?;
         let weights = restore_weights(&instances, Some(from_version));
         if let Err(error) = self

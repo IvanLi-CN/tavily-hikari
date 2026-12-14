@@ -28,7 +28,7 @@ Interfaces:
 - `/admin/system-settings/core/instances`：内核页默认 tab（`部署进度`），只渲染 `Deployment summary` 与进入部署记录页的链接。
 - `/admin/system-settings/core/inventory`：`核心实例与版本` tab，只渲染 `Version inventory`。
 - `/admin/system-settings/core/deployments`：部署记录二级页；只从部署进度摘要进入，不进入 tab 条。
-- `GET /api/admin/core`：返回 `versions`、`instances`、`deployments`、`spool`、`fleetAvailable` 的合并只读快照。
+  -- `GET /api/admin/core`：返回 `versions`、`instances`、`deployments`、`spool`、`fleetAvailable` 的合并只读快照，并 MUST 附带 `openDeployment`（进行中部署或 `null`）、`deploymentPolicy`（阶段、最短停留与超时）与 `servingVersion`：阻塞原因与阶段展示都依赖它们，缺一个就只能在浏览器里重新推断状态机。
 - `GET /api/admin/core/traffic?minutes=15`：按完成时间返回每个核心版本的完成请求数时间桶，桶宽固定 5 秒。
 - `POST /api/admin/core/versions`、`POST /api/admin/core/versions/:version/pull`：登记版本与拉取镜像。
 - `POST /api/admin/core/deploy`：创建 `Core deployment`，实例以权重 0 入池。
@@ -91,7 +91,7 @@ Interfaces:
 - 控制面 MUST 按阶段自动推进权重：发起部署本身就是操作者的决策，不提供停在 `ready` 的人工闸门。需要中止时使用回滚，而不是冻结阶段。
 - `pending`/`warming`/`ready`/`shifting` 超过超时阈值 MUST 进入 `failed`；失败由超时、明确的启动/健康检查错误，或无法计算/应用权重表触发。`pending` 尚未写入实例行、目标为空本身 MUST NOT 被当作失败。排水阶段 MUST 有截止时间。
 - 部署进入 `failed` 时 MUST 把该部署放置的实例权重归零，并把流量交回来源版本，避免失败的版本继续承接流量；即使失败发生在来源版本已被置零的最终阶段，MUST 仍先把来源版本重新入池再落终态。
-- 阶段推进 MUST 只在仍有运行中实例的版本之间分配正权重：停止的实例 MUST 显式写 0，而不是从请求中省略。无法让权重表求和为 100 时 MUST 判 `failed`，MUST NOT 写入全零权重表。
+  -- 阶段推进 MUST 只在仍有运行中实例的版本之间分配正权重：停止的实例 MUST 显式写 0，而不是从请求中省略。无法让权重表求和为 100 时 MUST 判 `failed`，MUST NOT 用全零权重表掩盖一次失败的阶段推进；只有全部实例都已停止、没有任何版本能接流时，全零才是正确结果。
 - 同一时刻 MUST 最多存在一条非终态部署；存在非终态部署时新的部署请求 MUST 被拒绝。
 - Inputs：部署请求、阶段推进结果、实例就绪与权重变化、排水结果。
 - Outputs：部署记录、下一阶段权重、权重历史条目、审计事件。
@@ -122,12 +122,12 @@ Interfaces:
 - 内核页与部署记录页合计 MUST 提供 8 个动作：登记版本、拉取镜像、开始部署、排水、强制排水、清理在内核页；切换权重、回滚在部署记录页。
 - 每个动作 MUST 在打开前计算并冻结阻塞原因；被阻塞的按钮 MUST 可聚焦但禁用，并 MUST 可读地说明原因。
 - 阻塞规则 MUST 至少覆盖：无法确认最新状态、存在进行中部署、实例已不存在、实例不可排水、强制排水目标已不在排水状态、部署阶段已更新导致复核失效、清理缺少 spool 清零证明。
-- 清理 MUST 仅在不满足条件的实例被排除时放行。对已记录排水开始时间的实例，排水开始后 MUST 观测到 spool 清零才构成证明，排水前的清零 MUST NOT 替代该证明；没有排水开始时间的存量行以未确认计数为证据，否则它们将永远无法清理。
+- 清理 MUST 逐实例判定：不满足条件的实例保留，不得连带放弃其余实例。对已记录排水开始时间的实例，排水开始后 MUST 观测到 spool 清零才构成证明，排水前的清零 MUST NOT 替代该证明；没有排水开始时间的存量行以未确认计数为证据，否则它们将永远无法清理。
 - 服务端 MUST NOT 在删除注册行后保留状态目录：目录只能通过注册行寻址，孤立的目录既无法重试也无法解释。缺少证明的实例 MUST 整行保留，并 MUST 记录阻塞原因（`cleanup_blocked_at`）供实例行与审计读取。
 - 记录的阻塞原因 MUST 在证明取得后清除，否则实例行会长期说明一个已经不存在的阻塞；清除只发生在取得证明的同一次写入内。
 - 强制排水 MUST 要求填写原因，并 MUST 采用两段式确认：先核对原因，再确认执行。
 - 动作提交中 MUST 禁止关闭对话框与重复提交；提交完成后 MUST 显示服务端回执并刷新列表；关闭后 MUST 把焦点还原到触发按钮。
-- 服务端对缺少清零证明的清理 MUST 返回可识别的冲突错误码；对状态已变化的部署操作 MUST 返回冲突错误。
+- 清理 MUST 按实例返回 `pruned` / `retained` 结果并以 200 应答：缺少证明或状态不满足的实例整行保留，MUST 在回执中连同原因一并列出，而不是整批拒绝。对状态已变化的部署操作 MUST 返回冲突错误。
 - Inputs：动作类型、目标版本/部署/实例、当前快照、表单输入。
 - Outputs：执行或拒绝、回执文本、刷新后的列表。
 
@@ -152,7 +152,8 @@ Interfaces:
 ### REQ-CF-012：术语与文案一致性
 
 - UI MUST 使用本文术语：核心版本、核心实例、核心部署、活跃版本、不活跃版本、部署进度、核心实例与版本。
-- MUST NOT 用“内核版本”指代整个合并区域。
+  -- MUST NOT 用“内核版本”指代整个合并区域。
+- `REQ-CF-009` 已随数据面设置一并撤除，编号不复用。
 - 既有 `Core database` 词条与“核心进程”语义冲突时，界面文案 MUST 使用“核心实例/数据面核心”表述，MUST NOT 使用“内核库”之类组合。
 - Inputs：导航、tab 标签、区域标题、表头、空态与确认文案。
 - Outputs：一致的用户可见术语。
@@ -171,19 +172,19 @@ Interfaces:
 
 ### 复合状态列表（按优先级从上到下）
 
-| #  | 状态           | chip   | 适用角色        | 判定                                                                                                                                                                                          |
-| -- | -------------- | ------ | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1  | `failed`       | 失败   | any             | 相关部署为 `failed` 且版本是 target；或存在至少一个实例、该版本 `desired_state` 为 `active` 或 `draining`、且全部实例容器状态不属于 `running`。来源版本在排水期崩溃 MUST 报失败，不得归入历史 |
-| 2  | `rolling_back` | 回滚中 | target / source | 相关部署为 `rolling_back`                                                                                                                                                                     |
-| 3  | `rolled_back`  | 已回滚 | target          | 最近相关部署为 `rolled_back`，且该版本没有正权重实例                                                                                                                                          |
-| 4  | `draining`     | 排水中 | source / 无部署 | 相关部署为 `draining_old` 且版本是 source；或没有正权重实例且存在 `desired_state` 为 `draining` 且容器状态仍为 `running` 的实例。容器已停止的实例不再算作排水中，交由状态 9 处理              |
-| 5  | `warming`      | 预热中 | target          | 相关部署为 `pending` / `warming` 且版本是 target                                                                                                                                              |
-| 6  | `ready`        | 待切换 | target          | 相关部署为 `ready`，版本是 target，且没有正权重实例                                                                                                                                           |
-| 7  | `shifting`     | 切换中 | target / source | 相关部署为 `shifting`，且版本是 target 或 source                                                                                                                                              |
-| 8  | `serving`      | 接流中 | any             | 存在正权重实例                                                                                                                                                                                |
-| 9  | `stopped`      | 已停止 | any             | 存在至少一个实例，没有正权重实例，且全部实例容器状态属于 `stopped` / `exited` / `created`                                                                                                     |
-| 10 | `unused`       | 未部署 | any             | 该版本没有任何实例，且没有任何涉及该版本的部署记录。清理过的版本落在状态 11                                                                                                                   |
-| 11 | `historical`   | 历史   | any             | 未命中以上状态（包括未知后端值）                                                                                                                                                              |
+| #  | 状态           | chip   | 适用角色        | 判定                                                                                                                                                                                                                                                                                       |
+| -- | -------------- | ------ | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1  | `failed`       | 失败   | any             | 相关部署为 `failed` 且版本是 target；或存在至少一个实例且全部实例容器状态为 `dead`（`retired` 行除外）；或该版本 `desired_state` 为 `active` 且全部实例容器状态不属于 `running`。排水中的实例停止属于正常排水，由状态 9 处理；来源版本在排水期崩溃（容器 `dead`）MUST 报失败，不得归入历史 |
+| 2  | `rolling_back` | 回滚中 | target / source | 相关部署为 `rolling_back`                                                                                                                                                                                                                                                                  |
+| 3  | `rolled_back`  | 已回滚 | target          | 最近相关部署为 `rolled_back`，且该版本没有正权重实例                                                                                                                                                                                                                                       |
+| 4  | `draining`     | 排水中 | source / 无部署 | 相关部署为 `draining_old` 且版本是 source；或没有正权重实例且存在 `desired_state` 为 `draining` 且容器状态仍为 `running` 的实例。容器已停止的实例不再算作排水中，交由状态 9 处理                                                                                                           |
+| 5  | `warming`      | 预热中 | target          | 相关部署为 `pending` / `warming` 且版本是 target                                                                                                                                                                                                                                           |
+| 6  | `ready`        | 待切换 | target          | 相关部署为 `ready`，版本是 target，且没有正权重实例                                                                                                                                                                                                                                        |
+| 7  | `shifting`     | 切换中 | target / source | 相关部署为 `shifting`，且版本是 target 或 source                                                                                                                                                                                                                                           |
+| 8  | `serving`      | 接流中 | any             | 存在正权重实例                                                                                                                                                                                                                                                                             |
+| 9  | `stopped`      | 已停止 | any             | 存在至少一个实例，没有正权重实例，且全部实例容器状态属于 `stopped` / `exited` / `created`                                                                                                                                                                                                  |
+| 10 | `unused`       | 未部署 | any             | 该版本没有任何实例，且没有任何涉及该版本的部署记录。清理过的版本落在状态 11                                                                                                                                                                                                                |
+| 11 | `historical`   | 历史   | any             | 未命中以上状态（包括未知后端值）                                                                                                                                                                                                                                                           |
 
 ### 组合规则
 
@@ -270,7 +271,7 @@ stateDiagram-v2
 
 - Method：对 8 个动作逐一验证阻塞规则、强制排水两段确认、提交中锁定与焦点还原。`切换权重` 与 `回滚` 位于部署记录页，其余动作位于内核页。
 - covers: `REQ-CF-008`
-- Pass condition：阻塞时按钮禁用并带原因；强制排水先核对再确认；提交中不可关闭；关闭后焦点回到触发按钮；缺证明的清理被服务端拒绝并显示对应文案。
+- Pass condition：阻塞时按钮可聚焦但禁用并带原因；强制排水先核对再确认；提交中不可关闭；关闭后焦点回到触发按钮；缺证明的清理保留该实例并在回执中说明原因。
 
 ### VER-CF-010
 

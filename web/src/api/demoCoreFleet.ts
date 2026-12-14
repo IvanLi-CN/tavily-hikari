@@ -85,6 +85,27 @@ function instances(): Record<string, unknown>[] {
 
 export function demoCoreSnapshot(): DemoCoreSnapshot {
 	const created = now() - 600;
+	// One literal, referenced twice: the open deployment and the record list must never
+	// describe two different cutovers.
+	const deployment = {
+		id: "dep-demo0001",
+		fromVersion: "1.3.2",
+		toVersion: "1.4.0",
+		state: "shifting",
+		stage: 2,
+		targetWeights: { a1: 50, b2: 50 },
+		nextWeights: { a1: 0, b2: 100 },
+		weightHistory: [
+			{ at: created, stage: 0, weights: { a1: 100, b2: 0 } },
+			{ at: created + 300, stage: 1, weights: { a1: 90, b2: 10 } },
+			{ at: now() - 30, stage: 2, weights: { a1: 50, b2: 50 } },
+		],
+		stageNotBefore: now() + 30,
+		error: null,
+		reason: null,
+		createdAt: created,
+		updatedAt: now() - 30,
+	};
 	return {
 		fleetAvailable: true,
 		versions: [
@@ -98,6 +119,7 @@ export function demoCoreSnapshot(): DemoCoreSnapshot {
 				configSchemaMin: 1,
 				configSchemaMax: 1,
 				features: ["mcp", "http_tavily"],
+				build: null,
 				registeredAt: created,
 			},
 			{
@@ -109,50 +131,13 @@ export function demoCoreSnapshot(): DemoCoreSnapshot {
 				configSchemaMin: 1,
 				configSchemaMax: 1,
 				features: ["mcp"],
+				build: null,
 				registeredAt: created - 86_400,
 			},
 		],
-		instances: instances(),
-		deployments: [
-			{
-				id: "dep-demo0001",
-				fromVersion: "1.3.2",
-				toVersion: "1.4.0",
-				state: "shifting",
-				stage: 2,
-				targetWeights: { a1: 50, b2: 50 },
-				nextWeights: { a1: 0, b2: 100 },
-				weightHistory: [
-					{ at: created, stage: 0, weights: { a1: 100, b2: 0 } },
-					{ at: created + 300, stage: 1, weights: { a1: 90, b2: 10 } },
-					{ at: now() - 30, stage: 2, weights: { a1: 50, b2: 50 } },
-				],
-				stageNotBefore: now() + 30,
-				error: null,
-				reason: null,
-				createdAt: created,
-				updatedAt: now() - 30,
-			},
-		],
-		openDeployment: {
-			id: "dep-demo0001",
-			fromVersion: "1.3.2",
-			toVersion: "1.4.0",
-			state: "shifting",
-			stage: 2,
-			targetWeights: { a1: 50, b2: 50 },
-			nextWeights: { a1: 0, b2: 100 },
-			weightHistory: [
-				{ at: created, stage: 0, weights: { a1: 100, b2: 0 } },
-				{ at: created + 300, stage: 1, weights: { a1: 90, b2: 10 } },
-				{ at: now() - 30, stage: 2, weights: { a1: 50, b2: 50 } },
-			],
-			stageNotBefore: now() + 30,
-			error: null,
-			reason: null,
-			createdAt: created,
-			updatedAt: now() - 30,
-		},
+		instances: instances().map((row) => ({ ...row })),
+		deployments: [deployment],
+		openDeployment: deployment,
 		deploymentPolicy: {
 			stages: [0, 10, 50, 100],
 			minDwellSecs: 60,
@@ -173,6 +158,10 @@ function drainDemoInstance(instanceId: string) {
 	if (!row) return;
 	row.weight = 0;
 	row.desiredState = "draining";
+	// The drain window opens here. Without it the console would read the pre-drain
+	// counter as proof and show a cleared spool for a drain nothing observed.
+	row.drainingStartedAt = now();
+	row.spoolZeroAt = null;
 }
 
 function pruneDemoInstances(instanceIds: string[]) {
@@ -255,11 +244,20 @@ function jsonResponse(payload: unknown, status = 200): Response {
 /** Kernel console routes: the demo fleet and its traffic series. */
 export function handleDemoCoreRoute(
 	path: string,
+	method: string,
 	init?: RequestInit,
 ): Response | null {
+	// The core namespace is the only surface this handler owns; answering a suffix like
+	// `/shift` for an unrelated demo route would shadow its real response.
+	if (path !== "/api/admin/core" && !path.startsWith("/api/admin/core/")) {
+		return null;
+	}
 	if (path === "/api/admin/core") return jsonResponse(demoCoreSnapshot());
 	if (path === "/api/admin/core/traffic")
 		return jsonResponse(demoCoreTraffic());
+	// Everything below mutates the fixture, so it answers only the writes the console
+	// sends: a GET on one of these paths is a routing mistake, not an action.
+	if (method !== "POST") return null;
 	if (path === "/api/admin/core/deploy")
 		return jsonResponse(demoCoreSnapshot().openDeployment, 202);
 	if (path.endsWith("/shift") || path.endsWith("/rollback")) {
