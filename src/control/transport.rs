@@ -50,24 +50,12 @@ impl Endpoint {
 #[derive(Debug)]
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
-    /// Response headers, lower-cased names. The digest of a pulled image normally arrives
-    /// in the progress stream, not here; the map is kept for the daemons that do send the
-    /// registry-style header.
-    pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
 }
 
 impl HttpResponse {
     pub(crate) fn body_text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
-    }
-
-    /// First value of `name`, matched case-insensitively.
-    pub(crate) fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
     }
 }
 
@@ -79,7 +67,16 @@ pub(crate) async fn request(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<HttpResponse, String> {
-    request_with_headers(endpoint, method, path, body, timeout, None).await
+    send(
+        endpoint,
+        method,
+        path,
+        body,
+        timeout,
+        None,
+        MAX_RESPONSE_BYTES,
+    )
+    .await
 }
 
 /// Sends one request with an optional bearer credential (core drain fast path).
@@ -91,19 +88,55 @@ pub(crate) async fn request_with_headers(
     timeout: Duration,
     bearer: Option<&str>,
 ) -> Result<HttpResponse, String> {
+    send(
+        endpoint,
+        method,
+        path,
+        body,
+        timeout,
+        bearer,
+        MAX_RESPONSE_BYTES,
+    )
+    .await
+}
+
+/// Sends one bodiless request whose response may exceed a document.
+///
+/// The image pull answers with a progress stream that runs for the whole transfer, so the
+/// document cap would abort a cold multi-layer pull after its layers were already stored.
+pub(crate) async fn request_stream(
+    endpoint: &Endpoint,
+    method: &str,
+    path: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<HttpResponse, String> {
+    send(endpoint, method, path, None, timeout, None, max_bytes).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send(
+    endpoint: &Endpoint,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+    bearer: Option<&str>,
+    max_bytes: usize,
+) -> Result<HttpResponse, String> {
     let exchange = async {
         match endpoint {
             Endpoint::Unix(socket) => {
                 let stream = UnixStream::connect(socket)
                     .await
                     .map_err(|error| format!("connect {}: {error}", socket.display()))?;
-                exchange(stream, method, path, body, bearer).await
+                exchange(stream, method, path, body, bearer, max_bytes).await
             }
             Endpoint::Tcp(address) => {
                 let stream = TcpStream::connect(address)
                     .await
                     .map_err(|error| format!("connect {address}: {error}"))?;
-                exchange(stream, method, path, body, bearer).await
+                exchange(stream, method, path, body, bearer, max_bytes).await
             }
         }
     };
@@ -118,6 +151,7 @@ async fn exchange<S>(
     path: &str,
     body: Option<&[u8]>,
     bearer: Option<&str>,
+    max_bytes: usize,
 ) -> Result<HttpResponse, String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -162,10 +196,8 @@ where
             break;
         }
         raw.extend_from_slice(&buffer[..read]);
-        if raw.len() > MAX_RESPONSE_BYTES {
-            return Err(format!(
-                "provider response exceeded {MAX_RESPONSE_BYTES} bytes"
-            ));
+        if raw.len() > max_bytes {
+            return Err(format!("provider response exceeded {max_bytes} bytes"));
         }
     }
     parse_response(&raw)
@@ -196,14 +228,12 @@ fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
 
     let mut content_length = None;
     let mut chunked = false;
-    let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
         let name = name.trim().to_ascii_lowercase();
         let value = value.trim();
-        headers.push((name.clone(), value.to_string()));
         match name.as_str() {
             "content-length" => {
                 content_length = value.parse::<usize>().ok();
@@ -225,11 +255,7 @@ fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
     } else {
         body.to_vec()
     };
-    Ok(HttpResponse {
-        status,
-        headers,
-        body,
-    })
+    Ok(HttpResponse { status, body })
 }
 
 fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {

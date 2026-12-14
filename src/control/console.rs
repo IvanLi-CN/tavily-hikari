@@ -9,6 +9,7 @@
 //! Nothing here re-implements orchestration. A stage cutover still runs through
 //! [`super::deployment`]; a manual weight change still runs through `Fleet::set_weights`.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use axum::{
@@ -36,25 +37,40 @@ const CONSOLE_BODY_LIMIT: usize = 64 * 1024;
 const DEFAULT_TRAFFIC_MINUTES: i64 = 15;
 const TRAFFIC_INTERVAL_SECS: i64 = 5;
 
+/// Identity of the administrator behind a console request.
+///
+/// The guard both authorizes and names the caller, so a mutation is recorded against the
+/// operator who made it instead of an anonymous administrator.
+#[derive(Clone, Debug)]
+pub struct ConsoleActor(pub String);
+
+impl ConsoleActor {
+    fn label(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Rejects a request whose administrator predicate says no.
 async fn guard_request<G, Fut>(
     guard: G,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response
 where
     G: Fn(axum::http::HeaderMap) -> Fut,
-    Fut: std::future::Future<Output = bool>,
+    Fut: Future<Output = Option<ConsoleActor>>,
 {
     let headers = request.headers().clone();
-    if guard(headers).await {
-        next.run(request).await
-    } else {
-        (
+    match guard(headers).await {
+        Some(actor) => {
+            request.extensions_mut().insert(actor);
+            next.run(request).await
+        }
+        None => (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "admin_required" })),
         )
-            .into_response()
+            .into_response(),
     }
 }
 
@@ -67,35 +83,50 @@ pub fn router<S, G, Fut>(plane: Arc<ControlPlane>, guard: G) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
     G: Fn(axum::http::HeaderMap) -> Fut + Clone + Send + Sync + 'static,
-    Fut: std::future::Future<Output = bool> + Send + 'static,
+    Fut: Future<Output = Option<ConsoleActor>> + Send + 'static,
 {
-    Router::new()
-        .route("/api/admin/core", get(get_core))
-        .route("/api/admin/core/traffic", get(get_traffic))
-        .route("/api/admin/core/versions", post(post_register_version))
-        .route(
-            "/api/admin/core/versions/:version/pull",
-            post(post_pull_version),
-        )
-        .route("/api/admin/core/deploy", post(post_deploy))
-        .route(
-            "/api/admin/core/deployments/:deployment_id/shift",
-            post(post_shift),
-        )
-        .route(
-            "/api/admin/core/deployments/:deployment_id/rollback",
-            post(post_rollback),
-        )
-        .route(
-            "/api/admin/core/instances/:instance_id/drain",
-            post(post_drain),
-        )
-        .route("/api/admin/core/instances/prune", post(post_prune))
-        .layer(axum::extract::DefaultBodyLimit::max(CONSOLE_BODY_LIMIT))
-        .layer(Extension(plane))
-        .layer(middleware::from_fn(move |request, next| {
-            guard_request(guard.clone(), request, next)
-        }))
+    protected(
+        Router::new()
+            .route("/api/admin/core", get(get_core))
+            .route("/api/admin/core/traffic", get(get_traffic))
+            .route("/api/admin/core/versions", post(post_register_version))
+            .route(
+                "/api/admin/core/versions/:version/pull",
+                post(post_pull_version),
+            )
+            .route("/api/admin/core/deploy", post(post_deploy))
+            .route(
+                "/api/admin/core/deployments/:deployment_id/shift",
+                post(post_shift),
+            )
+            .route(
+                "/api/admin/core/deployments/:deployment_id/rollback",
+                post(post_rollback),
+            )
+            .route(
+                "/api/admin/core/instances/:instance_id/drain",
+                post(post_drain),
+            )
+            .route("/api/admin/core/instances/prune", post(post_prune))
+            .layer(axum::extract::DefaultBodyLimit::max(CONSOLE_BODY_LIMIT))
+            .layer(Extension(plane)),
+        guard,
+    )
+}
+
+/// Wraps `routes` in the administrator gate.
+///
+/// A rejected caller never reaches a handler, and an accepted one carries its
+/// [`ConsoleActor`] so the handler can name the operator in the audit record.
+fn protected<S, G, Fut>(routes: Router<S>, guard: G) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    G: Fn(axum::http::HeaderMap) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Option<ConsoleActor>> + Send + 'static,
+{
+    routes.layer(middleware::from_fn(move |request, next| {
+        guard_request(guard.clone(), request, next)
+    }))
 }
 
 fn console_error(error: ControlError) -> Response {
@@ -269,10 +300,11 @@ fn recent_history(row: &DeploymentRow) -> Vec<WeightSnapshot> {
 /// The entity field is `subject`, not `target`: the JSON log formatter writes its own
 /// `target` (the module path) after the flattened event fields, so a field named `target`
 /// would be shadowed and the audit record would lose the entity it exists to identify.
-fn audit(action: &str, subject: &str, reason: Option<&str>) {
+fn audit(actor: &str, action: &str, subject: &str, reason: Option<&str>) {
     tracing::info!(
         component = "core_console",
         event = "core_audit",
+        actor,
         action,
         subject,
         reason = reason.unwrap_or("-"),
@@ -335,6 +367,7 @@ struct RegisterVersionBody {
 
 async fn post_register_version(
     Extension(plane): Extension<Arc<ControlPlane>>,
+    Extension(actor): Extension<ConsoleActor>,
     payload: Result<Json<RegisterVersionBody>, JsonRejection>,
 ) -> Response {
     let Json(body) = match payload {
@@ -368,7 +401,7 @@ async fn post_register_version(
     };
     match fleet.register_release(release).await {
         Ok(row) => {
-            audit("register", &row.version, None);
+            audit(actor.label(), "register", &row.version, None);
             Json(json!({
                 "version": row.version,
                 "image": row.image,
@@ -382,6 +415,7 @@ async fn post_register_version(
 
 async fn post_pull_version(
     Extension(plane): Extension<Arc<ControlPlane>>,
+    Extension(actor): Extension<ConsoleActor>,
     Path(version): Path<String>,
 ) -> Response {
     let Ok(fleet) = plane.fleet() else {
@@ -389,7 +423,7 @@ async fn post_pull_version(
     };
     match fleet.pull_release(&version).await {
         Ok(row) => {
-            audit("pull", &row.version, None);
+            audit(actor.label(), "pull", &row.version, None);
             Json(json!({
                 "version": row.version,
                 "image": row.image,
@@ -403,6 +437,7 @@ async fn post_pull_version(
 
 async fn post_deploy(
     Extension(plane): Extension<Arc<ControlPlane>>,
+    Extension(actor): Extension<ConsoleActor>,
     payload: Result<Json<CreateDeployment>, JsonRejection>,
 ) -> Response {
     let Json(body) = match payload {
@@ -416,7 +451,7 @@ async fn post_deploy(
         Ok(row) => {
             // The deployment id is what an operator joins on; the version is shared by
             // every retry of the same cutover.
-            audit("deploy", &row.deployment_id, None);
+            audit(actor.label(), "deploy", &row.deployment_id, None);
             (StatusCode::ACCEPTED, Json(deployment_view(&row))).into_response()
         }
         Err(error) => console_error(error),
@@ -425,6 +460,7 @@ async fn post_deploy(
 
 async fn post_shift(
     Extension(plane): Extension<Arc<ControlPlane>>,
+    Extension(actor): Extension<ConsoleActor>,
     Path(deployment_id): Path<String>,
 ) -> Response {
     let Ok(fleet) = plane.fleet() else {
@@ -432,7 +468,7 @@ async fn post_shift(
     };
     match fleet.shift_deployment(&deployment_id).await {
         Ok(row) => {
-            audit("shift", &row.deployment_id, None);
+            audit(actor.label(), "shift", &row.deployment_id, None);
             (StatusCode::ACCEPTED, Json(deployment_view(&row))).into_response()
         }
         Err(error) => console_error(error),
@@ -447,6 +483,7 @@ struct RollbackBody {
 
 async fn post_rollback(
     Extension(plane): Extension<Arc<ControlPlane>>,
+    Extension(actor): Extension<ConsoleActor>,
     Path(deployment_id): Path<String>,
     payload: Result<Json<RollbackBody>, JsonRejection>,
 ) -> Response {
@@ -466,7 +503,12 @@ async fn post_rollback(
         .await
     {
         Ok(row) => {
-            audit("rollback", &row.deployment_id, reason.as_deref());
+            audit(
+                actor.label(),
+                "rollback",
+                &row.deployment_id,
+                reason.as_deref(),
+            );
             (StatusCode::ACCEPTED, Json(deployment_view(&row))).into_response()
         }
         Err(error) => console_error(error),
@@ -487,6 +529,7 @@ struct DrainBody {
 
 async fn post_drain(
     Extension(plane): Extension<Arc<ControlPlane>>,
+    Extension(actor): Extension<ConsoleActor>,
     Path(instance_id): Path<String>,
     payload: Result<Json<DrainBody>, JsonRejection>,
 ) -> Response {
@@ -506,6 +549,7 @@ async fn post_drain(
     match fleet.drain(request).await {
         Ok(outcome) => {
             audit(
+                actor.label(),
                 if body.force { "force_drain" } else { "drain" },
                 &outcome.instance.instance_id,
                 body.reason.as_deref(),
@@ -528,6 +572,7 @@ struct PruneBody {
 
 async fn post_prune(
     Extension(plane): Extension<Arc<ControlPlane>>,
+    Extension(actor): Extension<ConsoleActor>,
     payload: Result<Json<PruneBody>, JsonRejection>,
 ) -> Response {
     let Json(body) = match payload {
@@ -540,14 +585,65 @@ async fn post_prune(
     let target = body.instance_ids.join(",");
     match fleet.prune_instances(&body.instance_ids).await {
         Ok(report) => {
-            audit("prune", &target, None);
+            audit(actor.label(), "prune", &target, None);
             Json(json!({
                 "pruned": report.pruned,
                 "retained": report.retained,
-                "stateDirsRetained": report.state_dirs_retained,
             }))
             .into_response()
         }
         Err(error) => console_error(error),
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::{ConsoleActor, protected};
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Request, StatusCode};
+    use axum::routing::get;
+    use axum::{Extension, Json, Router};
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    async fn probe(Extension(actor): Extension<ConsoleActor>) -> Json<Value> {
+        Json(serde_json::json!({ "actor": actor.label() }))
+    }
+
+    fn app(allow: bool) -> Router {
+        let routes = Router::new().route("/probe", get(probe));
+        protected(routes, move |_headers: HeaderMap| async move {
+            allow.then(|| ConsoleActor("ops@example".to_string()))
+        })
+    }
+
+    async fn call(app: Router) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .uri("/probe")
+            .body(Body::empty())
+            .expect("request");
+        let response = app.oneshot(request).await.expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_rejected_caller_never_reaches_the_handler() {
+        let (status, body) = call(app(false)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "admin_required");
+    }
+
+    #[tokio::test]
+    async fn an_accepted_caller_carries_its_actor_to_the_handler() {
+        let (status, body) = call(app(true)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["actor"], "ops@example");
     }
 }

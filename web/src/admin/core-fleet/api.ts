@@ -157,7 +157,7 @@ export async function fetchCoreTraffic(
 	signal: AbortSignal,
 ): Promise<TrafficSeries> {
 	const body = await requestJson<TrafficSeries>(
-		"/api/admin/core/traffic?minutes=15&interval=5",
+		"/api/admin/core/traffic?minutes=15",
 		{
 			signal,
 		},

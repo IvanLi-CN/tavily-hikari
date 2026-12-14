@@ -1,4 +1,5 @@
 use super::*;
+use crate::control::deployment::Tick;
 use std::sync::Mutex as StdMutex;
 
 use axum::http::StatusCode;
@@ -405,6 +406,12 @@ async fn test_pool() -> Option<PgPool> {
         .execute(&pool)
         .await
         .expect("clear control.core_releases");
+    // An open deployment blocks every later cutover, so a leftover from an interrupted run
+    // would turn an unrelated test into a false failure.
+    sqlx::query("DELETE FROM control.core_deployments")
+        .execute(&pool)
+        .await
+        .expect("clear control.core_deployments");
     Some(pool)
 }
 
@@ -985,7 +992,7 @@ async fn insert_stopped_instance(
 }
 
 #[tokio::test]
-async fn prune_keeps_unproven_state_dirs_and_removes_acknowledged_ones() {
+async fn prune_keeps_an_unproven_instance_and_removes_acknowledged_ones() {
     let Some(pool) = test_pool().await else {
         return;
     };
@@ -1038,13 +1045,13 @@ async fn prune_keeps_unproven_state_dirs_and_removes_acknowledged_ones() {
 
     let report = fleet.prune().await.expect("prune");
     assert_eq!(
-        report.state_dirs_retained,
+        report.retained,
         vec!["0.2.0-unknown".to_string()],
         "{report:?}"
     );
     assert!(
-        report.pruned.contains(&"0.2.0-unknown".to_string()),
-        "the registry row is still deleted: {report:?}"
+        !report.pruned.contains(&"0.2.0-unknown".to_string()),
+        "an unproven spool keeps the row that explains it: {report:?}"
     );
     assert!(
         state_root.path().join("0.2.0-unknown").exists(),
@@ -1052,13 +1059,25 @@ async fn prune_keeps_unproven_state_dirs_and_removes_acknowledged_ones() {
     );
     assert!(!state_root.path().join("0.2.0-acked").exists());
     assert!(!state_root.path().join("0.2.0-probed").exists());
-    let remaining: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM control.core_instances WHERE version = $1")
+    let blocked: Option<i64> = sqlx::query_scalar(
+        "SELECT cleanup_blocked_at FROM control.core_instances WHERE instance_id = $1",
+    )
+    .bind("0.2.0-unknown")
+    .fetch_one(&pool)
+    .await
+    .expect("blocked_at");
+    assert!(blocked.is_some(), "the refusal must be recorded on the row");
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT instance_id FROM control.core_instances WHERE version = $1")
             .bind("0.2.0")
-            .fetch_one(&pool)
+            .fetch_all(&pool)
             .await
-            .expect("count");
-    assert_eq!(remaining, 0, "every pruned instance row is deleted");
+            .expect("remaining rows");
+    assert_eq!(
+        remaining,
+        vec!["0.2.0-unknown".to_string()],
+        "the sweep removes only the instances it could prove drained"
+    );
     pool.close().await;
 }
 
@@ -1160,6 +1179,9 @@ async fn forced_drain_requires_a_reason() {
         CaddyClient::new(caddy.socket.clone(), base_config),
     );
     for reason in [None, Some(""), Some("   ")] {
+        // Seeded so the request can only fail on the reason: an absent instance would fail
+        // with a different code and the guard would go untested.
+        insert_stopped_instance(&pool, "0.2.0-a", "0.2.0", "active", None, None).await;
         let error = fleet
             .drain(DrainRequest {
                 instance_id: "0.2.0-a".to_string(),
@@ -1170,6 +1192,11 @@ async fn forced_drain_requires_a_reason() {
             .await
             .expect_err("forced drain without a reason");
         assert_eq!(error.code(), "invalid_payload", "reason {reason:?}");
+        assert!(
+            error.message().contains("reason"),
+            "the refusal must name the missing reason: {}",
+            error.message()
+        );
     }
     pool.close().await;
 }
@@ -1274,5 +1301,234 @@ async fn incompatible_releases_are_rejected_at_register_and_at_promotion() {
         .await
         .expect("zero weight");
     assert_eq!(drained[0].weight, 0);
+    pool.close().await;
+}
+/// Inserts one instance row with the lifecycle fields a cutover manipulates.
+#[allow(clippy::too_many_arguments)]
+async fn insert_instance(
+    pool: &PgPool,
+    instance_id: &str,
+    version: &str,
+    deployment_id: Option<&str>,
+    desired_state: &str,
+    weight: i32,
+    state: &str,
+    data_endpoint: Option<&str>,
+) {
+    let now = now_ts();
+    sqlx::query(
+        "INSERT INTO control.core_instances \
+         (instance_id, version, image, placement_id, host_id, runtime_ref, data_endpoint, \
+          desired_state, weight, state, config_revision, inflight, spool_unacked, \
+          last_heartbeat, drain_deadline, created_at, updated_at, deployment_id) \
+         VALUES ($1, $2, $3, 'docker-local', 'test-host', NULL, $4, $5, $6, $7, \
+                 0, 0, 0, NULL, NULL, $8, $8, $9)",
+    )
+    .bind(instance_id)
+    .bind(version)
+    .bind(format!("hikari:{version}"))
+    .bind(data_endpoint)
+    .bind(desired_state)
+    .bind(weight)
+    .bind(state)
+    .bind(now)
+    .bind(deployment_id)
+    .execute(pool)
+    .await
+    .expect("insert instance");
+}
+
+async fn insert_deployment(pool: &PgPool, deployment_id: &str, from: &str, to: &str, state: &str) {
+    let now = now_ts();
+    sqlx::query(
+        "INSERT INTO control.core_deployments \
+         (deployment_id, from_version, to_version, state, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $5)",
+    )
+    .bind(deployment_id)
+    .bind(from)
+    .bind(to)
+    .bind(state)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("insert deployment");
+}
+
+/// Runs one tick and flattens the result into something an assertion can name.
+async fn tick(fleet: &Fleet) -> (String, String) {
+    match fleet.advance_deployment().await.expect("deployment tick") {
+        Tick::Idle => ("idle".to_string(), String::new()),
+        Tick::Waiting { state, .. } => ("waiting".to_string(), state),
+        Tick::Advanced { state, .. } => ("advanced".to_string(), state),
+        Tick::Failed { reason, .. } => ("failed".to_string(), reason),
+    }
+}
+
+async fn instance_weight(pool: &PgPool, instance_id: &str) -> i32 {
+    sqlx::query_scalar("SELECT weight FROM control.core_instances WHERE instance_id = $1")
+        .bind(instance_id)
+        .fetch_one(pool)
+        .await
+        .expect("instance weight")
+}
+
+/// Releases the dwell gate the way an operator would: the timer is the only thing between
+/// two stages, so the test moves it instead of sleeping out a minute.
+async fn clear_dwell(pool: &PgPool) {
+    sqlx::query("UPDATE control.core_deployments SET stage_not_before = NULL")
+        .execute(pool)
+        .await
+        .expect("clear dwell");
+}
+
+/// The staged cutover is the heart of this feature: one decision per tick, the dwell gate
+/// between stages, the per-stage weights, and a drain window before the record completes.
+#[tokio::test]
+async fn the_staged_cutover_walks_every_stage_and_drains_the_source() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let docker = start_fake_docker().await;
+    let caddy = start_fake_caddy().await;
+    let state_root = tempfile::tempdir().expect("state root");
+    let base_config = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ops/caddy/bootstrap.json");
+    let fleet = Fleet::for_tests(
+        pool.clone(),
+        fleet_config(state_root.path().to_path_buf()),
+        DockerClient::from_host(&docker.endpoint).expect("docker client"),
+        CaddyClient::new(caddy.socket.clone(), base_config),
+    );
+    for version in ["0.1.0", "0.2.0"] {
+        fleet
+            .register_release(ReleaseRequest {
+                version: version.to_string(),
+                image: format!("hikari:{version}"),
+                image_digest: None,
+                protocol_min: default_protocol(),
+                protocol_max: default_protocol(),
+                config_schema_min: default_schema(),
+                config_schema_max: default_schema(),
+                features: Vec::new(),
+                build: None,
+            })
+            .await
+            .expect("register release");
+    }
+    insert_instance(
+        &pool,
+        "0.1.0-a",
+        "0.1.0",
+        None,
+        "active",
+        100,
+        "running",
+        Some("172.31.240.20:8787"),
+    )
+    .await;
+    // One replica is still warming, the other is already serving.
+    insert_instance(
+        &pool,
+        "0.2.0-a",
+        "0.2.0",
+        Some("dep-staged"),
+        "active",
+        0,
+        "created",
+        Some("172.31.240.10:8787"),
+    )
+    .await;
+    insert_instance(
+        &pool,
+        "0.2.0-b",
+        "0.2.0",
+        Some("dep-staged"),
+        "active",
+        0,
+        "running",
+        Some("172.31.240.11:8787"),
+    )
+    .await;
+    insert_deployment(&pool, "dep-staged", "0.1.0", "0.2.0", "warming").await;
+
+    assert_eq!(
+        tick(&fleet).await,
+        ("waiting".to_string(), "warming".to_string()),
+        "a replica that is not running yet holds the cutover at warm-up"
+    );
+
+    // An operator drains the lagging replica. It can never report ready, so waiting on it
+    // would hold the cutover until the warm-up timeout and then fail it.
+    sqlx::query(
+        "UPDATE control.core_instances SET desired_state = 'draining', state = 'stopped', \
+         weight = 0, draining_started_at = $2 WHERE instance_id = '0.2.0-a'",
+    )
+    .bind(now_ts())
+    .execute(&pool)
+    .await
+    .expect("drain the lagging replica");
+    assert_eq!(
+        tick(&fleet).await,
+        ("advanced".to_string(), "ready".to_string()),
+        "a drained replica must not keep the cutover from starting"
+    );
+
+    // First stage: 10% of the pool on the ready replica, the rest on the source.
+    assert_eq!(
+        tick(&fleet).await,
+        ("advanced".to_string(), "shifting".to_string())
+    );
+    assert_eq!(instance_weight(&pool, "0.2.0-b").await, 10);
+    assert_eq!(instance_weight(&pool, "0.1.0-a").await, 90);
+    assert_eq!(
+        instance_weight(&pool, "0.2.0-a").await,
+        0,
+        "a drained replica keeps no share"
+    );
+
+    assert_eq!(
+        tick(&fleet).await,
+        ("waiting".to_string(), "shifting".to_string()),
+        "the minimum dwell time is what holds the next stage"
+    );
+    clear_dwell(&pool).await;
+    assert_eq!(
+        tick(&fleet).await,
+        ("advanced".to_string(), "shifting".to_string())
+    );
+    assert_eq!(instance_weight(&pool, "0.2.0-b").await, 50);
+    assert_eq!(instance_weight(&pool, "0.1.0-a").await, 50);
+
+    clear_dwell(&pool).await;
+    assert_eq!(
+        tick(&fleet).await,
+        ("advanced".to_string(), "shifting".to_string())
+    );
+    assert_eq!(instance_weight(&pool, "0.2.0-b").await, 100);
+    assert_eq!(instance_weight(&pool, "0.1.0-a").await, 0);
+
+    // The last stage opens the drain window instead of completing: the old version has to
+    // prove its spool emptied, and a running replica with no proof is not drained.
+    clear_dwell(&pool).await;
+    assert_eq!(
+        tick(&fleet).await,
+        ("advanced".to_string(), "draining_old".to_string())
+    );
+    assert_eq!(
+        tick(&fleet).await,
+        ("waiting".to_string(), "draining_old".to_string())
+    );
+
+    sqlx::query(
+        "UPDATE control.core_instances SET state = 'stopped' WHERE instance_id = '0.1.0-a'",
+    )
+    .execute(&pool)
+    .await
+    .expect("stop the source");
+    assert_eq!(
+        tick(&fleet).await,
+        ("advanced".to_string(), "completed".to_string())
+    );
+
     pool.close().await;
 }

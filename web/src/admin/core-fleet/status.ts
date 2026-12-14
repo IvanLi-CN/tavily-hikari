@@ -224,6 +224,17 @@ export function pruneBlock(instance: CoreInstance): string | undefined {
 	if (instance.inflight > 0) {
 		return `实例仍有 ${instance.inflight} 个在途请求。`;
 	}
+	// The server only deletes an instance it deliberately took out of rotation: a replica
+	// that crashed (`active`, stored as `stopped`) is never prunable however clean its
+	// counters look, and offering the action would only earn a `retained` receipt.
+	if (instance.desiredState !== "draining" && instance.desiredState !== "retired") {
+		return "仅可清理已排水或已退役的实例。";
+	}
+	// The proof is the instance's own final acknowledgement, so the row needs at least one
+	// heartbeat: nothing recorded means nothing acknowledged.
+	if (instance.lastHeartbeatAt == null) {
+		return "实例从未上报心跳，无法确认 spool 已排空。";
+	}
 	if (!hasSpoolDrainProof(instance)) {
 		return "尚未取得排水后的 spool 清零证明。";
 	}

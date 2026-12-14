@@ -123,6 +123,7 @@ Interfaces:
 - 每个动作 MUST 在打开前计算并冻结阻塞原因；被阻塞的按钮 MUST 可聚焦但禁用，并 MUST 可读地说明原因。
 - 阻塞规则 MUST 至少覆盖：无法确认最新状态、存在进行中部署、实例已不存在、实例不可排水、强制排水目标已不在排水状态、部署阶段已更新导致复核失效、清理缺少 spool 清零证明。
 - 清理 MUST 仅在不满足条件的实例被排除时放行。对已记录排水开始时间的实例，排水开始后 MUST 观测到 spool 清零才构成证明，排水前的清零 MUST NOT 替代该证明；没有排水开始时间的存量行以未确认计数为证据，否则它们将永远无法清理。
+- 服务端 MUST NOT 在删除注册行后保留状态目录：目录只能通过注册行寻址，孤立的目录既无法重试也无法解释。缺少证明的实例 MUST 整行保留，并 MUST 记录阻塞原因（`cleanup_blocked_at`）供实例行与审计读取。
 - 强制排水 MUST 要求填写原因，并 MUST 采用两段式确认：先核对原因，再确认执行。
 - 动作提交中 MUST 禁止关闭对话框与重复提交；提交完成后 MUST 显示服务端回执并刷新列表；关闭后 MUST 把焦点还原到触发按钮。
 - 服务端对缺少清零证明的清理 MUST 返回可识别的冲突错误码；对状态已变化的部署操作 MUST 返回冲突错误。
@@ -207,7 +208,7 @@ stateDiagram-v2
     draining --> stopped: 在途与 spool 清零且容器停止
     draining --> failed: 排水失败或超时
     stopped --> historical: 清理完成（注册行与状态目录一并删除）
-    stopped --> stopped: 清理被拒（缺排水后清零证明）
+    stopped --> stopped: 清理被拒（缺排水后清零证明，注册行保留并记录阻塞原因）
     rolling_back --> rolled_back: target 回滚完成
     rolling_back --> serving: source 恢复权重
     rolling_back --> failed: 回滚失败

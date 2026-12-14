@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+/** A read that has not answered by then counts as failed so the poll can recover. */
+const READ_TIMEOUT_MS = 15_000;
+
 export interface PolledState<T> {
 	data: T | undefined;
 	error: Error | undefined;
@@ -52,6 +55,17 @@ export function useCorePolling<T>(
 			if (inFlight) return;
 			inFlight = true;
 			const mine = ++generation;
+
+			// A read that never settles would otherwise pin the slot for the life of the
+			// effect: every later tick returns above, `loading` stays true and the page shows
+			// a loading state with no retry. Release the slot and surface a retryable
+			// failure; `generation` then discards the late reply if it ever arrives.
+			const watchdog = window.setTimeout(() => {
+				if (cancelled || mine !== generation) return;
+				inFlight = false;
+				setError(new Error("内核状态读取超时，请重试。"));
+				setLoading(false);
+			}, Math.max(intervalMs, READ_TIMEOUT_MS));
 			try {
 				const next = await readRef.current(controller.signal);
 				if (cancelled || mine !== generation) return;
@@ -66,6 +80,7 @@ export function useCorePolling<T>(
 					return;
 				setError(cause instanceof Error ? cause : new Error(String(cause)));
 			} finally {
+				window.clearTimeout(watchdog);
 				inFlight = false;
 				if (!cancelled && mine === generation) setLoading(false);
 			}

@@ -59,7 +59,9 @@ ALTER TABLE control.core_instances
     -- events. A single epoch instant, stamped once and never cleared: a later non-zero
     -- report must not erase the proof the prune depends on.
     ADD COLUMN spool_zero_at bigint,
-    -- Why prune refused to remove this instance's state directory, for operator triage.
+    -- Why prune refused to remove this instance at all. The row is kept, not just the
+    -- directory: the directory is only addressable through the row, so deleting the row
+    -- would orphan evidence nothing can retry or explain.
     ADD COLUMN cleanup_blocked_at bigint,
     ADD COLUMN spool_dropped_total bigint NOT NULL DEFAULT 0,
     ADD COLUMN spool_bytes bigint NOT NULL DEFAULT 0,

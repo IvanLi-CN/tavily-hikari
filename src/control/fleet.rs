@@ -275,9 +275,6 @@ pub(crate) struct DrainOutcome {
 pub(crate) struct PruneReport {
     pub pruned: Vec<String>,
     pub retained: Vec<String>,
-    /// Instances whose registry row was deleted while their state directory was kept,
-    /// because the spool drain could not be proven at prune time.
-    pub state_dirs_retained: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -953,11 +950,33 @@ impl Fleet {
         .map_err(|error| ControlError::database("fleet_prune_candidates", error))?;
         let mut pruned = Vec::new();
         let mut retained = Vec::new();
-        let mut state_dirs_retained = Vec::new();
         for row in candidates {
             // The drain/status fast path is only answerable while the core still runs, so
             // ask it before the container is removed.
             let drain_proof = self.spool_drain_proof(&row).await;
+            if drain_proof == SpoolDrainProof::Unknown {
+                // Keep the row: the state directory is only addressable through it, so
+                // deleting the row and keeping the directory would orphan evidence nothing
+                // can ever find, retry, or explain again. The recorded block is what tells
+                // the operator why this instance is still here.
+                warn!(
+                    component = "control",
+                    event = "fleet_prune_unproven",
+                    instance_id = %row.instance_id,
+                    "kept a stopped instance because the spool drain is unproven"
+                );
+                sqlx::query(
+                    "UPDATE control.core_instances SET cleanup_blocked_at = $2 \
+                     WHERE instance_id = $1",
+                )
+                .bind(&row.instance_id)
+                .bind(now_ts())
+                .execute(&self.pg)
+                .await
+                .map_err(|error| ControlError::database("fleet_prune_blocked", error))?;
+                retained.push(row.instance_id);
+                continue;
+            }
             if let Some(runtime_ref) = row.runtime_ref.as_deref() {
                 match self.docker.inspect(runtime_ref).await {
                     Ok(Some(container)) if container.state == "running" => {
@@ -994,18 +1013,7 @@ impl Fleet {
                 .execute(&self.pg)
                 .await
                 .map_err(|error| ControlError::database("fleet_prune_delete", error))?;
-            if drain_proof == SpoolDrainProof::Unknown {
-                warn!(
-                    component = "control",
-                    event = "fleet_prune_state_dir_retained",
-                    instance_id = %row.instance_id,
-                    path = %self.config.state_root.join(&row.instance_id).display(),
-                    "kept the instance state directory because the spool drain is unproven"
-                );
-                state_dirs_retained.push(row.instance_id.clone());
-            } else {
-                self.remove_state_dir(&row.instance_id).await;
-            }
+            self.remove_state_dir(&row.instance_id).await;
             pruned.push(row.instance_id);
         }
         if !pruned.is_empty() {
@@ -1016,11 +1024,7 @@ impl Fleet {
                 "pruned stopped core instances"
             );
         }
-        Ok(PruneReport {
-            pruned,
-            retained,
-            state_dirs_retained,
-        })
+        Ok(PruneReport { pruned, retained })
     }
 
     pub(crate) async fn reconcile(&self) -> Result<ReconcileReport, ControlError> {
@@ -1064,16 +1068,20 @@ impl Fleet {
                             .is_none_or(|ts| now.saturating_sub(ts) > HEARTBEAT_STALE_SECS))
                     && row.drain_deadline.is_none_or(|deadline| deadline <= now);
                 let mut state = container.state.clone();
-                // A container that is stopped here will never report again. If its last
-                // known spool was empty, record that observation inside the drain window
-                // now: prune can never earn the proof afterwards, and the state directory
-                // would stay unremovable for good.
+                // A container that is stopped here will never report again, so this is the
+                // last chance to record a spool zero inside the drain window. The counter is
+                // only an observation if the core reported it recently: a stale heartbeat
+                // says nothing about what the spool held at stop time, and prune must never
+                // be handed a proof the registry did not receive.
                 let mut stop_records_zero = false;
                 if drained && state == "running" {
                     match self.docker.stop(&container.id, 30).await {
                         Ok(()) => {
                             state = "stopped".to_string();
-                            stop_records_zero = row.spool_unacked == 0;
+                            stop_records_zero = row.spool_unacked == 0
+                                && row.last_heartbeat.is_some_and(|ts| {
+                                    now.saturating_sub(ts) <= HEARTBEAT_STALE_SECS
+                                });
                         }
                         Err(error) => warn!(
                             component = "control",
@@ -1084,13 +1092,20 @@ impl Fleet {
                         ),
                     }
                 }
+                // A stopped container can never have a request in flight, but the counter
+                // is only written by heartbeats and a stopped core sends none. Clearing it
+                // at the stop is what lets the instance ever become prunable again, so the
+                // reset itself has to count as a change.
+                let reset_inflight = state == "stopped" && row.inflight != 0;
                 let changed = row.runtime_ref.as_deref() != Some(container.id.as_str())
                     || row.data_endpoint != endpoint
-                    || row.state != state;
+                    || row.state != state
+                    || reset_inflight;
                 if changed {
                     sqlx::query(
                         "UPDATE control.core_instances SET runtime_ref = $2, data_endpoint = $3, \
                          state = $4, updated_at = $5, \
+                         inflight = CASE WHEN $4 = 'stopped' THEN 0 ELSE inflight END, \
                          spool_zero_at = CASE WHEN $6 THEN COALESCE(spool_zero_at, $5) \
                                               ELSE spool_zero_at END \
                          WHERE instance_id = $1",
@@ -1108,7 +1123,8 @@ impl Fleet {
                 }
             } else if row.state != "stopped" {
                 sqlx::query(
-                    "UPDATE control.core_instances SET state = 'stopped', updated_at = $2 \
+                    "UPDATE control.core_instances SET state = 'stopped', inflight = 0, \
+                     updated_at = $2 \
                      WHERE instance_id = $1",
                 )
                 .bind(&row.instance_id)
@@ -1979,10 +1995,11 @@ fn final_heartbeat_ack_proves_drained(row: &InstanceRow) -> bool {
     // Instances drained from the console stay `draining` — only the internal retire path sets
     // `retired` — and a stopped instance has no reachable data endpoint, so requiring
     // `retired` would make console prune impossible for exactly the rows it drained.
-    // `retired` needs no window; `draining` needs a zero recorded inside one. A serving row
-    // is never an acknowledgement, whatever stale columns it still carries.
-    let deliberate = row.desired_state == "retired"
-        || (row.desired_state == "draining" && post_drain_zero_proven(row));
+    // `drain_proof_satisfied` alone decides whether a zero counts: it already demands a zero
+    // recorded inside the window for rows that have one, and keeps the counter evidence for
+    // rows that predate it. Re-requiring the window here made every pre-migration row
+    // unprunable. A serving row is never an acknowledgement, whatever columns it carries.
+    let deliberate = matches!(row.desired_state.as_str(), "retired" | "draining");
     deliberate && row.last_heartbeat.is_some() && drain_proof_satisfied(row)
 }
 

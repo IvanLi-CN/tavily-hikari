@@ -132,26 +132,9 @@ function trackRuns(points: Point[], baseLine: Baseline): Band[][] {
 		current.push({ x: point.x, top: point.y, bottom });
 	}
 	if (current.length > 0) {
-		// The last run has no following bucket to stop at. On a category axis the final tick
-		// already sits on the plot's right edge, so carrying the band forward by one step
-		// draws it outside the surface — a run that only covers the final bucket would be
-		// invisible. Give that case its bucket width to the left instead. A longer run ends on
-		// its last tick: a category axis puts that tick on the plot's right edge and recharts
-		// applies no clip here, so a forward step would be painted past the plot and cut by the
-		// SVG viewport, leaving the current bucket a sliver in the margin.
-		const last = current[current.length - 1];
-		const step =
-			points.length > 1
-				? points[points.length - 1].x - points[points.length - 2].x
-				: 0;
-		if (current.length === 1 && step > 0) {
-			runs.push([
-				{ x: last.x - step, top: last.top, bottom: last.bottom },
-				{ x: last.x, top: last.top, bottom: last.bottom },
-			]);
-		} else {
-			runs.push(current);
-		}
+		// The last run ends on the final tick, which the sentinel row puts on the plot's
+		// right edge, so the newest bucket keeps its own interval on screen.
+		runs.push(current);
 	}
 	return runs;
 }
@@ -336,6 +319,19 @@ export default function DeploymentTimeline({
 		return record;
 	});
 
+// A category axis puts the last tick on the plot's right edge, so the newest bucket
+// would have no interval to hold its value and a step area would collapse it to a
+// line. One sentinel row repeating the last values gives every real bucket a following
+// tick; the tooltip ignores it because it carries no observation of its own.
+if (chartData.length > 1) {
+	const last = chartData[chartData.length - 1];
+	const sentinel: Record<string, string | number> = { label: "", at: last.at };
+	versions.forEach((_, index) => {
+		sentinel[`v${index}`] = last[`v${index}`] ?? 0;
+	});
+	chartData.push(sentinel);
+}
+
 	return (
 		<div className="deploy-chart" role="img" aria-label={ariaLabel}>
 			<ResponsiveContainer width="100%" height="100%">
@@ -372,7 +368,10 @@ export default function DeploymentTimeline({
 					<Tooltip
 						filterNull={false}
 						content={({ active, label, payload }) => {
-							const at = rows.find((row) => row.label === label)?.at ?? 0;
+							// The sentinel tick carries no observation of its own, so it must not
+							// open a tooltip reporting values for a bucket that does not exist.
+							const at = rows.find((row) => row.label === label)?.at;
+							if (at === undefined) return null;
 							return (
 								<DeploymentTooltip
 									active={active}

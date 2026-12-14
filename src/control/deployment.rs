@@ -434,8 +434,18 @@ impl Fleet {
     async fn fail_deployment(&self, deployment_id: &str, reason: &str) -> Result<(), ControlError> {
         // Restore the weights before the record turns terminal: nothing retries a terminal
         // deployment, so failing first would leave the new version serving a partial weight
-        // for good.
-        self.quiesce_failed_deployment(deployment_id).await?;
+        // for good. A restore that cannot complete is logged instead of propagated: a record
+        // left non-terminal blocks every later cutover, while a failed restore stays
+        // repairable through the manual weight route precisely because nothing is open.
+        if let Err(error) = self.quiesce_failed_deployment(deployment_id).await {
+            tracing::warn!(
+                component = "deployment",
+                event = "deployment_quiesce_failed",
+                deployment_id,
+                err = error.message(),
+                "could not restore weights while failing the deployment"
+            );
+        }
         // A rollback or a concurrent failure may already have taken the record terminal.
         // The predicate keeps a stale caller from rewriting a decision that was made.
         sqlx::query(
@@ -582,7 +592,24 @@ impl Fleet {
                         )
                         .await;
                 }
-                for instance in &target {
+                // Only replicas that are still meant to serve are waited for: an operator may
+                // drain one during warm-up, and `advance_stage` already names every other
+                // active row at zero. Waiting on the drained one would hold the whole cutover
+                // until the warm-up timeout and then fail it.
+                let warming: Vec<&InstanceRow> = target
+                    .iter()
+                    .copied()
+                    .filter(|instance| instance.desired_state == "active")
+                    .collect();
+                if warming.is_empty() {
+                    return self
+                        .fail_tick(
+                            &row.deployment_id,
+                            "every replica of the target version was drained before the cutover started",
+                        )
+                        .await;
+                }
+                for instance in warming {
                     if instance.state != "running" || !self.instance_ready(instance).await {
                         return Ok(Tick::Waiting {
                             deployment_id: row.deployment_id,
@@ -670,6 +697,17 @@ impl Fleet {
             // record non-terminal, which blocks every later deployment. Replaying the
             // restore is idempotent, so the tick can finish it.
             "rolling_back" => {
+                // A rollback is a single weight write: it either lands at once or the fleet
+                // is refusing it. Without a deadline the record would stay non-terminal and
+                // block every later cutover, and nothing else moves this state.
+                if now - row.updated_at > policy.stage_timeout_secs {
+                    return self
+                        .fail_tick(
+                            &row.deployment_id,
+                            "rollback timeout: the previous version could not be restored",
+                        )
+                        .await;
+                }
                 self.finish_rollback(&row, row.reason.as_deref()).await?;
                 Ok(Tick::Advanced {
                     deployment_id: row.deployment_id,
@@ -960,7 +998,16 @@ impl Fleet {
         let Some(from_version) = row.from_version.as_deref() else {
             // A first deployment has no previous version to restore: the only safe
             // rollback is to take the new version out of rotation entirely.
-            self.drain_target_instances(row).await?;
+            if let Err(error) = self.drain_target_instances(row).await {
+                // Leaving the record `rolling_back` because the drain failed would block
+                // every later deployment, so it takes the failure exit like any other stage.
+                self.fail_deployment(
+                    deployment_id,
+                    &format!("rollback could not drain the target: {}", error.message()),
+                )
+                .await?;
+                return Err(error);
+            }
             sqlx::query(
                 "UPDATE control.core_deployments SET state = 'rolled_back', \
                  next_weights = NULL, reason = COALESCE($2, reason), updated_at = $3 \

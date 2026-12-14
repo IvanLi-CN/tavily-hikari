@@ -10120,7 +10120,8 @@ function AdminDashboard(): JSX.Element {
           }
         }
         if (systemSettingsView === 'core' || route.name === 'core-deployments') {
-          // The kernel page owns its heading and tab strip.
+          // The shell paints this title; the kernel page adds only its tab strip and no
+          // body description of its own.
           return {
             title: route.name === 'core-deployments'
               ? (language === 'zh' ? '部署记录' : 'Deployment records')

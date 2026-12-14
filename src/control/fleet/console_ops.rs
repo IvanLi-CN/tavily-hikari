@@ -25,6 +25,11 @@ impl Fleet {
     /// version into an immutable identity the console can show and compare.
     pub(crate) async fn pull_release(&self, version: &str) -> Result<ReleaseRow, ControlError> {
         let release = self.load_release(version).await?;
+        // A malformed reference is a payload error, not an outage: the daemon is never
+        // asked. Registration only requires a non-empty digest tail, so this is reachable.
+        if let Err(error) = crate::control::docker::validate_image_reference(&release.image) {
+            return Err(ControlError::invalid_payload(error));
+        }
         let digest = self
             .docker
             .pull_image(&release.image)
@@ -68,7 +73,6 @@ impl Fleet {
         let mut report = PruneReport {
             pruned: Vec::new(),
             retained: Vec::new(),
-            state_dirs_retained: Vec::new(),
         };
         for instance_id in instance_ids {
             let row = match self.load_instance(instance_id).await {

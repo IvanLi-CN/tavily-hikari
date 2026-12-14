@@ -269,7 +269,12 @@ describe("spool drain proof", () => {
 		);
 		expect(
 			pruneBlock(
-				instance({ state: "stopped", weight: 0, drainingStartedAt: 10 }),
+				instance({
+					state: "stopped",
+					weight: 0,
+					desiredState: "draining",
+					drainingStartedAt: 10,
+				}),
 			),
 		).toContain("清零证明");
 		expect(
@@ -277,10 +282,39 @@ describe("spool drain proof", () => {
 				instance({
 					state: "stopped",
 					weight: 0,
+						desiredState: "draining",
 					drainingStartedAt: 10,
 					spoolZeroAt: 20,
 				}),
 			),
+		).toBeUndefined();
+	});
+
+	it("blocks prune for a replica the server will never delete", () => {
+		// The candidate test also demands a deliberate stop and a recorded heartbeat. An
+		// `active` row that stopped is a crash, and a row that never heartbeated has no
+		// acknowledgement to prove anything with: both would earn a `retained` receipt
+		// that never changes.
+		const proven = {
+			state: "stopped",
+			weight: 0,
+			drainingStartedAt: 10,
+			spoolZeroAt: 20,
+		};
+		expect(
+			pruneBlock(instance({ ...proven, desiredState: "active" })),
+		).toContain("已排水或已退役");
+		expect(
+			pruneBlock(
+				instance({
+					...proven,
+					desiredState: "draining",
+					lastHeartbeatAt: null,
+				}),
+			),
+		).toContain("从未上报心跳");
+		expect(
+			pruneBlock(instance({ ...proven, desiredState: "retired" })),
 		).toBeUndefined();
 	});
 });

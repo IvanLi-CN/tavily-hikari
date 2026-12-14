@@ -13,16 +13,19 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::transport::{Endpoint, HttpResponse, request};
+use super::transport::{Endpoint, HttpResponse, request, request_stream};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Layer pulls are slow on a cold host; the image pull must not be cut short.
 const PULL_TIMEOUT: Duration = Duration::from_secs(600);
+/// A cold multi-layer pull reports every layer it stores, so its progress stream is far
+/// larger than a container list. The cap still bounds a daemon that never stops writing.
+const MAX_PULL_BYTES: usize = 256 * 1024 * 1024;
 const CORE_LABEL: &str = "hikari.core";
 
-/// Whether `value` is a `sha256:<64 hex>` digest. Both the header and the progress stream are
-/// external input, so neither is trusted to carry a well-formed digest.
+/// Whether `value` is a `sha256:<64 hex>` digest. The progress stream is external input, so
+/// a digest read from it is never trusted to be well formed.
 fn is_digest(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|hex| {
         // Lowercase only: the database constraint that guards a pinned release accepts
@@ -277,26 +280,26 @@ impl DockerClient {
 
     /// Pulls `image` and returns the repository digest the daemon resolved it to.
     ///
-    /// Pinning the registry digest is what makes a registered version immutable: a
-    /// mutable tag can be rebuilt upstream, but the digest cannot. The Engine API reports
-    /// the digest inside the pull's progress stream (`{"status":"Digest: sha256:…"}`), so
-    /// the stream is scanned for it; the registry-style `Docker-Content-Digest` header is
-    /// only a fallback for a daemon that happens to send one. The registered image keeps
-    /// its tag so placement still names a human-readable reference.
+    /// The recorded digest is the identity the console shows and compares. Placement still
+    /// names the registered tag, so this is evidence, not a pin: a tag rebuilt upstream
+    /// still changes the bits that run. The Engine reports the digest inside the pull's
+    /// progress stream (`{"status":"Digest: sha256:…"}`) and sends no response header for
+    /// it, because that header belongs to the registry rather than to the daemon.
     pub(crate) async fn pull_image(&self, image: &str) -> Result<String, String> {
         let (repository, tag) = split_image_reference(image)?;
         let response = self
-            .request(
+            .send(
                 "POST",
                 &format!(
                     "/images/create?fromImage={}&tag={}",
                     encode(&repository),
                     encode(&tag)
                 ),
-                None,
                 PULL_TIMEOUT,
+                MAX_PULL_BYTES,
             )
             .await?;
+
         if response.status != 200 {
             return Err(format!(
                 "docker pull failed with status {}: {}",
@@ -308,37 +311,34 @@ impl DockerClient {
         // failures inside a 200 body. Parse each line structurally: a substring search for
         // `error` also matches a status line for a tag literally named `error`.
         let body = response.body_text();
-        if let Some(line) = body.lines().find(|line| {
-            serde_json::from_str::<Value>(line).is_ok_and(|event| {
-                event.get("error").is_some() || event.get("errorDetail").is_some()
-            })
-        }) {
-            return Err(format!("docker pull failed: {line}"));
-        }
-
-        // The Engine does not send `Docker-Content-Digest` on `/images/create`; that is a
-        // registry header. The daemon reports the resolved digest in the progress stream as
-        // `{"status":"Digest: sha256:…"}`, so that is the authoritative source and the
-        // header is only a fallback for a daemon that happens to send one. Each candidate is
-        // validated on its own: a malformed header must not suppress a valid stream digest.
-        let stream_digest = body.lines().find_map(|line| {
-            let event: Value = serde_json::from_str(line).ok()?;
-            event
+        let mut digest = None;
+        for line in body.lines() {
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if event.get("error").is_some() || event.get("errorDetail").is_some() {
+                return Err(format!("docker pull failed: {line}"));
+            }
+            // The classic image store reports the resolved digest as a `Digest: …` status
+            // line; the containerd store reports it in the trailing `aux` object. Only a
+            // well-formed digest counts, so an unexpected shape is skipped rather than
+            // turned into a bad registry record.
+            let candidate = event
                 .get("status")
                 .and_then(Value::as_str)
                 .and_then(|status| status.strip_prefix("Digest: "))
-                .filter(|digest| is_digest(digest))
-                .map(str::to_owned)
-        });
-        let digest = stream_digest
-            .or_else(|| {
-                response
-                    .header("docker-content-digest")
-                    .filter(|digest| is_digest(digest))
-                    .map(str::to_owned)
-            })
-            .ok_or_else(|| "docker pull returned no repository digest".to_string())?;
-        Ok(digest)
+                .or_else(|| {
+                    event
+                        .get("aux")
+                        .and_then(|aux| aux.get("Digest"))
+                        .and_then(Value::as_str)
+                })
+                .filter(|digest| is_digest(digest));
+            if let Some(candidate) = candidate {
+                digest = Some(candidate.to_string());
+            }
+        }
+        digest.ok_or_else(|| "docker pull returned no repository digest".to_string())
     }
 
     async fn connect_network(&self, id: &str, network: &str) -> Result<(), String> {
@@ -367,6 +367,26 @@ impl DockerClient {
     ) -> Result<HttpResponse, String> {
         request(&self.endpoint, method, path, body, timeout).await
     }
+
+    /// Sends one request whose response is a progress stream rather than a document.
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<HttpResponse, String> {
+        request_stream(&self.endpoint, method, path, timeout, max_bytes).await
+    }
+}
+
+/// Rejects a reference the Engine would resolve to something other than an exact tag.
+///
+/// Registration only requires a non-empty digest tail, so the console can hold a version
+/// whose image can never be pulled. Refusing it here makes that a payload error instead of
+/// an outage report.
+pub(crate) fn validate_image_reference(image: &str) -> Result<(), String> {
+    split_image_reference(image).map(|_| ())
 }
 
 /// Splits `registry/repo:tag` into `(repository, tag)`.
@@ -416,7 +436,14 @@ fn split_image_reference(image: &str) -> Result<(String, String), String> {
 
 #[cfg(test)]
 mod image_reference_tests {
-    use super::split_image_reference;
+    use super::{split_image_reference, validate_image_reference};
+
+    #[test]
+    fn registration_accepts_a_tag_and_refuses_a_floating_reference() {
+        assert!(validate_image_reference("ghcr.io/ivan/hikari:1.2.3").is_ok());
+        assert!(validate_image_reference("hikari:latest").is_err());
+        assert!(validate_image_reference("hikari").is_err());
+    }
 
     #[test]
     fn tag_separator_is_the_last_colon_after_the_last_slash() {

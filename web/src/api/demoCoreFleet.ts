@@ -2,8 +2,9 @@
  * Demo fixtures for the kernel console.
  *
  * Demo mode covers every admin page so the shell can be reviewed without a control plane
- * or Docker. The kernel page needs a small fleet that shows all the states it can render:
- * one version serving, one warming behind an open deployment, and one historical version.
+ * or Docker. The fleet is one cutover at stage 2 (50/50) between two versions, which is
+ * what the page renders: a source version, a target version with an open deployment, and
+ * the weight staircase that deployment's history describes.
  */
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -48,6 +49,23 @@ export interface DemoCoreSnapshot {
 	openDeployment: Record<string, unknown>;
 }
 
+/**
+ * The instances as the demo currently claims them.
+ *
+ * Drain and prune change this list, so a receipt never contradicts the snapshot the page
+ * reloads right after it. Placement, stage weights and rollback stay fixture values: the
+ * demo answers those from a fixed cutover instead of re-implementing the state machine.
+ */
+let demoInstances: Record<string, unknown>[] | null = null;
+
+function instances(): Record<string, unknown>[] {
+	demoInstances ??= [
+		instance("a1", "1.3.2", 50, "running"),
+		instance("b2", "1.4.0", 50, "running", { deploymentId: "dep-demo0001" }),
+	];
+	return demoInstances;
+}
+
 export function demoCoreSnapshot(): DemoCoreSnapshot {
 	const created = now() - 600;
 	return {
@@ -77,10 +95,7 @@ export function demoCoreSnapshot(): DemoCoreSnapshot {
 				registeredAt: created - 86_400,
 			},
 		],
-		instances: [
-			instance("a1", "1.3.2", 50, "running"),
-			instance("b2", "1.4.0", 50, "running", { deploymentId: "dep-demo0001" }),
-		],
+		instances: instances(),
 		deployments: [
 			{
 				id: "dep-demo0001",
@@ -129,25 +144,25 @@ export function demoCoreSnapshot(): DemoCoreSnapshot {
 			maxReplicas: 8,
 		},
 		servingVersion: "1.3.2",
-		spool: [
-			{
-				instanceId: "a1",
-				attached: true,
-				bytes: 4096,
-				unackedEvents: 0,
-				droppedTotal: 0,
-				oldestUnackedAt: null,
-			},
-			{
-				instanceId: "b2",
-				attached: true,
-				bytes: 4096,
-				unackedEvents: 0,
-				droppedTotal: 0,
-				oldestUnackedAt: null,
-			},
-		],
+		// The spool rows follow the instance list, so a pruned instance cannot leave a
+		// spool record pointing at nothing.
+		spool: instances().map((row) => row.spool),
 	};
+}
+
+/** Applies the two mutations the fixture can represent without a second state machine. */
+function drainDemoInstance(instanceId: string) {
+	const row = instances().find((candidate) => candidate.id === instanceId);
+	if (!row) return;
+	row.weight = 0;
+	row.desiredState = "draining";
+}
+
+function pruneDemoInstances(instanceIds: string[]) {
+	if (!demoInstances) return;
+	demoInstances = demoInstances.filter(
+		(candidate) => !instanceIds.includes(String(candidate.id)),
+	);
 }
 
 export function demoCoreTraffic(): unknown {
@@ -233,15 +248,17 @@ export function handleDemoCoreRoute(
 	if (path.endsWith("/shift") || path.endsWith("/rollback")) {
 		return jsonResponse(demoCoreSnapshot().openDeployment, 202);
 	}
-	if (path.endsWith("/drain")) return jsonResponse({ status: "accepted" }, 202);
+	if (path.endsWith("/drain")) {
+		const instanceId = path.match(/\/instances\/([^/]+)\/drain$/)?.[1];
+		if (instanceId) drainDemoInstance(decodeURIComponent(instanceId));
+		return jsonResponse({ status: "accepted" }, 202);
+	}
 	if (path.endsWith("/prune")) {
 		// Echo the ids the caller named: a receipt in which the requested instance appears
 		// in neither `pruned` nor `retained` is something no real backend can answer.
 		const requested = postedInstanceIds(init);
-		return jsonResponse(
-			{ pruned: requested, retained: [], stateDirsRetained: [] },
-			202,
-		);
+		pruneDemoInstances(requested);
+		return jsonResponse({ pruned: requested, retained: [] }, 202);
 	}
 	if (path === "/api/admin/core/versions") {
 		return jsonResponse(

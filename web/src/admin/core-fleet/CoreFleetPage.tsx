@@ -170,6 +170,7 @@ export default function CoreFleetPage({
 					deployments={data.deployments}
 					traffic={traffic.data}
 					trafficLoaded={!traffic.loading}
+					trafficFailed={traffic.error !== undefined}
 				/>
 			)}
 

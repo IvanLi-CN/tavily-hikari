@@ -54,6 +54,7 @@ interface DeploymentSummaryProps {
 	deployments: CoreDeployment[];
 	traffic: TrafficSeries | undefined;
 	trafficLoaded: boolean;
+	trafficFailed: boolean;
 }
 
 /**
@@ -68,6 +69,7 @@ export default function DeploymentSummary({
 	deployments,
 	traffic,
 	trafficLoaded,
+	trafficFailed,
 	onNavigate,
 }: DeploymentSummaryProps): JSX.Element {
 	const [metric, setMetric] = useState<Metric>("actual");
@@ -220,8 +222,12 @@ export default function DeploymentSummary({
 		effectiveMetric === "actual"
 			? `实际请求数取最近 ${traffic?.minutes ?? 15} 分钟、每 ${interval} 秒桶的完成数量；长请求会跨桶完成。面积为各版本请求数堆叠，顶部是总数。`
 			: hasActual
-				? "配置权重取最近 24 小时的部署阶段；面积为各版本权重堆叠，顶部是 100%。"
-				: "实际流量采样尚未就绪；当前显示最近 24 小时的配置权重。";
+				? "配置权重取最近 24 小时的部署阶段（进行中的部署会回看到它的开始时间，最多 7 天）；面积为各版本权重堆叠，顶部是 100%。"
+				: trafficFailed
+					? "实际流量加载失败；当前显示配置权重。"
+					: trafficLoaded
+						? "当前窗口内没有完成的请求；当前显示配置权重。"
+						: "正在载入实际流量采样；当前显示配置权重。";
 
 	const ariaLabel = `版本部署时间轴；${metricLabel}；${versions
 		.map((version) => {
@@ -303,7 +309,7 @@ export default function DeploymentSummary({
 					{empty ? (
 						<p className="muted core-fleet-summary-empty">
 							{effectiveMetric === "configured"
-								? "最近窗口内没有部署阶段权重样本；仅显示当前权重。"
+								? "最近窗口内没有部署阶段权重样本。"
 								: "暂无实际流量记录。"}
 						</p>
 					) : (
@@ -319,19 +325,15 @@ export default function DeploymentSummary({
 				</div>
 			) : (
 				<p className="muted core-fleet-summary-empty">
-					{trafficLoaded
-						? effectiveMetric === "actual"
+					{trafficFailed
+						? "实际流量加载失败。"
+						: effectiveMetric === "actual"
 							? "暂无实际流量记录。"
-							: "最近窗口内没有部署阶段权重样本；仅显示当前权重。"
-						: "正在载入实际流量采样…"}
+							: trafficLoaded
+								? "最近窗口内没有部署阶段权重样本。"
+								: "正在载入实际流量采样…"}
 				</p>
 			)}
-
-			{effectiveMetric === "configured" && configuredPoints.length === 0 ? (
-				<p className="muted core-fleet-summary-empty">
-					最近窗口内没有部署阶段权重样本；仅显示当前权重。
-				</p>
-			) : null}
 
 			{versions.length > 0 && !empty && effectiveMetric === "actual" ? (
 				<p className="muted core-fleet-summary-footnote">
