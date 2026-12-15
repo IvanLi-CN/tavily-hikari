@@ -40,8 +40,9 @@ fn digest_from_pull_status(status: &str) -> Option<&str> {
 }
 
 /// Whether `value` is a `sha256:<64 hex>` digest. The progress stream is external input, so
-/// a digest read from it is never trusted to be well formed.
-fn is_digest(value: &str) -> bool {
+/// a digest read from it is never trusted to be well formed. A local image id has the same
+/// shape, and both name exact bytes.
+pub(crate) fn is_digest(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|hex| {
         // Lowercase only: the database constraint that guards a pinned release accepts
         // `[0-9a-f]`, so an uppercase digest would pass this check and then fail the insert.
@@ -159,12 +160,14 @@ impl DockerClient {
             .and_then(|value| parse_inspect(&value, &self.edge_network)))
     }
 
-    /// Image reference the container this process runs in was started from.
+    /// Exact image identity of the container this process runs in.
     ///
     /// Core instances run the same artifact as control, so the fleet derives its release
     /// reference from the running container instead of asking the deployment to pin one.
-    /// Docker names the container this process sees through `HOSTNAME`.
-    pub(crate) async fn self_image(&self) -> Result<String, String> {
+    /// The id is a content hash: it names these exact bytes, and Docker resolves it from the
+    /// local store without asking the registry. Docker names the container this process sees
+    /// through `HOSTNAME`.
+    pub(crate) async fn self_image_id(&self) -> Result<String, String> {
         let id = std::env::var("HOSTNAME")
             .map_err(|_| "HOSTNAME is not set; the control image cannot be resolved".to_string())?;
         let value = self
@@ -172,11 +175,11 @@ impl DockerClient {
             .await?
             .ok_or_else(|| format!("docker does not know container {id}"))?;
         value
-            .get("Config")
-            .and_then(|config| config.get("Image"))
+            .get("Image")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| format!("docker inspect reports no image for container {id}"))
+            .filter(|image| is_digest(image))
+            .ok_or_else(|| format!("docker inspect reports no image id for container {id}"))
     }
 
     async fn inspect_raw(&self, id: &str) -> Result<Option<Value>, String> {

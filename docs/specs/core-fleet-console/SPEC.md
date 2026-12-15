@@ -160,14 +160,14 @@ Interfaces:
 
 ### REQ-CF-013：核心制品来源与升级切流
 
-- 核心实例 MUST 运行与 control 同一制品：release 的镜像引用 MUST 由 control 所在容器的镜像派生为 `<repository>:v<control version>`，部署侧 MUST NOT 再单独写死核心镜像。
+- 核心实例 MUST 运行与 control 同一制品：自身版本的 release 镜像 MUST 取 control 所在容器的镜像 ID（`sha256:…`），部署侧 MUST NOT 再单独写死核心镜像。
 - 该系统 MUST NOT 接受单独指定的核心镜像（环境变量或 Compose 值）：任何与 control 版本解耦的核心镜像都会让登记的 release 与实际运行的字节脱钩。MUST NOT 回退到 `:latest` 或不带标签的引用。
-- 登记版本时 MUST 拉取该引用并把解析到的 digest 写回 release；实例创建 MUST 使用该 digest（`<repository>@sha256:…`），使同一次 rollout 的副本落在同一字节集上。
-- 镜像无法解析 MUST 只关闭放置能力并记录告警，MUST NOT 阻断 API、SPA、Caddy 路由或启动。
+- 放置 MUST NOT 依赖镜像拉取或镜像 inspect：Docker 权限面按容器接口收窄（socket proxy `IMAGES=0`），创建 MUST 只用本地必然存在的引用。运营者登记的 tag 版本仍以 pull 记录的 digest 固定为 `<repository>@sha256:…`。
+- 镜像 ID 无法解析 MUST 只关闭放置能力并记录告警，MUST NOT 阻断 API、SPA、Caddy 路由或启动。
 - 存在正在接流的旧版本时，control 启动 MUST 以部署编排引入自身版本，由 reconcile tick 自动推进到 100% 并排空旧版本；MUST NOT 只做权重 0 的裸放置后留给内部权重接口手工提权。
 - 首次启动（没有任何活跃实例）仍 MUST 直接放置，并在就绪后立即给满权重，不得因缺少来源版本而卡住。
 - Inputs：control 自身版本与容器镜像、已登记 release、当前实例池。
-- Outputs：release 行（含 digest）、core 容器、部署记录及其自动推进的权重。
+- Outputs：release 行（镜像 ID）、core 容器、部署记录及其自动推进的权重。
 
 ## Composite Status Model
 
@@ -306,4 +306,4 @@ stateDiagram-v2
 
 - Method：在一个已有版本接流的库上把 control 升级到新版本，不设置任何核心镜像变量，观察 release 行、部署记录、权重与旧版本排水。
 - covers: `REQ-CF-013`
-- Pass condition：新版本以 `v<version>` 取自 control 自身镜像并固定 digest；页面出现一条自动推进的部署；权重最终到 100、旧版本排水完成；不出现缺少核心镜像或缺权重的手工步骤。
+- Pass condition：新版本 release 的镜像等于新 control 容器自身的镜像 ID，且 Docker 能直接以它创建容器；页面出现一条自动推进的部署；权重最终到 100、旧版本排水完成；不出现缺少核心镜像、拉取失败或缺权重的手工步骤。

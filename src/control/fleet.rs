@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use super::caddy::{CaddyClient, Upstream};
-use super::docker::{CoreContainerSpec, DockerClient, image_repository};
+use super::docker::{CoreContainerSpec, DockerClient, image_repository, is_digest};
 use super::transport::{Endpoint, request, request_with_headers};
 use super::{ControlError, env_non_empty};
 
@@ -1185,18 +1185,17 @@ impl Fleet {
 
     /// Release image that newly placed core instances run.
     ///
-    /// Cores run the same artifact as control, so the reference is derived from the container
-    /// this process runs in. There is deliberately no environment override: a separately
-    /// pinned core image lets one deployment serve a version that is not the version it runs,
-    /// and the fleet would then register a release whose bytes nobody can reproduce.
+    /// Cores run the same artifact as control, so the reference is the image id of the
+    /// container this process runs in. There is deliberately no environment override: a
+    /// separately pinned core image lets one deployment serve a version that is not the
+    /// version it runs, and the fleet would then register a release whose bytes nobody can
+    /// reproduce. The id also keeps placement independent of the registry: it resolves from
+    /// the local store, which the socket proxy allows, while image pulls do not.
     async fn release_image(&self) -> Result<String, ControlError> {
-        let reference = self
-            .docker
-            .self_image()
+        self.docker
+            .self_image_id()
             .await
-            .map_err(ControlError::unavailable)?;
-        let repository = image_repository(&reference).map_err(ControlError::unavailable)?;
-        Ok(format!("{repository}:v{}", env!("APP_EFFECTIVE_VERSION")))
+            .map_err(ControlError::unavailable)
     }
 
     /// Registers the control release, reconciles, deploys the matching core when needed,
@@ -1223,25 +1222,10 @@ impl Fleet {
             let _gate = self.gate.lock().await;
             let mut release_registered = false;
             if let Some(image) = core_image.as_deref() {
-                // Pin the bytes this release will place: a moving reference registered alone
-                // would let the same tag offer different bytes to a later replica.
-                let digest = match self.docker.pull_image(image).await {
-                    Ok(digest) => Some(digest),
-                    Err(error) => {
-                        warn!(
-                            component = "fleet",
-                            event = "fleet_release_pull_failed",
-                            image = %image,
-                            err = %error,
-                            "registered the core release without a digest"
-                        );
-                        None
-                    }
-                };
                 self.ensure_release(
                     &version,
                     image,
-                    digest.as_deref(),
+                    None,
                     default_protocol(),
                     default_protocol(),
                     default_schema(),
@@ -1986,12 +1970,17 @@ fn validate_image_digest(digest: Option<&str>) -> Result<(), ControlError> {
 
 /// Reference handed to Docker for one placement.
 ///
-/// The release records the digest its pull resolved. Creating by that digest keeps every
-/// replica of one rollout on identical bytes even though the release itself names a tag.
+/// A release registered from an image id already names its exact bytes, so it is used as it
+/// stands. An operator-registered release names a tag; when a pull recorded its digest,
+/// placement composes `<repository>@<digest>` so every replica of one rollout lands on
+/// identical bytes.
 fn placed_image(release: &ReleaseRow, image: &str) -> String {
     let Some(digest) = release.image_digest.as_deref() else {
         return image.to_string();
     };
+    if is_digest(image) || image.contains('@') {
+        return image.to_string();
+    }
     match image_repository(image) {
         Ok(repository) => format!("{repository}@{digest}"),
         Err(_) => image.to_string(),
@@ -2026,9 +2015,10 @@ fn validate_release(version: &str, image: &str) -> Result<(), ControlError> {
             "image must be pinned to the release tag or a digest, not :latest",
         ));
     }
-    let pinned = image
-        .rsplit_once('@')
-        .is_some_and(|(_, digest)| !digest.trim().is_empty())
+    let pinned = is_digest(image)
+        || image
+            .rsplit_once('@')
+            .is_some_and(|(_, digest)| !digest.trim().is_empty())
         || image
             .rsplit_once(':')
             .is_some_and(|(_, tag)| tag == version || tag.strip_prefix('v') == Some(version));

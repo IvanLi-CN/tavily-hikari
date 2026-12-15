@@ -56,13 +56,21 @@ fn release_validation_rejects_latest_and_empty_images() {
     // reference a control-managed core derives from its own image.
     assert!(validate_release("0.2.0", "img:v0.2.0").is_ok());
     assert!(validate_release("0.2.0", "img:v0.3.0").is_err());
+    // A local image id names exact bytes, which is what control registers for itself.
+    assert!(
+        validate_release(
+            "0.2.0",
+            "sha256:1a51eea6fb9d15125d66df74727320de17531ec72b395e47b37c73740da861d4"
+        )
+        .is_ok()
+    );
     assert!(validate_release("latest", "img:latest").is_err());
     assert!(validate_release("0.2.0", " ").is_err());
     assert!(validate_release("0.2.0/../x", "img:0.2.0").is_err());
 }
 
 #[test]
-fn placement_uses_the_digest_the_release_pulled() {
+fn placement_pins_a_registered_tag_but_leaves_an_image_id_alone() {
     let mut release = ReleaseRow {
         version: "0.3.0".to_string(),
         image: "ghcr.io/ivan/hikari:v0.3.0".to_string(),
@@ -84,6 +92,10 @@ fn placement_uses_the_digest_the_release_pulled() {
         placed_image(&release, "ghcr.io/ivan/hikari:v0.3.0"),
         "ghcr.io/ivan/hikari@sha256:abc"
     );
+    // An image id already names its bytes; a recorded digest must not rewrite it into a
+    // repository reference the local store cannot resolve.
+    let id = "sha256:1a51eea6fb9d15125d66df74727320de17531ec72b395e47b37c73740da861d4";
+    assert_eq!(placed_image(&release, id), id);
 }
 
 #[test]
