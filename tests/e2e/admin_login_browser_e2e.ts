@@ -159,6 +159,29 @@ async function assertPasskeyLogin(browser: Browser, baseUrl: string) {
   await context.close();
 }
 
+async function assertKernelConsole(browser: Browser, baseUrl: string) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  log("opening the kernel console over the demo fleet");
+  await assertLoginShell(page, baseUrl);
+  await page.locator("#admin-totp-code-input").fill("123456");
+  await page.locator("#admin-password-input").fill("demo-admin-password");
+  await Promise.all([
+    page.waitForURL((url) => url.pathname === "/admin" || url.pathname === "/admin/", { timeout: 10_000 }),
+    page.getByRole("button", { name: /sign in|登录/i }).last().click(),
+  ]);
+  // Demo mode serves /api/admin/core from the fixture, so this page only renders data
+  // when the whole projection path works: the summary, the tabs and the version rows.
+  await page.goto(`${baseUrl}/admin/system-settings/core`, { waitUntil: "domcontentloaded" });
+  await assertVisible(page.locator(".core-fleet-page").first(), "kernel console page");
+  await assertVisible(page.getByText("部署进度").first(), "deployment summary tab");
+  await assertVisible(page.getByText("1.4.0").first(), "demo version row");
+  if (!(await page.locator(".core-fleet-page svg").count())) {
+    throw new Error("Expected the deployment timeline to render a chart");
+  }
+  await context.close();
+}
+
 async function main() {
   const repoRoot = path.resolve(import.meta.dir, "..", "..");
   const port = await reservePort();
@@ -175,7 +198,8 @@ async function main() {
     });
     await assertPasswordLogin(browser, baseUrl);
     await assertPasskeyLogin(browser, baseUrl);
-    log("login shell, password login, and demo passkey login passed");
+	await assertKernelConsole(browser, baseUrl);
+	log("login shell, password login, demo passkey login, and the kernel console passed");
   } finally {
     if (browser) await browser.close();
     server.kill("SIGTERM");

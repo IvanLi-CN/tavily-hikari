@@ -807,6 +807,29 @@ async fn core_admission_gate(
     next.run(request).await
 }
 
+/// Administrator predicate handed to the fleet console router.
+///
+/// The console router lives in the library, which cannot see the host state, so session
+/// validation stays here: the router only receives the answer, plus the operator to name
+/// in the audit record of a mutation.
+async fn console_admin(
+    state: Arc<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Option<tavily_hikari::control::console::ConsoleActor> {
+    if !is_admin_request(state.as_ref(), &headers).await {
+        return None;
+    }
+    // The request is already authorized; this only labels who made the change. An
+    // unnamed administrator is still recorded, because an audit row with no actor at all
+    // is the case worth avoiding.
+    let actor = admin_maintenance_actor(state.as_ref(), &headers, None).await;
+    let label = actor
+        .actor_display_name
+        .or(actor.actor_user_id)
+        .unwrap_or_else(|| "administrator".to_string());
+    Some(tavily_hikari::control::console::ConsoleActor(label))
+}
+
 /// Internal core/control endpoints belong to the dedicated control role only; the
 /// combined `all` role intentionally keeps them unmounted.
 fn mounts_internal_control_plane(role: Role) -> bool {
@@ -842,6 +865,17 @@ fn build_app_router(
             postgresql_attached = control_plane.postgresql_attached(),
             "mounted control internal protocol routes"
         );
+        // The console router is the only browser-facing surface over the fleet; it
+        // authenticates the administrator session instead of the internal fleet token.
+        let console_plane = Arc::clone(&control_plane);
+        let guard_state: Arc<AppState> = state.clone();
+        router = router.merge(tavily_hikari::control::console_router(
+            console_plane.clone(),
+            move |headers| {
+                let state = guard_state.clone();
+                async move { console_admin(state, headers).await }
+            },
+        ));
         router = router.merge(tavily_hikari::control::internal_router(control_plane));
     }
     if mounts_core_plane(role) {

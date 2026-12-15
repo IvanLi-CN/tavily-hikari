@@ -639,7 +639,7 @@ export interface AdminTranslationsShape {
     title: string
     description: string
     helpLabel: string
-    subnav: { general: string; privacyStatus: string; admin: string; highAvailability: string }
+    subnav: { general: string; privacyStatus: string; admin: string; highAvailability: string; core: string }
     admin: {
       title: string
       description: string

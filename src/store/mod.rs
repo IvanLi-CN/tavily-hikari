@@ -1499,6 +1499,7 @@ include!("key_store_analysis_pressure.rs");
 include!("key_store_analysis_pressure_pg.rs");
 include!("key_store_meta.rs");
 include!("key_store_token_success_metrics.rs");
+include!("key_store_core_traffic.rs");
 include!("key_store_jobs.rs");
 include!("key_store_account_limit_snapshots.rs");
 include!("key_store_account_usage_rollups.rs");
