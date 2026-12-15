@@ -255,7 +255,7 @@ mod tests {
         ];
         let mut recreated = Vec::new();
         for migration in MIGRATOR.migrations.iter() {
-            if migration.version <= 17 {
+            if migration.version <= 18 {
                 continue;
             }
             let sql = migration.sql.to_lowercase();
@@ -286,7 +286,7 @@ mod tests {
         let governance = MIGRATOR
             .migrations
             .iter()
-            .find(|migration| migration.version == 17)
+            .find(|migration| migration.version == 18)
             .expect("bloat governance migration is embedded");
         let sql = governance.sql.to_lowercase();
         for table in [
