@@ -1,6 +1,6 @@
 //! High-churn table storage governance contracts.
 //!
-//! `0016_log_table_bloat_governance.sql` drops keys that only duplicate or prefix another key
+//! `0017_log_table_bloat_governance.sql` drops keys that only duplicate or prefix another key
 //! and pins the autovacuum cost model on the tables that carry the production bloat. These
 //! tests read the catalog after the embedded migrations ran, so a migration that silently
 //! fails to apply (wrong schema, misspelled option, an IF EXISTS that hides a typo) is caught.
@@ -20,7 +20,7 @@ const GOVERNED_TABLES: &[&str] = &[
     "core.scheduled_jobs",
 ];
 
-/// Indexes 0016 retires. The effect-code keys on both log tables stay: they are the only keys
+/// Indexes 0017 retires. The effect-code keys on both log tables stay: they are the only keys
 /// that carry the effect column next to the time ordering the admin log pages filter and sort by.
 const DROPPED_INDEXES: &[&str] = &[
     "idx_account_usage_rollup_lookup",

@@ -10,7 +10,7 @@ tags:
   - autovacuum
 status: active
 related_files:
-  - src/store/pg/migrations/0016_log_table_bloat_governance.sql
+  - src/store/pg/migrations/0017_log_table_bloat_governance.sql
   - src/tests/storage_governance.rs
 ---
 
@@ -18,7 +18,7 @@ related_files:
 
 ## What the repository now owns
 
-`0016_log_table_bloat_governance.sql` is the only automated part of this work. It runs during the
+`0017_log_table_bloat_governance.sql` is the only automated part of this work. It runs during the
 normal startup gate and does two things:
 
 - drops keys that duplicate another key or whose leading column only ever holds a canonical
