@@ -171,6 +171,11 @@ impl ControlError {
         &self.envelope.message
     }
 
+    /// Whether this is a genuine "row absent" error rather than a storage failure.
+    pub(crate) fn is_not_found(&self) -> bool {
+        self.status == StatusCode::NOT_FOUND
+    }
+
     #[cfg(test)]
     pub(crate) fn status(&self) -> StatusCode {
         self.status

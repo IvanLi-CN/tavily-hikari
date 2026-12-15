@@ -1130,6 +1130,10 @@ impl XraySupervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
+            // The handle only reaches `self.shared` after the API answers. A panic in
+            // that window would drop a bare `Child`, which does not kill on drop, and
+            // the process would outlive the test that started it.
+            .kill_on_drop(true)
             .spawn()
             .map_err(|err| {
                 ProxyError::Other(format!(

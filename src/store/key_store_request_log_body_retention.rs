@@ -508,11 +508,19 @@ impl KeyStore {
             let created_at = self.backend_time.now_ts();
             let status_code = Some(entry.response_status.as_u16() as i64);
             let request_kind = normalize_request_kind_for_response_context(
-                classify_token_request_kind(
-                    &entry.path,
-                    Some(entry.method.as_str()),
-                    Some(&entry.request_body),
-                ),
+                entry
+                    .request_kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                    .and_then(|key| token_request_kind_from_canonical_key(key, None))
+                    .unwrap_or_else(|| {
+                        classify_token_request_kind(
+                            &entry.path,
+                            Some(entry.method.as_str()),
+                            Some(&entry.request_body),
+                        )
+                    }),
                 ResponseRequestKindContext {
                     method: entry.method.as_str(),
                     path: &entry.path,

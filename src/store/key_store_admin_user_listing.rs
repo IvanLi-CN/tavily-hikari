@@ -230,7 +230,6 @@ impl KeyStore {
             ", 0)) AS monthly_broken_limit \
              FROM filtered_users fu \
              LEFT JOIN core.account_quota_limits aql ON aql.user_id = fu.id \
-             GROUP BY fu.id\
              ) SELECT u.id, u.display_name, u.username, u.active, u.last_login_at, \
              COALESCE(COUNT(b.token_id), 0) AS token_count \
              FROM core.users u \
@@ -240,7 +239,8 @@ impl KeyStore {
              LEFT JOIN quota_limits ql ON ql.user_id = u.id \
              LEFT JOIN broken_limits bl ON bl.user_id = u.id \
              GROUP BY u.id, u.display_name, u.username, u.active, u.last_login_at, \
-             ql.hourly_limit, ql.daily_limit, ql.monthly_limit, bl.monthly_broken_limit",
+             ql.hourly_limit, ql.daily_limit, ql.monthly_limit, bl.monthly_broken_limit, \
+             m.sort_value, m.sort_total, m.sort_failure",
         );
         let direction_sql = Self::admin_user_sort_direction_sql(direction);
         let null_order_sql = Self::admin_user_timestamp_null_order_sql(direction);
