@@ -454,22 +454,60 @@ async fn canonical_groups_copy_stages_one_checkpoint_per_read_slice() {
         "the last-good generation keeps serving while the build stages"
     );
 
-    let commits_before: i64 = sqlx::query_scalar(
-        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    // Count the checkpoints this slice writes. Server-wide counters cannot serve
+    // here: CI runs sibling tests against the same server, so the probe lives in
+    // this test's own database and watches the build cursor it must advance once.
+    sqlx::query(
+        "CREATE TABLE observability.canonical_groups_copy_checkpoint_probe ( \
+             checkpoints BIGINT NOT NULL)",
+    )
+    .execute(pool)
+    .await
+    .expect("create the copy checkpoint probe");
+    sqlx::query("INSERT INTO observability.canonical_groups_copy_checkpoint_probe VALUES (0)")
+        .execute(pool)
+        .await
+        .expect("seed the copy checkpoint probe");
+    sqlx::query(
+        r#"CREATE FUNCTION observability.canonical_groups_copy_checkpoint_probe_fn()
+           RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+               IF NEW.build_cursor_occurred_at IS DISTINCT FROM OLD.build_cursor_occurred_at THEN
+                   UPDATE observability.canonical_groups_copy_checkpoint_probe
+                      SET checkpoints = checkpoints + 1;
+               END IF;
+               RETURN NULL;
+           END
+           $$"#,
+    )
+    .execute(pool)
+    .await
+    .expect("create the copy checkpoint probe function");
+    sqlx::query(
+        r#"CREATE TRIGGER canonical_groups_copy_checkpoint_probe
+             AFTER UPDATE ON observability.admin_alert_canonical_groups_state
+             FOR EACH ROW
+             EXECUTE FUNCTION observability.canonical_groups_copy_checkpoint_probe_fn()"#,
+    )
+    .execute(pool)
+    .await
+    .expect("create the copy checkpoint probe trigger");
+    let checkpoints_before: i64 = sqlx::query_scalar(
+        "SELECT checkpoints FROM observability.canonical_groups_copy_checkpoint_probe",
     )
     .fetch_one(pool)
     .await
-    .expect("read the commit counter before the copy slice");
+    .expect("read the checkpoint counter before the copy slice");
     let copying = proxy
         .key_store
         .admin_alert_canonical_groups_page_for_warm()
         .await;
-    let commits_after: i64 = sqlx::query_scalar(
-        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    let checkpoints_after: i64 = sqlx::query_scalar(
+        "SELECT checkpoints FROM observability.canonical_groups_copy_checkpoint_probe",
     )
     .fetch_one(pool)
     .await
-    .expect("read the commit counter after the copy slice");
+    .expect("read the checkpoint counter after the copy slice");
     assert!(
         matches!(
             copying,
@@ -485,13 +523,10 @@ async fn canonical_groups_copy_stages_one_checkpoint_per_read_slice() {
     .await
     .expect("count staged source rows");
     assert_eq!(staged, 250, "one warm slot stages a whole read slice");
-    // A 250-row slice needs its read, the checkpoint CAS and one write
-    // transaction; the ten 25-row chunks it replaced needed eleven commits plus
-    // ten CAS round trips.
-    let commits = commits_after - commits_before;
-    assert!(
-        commits <= 8,
-        "a 250-row copy slice must commit as one checkpoint, saw {commits} transactions"
+    assert_eq!(
+        checkpoints_after - checkpoints_before,
+        1,
+        "a 250-row copy slice advances the cursor in one checkpoint"
     );
     let retained: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM observability.admin_alert_canonical_groups \
