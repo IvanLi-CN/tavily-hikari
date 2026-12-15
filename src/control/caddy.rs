@@ -29,7 +29,6 @@ pub(crate) struct CaddyClient {
     endpoint: Endpoint,
     base_config: PathBuf,
     timeout: Duration,
-    last_loaded: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
 impl CaddyClient {
@@ -38,7 +37,6 @@ impl CaddyClient {
             endpoint: Endpoint::Unix(socket),
             base_config,
             timeout: LOAD_TIMEOUT,
-            last_loaded: std::sync::Mutex::new(None),
         }
     }
 
@@ -46,17 +44,18 @@ impl CaddyClient {
         &self.base_config
     }
 
-    /// Builds the full config with the given pool and atomically loads it.
+    /// Builds the full config with the given pool and loads it when the edge is not
+    /// already serving that route.
+    ///
+    /// The skip decision compares against Caddy's live configuration instead of a
+    /// process-local cache: a restarted edge comes back on `bootstrap.json`, and only a
+    /// live comparison notices that the pool it served has been replaced by the static
+    /// 503 placeholder.
     pub(crate) async fn apply(&self, upstreams: &[Upstream]) -> Result<(), String> {
         let config = self.render(upstreams)?;
         let body = serde_json::to_vec(&config)
             .map_err(|error| format!("serialize caddy config: {error}"))?;
-        if self
-            .last_loaded
-            .lock()
-            .map(|last| last.as_deref() == Some(body.as_slice()))
-            .unwrap_or(false)
-        {
+        if self.serves_core_route(&config).await {
             return Ok(());
         }
         let response = request(&self.endpoint, "POST", "/load", Some(&body), self.timeout).await?;
@@ -67,10 +66,33 @@ impl CaddyClient {
                 response.body_text()
             ));
         }
-        if let Ok(mut last) = self.last_loaded.lock() {
-            *last = Some(body);
-        }
         Ok(())
+    }
+
+    /// True when Caddy already serves the rendered core data route.
+    ///
+    /// Only the route's own signature is compared: Caddy normalizes unrelated parts of the
+    /// document it reports, and comparing the whole document would reload the edge on
+    /// every reconcile pass. An unreadable admin config is not proof of a match, so it
+    /// falls through to a load.
+    async fn serves_core_route(&self, desired: &Value) -> bool {
+        let Ok(response) = request(&self.endpoint, "GET", "/config/", None, self.timeout).await
+        else {
+            return false;
+        };
+        if response.status != 200 {
+            return false;
+        }
+        let Ok(running) = serde_json::from_slice::<Value>(&response.body) else {
+            return false;
+        };
+        let (Some(desired), Some(running)) = (
+            core_route_signature(desired),
+            core_route_signature(&running),
+        ) else {
+            return false;
+        };
+        desired == running
     }
 
     /// Reads the base config and returns the rendered document without loading it.
@@ -162,6 +184,50 @@ fn sanitizing_headers() -> Value {
     })
 }
 
+/// What the core data route currently answers with.
+#[derive(Debug, PartialEq, Eq)]
+enum CoreRoute {
+    /// The static placeholder served when the pool holds no active upstream.
+    Placeholder,
+    /// The upstream dials the route proxies to, in a comparison-stable order.
+    Proxied(Vec<String>),
+}
+
+fn core_route_signature(config: &Value) -> Option<CoreRoute> {
+    let handlers = route_by_id(config, ROUTE_ID)?.get("handle")?.as_array()?;
+    if handlers
+        .iter()
+        .any(|handler| handler.get("handler").and_then(Value::as_str) == Some("static_response"))
+    {
+        return Some(CoreRoute::Placeholder);
+    }
+    let mut dials: Vec<String> = handlers
+        .iter()
+        .find(|handler| handler.get("handler").and_then(Value::as_str) == Some("reverse_proxy"))?
+        .get("upstreams")?
+        .as_array()?
+        .iter()
+        .filter_map(|upstream| upstream.get("dial").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    dials.sort_unstable();
+    Some(CoreRoute::Proxied(dials))
+}
+
+fn route_by_id<'a>(config: &'a Value, id: &str) -> Option<&'a Value> {
+    config
+        .pointer("/apps/http/servers")?
+        .as_object()?
+        .values()
+        .find_map(|server| {
+            server
+                .get("routes")?
+                .as_array()?
+                .iter()
+                .find(|route| route.get("@id").and_then(Value::as_str) == Some(id))
+        })
+}
+
 fn find_route<'a>(config: &'a mut Value, id: &str) -> Option<&'a mut Value> {
     let servers = config
         .pointer_mut("/apps/http/servers")
@@ -184,7 +250,7 @@ fn find_route<'a>(config: &'a mut Value, id: &str) -> Option<&'a mut Value> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixListener;
+    use tokio::net::{UnixListener, UnixStream};
 
     fn base_config() -> Value {
         json!({
@@ -324,53 +390,123 @@ mod tests {
         assert!(error.contains(ROUTE_ID), "{error}");
     }
 
-    #[tokio::test]
-    async fn apply_posts_the_rendered_config_to_the_admin_socket() {
-        let socket = std::env::temp_dir().join(format!(
-            "hikari-caddy-test-{}-{}.sock",
-            std::process::id(),
-            nanoid::nanoid!(6)
-        ));
-        let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket).expect("bind admin socket");
-        let handle = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut raw = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            let mut content_length = 0_usize;
-            loop {
-                let read = stream.read(&mut buffer).await.expect("read");
-                if read == 0 {
+    /// Minimal Caddy admin fake: `/config/` reports the live document, `/load` replaces it.
+    struct FakeCaddy {
+        socket: PathBuf,
+        running: std::sync::Arc<tokio::sync::Mutex<Value>>,
+        loads: std::sync::Arc<tokio::sync::Mutex<Vec<Value>>>,
+    }
+
+    impl FakeCaddy {
+        fn start() -> Self {
+            let socket = std::env::temp_dir().join(format!(
+                "hikari-caddy-test-{}-{}.sock",
+                std::process::id(),
+                nanoid::nanoid!(6)
+            ));
+            let _ = std::fs::remove_file(&socket);
+            let listener = UnixListener::bind(&socket).expect("bind admin socket");
+            let running = std::sync::Arc::new(tokio::sync::Mutex::new(base_config()));
+            let loads = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let served = (running.clone(), loads.clone());
+            tokio::spawn(async move {
+                let (running, loads) = served;
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let request =
+                        String::from_utf8_lossy(&read_request(&mut stream).await).into_owned();
+                    let (method, path) = method_and_path(&request);
+                    if method == "POST" && path == "/load" {
+                        let loaded: Value = serde_json::from_str(
+                            request.split("\r\n\r\n").nth(1).unwrap_or_default(),
+                        )
+                        .expect("loaded config");
+                        *running.lock().await = loaded.clone();
+                        loads.lock().await.push(loaded);
+                        respond(&mut stream, 200, "").await;
+                    } else if method == "GET" && path == "/config/" {
+                        let current = running.lock().await.to_string();
+                        respond(&mut stream, 200, &current).await;
+                    } else {
+                        respond(&mut stream, 404, "").await;
+                    }
+                }
+            });
+            Self {
+                socket,
+                running,
+                loads,
+            }
+        }
+
+        fn client(&self) -> CaddyClient {
+            let base_path = self.socket.with_extension("json");
+            std::fs::write(&base_path, base_config().to_string()).expect("write base config");
+            CaddyClient::new(self.socket.clone(), base_path)
+        }
+
+        /// Simulates an edge restart that comes back on the shipped base document.
+        async fn restart_on_base_config(&self) {
+            *self.running.lock().await = base_config();
+        }
+    }
+
+    async fn read_request(stream: &mut UnixStream) -> Vec<u8> {
+        let mut raw = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let mut content_length = 0_usize;
+        loop {
+            let read = stream.read(&mut buffer).await.expect("read");
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buffer[..read]);
+            let text = String::from_utf8_lossy(&raw);
+            if let Some(head_end) = text.find("\r\n\r\n") {
+                if content_length == 0 {
+                    content_length = text[..head_end]
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("Content-Length:")
+                                .and_then(|value| value.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                }
+                if raw.len() >= head_end + 4 + content_length {
                     break;
                 }
-                raw.extend_from_slice(&buffer[..read]);
-                let text = String::from_utf8_lossy(&raw);
-                if let Some(head_end) = text.find("\r\n\r\n") {
-                    if content_length == 0 {
-                        content_length = text[..head_end]
-                            .lines()
-                            .find_map(|line| {
-                                line.strip_prefix("Content-Length:")
-                                    .and_then(|value| value.trim().parse().ok())
-                            })
-                            .unwrap_or(0);
-                    }
-                    if raw.len() >= head_end + 4 + content_length {
-                        break;
-                    }
-                }
             }
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .expect("respond");
-            String::from_utf8(raw).expect("utf8")
-        });
+        }
+        raw
+    }
 
-        let base_path = socket.with_extension("json");
-        std::fs::write(&base_path, base_config().to_string()).expect("write base config");
-        let client = CaddyClient::new(socket.clone(), base_path.clone());
-        client
+    fn method_and_path(request: &str) -> (String, String) {
+        let mut parts = request.lines().next().unwrap_or_default().split(' ');
+        (
+            parts.next().unwrap_or_default().to_string(),
+            parts.next().unwrap_or_default().to_string(),
+        )
+    }
+
+    async fn respond(stream: &mut UnixStream, status: u16, body: &str) {
+        let head = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(head.as_bytes())
+            .await
+            .expect("respond head");
+        stream
+            .write_all(body.as_bytes())
+            .await
+            .expect("respond body");
+    }
+
+    #[tokio::test]
+    async fn apply_posts_the_rendered_config_to_the_admin_socket() {
+        let caddy = FakeCaddy::start();
+        caddy
+            .client()
             .apply(&[Upstream {
                 dial: "172.31.240.10:8787".to_string(),
                 weight: 100,
@@ -378,24 +514,99 @@ mod tests {
             .await
             .expect("apply");
 
-        let request = handle.await.expect("join");
-        assert!(request.starts_with("POST /load HTTP/1.1\r\n"));
-        let body = request.split("\r\n\r\n").nth(1).expect("body");
-        let loaded: Value = serde_json::from_str(body).expect("json");
+        let loads = caddy.loads.lock().await;
+        assert_eq!(loads.len(), 1);
         assert_eq!(
-            loaded.pointer(
+            loads[0].pointer(
                 "/apps/http/servers/edge/routes/1/handle/1/load_balancing/selection_policy/policy"
             ),
             Some(&json!("round_robin"))
         );
         assert_eq!(
-            loaded
+            loads[0]
                 .pointer("/apps/http/servers/edge/routes/1/handle/1/upstreams")
                 .and_then(Value::as_array)
                 .map(Vec::len),
             Some(10)
         );
-        let _ = std::fs::remove_file(&socket);
-        let _ = std::fs::remove_file(&base_path);
+    }
+
+    #[tokio::test]
+    async fn apply_skips_the_load_when_the_edge_already_serves_the_route() {
+        let caddy = FakeCaddy::start();
+        let client = caddy.client();
+        let upstreams = [Upstream {
+            dial: "172.31.240.10:8787".to_string(),
+            weight: 100,
+        }];
+        client.apply(&upstreams).await.expect("first apply");
+        client.apply(&upstreams).await.expect("second apply");
+        assert_eq!(caddy.loads.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn apply_reloads_after_the_edge_restarts_on_the_base_config() {
+        let caddy = FakeCaddy::start();
+        let client = caddy.client();
+        let upstreams = [Upstream {
+            dial: "172.31.240.10:8787".to_string(),
+            weight: 100,
+        }];
+        client.apply(&upstreams).await.expect("first apply");
+        caddy.restart_on_base_config().await;
+        client.apply(&upstreams).await.expect("apply after restart");
+        assert_eq!(caddy.loads.lock().await.len(), 2);
+        assert_eq!(
+            caddy
+                .running
+                .lock()
+                .await
+                .pointer("/apps/http/servers/edge/routes/1/handle/1/upstreams")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(10)
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_skips_the_placeholder_while_the_pool_stays_empty() {
+        let caddy = FakeCaddy::start();
+        let client = caddy.client();
+        let upstreams = [Upstream {
+            dial: "172.31.240.10:8787".to_string(),
+            weight: 0,
+        }];
+        client.apply(&upstreams).await.expect("first apply");
+        client.apply(&upstreams).await.expect("second apply");
+        assert_eq!(caddy.loads.lock().await.len(), 1);
+        assert_eq!(
+            caddy
+                .running
+                .lock()
+                .await
+                .pointer("/apps/http/servers/edge/routes/1/handle/1/handler"),
+            Some(&json!("static_response"))
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_reloads_when_the_pool_weights_change() {
+        let caddy = FakeCaddy::start();
+        let client = caddy.client();
+        client
+            .apply(&[Upstream {
+                dial: "172.31.240.10:8787".to_string(),
+                weight: 100,
+            }])
+            .await
+            .expect("full weight");
+        client
+            .apply(&[Upstream {
+                dial: "172.31.240.10:8787".to_string(),
+                weight: 90,
+            }])
+            .await
+            .expect("reduced weight");
+        assert_eq!(caddy.loads.lock().await.len(), 2);
     }
 }
