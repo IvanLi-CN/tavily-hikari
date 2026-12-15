@@ -1222,19 +1222,37 @@ impl Fleet {
             let _gate = self.gate.lock().await;
             let mut release_registered = false;
             if let Some(image) = core_image.as_deref() {
-                self.ensure_release(
-                    &version,
-                    image,
-                    None,
-                    default_protocol(),
-                    default_protocol(),
-                    default_schema(),
-                    default_schema(),
-                    &[],
-                    json!({}),
-                )
-                .await?;
-                release_registered = true;
+                // The id is a content hash, so it belongs in the digest column too: the
+                // console then shows which bytes this version runs instead of claiming the
+                // digest was never recorded.
+                let registered = self
+                    .ensure_release(
+                        &version,
+                        image,
+                        Some(image),
+                        default_protocol(),
+                        default_protocol(),
+                        default_schema(),
+                        default_schema(),
+                        &[],
+                        json!({}),
+                    )
+                    .await;
+                match registered {
+                    Ok(_) => release_registered = true,
+                    // A row left behind by an earlier placement attempt can name different
+                    // bytes for the version this process runs. That is history worth keeping,
+                    // and it must not stop the control plane from booting or placing a later
+                    // version.
+                    Err(error) => warn!(
+                        component = "fleet",
+                        event = "fleet_release_row_conflict",
+                        version = %version,
+                        image = %image,
+                        err = ?error,
+                        "kept the registered release row for this version"
+                    ),
+                }
             }
             (release_registered, self.reconcile_inner().await?)
         };

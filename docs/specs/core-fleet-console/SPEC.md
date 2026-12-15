@@ -163,6 +163,7 @@ Interfaces:
 - 核心实例 MUST 运行与 control 同一制品：自身版本的 release 镜像 MUST 取 control 所在容器的镜像 ID（`sha256:…`），部署侧 MUST NOT 再单独写死核心镜像。
 - 该系统 MUST NOT 接受单独指定的核心镜像（环境变量或 Compose 值）：任何与 control 版本解耦的核心镜像都会让登记的 release 与实际运行的字节脱钩。MUST NOT 回退到 `:latest` 或不带标签的引用。
 - 放置 MUST NOT 依赖镜像拉取或镜像 inspect：Docker 权限面按容器接口收窄（socket proxy `IMAGES=0`），创建 MUST 只用本地必然存在的引用。运营者登记的 tag 版本仍以 pull 记录的 digest 固定为 `<repository>@sha256:…`。
+- 自身版本的 release MUST 把该镜像 ID 同时记入 digest 列；已存在的同版本行若指向不同字节，MUST 保留该行并记录告警，MUST NOT 因此阻断启动。
 - 镜像 ID 无法解析 MUST 只关闭放置能力并记录告警，MUST NOT 阻断 API、SPA、Caddy 路由或启动。
 - 存在正在接流的旧版本时，control 启动 MUST 以部署编排引入自身版本，由 reconcile tick 自动推进到 100% 并排空旧版本；MUST NOT 只做权重 0 的裸放置后留给内部权重接口手工提权。
 - 首次启动（没有任何活跃实例）仍 MUST 直接放置，并在就绪后立即给满权重，不得因缺少来源版本而卡住。
