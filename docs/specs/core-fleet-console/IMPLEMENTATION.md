@@ -15,7 +15,7 @@
 - 后端落点：
   - `src/store/pg/migrations/0016_core_deployments.sql`：新增 `control.core_deployments`（阶段状态机、`target_weights`、`next_weights`、`weight_history`、`stage_not_before`）；`core_releases.image_digest`；`core_instances` 新增 `deployment_id`、`draining_started_at`、`spool_zero_at`、`drain_forced`、`cleanup_blocked_at` 与 spool 观测列。
   - `src/control/deployment.rs`：阶段编排。默认 `0 → 10 → 50 → 100`、最短停留 60 秒，无人工闸门；阶段与超时由 `HIKARI_DEPLOY_STAGES`、`HIKARI_DEPLOY_MIN_DWELL_SECS`、`HIKARI_DEPLOY_WARMUP_TIMEOUT_SECS`、`HIKARI_DEPLOY_DRAIN_TIMEOUT_SECS`、`HIKARI_DEPLOY_STAGE_TIMEOUT_SECS` 配置；非终态部署唯一；保留最近 100 条。阶段推进只为运行中的实例分配正权重，停止的实例显式写 0。失败时把该部署放置的实例权重归零并交回来源版本；即使失败发生在来源已被置零的 `draining_old`，也会先把来源重新入池。
-  - `src/control/fleet.rs`：核心制品来源与启动切流。release 镜像由 control 容器自身镜像派生为 `<repository>:v<version>`（`DockerClient::self_image` 读取 `HOSTNAME` 对应的容器），登记时拉取并固定 digest，实例创建使用 `<repository>@sha256:…`；不再接受单独指定的核心镜像。启动时若该版本无实例且旧版本仍在接流，则以部署编排引入自身版本，交给 60 秒 tick 自动推进并在 `draining_old` 排空旧版本；首次启动仍直接放置并在就绪后给满权重。镜像无法解析只告警并跳过放置。
+  - `src/control/fleet.rs`：核心制品来源与启动切流。release 镜像取 control 容器自身的镜像 ID（`DockerClient::self_image_id` 读取 `HOSTNAME` 对应容器的 `Image`），实例创建直接使用该引用；不再接受单独指定的核心镜像。这里刻意不依赖 pull 或镜像 inspect：Docker 权限面按容器接口收窄（socket proxy `IMAGES=0`），`<repository>:v<version>` 这类构造引用在本地未打 tag 时会 `404`，而镜像 ID 一定在本地存储里。启动时若该版本无实例且旧版本仍在接流，则以部署编排引入自身版本，交给 60 秒 tick 自动推进并在 `draining_old` 排空旧版本；首次启动仍直接放置并在就绪后给满权重。镜像 ID 无法解析只告警并跳过放置。
     心跳记录 spool 观测，并在排水窗口内盖下 `spool_zero_at`。
     `drain_proof_satisfied` 定义清理门槛：一旦 `draining_started_at` 存在，只接受窗口内记录的零；
     没有窗口的存量行回退到最后观测到的计数，否则存量实例将永远无法清理。
@@ -32,6 +32,7 @@
 - 图表库：时间轴用 `recharts` 的自定义 shape 绘制。`chart.js` 的折线方法集是硬编码的（`lineTo`/`_steppedLineTo`/`_bezierCurveTo`），没有自定义路径钩子，`borderRadius` 只作用于柱状与弧形；`borderJoinStyle: 'round'` 只能把转角修成半个线宽（2px 线约 1px），得不到设计要求的圆角方型。`recharts` 可接管整个 path，填充与描边共用同一条圆角路径。该依赖只被内核页使用，随页面按需加载。
 
 - Compose 约定：`docker-compose.split.yml` 不声明 `HIKARI_CORE_IMAGE`，control 与 core 共用同一镜像通道；该环境变量已从代码中移除，配置了也不再生效。
+- 权限边界：socket proxy 保持 `IMAGES=0`，控制台的“拉取镜像”在这种部署下会直接收到 `403`；自身版本的放置与升级不依赖它。
 
 - 与参考实现的差异（有意）：
   - 参考项目的“数据面设置”卡（`stream_usage_injection`、请求压缩默认值、亲和档位阈值）依赖它自己的上游协议与账号池分层，Hikari 没有对应语义，因此整体不移植。内核页只保留与产品无关的通用运维能力：部署编排、实例与版本、排水与清理、部署记录。
