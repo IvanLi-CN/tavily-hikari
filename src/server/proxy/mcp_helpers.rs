@@ -1353,6 +1353,7 @@ async fn log_rebalance_local_control_plane_response(
             method: method.clone(),
             path: path.to_string(),
             request_body: request_body.to_vec(),
+            request_kind: None,
             response_status,
             tavily_status_code: analysis.tavily_status_code,
             response_body: response_body.to_vec(),

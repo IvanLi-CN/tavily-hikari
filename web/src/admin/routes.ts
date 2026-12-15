@@ -10,7 +10,9 @@ import type {
 export type AdminUsersCollectionView = 'users' | 'usage'
 export type AdminTokensCollectionView = 'tokens' | 'unbound-usage'
 export type AlertsCenterView = 'events' | 'groups'
-export type AdminSystemSettingsView = 'general' | 'status' | 'admin' | 'ha'
+export type AdminSystemSettingsView = 'general' | 'status' | 'admin' | 'ha' | 'core'
+/** Sub-tabs of the kernel page; the tab is part of the URL so it survives a refresh. */
+export type CoreTab = 'instances' | 'inventory'
 export type AdminAnalysisView = 'rankings' | 'usage' | 'pressure'
 export type AdminMcpSessionBindingsStatusView = 'active' | 'revoked' | 'all'
 export type RankingTabKey = 'last24h' | 'last7d' | 'last30d' | 'primarySuccess' | 'businessCredits' | 'uniqueIp'
@@ -48,6 +50,7 @@ export type AdminPathRoute =
       name: 'module'
       module: AdminModuleId
       systemSettingsView?: AdminSystemSettingsView
+      coreTab?: CoreTab
       analysisView?: AdminAnalysisView
     }
   | { name: 'ha-node'; nodeId: string }
@@ -62,6 +65,7 @@ export type AdminPathRoute =
   | { name: 'announcement-editor'; mode: 'create' }
   | { name: 'announcement-editor'; mode: 'edit'; id: string }
   | { name: 'mcp-session-bindings' }
+  | { name: 'core-deployments' }
   | { name: 'key'; id: string }
 
 const ADMIN_BASE = '/admin'
@@ -203,6 +207,18 @@ export function parseAdminPath(pathname: string): AdminPathRoute {
   if (path === `${ADMIN_BASE}/system-settings` || path === `${ADMIN_BASE}/settings`) {
     return { name: 'module', module: 'system-settings', systemSettingsView: 'general' }
   }
+  // Kernel console: the tab lives in the path, and 部署记录 is a page of its own that
+  // never appears in the tab strip or the sidebar.
+  const corePrefix = `${ADMIN_BASE}/system-settings/core`
+  if (path === corePrefix || path === `${corePrefix}/instances`) {
+    return { name: 'module', module: 'system-settings', systemSettingsView: 'core', coreTab: 'instances' }
+  }
+  if (path === `${corePrefix}/inventory`) {
+    return { name: 'module', module: 'system-settings', systemSettingsView: 'core', coreTab: 'inventory' }
+  }
+  if (path === `${corePrefix}/deployments`) {
+    return { name: 'core-deployments' }
+  }
   if (path === `${ADMIN_BASE}/system-settings/admin`) {
     return { name: 'module', module: 'system-settings', systemSettingsView: 'admin' }
   }
@@ -233,6 +249,7 @@ export function isSameAdminRoute(left: AdminPathRoute, right: AdminPathRoute): b
     if (left.module === 'system-settings' || right.module === 'system-settings') {
       return left.module === right.module
         && (left.systemSettingsView ?? 'general') === (right.systemSettingsView ?? 'general')
+        && (left.coreTab ?? 'instances') === (right.coreTab ?? 'instances')
     }
     if (left.module === 'analysis' || right.module === 'analysis') {
       return left.module === right.module
@@ -266,6 +283,9 @@ export function isSameAdminRoute(left: AdminPathRoute, right: AdminPathRoute): b
     return false
   }
   if (left.name === 'mcp-session-bindings' && right.name === 'mcp-session-bindings') {
+    return true
+  }
+  if (left.name === 'core-deployments' && right.name === 'core-deployments') {
     return true
   }
   if (left.name === 'key' && right.name === 'key') {
@@ -326,6 +346,18 @@ export function systemSettingsAdminPath(): string {
 
 export function systemSettingsStatusPath(): string {
   return `${ADMIN_BASE}/system-settings/status`
+}
+
+/** Kernel page for one sub-tab; `instances` is the default and has a bare alias. */
+export function systemSettingsCorePath(tab: CoreTab = 'instances'): string {
+  return tab === 'instances'
+    ? `${ADMIN_BASE}/system-settings/core/instances`
+    : `${ADMIN_BASE}/system-settings/core/${tab}`
+}
+
+/** Deployment record page reached from the deployment summary, not from the tab strip. */
+export function systemSettingsCoreDeploymentsPath(): string {
+  return `${ADMIN_BASE}/system-settings/core/deployments`
 }
 
 export interface AdminMcpSessionBindingsPathContext {
