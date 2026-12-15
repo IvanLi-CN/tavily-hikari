@@ -29,6 +29,7 @@ pub(crate) struct CaddyClient {
     endpoint: Endpoint,
     base_config: PathBuf,
     timeout: Duration,
+    last_loaded: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
 impl CaddyClient {
@@ -37,6 +38,7 @@ impl CaddyClient {
             endpoint: Endpoint::Unix(socket),
             base_config,
             timeout: LOAD_TIMEOUT,
+            last_loaded: std::sync::Mutex::new(None),
         }
     }
 
@@ -44,18 +46,20 @@ impl CaddyClient {
         &self.base_config
     }
 
-    /// Builds the full config with the given pool and loads it when the edge is not
-    /// already serving that route.
+    /// Builds the full config with the given pool and loads it unless the edge already
+    /// serves exactly this document.
     ///
-    /// The skip decision compares against Caddy's live configuration instead of a
-    /// process-local cache: a restarted edge comes back on `bootstrap.json`, and only a
-    /// live comparison notices that the pool it served has been replaced by the static
-    /// 503 placeholder.
+    /// Two guards decide the skip together. The body must be the one this client loaded
+    /// last, so any change to the rendered document — an edited `bootstrap.json`, a new
+    /// weight, the empty-pool placeholder — is delivered. Caddy must also still serve the
+    /// rendered core route, read from its live config: a restarted edge comes back on
+    /// `bootstrap.json`, where the pooled route has been replaced by the static 503
+    /// placeholder, and a body comparison alone cannot see that.
     pub(crate) async fn apply(&self, upstreams: &[Upstream]) -> Result<(), String> {
         let config = self.render(upstreams)?;
         let body = serde_json::to_vec(&config)
             .map_err(|error| format!("serialize caddy config: {error}"))?;
-        if self.serves_core_route(&config).await {
+        if self.loaded_matches(&body) && self.serves_core_route(&config).await {
             return Ok(());
         }
         let response = request(&self.endpoint, "POST", "/load", Some(&body), self.timeout).await?;
@@ -66,7 +70,18 @@ impl CaddyClient {
                 response.body_text()
             ));
         }
+        if let Ok(mut last) = self.last_loaded.lock() {
+            *last = Some(body);
+        }
         Ok(())
+    }
+
+    /// True when this exact document was the last one this client loaded.
+    fn loaded_matches(&self, body: &[u8]) -> bool {
+        self.last_loaded
+            .lock()
+            .map(|last| last.as_deref() == Some(body))
+            .unwrap_or(false)
     }
 
     /// True when Caddy already serves the rendered core data route.
@@ -265,10 +280,7 @@ mod tests {
                 {
                     "@id": ROUTE_ID,
                     "match": [{ "path": ["/mcp", "/mcp/*"] }],
-                    "handle": [
-                        { "handler": "headers", "request": { "delete": ["X-Real-IP"] } },
-                        { "handler": "reverse_proxy", "upstreams": [{ "dial": "core:8787" }], "flush_interval": -1 }
-                    ],
+                    "handle": [{ "handler": "static_response", "status_code": 503 }],
                     "terminal": true
                 },
                 {
@@ -439,9 +451,18 @@ mod tests {
         }
 
         fn client(&self) -> CaddyClient {
-            let base_path = self.socket.with_extension("json");
+            let base_path = self.base_path();
             std::fs::write(&base_path, base_config().to_string()).expect("write base config");
             CaddyClient::new(self.socket.clone(), base_path)
+        }
+
+        fn base_path(&self) -> PathBuf {
+            self.socket.with_extension("json")
+        }
+
+        /// Rewrites the mounted base document, the way an operator edits it on the host.
+        fn rewrite_base(&self, config: &Value) {
+            std::fs::write(self.base_path(), config.to_string()).expect("rewrite base config");
         }
 
         /// Simulates an edge restart that comes back on the shipped base document.
@@ -608,5 +629,28 @@ mod tests {
             .await
             .expect("reduced weight");
         assert_eq!(caddy.loads.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn apply_reloads_when_a_non_core_part_of_the_base_config_changes() {
+        let caddy = FakeCaddy::start();
+        let client = caddy.client();
+        let upstreams = [Upstream {
+            dial: "172.31.240.10:8787".to_string(),
+            weight: 100,
+        }];
+        client.apply(&upstreams).await.expect("first apply");
+
+        let mut edited = base_config();
+        edited["apps"]["http"]["grace_period"] = json!("300s");
+        caddy.rewrite_base(&edited);
+        client.apply(&upstreams).await.expect("apply after edit");
+
+        let loads = caddy.loads.lock().await;
+        assert_eq!(loads.len(), 2);
+        assert_eq!(
+            loads[1].pointer("/apps/http/grace_period"),
+            Some(&json!("300s"))
+        );
     }
 }
