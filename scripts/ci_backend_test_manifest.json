@@ -110,7 +110,8 @@
         "tests::request_kind_and_core::map_",
         "tests::request_kind_and_core::operational_",
         "store::alert_sql_tests::emits_postgres_placeholders",
-        "observability::fleet_metrics_tests::"
+        "observability::fleet_metrics_tests::",
+        "tests::storage_governance::"
       ]
     },
     {
