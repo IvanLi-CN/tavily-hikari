@@ -322,6 +322,32 @@ describe('admin user tag routes', () => {
     ).toBe(false)
   })
 
+  it('resolves every kernel sub-route to its own tab', () => {
+    expect(parseAdminPath('/admin/system-settings/core')).toMatchObject({
+      module: 'system-settings',
+      systemSettingsView: 'core',
+      coreTab: 'instances',
+    })
+    expect(parseAdminPath('/admin/system-settings/core/inventory')).toMatchObject({
+      module: 'system-settings',
+      systemSettingsView: 'core',
+      coreTab: 'inventory',
+    })
+    // 部署记录 is its own page, never a third tab.
+    expect(parseAdminPath('/admin/system-settings/core/deployments')).toMatchObject({
+      name: 'core-deployments',
+    })
+  })
+
+  it('treats the two kernel tabs as different routes', () => {
+    expect(
+      isSameAdminRoute(
+        { name: 'module', module: 'system-settings', systemSettingsView: 'core', coreTab: 'instances' },
+        { name: 'module', module: 'system-settings', systemSettingsView: 'core', coreTab: 'inventory' },
+      ),
+    ).toBe(false)
+  })
+
   it('compares HA node routes by node id', () => {
     expect(isSameAdminRoute({ name: 'ha-node', nodeId: 'node-a' }, { name: 'ha-node', nodeId: 'node-a' })).toBe(true)
     expect(isSameAdminRoute({ name: 'ha-node', nodeId: 'node-a' }, { name: 'ha-node', nodeId: 'node-b' })).toBe(false)

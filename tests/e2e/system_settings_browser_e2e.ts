@@ -352,6 +352,45 @@ async function main() {
     await waitForInputValue(page, "#system-settings-request-rate-limit", "75");
     await waitForInputValue(page, "#system-settings-affinity-count", "3");
 
+    log("Opening the kernel page");
+    await page.goto(`${baseUrl}/admin/system-settings/core`, { waitUntil: "domcontentloaded" });
+    // The system settings tree carries exactly one kernel entry. Select the stable nav
+    // target rather than the label, which is translated and will change.
+    const kernelNav = page.locator(
+      '.admin-nav-subitem[data-nav-target="system-settings-core"]',
+    );
+    await kernelNav.first().waitFor({ state: "visible", timeout: 10_000 });
+    const kernelNavCount = await kernelNav.count();
+    if (kernelNavCount !== 1) {
+      throw new Error(
+        `expected exactly one kernel entry in the system settings nav, found ${kernelNavCount} at ${page.url()}`,
+      );
+    }
+    // The console routes are mounted only on the control role and this harness boots the
+    // combined role, so the page must report the unsupported role rather than render
+    // empty tables as if the fleet were simply idle. Assert the transport fact first: the
+    // panel alone is also what a mounted-but-unconfigured plane renders.
+    const coreProbe = await page.request.get(`${baseUrl}/api/admin/core`);
+    if (coreProbe.status() !== 404) {
+      throw new Error(
+        `expected /api/admin/core to be unmounted on the combined role, got ${coreProbe.status()}`,
+      );
+    }
+    // Structural hook rather than the visible copy: the page body is Chinese while the
+    // harness runs en-US, so a text match would break the moment the copy is translated.
+    await page
+      .locator(".core-fleet-unavailable")
+      .waitFor({ state: "visible", timeout: 10_000 });
+    // The tab is part of the path, so the sub-route must resolve to the same page rather
+    // than fall through to another module. The tab strip itself is not asserted here: the
+    // unavailable state returns before the tabs exist.
+    await page.goto(`${baseUrl}/admin/system-settings/core/inventory`, { waitUntil: "domcontentloaded" });
+    // Structural hook rather than the visible copy: the page body is Chinese while the
+    // harness runs en-US, so a text match would break the moment the copy is translated.
+    await page
+      .locator(".core-fleet-unavailable")
+      .waitFor({ state: "visible", timeout: 10_000 });
+
     log("Browser E2E passed");
     success = true;
   } catch (error) {

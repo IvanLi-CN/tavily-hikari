@@ -49,7 +49,7 @@ _Avoid_: public API token、Grafana 登录凭据
 ## Storage
 
 **Core database**:
-承载业务真值的存储，包括键、令牌、配额、账本、会话与任务。
+承载业务真值的存储，包括键、令牌、配额、账本、会话与任务；本词条指数据库，不指数据面核心进程。
 _Avoid_: 主库、业务库、primary database
 
 **Observability database**:
@@ -67,3 +67,37 @@ _Avoid_: 备份、dump
 **Verification report**:
 迁移工具输出的机器可读一致性证据，覆盖行数、主键集合与列聚合三类比对。
 _Avoid_: 校验日志、diff 报告
+
+## Control plane and fleet
+
+**Kernel console**:
+系统设置下管理核心版本、实例与部署的控制台区域，中文界面标签为“内核”。
+_Avoid_: 核心管理台、Cores 页
+
+**Data-plane core**:
+只承接客户端业务流量、按配置快照认证与转发、把用量事件写入本地 spool 的进程。
+_Avoid_: 内核（指进程时）、kernel、业务库
+
+**Control plane**:
+提供管理面、配置快照签发、配额账本、用量摄入与核心实例编排的进程。
+_Avoid_: 主服务、backend
+
+**Core version**:
+已登记、可用于部署的核心制品身份，由精确版本号、镜像、镜像 digest、协议范围与配置 Schema 范围标识。
+_Avoid_: 内核版本、latest 版本
+
+**Core instance**:
+由控制面创建并运行的一个核心容器，持有独立状态目录、权重、配置 revision 与 spool 观测。
+_Avoid_: 核、副本、pod
+
+**Core deployment**:
+把一个 **Core version** 以分阶段权重引入流量的有 ID 编排记录，不是产品发布，也不是实例本身。
+_Avoid_: 发布、上线、升级任务
+
+**Active version**:
+当前至少有一个 **Core instance** 持有正权重的 **Core version**。
+_Avoid_: 当前版本、主版本、online version
+
+**Spool drain proof**:
+排水开始后观测到 spool 未确认事件为零的证据；排水前的清零不构成证明。没有排水开始时间的存量实例以最后观测到的未确认计数为证据，否则它们将永远无法清理。
+_Avoid_: 清零确认、已排空
