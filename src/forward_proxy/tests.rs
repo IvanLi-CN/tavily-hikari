@@ -1239,6 +1239,54 @@ if __name__ == "__main__":
         supervisor.shutdown_all().await;
     }
 
+    /// A supervisor dropped without a graceful shutdown must not leave its child running.
+    ///
+    /// This is the leak that a failing test suite produced: the supervisor owned the child,
+    /// the test panicked, and the process kept its loopback ports until the machine rebooted.
+    #[tokio::test]
+    async fn dropping_a_supervisor_kills_the_shared_process() {
+        let _guard = acquire_heavy_forward_proxy_test_guard().await;
+        let runtime_dir = temp_runtime_dir("shared-xray-drop-guard");
+        let pid = {
+            let mut supervisor =
+                XraySupervisor::new(write_fake_xray_binary("shared-xray-drop-guard"), runtime_dir);
+            let mut endpoints = vec![subscription_vless_endpoint(
+                "node-a",
+                "a.example.com",
+                "Alpha",
+            )];
+            supervisor
+                .sync_endpoints(&mut endpoints, None)
+                .await
+                .expect("initial sync");
+            supervisor
+                .debug_snapshot()
+                .await
+                .shared_pid
+                .expect("shared pid after sync")
+        };
+        // No `shutdown_all`: the drop guard is the only thing that can stop it here.
+        if !wait_for_process_exit(pid).await {
+            // Do not leave the survivor holding its loopback ports the way the original
+            // leak did; kill it before failing.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            panic!("the shared xray process {pid} survived its supervisor");
+        }
+    }
+
+    /// Polls for a process to disappear, treating "no such process" as success.
+    async fn wait_for_process_exit(pid: u32) -> bool {
+        for _ in 0..40 {
+            // Signal 0 only probes existence; a reaped child reports ESRCH.
+            let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
+            if !alive {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
     #[tokio::test]
     async fn xray_supervisor_drains_retired_handles_until_last_lease_releases() {
         let _guard = acquire_heavy_forward_proxy_test_guard().await;
