@@ -1030,7 +1030,7 @@ impl KeyStore {
             // The two backends return different row types, so each arm decodes in place.
             let items = if let Some(connection) = session.postgres_connection() {
                 let rows = sqlx::query(
-                    r#"SELECT source_kind, source_id, occurred_at, row_sort_id, payload_json
+                    r#"SELECT source_kind, source_id, occurred_at, row_sort_id, payload_json::text
                          FROM observability.dashboard_alert_projection_events
                         WHERE occurred_at >= $1
                         ORDER BY occurred_at DESC, row_sort_id DESC
@@ -1283,7 +1283,7 @@ impl KeyStore {
         let plan_rows: Vec<String> = sqlx::query_scalar(
             "EXPLAIN (FORMAT TEXT) \
              WITH alert_rows AS NOT MATERIALIZED ( \
-                 SELECT row_sort_id, occurred_at, payload_json::jsonb AS payload \
+                 SELECT row_sort_id, occurred_at, payload_json AS payload \
                    FROM observability.dashboard_alert_projection_events \
                   WHERE 1 = 1 AND occurred_at >= $1) \
              SELECT COUNT(*) FROM (SELECT row_sort_id, occurred_at FROM alert_rows) AS grouped_alerts",

@@ -279,7 +279,7 @@ async fn alert_projection_bounds_display_diagnostics_without_mutating_raw_log() 
 
     advance_alert_projection_until(&proxy, 1).await;
     let projected_payload: String = sqlx::query_scalar(
-        "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
+        "SELECT payload_json::text FROM observability.dashboard_alert_projection_events LIMIT 1",
     )
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
@@ -305,11 +305,13 @@ async fn alert_projection_bounds_display_diagnostics_without_mutating_raw_log() 
         .expect("parse the normalized projection payload");
     legacy_payload["error_message"] = serde_json::Value::String("legacy".repeat(32 * 1024));
     let legacy_payload = serde_json::to_string(&legacy_payload).expect("serialize legacy payload");
-    sqlx::query("UPDATE observability.dashboard_alert_projection_events SET payload_json = $1")
-        .bind(&legacy_payload)
-        .execute(proxy.key_store.pg().expect("pg pool"))
-        .await
-        .expect("seed a legacy oversized projection payload");
+    sqlx::query(
+        "UPDATE observability.dashboard_alert_projection_events SET payload_json = $1::jsonb",
+    )
+    .bind(&legacy_payload)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("seed a legacy oversized projection payload");
     sqlx::query(
         "UPDATE observability.dashboard_alert_projection_revision_state SET revision = revision + 1 WHERE singleton = 1",
     )
@@ -393,7 +395,7 @@ async fn alert_projection_reclaims_rows_outside_its_32_day_retention_window() {
     insert_projected_rate_limit_alert(&proxy, "projection-retention-current-token", now).await;
     advance_alert_projection_until(&proxy, 1).await;
     let current_payload: String = sqlx::query_scalar(
-        "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
+        "SELECT payload_json::text FROM observability.dashboard_alert_projection_events LIMIT 1",
     )
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
@@ -937,7 +939,7 @@ async fn admin_alerts_projected_groups_preserve_event_id_tie_breaking() {
     advance_alert_projection_until(&proxy, 1).await;
     advance_alert_projection_until_full_coverage(&proxy).await;
     let payload_json: String = sqlx::query_scalar(
-        "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
+        "SELECT payload_json::text FROM observability.dashboard_alert_projection_events LIMIT 1",
     )
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
@@ -946,7 +948,7 @@ async fn admin_alerts_projected_groups_preserve_event_id_tie_breaking() {
     // Scope the cleanup to this case's own token: the projection tables are shared with every
     // other test in this binary, and a global delete erased their fixtures.
     sqlx::query(
-        "DELETE FROM observability.dashboard_alert_projection_events          WHERE (payload_json::jsonb) ->> 'token_id' = $1",
+        "DELETE FROM observability.dashboard_alert_projection_events          WHERE payload_json ->> 'token_id' = $1",
     )
     .bind("canonical-groups-tie-break-token")
     .execute(proxy.key_store.pg().expect("pg pool"))
@@ -959,7 +961,7 @@ async fn admin_alerts_projected_groups_preserve_event_id_tie_breaking() {
         sqlx::query(
             r#"INSERT INTO observability.dashboard_alert_projection_events
                    (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at)
-               VALUES ('auth_token_log', $1, $2, $3, $4, $5)"#,
+               VALUES ('auth_token_log', $1, $2, $3, $4::jsonb, $5)"#,
         )
         .bind(source_id)
         .bind(now)
@@ -1555,7 +1557,7 @@ async fn admin_alerts_canonical_groups_aggregate_partition_uses_bounded_reads_wi
     advance_alert_projection_until(&proxy, 1).await;
     advance_alert_projection_until_full_coverage(&proxy).await;
     let payload_json: String = sqlx::query_scalar(
-        "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
+        "SELECT payload_json::text FROM observability.dashboard_alert_projection_events LIMIT 1",
     )
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
@@ -1787,7 +1789,7 @@ async fn admin_alerts_canonical_groups_copy_uses_fixed_source_membership() {
     advance_alert_projection_until(&proxy, 1).await;
     advance_alert_projection_until_full_coverage(&proxy).await;
     let payload_json: String = sqlx::query_scalar(
-        "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
+        "SELECT payload_json::text FROM observability.dashboard_alert_projection_events LIMIT 1",
     )
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
@@ -1797,7 +1799,7 @@ async fn admin_alerts_canonical_groups_copy_uses_fixed_source_membership() {
             r#"INSERT INTO observability.dashboard_alert_projection_events
                    (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at,
                     projection_revision)
-               VALUES ('auth_token_log', $1, $2, $3, $4, $5, 1)"#,
+               VALUES ('auth_token_log', $1, $2, $3, $4, $4::jsonb, 1)"#,
         )
         .bind(format!("membership-before-{index}"))
         .bind(now + index)
@@ -1830,7 +1832,7 @@ async fn admin_alerts_canonical_groups_copy_uses_fixed_source_membership() {
             r#"INSERT INTO observability.dashboard_alert_projection_events
                    (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at,
                     projection_revision)
-               VALUES ('auth_token_log', $1, $2, $3, $4, $5, 2)"#,
+               VALUES ('auth_token_log', $1, $2, $3, $4, $4::jsonb, 2)"#,
         )
         .bind(format!("membership-after-{index}"))
         .bind(now + 10_000 + index)
@@ -2160,7 +2162,7 @@ async fn alert_projection_recent_summary_does_not_silently_truncate_events() {
         sqlx::query(
             r#"INSERT INTO observability.dashboard_alert_projection_events
                     (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at)
-               VALUES ($1, $2, $3, $4, $5, $6)"#,
+               VALUES ($1, $2, $3, $4, $5::jsonb, $6)"#,
         )
         .bind(ALERT_SOURCE_AUTH_TOKEN_LOG)
         .bind(source_id)
@@ -2507,11 +2509,11 @@ async fn alert_payload_projection_rewrites_json_extract_for_postgres() {
         "no SQLite JSON function may survive the rewrite: {postgres}"
     );
     assert!(
-        postgres.contains("(payload_json::jsonb ->> 'alert_type')"),
+        postgres.contains("(payload_json ->> 'alert_type')"),
         "{postgres}"
     );
     assert!(
-        postgres.contains("(payload_json::jsonb ->> 'job_id')"),
+        postgres.contains("(payload_json ->> 'job_id')"),
         "{postgres}"
     );
 }

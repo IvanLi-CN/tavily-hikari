@@ -294,7 +294,7 @@ impl KeyStore {
     source_id TEXT NOT NULL,
     occurred_at INTEGER NOT NULL,
     row_sort_id TEXT NOT NULL,
-    payload_json TEXT NOT NULL,
+    payload_json JSONB NOT NULL,
     projected_at INTEGER NOT NULL,
     projection_revision INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(source_kind, source_id)

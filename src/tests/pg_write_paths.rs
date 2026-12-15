@@ -1288,7 +1288,7 @@ async fn filtered_alert_page_reads_the_postgres_projection() {
             proxy.key_store.as_ref(),
             "INSERT INTO observability.dashboard_alert_projection_events \
              (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6)",
             &binds,
         )
         .await;
@@ -1441,7 +1441,7 @@ async fn projected_alert_groups_sql_runs_on_postgres() {
             proxy.key_store.as_ref(),
             "INSERT INTO observability.dashboard_alert_projection_events \
              (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6)",
             &binds,
         )
         .await;
@@ -1679,7 +1679,7 @@ async fn alert_groups_page_runs_on_postgres() {
             proxy.key_store.as_ref(),
             "INSERT INTO observability.dashboard_alert_projection_events \
              (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6)",
             &binds,
         )
         .await;
@@ -1856,7 +1856,7 @@ async fn alert_groups_page_keeps_semantic_and_compat_groups_on_postgres() {
             proxy.key_store.as_ref(),
             "INSERT INTO observability.dashboard_alert_projection_events \
              (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6)",
             &binds,
         )
         .await;
@@ -2053,7 +2053,7 @@ async fn canonical_groups_build_runs_on_postgres() {
         proxy.key_store.as_ref(),
         "INSERT INTO observability.dashboard_alert_projection_events \
          (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6)",
         &[
             Bind::Text("auth_token_log"),
             Bind::Text(&source_id),
