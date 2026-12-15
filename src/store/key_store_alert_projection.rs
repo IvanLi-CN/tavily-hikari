@@ -448,9 +448,7 @@ impl KeyStore {
             return Ok(false);
         }
         let source_generation = self.alert_projection_recent_generation().await?;
-        let summary = self
-            .compute_projected_recent_alerts_summary(window_hours, &status)
-            .await?;
+        let summary = self.fetch_recent_alerts_summary(window_hours, &status).await?;
         self.persist_materialized_projected_recent_alerts_summary(
             window_hours,
             source_generation,
@@ -582,92 +580,5 @@ impl KeyStore {
             ..Default::default()
         };
         Self::apply_alert_projection_status(summary, status, true)
-    }
-
-    async fn compute_projected_recent_alerts_summary(
-        &self,
-        clamped_window_hours: i64,
-        status: &AlertProjectionStatus,
-    ) -> Result<RecentAlertsSummary, ProxyError> {
-        let now = self.backend_time.now_ts();
-        let since = now.saturating_sub(clamped_window_hours.saturating_mul(3600));
-        let filters = AlertEventFilters {
-            alert_type: None,
-            since: Some(since),
-            until: None,
-            user_id: None,
-            token_id: None,
-            key_id: None,
-            request_kinds: &[],
-        };
-        let top_groups_page = self.fetch_admin_alert_groups_page_pg(filters, 1, 10).await?;
-        let (top_groups, grouped_count) = (top_groups_page.items, top_groups_page.total);
-        let mut grouped_count_windows = Vec::with_capacity(3);
-        for window_hours in [1_i64, 24, 24 * 7] {
-            let grouped_since = now.saturating_sub(window_hours.saturating_mul(3600));
-            let grouped_filters = AlertEventFilters {
-                alert_type: None,
-                since: Some(grouped_since),
-                until: None,
-                user_id: None,
-                token_id: None,
-                key_id: None,
-                request_kinds: &[],
-            };
-            let grouped_count = if window_hours == clamped_window_hours {
-                grouped_count
-            } else {
-                self.fetch_projected_alert_group_count_for_operation(
-                    grouped_filters,
-                    DbOperation::AlertProjection,
-                )
-                .await?
-            };
-            grouped_count_windows.push(RecentAlertsGroupedWindowCount {
-                window_hours,
-                grouped_count,
-            });
-        }
-        let mut count_query = QueryBuilder::new(
-            "SELECT payload_json::jsonb ->> 'alert_type' AS alert_type, COUNT(*) AS count \
-             FROM observability.dashboard_alert_projection_events WHERE occurred_at >= ",
-        );
-        count_query.push_bind(since);
-        count_query.push(" GROUP BY payload_json::jsonb ->> 'alert_type'");
-        let count_rows: Vec<(Option<String>, i64)> = count_query
-            .build_query_as()
-            .fetch_all(self.pg()?)
-            .await?;
-        let mut counts_by_type = default_alert_type_counts();
-        let index_by_type: HashMap<String, usize> = counts_by_type
-            .iter()
-            .enumerate()
-            .map(|(index, item)| (item.alert_type.clone(), index))
-            .collect();
-        for (alert_type, count) in count_rows {
-            let Some(alert_type) = alert_type else { continue };
-            if let Some(index) = index_by_type.get(&alert_type).copied() {
-                counts_by_type[index].count = count;
-            }
-        }
-        let total_events: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM observability.dashboard_alert_projection_events WHERE occurred_at >= $1",
-        )
-        .bind(since)
-        .fetch_one(self.pg()?)
-        .await?;
-        Ok(RecentAlertsSummary {
-            window_hours: clamped_window_hours,
-            total_events,
-            grouped_count,
-            grouped_count_windows,
-            counts_by_type,
-            top_groups,
-            coverage: status.recent_coverage.clone(),
-            stale: status.recent_coverage != "ok" || status.stale_reason.is_some(),
-            error: status.stale_reason.clone().or_else(|| {
-                (status.recent_coverage != "ok").then(|| "projection_catching_up".to_string())
-            }),
-        })
     }
 }

@@ -764,7 +764,7 @@ async fn recent_alerts_summary_uses_latest_event_window_minutes_for_business_cal
     project_alert_sources(&store).await;
 
     let summary = store
-        .fetch_recent_alerts_summary(24)
+        .fetch_recent_alerts_summary(24, &store.alert_projection_status().await.expect("status"))
         .await
         .expect("fetch recent alerts summary");
     let group = summary
