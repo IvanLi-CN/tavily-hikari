@@ -287,6 +287,7 @@ impl PostgresMaterializer {
                 method,
                 path: event.path.clone().unwrap_or_default(),
                 request_body: Vec::new(),
+                request_kind: event.request_kind.clone(),
                 response_status: status,
                 tavily_status_code: event.tavily_status.map(i64::from),
                 response_body: Vec::new(),
