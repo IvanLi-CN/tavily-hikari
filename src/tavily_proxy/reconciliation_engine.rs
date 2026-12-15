@@ -336,12 +336,20 @@ impl ReconciliationRemoteAttemptContext<'_> {
     /// through its direct fallback, so a slot is split across both sends to keep
     /// the whole attempt inside the candidate's share of the remote window.
     fn request_timeout(self) -> std::time::Duration {
-        self.slot_remaining()
-            .map(|remaining| {
-                (remaining / RECONCILIATION_ATTEMPT_SENDS)
-                    .max(std::time::Duration::from_millis(1))
-            })
-            .unwrap_or_else(|| std::time::Duration::from_secs(QUOTA_SYNC_FETCH_TIMEOUT_SECS))
+        let Some(remaining) = self.slot_remaining() else {
+            // No allocated slot: the shipped timeout applies, still capped by the attempt
+            // deadline so a sweep cannot overrun the window that bounds it.
+            return self
+                .deadline_remaining()
+                .map(|deadline| {
+                    deadline
+                        .min(std::time::Duration::from_secs(QUOTA_SYNC_FETCH_TIMEOUT_SECS))
+                        .max(std::time::Duration::from_millis(1))
+                })
+                .unwrap_or_else(|| std::time::Duration::from_secs(QUOTA_SYNC_FETCH_TIMEOUT_SECS));
+        };
+        (remaining / RECONCILIATION_ATTEMPT_SENDS)
+            .max(std::time::Duration::from_millis(1))
     }
 
     fn slot_remaining(self) -> Option<std::time::Duration> {
@@ -956,6 +964,30 @@ mod reconciliation_engine_tests {
         let wire = context.request_timeout();
         assert!(wire >= Duration::from_secs(4) && wire <= Duration::from_secs(5), "{wire:?}");
         assert_eq!(context.slot_remaining().map(|r| r <= Duration::from_secs(10)), Some(true));
+    }
+
+    #[test]
+    fn a_deadline_without_an_allocated_slot_still_caps_the_request() {
+        use std::time::Duration;
+
+        // The Research sweep bounds each poll by its own deadline and allocates no
+        // slot, so it must keep the shipped timeout capped by that deadline instead
+        // of running to the full shipped timeout.
+        let deadline = std::time::Instant::now() + Duration::from_millis(700);
+        let context = ReconciliationRemoteAttemptContext {
+            remote_attempt_admission: None,
+            reconciliation_turn: None,
+            manual_remote_attempt: false,
+            try_remote_attempt: false,
+            allow_main_followup: false,
+            attempt_deadline: Some(deadline),
+            request_timeout_ceiling: None,
+        };
+        let wire = context.request_timeout();
+        assert!(
+            wire <= Duration::from_millis(700),
+            "a deadline-bounded send must not outlive its deadline: {wire:?}"
+        );
     }
 
     #[test]
