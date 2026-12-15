@@ -1860,6 +1860,11 @@
           "actor": "github:IvanLi-CN",
           "at": "2026-12-15T02:13:18.473344Z",
           "event": "published"
+        },
+        {
+          "actor": "github:IvanLi-CN",
+          "at": "2026-12-15T02:13:21.766435Z",
+          "event": "completed"
         }
       ],
       "merge_commit_verified": true,
@@ -1875,14 +1880,28 @@
       "reservation_id": "rel-0.93.0-039859bc1077",
       "source_archive_digest": "7b02dbe42eb7ff89957e80f4f5492b1dfad434caa9d79e74a5cb5ec34de33dac",
       "source_sha": "039859bc107755d97abbc327de08a4d0acea3ad6",
-      "state": "published",
+      "state": "completed",
       "tag": "v0.93.0",
       "target": "minor",
       "target_kind": "symbolic",
-      "updated_at": "2026-12-15T02:13:18.473344Z",
+      "updated_at": "2026-12-15T02:13:21.766435Z",
+      "verified_assets": [
+        "install-tvly-hikari.sh",
+        "release-manifest.json",
+        "release-source.tar.gz",
+        "tavily-hikari-v0.93.0-linux-amd64-portable.tar.gz",
+        "tavily-hikari-v0.93.0-linux-amd64-portable.tar.gz.sha256",
+        "tavily-hikari-v0.93.0-linux-amd64.tar.gz",
+        "tavily-hikari-v0.93.0-linux-amd64.tar.gz.sha256",
+        "tavily-hikari-v0.93.0-linux-arm64-portable.tar.gz",
+        "tavily-hikari-v0.93.0-linux-arm64-portable.tar.gz.sha256",
+        "tavily-hikari-v0.93.0-linux-arm64.tar.gz",
+        "tavily-hikari-v0.93.0-linux-arm64.tar.gz.sha256",
+        "tvly-hikari"
+      ],
       "witness_check_run_id": 152193231674
     }
   ],
-  "revision": 74,
+  "revision": 75,
   "schema_version": 1
 }
