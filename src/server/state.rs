@@ -1323,6 +1323,18 @@ pub(crate) async fn rearm_admin_alerts_prewarm_for_test(state: &AppState) {
         .admin_alerts_prewarm_not_before = None;
 }
 
+/// Ages the liveness anchor so the next warm loop takes a liveness slot.
+#[cfg(test)]
+pub(crate) async fn age_admin_alerts_prewarm_progress_for_test(
+    state: &AppState,
+    age: std::time::Duration,
+) {
+    dashboard_overview_cache_for_state(state)
+        .lock()
+        .await
+        .admin_alerts_prewarm_last_progress_at = Some(tokio::time::Instant::now() - age);
+}
+
 #[cfg(test)]
 pub(crate) async fn stop_admin_alerts_prewarm_for_test(state: &AppState) {
     let task = dashboard_overview_cache_for_state(state)
