@@ -1799,7 +1799,7 @@ async fn admin_alerts_canonical_groups_copy_uses_fixed_source_membership() {
             r#"INSERT INTO observability.dashboard_alert_projection_events
                    (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at,
                     projection_revision)
-               VALUES ('auth_token_log', $1, $2, $3, $4, $4::jsonb, 1)"#,
+               VALUES ('auth_token_log', $1, $2, $3, $4::jsonb, $5, 1)"#,
         )
         .bind(format!("membership-before-{index}"))
         .bind(now + index)
@@ -1832,7 +1832,7 @@ async fn admin_alerts_canonical_groups_copy_uses_fixed_source_membership() {
             r#"INSERT INTO observability.dashboard_alert_projection_events
                    (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at,
                     projection_revision)
-               VALUES ('auth_token_log', $1, $2, $3, $4, $4::jsonb, 2)"#,
+               VALUES ('auth_token_log', $1, $2, $3, $4::jsonb, $5, 2)"#,
         )
         .bind(format!("membership-after-{index}"))
         .bind(now + 10_000 + index)
