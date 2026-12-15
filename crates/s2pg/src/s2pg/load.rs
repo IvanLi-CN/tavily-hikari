@@ -489,11 +489,13 @@ mod tests {
                 TargetColumn {
                     name: "id".to_string(),
                     kind: ColumnKind::Text,
+                    data_type: "text".to_string(),
                     is_identity: false,
                 },
                 TargetColumn {
                     name: "quota_remaining".to_string(),
                     kind: quota_kind,
+                    data_type: "bigint".to_string(),
                     is_identity: false,
                 },
             ],
@@ -529,6 +531,7 @@ mod tests {
         target.columns.push(TargetColumn {
             name: "extra".to_string(),
             kind: ColumnKind::Text,
+            data_type: "text".to_string(),
             is_identity: false,
         });
         let error = build_plan(&sqlite_table(), &target).unwrap_err();
