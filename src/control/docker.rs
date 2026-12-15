@@ -23,6 +23,21 @@ const PULL_TIMEOUT: Duration = Duration::from_secs(600);
 /// larger than a container list. The cap still bounds a daemon that never stops writing.
 const MAX_PULL_BYTES: usize = 256 * 1024 * 1024;
 const CORE_LABEL: &str = "hikari.core";
+/// Repository digest reported by one pull progress line.
+///
+/// A store that transfers layers reports `Digest: sha256:…`. A store that answers from cache
+/// transfers nothing and reports `Image is up to date for <ref>@sha256:…` instead; that
+/// reference names the same identity. Accepting only the first shape would leave every
+/// repeat pull unpinned, and placement would quietly fall back to a moving tag.
+fn digest_from_pull_status(status: &str) -> Option<&str> {
+    if let Some(digest) = status.strip_prefix("Digest: ") {
+        return Some(digest.trim());
+    }
+    status
+        .rsplit_once('@')
+        .map(|(_, digest)| digest.trim())
+        .filter(|digest| digest.starts_with("sha256:"))
+}
 
 /// Whether `value` is a `sha256:<64 hex>` digest. The progress stream is external input, so
 /// a digest read from it is never trusted to be well formed.
@@ -142,6 +157,26 @@ impl DockerClient {
             .inspect_raw(id)
             .await?
             .and_then(|value| parse_inspect(&value, &self.edge_network)))
+    }
+
+    /// Image reference the container this process runs in was started from.
+    ///
+    /// Core instances run the same artifact as control, so the fleet derives its release
+    /// reference from the running container instead of asking the deployment to pin one.
+    /// Docker names the container this process sees through `HOSTNAME`.
+    pub(crate) async fn self_image(&self) -> Result<String, String> {
+        let id = std::env::var("HOSTNAME")
+            .map_err(|_| "HOSTNAME is not set; the control image cannot be resolved".to_string())?;
+        let value = self
+            .inspect_raw(&id)
+            .await?
+            .ok_or_else(|| format!("docker does not know container {id}"))?;
+        value
+            .get("Config")
+            .and_then(|config| config.get("Image"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("docker inspect reports no image for container {id}"))
     }
 
     async fn inspect_raw(&self, id: &str) -> Result<Option<Value>, String> {
@@ -280,10 +315,9 @@ impl DockerClient {
 
     /// Pulls `image` and returns the repository digest the daemon resolved it to.
     ///
-    /// The recorded digest is the identity the console shows and compares. Placement still
-    /// names the registered tag, so this is evidence, not a pin: a tag rebuilt upstream
-    /// still changes the bits that run. The Engine reports the digest inside the pull's
-    /// progress stream (`{"status":"Digest: sha256:…"}`) and sends no response header for
+    /// The recorded digest is what placement creates containers from, so a tag rebuilt
+    /// upstream cannot change the bits of a release that was already registered. The Engine
+    /// reports the digest inside the pull's progress stream and sends no response header for
     /// it, because that header belongs to the registry rather than to the daemon.
     pub(crate) async fn pull_image(&self, image: &str) -> Result<String, String> {
         let (repository, tag) = split_image_reference(image)?;
@@ -320,13 +354,14 @@ impl DockerClient {
                 return Err(format!("docker pull failed: {line}"));
             }
             // The classic image store reports the resolved digest as a `Digest: …` status
-            // line; the containerd store reports it in the trailing `aux` object. Only a
-            // well-formed digest counts, so an unexpected shape is skipped rather than
-            // turned into a bad registry record.
+            // line and a cached pull as `Image is up to date for …@sha256:…`; the containerd
+            // store reports it in the trailing `aux` object. Only a well-formed digest
+            // counts, so an unexpected shape is skipped rather than turned into a bad
+            // registry record.
             let candidate = event
                 .get("status")
                 .and_then(Value::as_str)
-                .and_then(|status| status.strip_prefix("Digest: "))
+                .and_then(digest_from_pull_status)
                 .or_else(|| {
                     event
                         .get("aux")
@@ -389,6 +424,23 @@ pub(crate) fn validate_image_reference(image: &str) -> Result<(), String> {
     split_image_reference(image).map(|_| ())
 }
 
+/// Repository part of an image reference, with its tag or digest removed.
+///
+/// Unlike [`split_image_reference`] this accepts a floating tag: the caller is reading the
+/// reference a running container was started from, not choosing one to pull.
+pub(crate) fn image_repository(image: &str) -> Result<String, String> {
+    let image = image.trim();
+    if image.is_empty() {
+        return Err("image reference is empty".to_string());
+    }
+    let named = image.split('@').next().unwrap_or(image);
+    let last_slash = named.rfind('/').map(|index| index + 1).unwrap_or(0);
+    match named[last_slash..].rfind(':') {
+        Some(offset) => Ok(named[..last_slash + offset].to_string()),
+        None => Ok(named.to_string()),
+    }
+}
+
 /// Splits `registry/repo:tag` into `(repository, tag)`.
 ///
 /// A registry port uses the same `:` as the tag separator, so only a colon after the last
@@ -436,13 +488,32 @@ fn split_image_reference(image: &str) -> Result<(String, String), String> {
 
 #[cfg(test)]
 mod image_reference_tests {
-    use super::{split_image_reference, validate_image_reference};
+    use super::{image_repository, split_image_reference, validate_image_reference};
 
     #[test]
     fn registration_accepts_a_tag_and_refuses_a_floating_reference() {
         assert!(validate_image_reference("ghcr.io/ivan/hikari:1.2.3").is_ok());
         assert!(validate_image_reference("hikari:latest").is_err());
         assert!(validate_image_reference("hikari").is_err());
+    }
+
+    #[test]
+    fn repository_of_a_running_reference_keeps_its_registry_port() {
+        // A deployment's own container can carry the floating tag that registration
+        // refuses, which is exactly the reference the fleet reads back.
+        assert_eq!(
+            image_repository("ghcr.io/ivanli-cn/tavily-hikari:latest").unwrap(),
+            "ghcr.io/ivanli-cn/tavily-hikari"
+        );
+        assert_eq!(
+            image_repository("registry:5000/hikari:0.9.0").unwrap(),
+            "registry:5000/hikari"
+        );
+        assert_eq!(image_repository("hikari@sha256:abc").unwrap(), "hikari");
+        assert_eq!(
+            image_repository("ghcr.io/ivan/hikari").unwrap(),
+            "ghcr.io/ivan/hikari"
+        );
     }
 
     #[test]
@@ -666,6 +737,53 @@ mod tests {
             control_token: Some("s3cret".to_string()),
             compose_project: Some("test-stack".to_string()),
         }
+    }
+
+    #[tokio::test]
+    async fn pull_reports_the_digest_of_a_transfer_and_of_a_cache_hit() {
+        const CACHED: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+        const FETCHED: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+        let fetched_digest = format!("sha256:{FETCHED}");
+        let cached_digest = format!("sha256:{CACHED}");
+        let fake = fake_docker(vec![
+            pull_response(format!(
+                "{{\"status\":\"Pulling fs layer\"}}\n{{\"status\":\"Digest: {fetched_digest}\"}}\n"
+            )),
+            // A cached pull transfers no layer and answers with the reference it resolved,
+            // so a parser that only knows the `Digest:` line leaves the release unpinned.
+            pull_response(format!(
+                "{{\"status\":\"Image is up to date for ghcr.io/ivanli-cn/tavily-hikari:v0.93.0@{cached_digest}\"}}\n"
+            )),
+        ])
+        .await;
+        let client = DockerClient::from_host(&format!("tcp://{}", fake.address)).expect("client");
+        assert_eq!(
+            client
+                .pull_image("ghcr.io/ivanli-cn/tavily-hikari:v0.93.0")
+                .await
+                .expect("transfer pull"),
+            fetched_digest
+        );
+        assert_eq!(
+            client
+                .pull_image("ghcr.io/ivanli-cn/tavily-hikari:v0.93.0")
+                .await
+                .expect("cached pull"),
+            cached_digest
+        );
+        // An unrecognized status must not be mistaken for a digest.
+        assert_eq!(digest_from_pull_status("Pulling fs layer"), None);
+    }
+
+    /// Wraps a pull progress body in a complete HTTP response.
+    fn pull_response(body: String) -> &'static str {
+        Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_boxed_str(),
+        )
     }
 
     #[tokio::test]

@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use super::caddy::{CaddyClient, Upstream};
-use super::docker::{CoreContainerSpec, DockerClient};
+use super::docker::{CoreContainerSpec, DockerClient, image_repository};
 use super::transport::{Endpoint, request, request_with_headers};
 use super::{ControlError, env_non_empty};
 
@@ -46,7 +46,6 @@ mod console_ops;
 
 #[derive(Debug, Clone)]
 pub(crate) struct FleetConfig {
-    pub core_image: Option<String>,
     pub state_root: PathBuf,
     pub edge_network: String,
     pub control_network: String,
@@ -77,7 +76,6 @@ impl FleetConfig {
             ));
         }
         Ok(Self {
-            core_image: env_non_empty("HIKARI_CORE_IMAGE"),
             state_root: PathBuf::from(
                 env_non_empty("HIKARI_CORE_STATE_ROOT")
                     .unwrap_or_else(|| DEFAULT_STATE_ROOT.to_string()),
@@ -563,7 +561,7 @@ impl Fleet {
             let spec = CoreContainerSpec {
                 instance_id: instance_id.clone(),
                 version: request.version.clone(),
-                image: request.image.clone(),
+                image: placed_image(&release, &request.image),
                 state_dir: self.config.state_root.join(&instance_id),
                 edge_network: self.config.edge_network.clone(),
                 control_network: self.config.control_network.clone(),
@@ -1185,30 +1183,81 @@ impl Fleet {
         })
     }
 
+    /// Release image that newly placed core instances run.
+    ///
+    /// Cores run the same artifact as control, so the reference is derived from the container
+    /// this process runs in. There is deliberately no environment override: a separately
+    /// pinned core image lets one deployment serve a version that is not the version it runs,
+    /// and the fleet would then register a release whose bytes nobody can reproduce.
+    async fn release_image(&self) -> Result<String, ControlError> {
+        let reference = self
+            .docker
+            .self_image()
+            .await
+            .map_err(ControlError::unavailable)?;
+        let repository = image_repository(&reference).map_err(ControlError::unavailable)?;
+        Ok(format!("{repository}:v{}", env!("APP_EFFECTIVE_VERSION")))
+    }
+
     /// Registers the control release, reconciles, deploys the matching core when needed,
     /// and applies the rendered Caddy config. Failures never stop the control plane.
     pub(crate) async fn startup(&self) -> Result<StartupReport, ControlError> {
-        let _gate = self.gate.lock().await;
         let version = env!("APP_EFFECTIVE_VERSION").to_string();
-        let mut release_registered = false;
-        if let Some(image) = self.config.core_image.clone() {
-            self.ensure_release(
-                &version,
-                &image,
-                None,
-                default_protocol(),
-                default_protocol(),
-                default_schema(),
-                default_schema(),
-                &[],
-                json!({}),
-            )
-            .await?;
-            release_registered = true;
-        }
-        let reconcile = self.reconcile_inner().await?;
+        // An unresolvable image disables placement only: the API, the console, and the Caddy
+        // route do not depend on this host owning a core pool.
+        let core_image = match self.release_image().await {
+            Ok(image) => Some(image),
+            Err(error) => {
+                warn!(
+                    component = "fleet",
+                    event = "fleet_core_image_unresolved",
+                    err = ?error,
+                    "core placement skipped until a core image resolves"
+                );
+                None
+            }
+        };
+        // Registration and reconciliation share one gate hold: a reconcile that ran beside
+        // a registration would render the route from a release set that never existed.
+        let (release_registered, reconcile) = {
+            let _gate = self.gate.lock().await;
+            let mut release_registered = false;
+            if let Some(image) = core_image.as_deref() {
+                // Pin the bytes this release will place: a moving reference registered alone
+                // would let the same tag offer different bytes to a later replica.
+                let digest = match self.docker.pull_image(image).await {
+                    Ok(digest) => Some(digest),
+                    Err(error) => {
+                        warn!(
+                            component = "fleet",
+                            event = "fleet_release_pull_failed",
+                            image = %image,
+                            err = %error,
+                            "registered the core release without a digest"
+                        );
+                        None
+                    }
+                };
+                self.ensure_release(
+                    &version,
+                    image,
+                    digest.as_deref(),
+                    default_protocol(),
+                    default_protocol(),
+                    default_schema(),
+                    default_schema(),
+                    &[],
+                    json!({}),
+                )
+                .await?;
+                release_registered = true;
+            }
+            (release_registered, self.reconcile_inner().await?)
+        };
+        // Placement runs outside that hold: it takes the gate itself, and a startup path
+        // holding it would deadlock on the very first placement.
         let mut deployed = Vec::new();
-        if let Some(image) = self.config.core_image.clone() {
+        if let Some(image) = core_image.as_deref() {
             let running: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM control.core_instances \
                  WHERE version = $1 AND state = 'running' AND desired_state = 'active'",
@@ -1225,34 +1274,60 @@ impl Fleet {
                 .fetch_one(&self.pg)
                 .await
                 .map_err(|error| ControlError::database("fleet_startup_active", error))?;
-                let rows = self
-                    .deploy_inner(
-                        DeployRequest {
+                if active_instances == 0 {
+                    // First boot has no old pool to protect: place the core and, once its
+                    // snapshot is ready, give it the whole pool immediately.
+                    let rows = self
+                        .deploy(DeployRequest {
                             version: version.clone(),
-                            image,
+                            image: image.to_string(),
                             replicas: 1,
                             weight: 0,
-                        },
-                        None,
-                    )
-                    .await?;
-                deployed = rows.into_iter().map(|row| row.instance_id).collect();
-                if active_instances == 0
-                    && let Some(instance_id) = deployed.first()
-                {
-                    // First boot has no old pool to protect. Wait briefly for the new core's
-                    // snapshot readiness, then give it the whole pool; otherwise leave it at
-                    // zero so an operator can inspect the failed startup.
-                    for _ in 0..60 {
-                        let row = self.load_instance(instance_id).await?;
-                        if self.instance_ready(&row).await {
-                            let mut weights = BTreeMap::new();
-                            weights.insert(instance_id.clone(), 100);
-                            self.update_weights(&weights).await?;
-                            self.apply_caddy().await?;
-                            break;
+                        })
+                        .await?;
+                    deployed = rows.into_iter().map(|row| row.instance_id).collect();
+                    if let Some(instance_id) = deployed.first() {
+                        for _ in 0..60 {
+                            let row = self.load_instance(instance_id).await?;
+                            if self.instance_ready(&row).await {
+                                let mut weights = BTreeMap::new();
+                                weights.insert(instance_id.clone(), 100);
+                                // Take the gate for the promotion alone: the write, the Caddy
+                                // load, and the rollback on failure belong to one transition.
+                                let _gate = self.lock_weight_gate().await;
+                                self.set_weights_locked(WeightsRequest { weights }).await?;
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(500)).await;
                         }
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                } else {
+                    // A newer control still has the previous version serving. Opening a
+                    // deployment is what makes this an observable staged cutover: the tick
+                    // advances the same stages the console renders, instead of a bare
+                    // placement that only the internal weights API could promote.
+                    match self
+                        .create_deployment(super::deployment::CreateDeployment {
+                            to_version: version.clone(),
+                            replicas: 1,
+                        })
+                        .await
+                    {
+                        Ok(row) => info!(
+                            component = "deployment",
+                            event = "deployment_opened_at_startup",
+                            deployment_id = %row.deployment_id,
+                            to_version = %row.to_version,
+                            "opened a cutover for the core version this control now runs"
+                        ),
+                        // An open deployment, a placement failure, or a registry problem must
+                        // never stop the control plane: the console shows the record.
+                        Err(error) => warn!(
+                            component = "deployment",
+                            event = "deployment_startup_failed",
+                            err = ?error,
+                            "could not open a cutover for the new core version"
+                        ),
                     }
                 }
             }
@@ -1909,6 +1984,20 @@ fn validate_image_digest(digest: Option<&str>) -> Result<(), ControlError> {
     }
 }
 
+/// Reference handed to Docker for one placement.
+///
+/// The release records the digest its pull resolved. Creating by that digest keeps every
+/// replica of one rollout on identical bytes even though the release itself names a tag.
+fn placed_image(release: &ReleaseRow, image: &str) -> String {
+    let Some(digest) = release.image_digest.as_deref() else {
+        return image.to_string();
+    };
+    match image_repository(image) {
+        Ok(repository) => format!("{repository}@{digest}"),
+        Err(_) => image.to_string(),
+    }
+}
+
 fn validate_release(version: &str, image: &str) -> Result<(), ControlError> {
     let version = version.trim();
     if version.is_empty() {
@@ -1942,7 +2031,7 @@ fn validate_release(version: &str, image: &str) -> Result<(), ControlError> {
         .is_some_and(|(_, digest)| !digest.trim().is_empty())
         || image
             .rsplit_once(':')
-            .is_some_and(|(_, tag)| tag == version);
+            .is_some_and(|(_, tag)| tag == version || tag.strip_prefix('v') == Some(version));
     if !pinned {
         return Err(ControlError::invalid_payload(format!(
             "image must carry tag {version} or a digest"

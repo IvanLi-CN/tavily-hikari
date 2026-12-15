@@ -52,9 +52,38 @@ fn allocation_reports_an_exhausted_subnet() {
 #[test]
 fn release_validation_rejects_latest_and_empty_images() {
     assert!(validate_release("0.2.0", "img:0.2.0").is_ok());
+    // The release pipeline publishes the version tag with a `v` prefix, and that is the
+    // reference a control-managed core derives from its own image.
+    assert!(validate_release("0.2.0", "img:v0.2.0").is_ok());
+    assert!(validate_release("0.2.0", "img:v0.3.0").is_err());
     assert!(validate_release("latest", "img:latest").is_err());
     assert!(validate_release("0.2.0", " ").is_err());
     assert!(validate_release("0.2.0/../x", "img:0.2.0").is_err());
+}
+
+#[test]
+fn placement_uses_the_digest_the_release_pulled() {
+    let mut release = ReleaseRow {
+        version: "0.3.0".to_string(),
+        image: "ghcr.io/ivan/hikari:v0.3.0".to_string(),
+        image_digest: None,
+        protocol_min: 1,
+        protocol_max: 1,
+        config_schema_min: 1,
+        config_schema_max: 1,
+        features: json!([]),
+        build: json!({}),
+        registered_at: 0,
+    };
+    assert_eq!(
+        placed_image(&release, &release.image.clone()),
+        "ghcr.io/ivan/hikari:v0.3.0"
+    );
+    release.image_digest = Some("sha256:abc".to_string());
+    assert_eq!(
+        placed_image(&release, "ghcr.io/ivan/hikari:v0.3.0"),
+        "ghcr.io/ivan/hikari@sha256:abc"
+    );
 }
 
 #[test]
@@ -364,7 +393,6 @@ async fn start_fake_caddy() -> FakeCaddy {
 
 fn fleet_config(state_root: PathBuf) -> FleetConfig {
     FleetConfig {
-        core_image: None,
         state_root,
         edge_network: "hikari-edge".to_string(),
         control_network: "hikari-core-control".to_string(),
