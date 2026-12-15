@@ -386,7 +386,7 @@ use super::upstream_support_and_manual_jobs::*;
         )
         .await
         .expect("enqueue manual quota sync");
-        let (job, turn) = dequeue_next_scheduled_job(state.as_ref())
+        let (job, turn, readiness) = dequeue_next_scheduled_job(state.as_ref())
             .await
             .expect("dequeue manual quota sync")
             .expect("manual quota sync is available");
@@ -395,7 +395,7 @@ use super::upstream_support_and_manual_jobs::*;
 
         tokio::time::timeout(
             Duration::from_secs(1),
-            run_queued_scheduled_job(state.clone(), job, turn),
+            run_queued_scheduled_job(state.clone(), job, turn, readiness),
         )
         .await
         .expect("manual quota sync must bypass the automatic reconciliation turn");
@@ -477,7 +477,7 @@ use super::upstream_support_and_manual_jobs::*;
         )
         .await
         .expect("enqueue manual geo refresh");
-        let (job, turn) = dequeue_next_scheduled_job(state.as_ref())
+        let (job, turn, readiness) = dequeue_next_scheduled_job(state.as_ref())
             .await
             .expect("dequeue manual geo refresh")
             .expect("manual geo refresh is available");
@@ -486,7 +486,7 @@ use super::upstream_support_and_manual_jobs::*;
 
         tokio::time::timeout(
             Duration::from_secs(1),
-            run_queued_scheduled_job(state.clone(), job, turn),
+            run_queued_scheduled_job(state.clone(), job, turn, readiness),
         )
         .await
         .expect("manual geo refresh must bypass the automatic reconciliation turn");
