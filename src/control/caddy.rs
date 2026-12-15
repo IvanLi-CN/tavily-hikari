@@ -200,21 +200,44 @@ fn sanitizing_headers() -> Value {
 }
 
 /// What the core data route currently answers with.
-#[derive(Debug, PartialEq, Eq)]
+///
+/// The dials alone are not enough: the sanitizing `headers` handler and the `match` decide
+/// whether the route strips spoofable client-IP headers and which paths it serves, and an
+/// out-of-band admin load can drop either while the dials stay identical.
+#[derive(Debug, PartialEq)]
 enum CoreRoute {
     /// The static placeholder served when the pool holds no active upstream.
-    Placeholder,
+    Placeholder(RouteShape),
     /// The upstream dials the route proxies to, in a comparison-stable order.
-    Proxied(Vec<String>),
+    Proxied {
+        dials: Vec<String>,
+        shape: RouteShape,
+    },
+}
+
+/// The parts of the route a signature comparison cannot derive from the dials.
+#[derive(Debug, PartialEq)]
+struct RouteShape {
+    headers: Value,
+    matches: Value,
 }
 
 fn core_route_signature(config: &Value) -> Option<CoreRoute> {
-    let handlers = route_by_id(config, ROUTE_ID)?.get("handle")?.as_array()?;
+    let route = route_by_id(config, ROUTE_ID)?;
+    let handlers = route.get("handle")?.as_array()?;
+    let shape = RouteShape {
+        headers: handlers
+            .iter()
+            .find(|handler| handler.get("handler").and_then(Value::as_str) == Some("headers"))
+            .cloned()
+            .unwrap_or_else(sanitizing_headers),
+        matches: route.get("match").cloned().unwrap_or(Value::Null),
+    };
     if handlers
         .iter()
         .any(|handler| handler.get("handler").and_then(Value::as_str) == Some("static_response"))
     {
-        return Some(CoreRoute::Placeholder);
+        return Some(CoreRoute::Placeholder(shape));
     }
     let mut dials: Vec<String> = handlers
         .iter()
@@ -226,7 +249,7 @@ fn core_route_signature(config: &Value) -> Option<CoreRoute> {
         .map(str::to_string)
         .collect();
     dials.sort_unstable();
-    Some(CoreRoute::Proxied(dials))
+    Some(CoreRoute::Proxied { dials, shape })
 }
 
 fn route_by_id<'a>(config: &'a Value, id: &str) -> Option<&'a Value> {
@@ -407,6 +430,8 @@ mod tests {
         socket: PathBuf,
         running: std::sync::Arc<tokio::sync::Mutex<Value>>,
         loads: std::sync::Arc<tokio::sync::Mutex<Vec<Value>>>,
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        rejected: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl FakeCaddy {
@@ -420,14 +445,27 @@ mod tests {
             let listener = UnixListener::bind(&socket).expect("bind admin socket");
             let running = std::sync::Arc::new(tokio::sync::Mutex::new(base_config()));
             let loads = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
-            let served = (running.clone(), loads.clone());
+            let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let rejected = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let served = (
+                running.clone(),
+                loads.clone(),
+                attempts.clone(),
+                rejected.clone(),
+            );
             tokio::spawn(async move {
-                let (running, loads) = served;
+                let (running, loads, attempts, rejected) = served;
                 while let Ok((mut stream, _)) = listener.accept().await {
                     let request =
                         String::from_utf8_lossy(&read_request(&mut stream).await).into_owned();
                     let (method, path) = method_and_path(&request);
                     if method == "POST" && path == "/load" {
+                        attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if rejected.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                            rejected.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            respond(&mut stream, 400, "{\"error\":\"rejected\"}").await;
+                            continue;
+                        }
                         let loaded: Value = serde_json::from_str(
                             request.split("\r\n\r\n").nth(1).unwrap_or_default(),
                         )
@@ -447,6 +485,8 @@ mod tests {
                 socket,
                 running,
                 loads,
+                attempts,
+                rejected,
             }
         }
 
@@ -468,6 +508,15 @@ mod tests {
         /// Simulates an edge restart that comes back on the shipped base document.
         async fn restart_on_base_config(&self) {
             *self.running.lock().await = base_config();
+        }
+
+        /// Rejects the next `/load` with 400 without touching the running document.
+        fn reject_next_load(&self) {
+            self.rejected.store(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn attempts(&self) -> usize {
+            self.attempts.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -652,5 +701,52 @@ mod tests {
             loads[1].pointer("/apps/http/grace_period"),
             Some(&json!("300s"))
         );
+    }
+
+    #[tokio::test]
+    async fn apply_retries_a_rejected_load_instead_of_caching_it() {
+        let caddy = FakeCaddy::start();
+        let client = caddy.client();
+        let upstreams = [Upstream {
+            dial: "172.31.240.10:8787".to_string(),
+            weight: 100,
+        }];
+        caddy.reject_next_load();
+        let error = client.apply(&upstreams).await.expect_err("rejected load");
+        assert!(error.contains("400"), "{error}");
+
+        client.apply(&upstreams).await.expect("retry");
+
+        assert_eq!(caddy.attempts(), 2);
+        assert_eq!(caddy.loads.lock().await.len(), 1);
+        assert_eq!(
+            caddy
+                .running
+                .lock()
+                .await
+                .pointer("/apps/http/servers/edge/routes/1/handle/1/upstreams")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(10)
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_reloads_when_the_core_route_loses_its_header_sanitizing() {
+        let caddy = FakeCaddy::start();
+        let client = caddy.client();
+        let upstreams = [Upstream {
+            dial: "172.31.240.10:8787".to_string(),
+            weight: 100,
+        }];
+        client.apply(&upstreams).await.expect("first apply");
+
+        let mut stripped = caddy.running.lock().await.clone();
+        stripped["apps"]["http"]["servers"]["edge"]["routes"][1]["handle"][0] =
+            json!({ "handler": "headers", "request": { "delete": ["X-Real-IP"] } });
+        *caddy.running.lock().await = stripped;
+        client.apply(&upstreams).await.expect("apply after drift");
+
+        assert_eq!(caddy.loads.lock().await.len(), 2);
     }
 }
