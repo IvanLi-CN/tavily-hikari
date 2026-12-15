@@ -110,7 +110,8 @@
         "tests::request_kind_and_core::map_",
         "tests::request_kind_and_core::operational_",
         "store::alert_sql_tests::emits_postgres_placeholders",
-        "observability::fleet_metrics_tests::"
+        "observability::fleet_metrics_tests::",
+        "tests::storage_governance::"
       ]
     },
     {
@@ -1010,6 +1011,7 @@
         "server::tests::upstream_support_and_manual_jobs::manual_",
         "server::scheduler_tests::",
         "server::dashboard_integrity_admission_tests::",
+        "server::request_logs_gc_progress_tests::",
         "server::tests::scheduled_jobs_retention::"
       ]
     },

@@ -1,5 +1,7 @@
 use tavily_hikari::{
     ClaimedReconciliationRunOutcome,
+    ReconciliationResearchChannel,
+    ReconciliationRunSchedule,
     ClaimedResearchDrainOutcome,
     LinuxDoCreditRechargeOrder,
     LINUXDO_CREDIT_RECHARGE_REFUND_EXTERNAL_SUCCEEDED_PHASE,
@@ -68,7 +70,9 @@ const RECONCILIATION_SQLITE_ADMISSION_RETRY_DELAY_SECS: i64 = 5;
 const REQUEST_LOGS_GC_PROGRESS_CONTINUATION_DELAY_SECS: i64 = 1;
 
 fn request_logs_gc_continuation_delay(report: &RequestLogsGcReport) -> i64 {
-    if request_logs_gc_made_progress(report) {
+    if request_logs_gc_waits_for_restart(report) {
+        REQUEST_LOGS_GC_CONTINUATION_DELAY_SECS
+    } else if request_logs_gc_made_progress(report) {
         REQUEST_LOGS_GC_PROGRESS_CONTINUATION_DELAY_SECS
     } else {
         REQUEST_LOGS_GC_CONTINUATION_DELAY_SECS
@@ -87,6 +91,24 @@ fn request_logs_gc_admission_retry_delay(reason: &str) -> i64 {
 fn request_logs_gc_made_progress(report: &RequestLogsGcReport) -> bool {
     report.cleaned_request_log_bodies + report.deleted_request_logs + report.deleted_rollups > 0
         || report.body_scan_cursor_advanced
+}
+
+/// The body scan is parked at the retained-window boundary with nothing expired yet. The cursor
+/// cannot advance until the persisted `restart_at` passes, so this is a normal wait rather than a
+/// stall: it must not feed the zero-progress streak, and its continuation keeps the regular
+/// five-minute cadence instead of hot-looping on the one-second progress delay.
+fn request_logs_gc_waits_for_restart(report: &RequestLogsGcReport) -> bool {
+    report.progress_status == "waiting_restart"
+}
+
+/// Record one GC pass against the consecutive zero-progress streak and return the new value.
+fn record_request_logs_gc_zero_progress_streak(report: &RequestLogsGcReport) -> u64 {
+    if report.progress_status == "incomplete_zero_progress" {
+        REQUEST_LOGS_GC_ZERO_PROGRESS_STREAK.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        REQUEST_LOGS_GC_ZERO_PROGRESS_STREAK.store(0, Ordering::Relaxed);
+        0
+    }
 }
 
 fn dashboard_integrity_admission_retry_delay(reason: &str) -> i64 {
@@ -143,6 +165,88 @@ mod dashboard_integrity_admission_tests {
             request_logs_gc_admission_retry_delay("source_baseline"),
             REQUEST_LOGS_GC_CONTINUATION_DELAY_SECS
         );
+    }
+}
+
+#[cfg(test)]
+mod request_logs_gc_progress_tests {
+    use super::*;
+    use tavily_hikari::RequestLogsGcReport;
+
+    fn report_with_status(progress_status: &str) -> RequestLogsGcReport {
+        RequestLogsGcReport {
+            retention_days: 30,
+            threshold: 0,
+            batch_size: 100,
+            max_batches: 10,
+            cleaned_request_log_bodies: 0,
+            deleted_request_logs: 0,
+            deleted_rollups: 0,
+            batches: 1,
+            completed: false,
+            has_more: true,
+            elapsed_ms: 1,
+            scanned_body_candidates: 0,
+            body_scan_cursor_advanced: false,
+            unique_retention_users: 0,
+            retention_context_cache_hits: 0,
+            body_candidate_query_elapsed_ms: 0,
+            body_retention_decision_elapsed_ms: 0,
+            body_write_elapsed_ms: 0,
+            progress_status: progress_status.to_string(),
+            blocked_day_start: None,
+            blocked_reason: None,
+        }
+    }
+
+    #[test]
+    fn waiting_restart_does_not_extend_zero_progress_streak() {
+        // The production stall: the cursor parks at the retained-window boundary and only
+        // `restart_at` is pending, so no body candidate can be cleaned on this pass.
+        let waiting = report_with_status("waiting_restart");
+        for _ in 0..3 {
+            assert_eq!(record_request_logs_gc_zero_progress_streak(&waiting), 0);
+        }
+        assert_eq!(
+            REQUEST_LOGS_GC_ZERO_PROGRESS_STREAK.load(Ordering::Relaxed),
+            0,
+            "a restart wait must never emit consecutive_zero_progress"
+        );
+        assert!(!request_logs_gc_made_progress(&waiting));
+        assert!(request_logs_gc_waits_for_restart(&waiting));
+        assert_eq!(
+            request_logs_gc_continuation_delay(&waiting),
+            REQUEST_LOGS_GC_CONTINUATION_DELAY_SECS,
+            "a restart wait must not hot-loop on the one-second progress delay"
+        );
+    }
+
+    #[test]
+    fn waiting_restart_resets_an_existing_zero_progress_streak() {
+        let stalled = report_with_status("incomplete_zero_progress");
+        assert_eq!(record_request_logs_gc_zero_progress_streak(&stalled), 1);
+        assert_eq!(record_request_logs_gc_zero_progress_streak(&stalled), 2);
+        let waiting = report_with_status("waiting_restart");
+        assert_eq!(record_request_logs_gc_zero_progress_streak(&waiting), 0);
+        assert_eq!(REQUEST_LOGS_GC_ZERO_PROGRESS_STREAK.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn genuine_zero_progress_still_accumulates() {
+        let stalled = report_with_status("incomplete_zero_progress");
+        assert!(!request_logs_gc_waits_for_restart(&stalled));
+        assert_eq!(
+            request_logs_gc_continuation_delay(&stalled),
+            REQUEST_LOGS_GC_CONTINUATION_DELAY_SECS
+        );
+        let mut streak = 0;
+        for _ in 0..3 {
+            streak = record_request_logs_gc_zero_progress_streak(&stalled);
+        }
+        assert_eq!(streak, 3);
+        assert_eq!(REQUEST_LOGS_GC_ZERO_PROGRESS_STREAK.load(Ordering::Relaxed), 3);
+        // Leave the process-wide streak clean for other tests in this binary.
+        REQUEST_LOGS_GC_ZERO_PROGRESS_STREAK.store(0, Ordering::Relaxed);
     }
 }
 const AUTH_TOKEN_LOGS_ALERT_INDEX_ENSURE_JOB_TYPE: &str =
@@ -431,13 +535,20 @@ const REMOTE_IO_SCHEDULED_JOB_TYPES: [&str; 8] = [
 
 async fn dequeue_next_scheduled_job(
     state: &AppState,
-) -> Result<Option<(JobLog, Option<ReconciliationTurn>)>, ProxyError> {
+) -> Result<
+    Option<(
+        JobLog,
+        Option<ReconciliationTurn>,
+        ReconciliationChannelReadiness,
+    )>,
+    ProxyError,
+> {
     let candidates = state.proxy.fetch_queued_scheduled_jobs(16).await?;
     if candidates.is_empty() {
         return Ok(None);
     }
 
-    let (selected, reconciliation_turn) =
+    let (selected, reconciliation_turn, reconciliation_readiness) =
         select_next_scheduled_candidate(state, &candidates).await?;
 
     let Some(candidate) = selected else {
@@ -477,7 +588,7 @@ async fn dequeue_next_scheduled_job(
     }
 
     match state.proxy.scheduled_job_mark_running(candidate.id).await? {
-        Some(job) => Ok(Some((job, reconciliation_turn))),
+        Some(job) => Ok(Some((job, reconciliation_turn, reconciliation_readiness))),
         None => Ok(None),
     }
 }
@@ -486,6 +597,7 @@ async fn run_queued_scheduled_job(
     state: Arc<AppState>,
     job: JobLog,
     reconciliation_turn: Option<ReconciliationTurn>,
+    reconciliation_readiness: ReconciliationChannelReadiness,
 ) {
     let job_type = job.job_type.clone();
     let key_id = job.key_id.clone();
@@ -501,6 +613,7 @@ async fn run_queued_scheduled_job(
         key_id.clone(),
         claimed_job,
         reconciliation_turn,
+        reconciliation_readiness,
         manual_remote_attempt,
     )
     .await;
@@ -665,17 +778,29 @@ fn spawn_maintenance_worker(state: Arc<AppState>) {
         let wake = maintenance_worker_wake_for_state(state.as_ref());
         loop {
             match dequeue_next_scheduled_job(state.as_ref()).await {
-                Ok(Some((job, reconciliation_turn))) => {
+                Ok(Some((job, reconciliation_turn, reconciliation_readiness))) => {
                     let remote_io_job = scheduled_job_uses_remote_io(&job.job_type);
                     if remote_io_job || reconciliation_turn.is_some() {
                         let run_state = state.clone();
                         let run_wake = wake.clone();
                         tokio::spawn(async move {
-                            run_queued_scheduled_job(run_state, job, reconciliation_turn).await;
+                            run_queued_scheduled_job(
+                                run_state,
+                                job,
+                                reconciliation_turn,
+                                reconciliation_readiness,
+                            )
+                            .await;
                             run_wake.notify_one();
                         });
                     } else {
-                        run_queued_scheduled_job(state.clone(), job, None).await;
+                        run_queued_scheduled_job(
+                            state.clone(),
+                            job,
+                            None,
+                            reconciliation_readiness,
+                        )
+                        .await;
                     }
                 }
                 Ok(None) => {
@@ -1076,17 +1201,13 @@ async fn run_request_logs_gc_catchup_claimed_job(
                 "{} next_retry_secs={continuation_delay_secs}",
                 format_request_logs_gc_report_message(&report, 1)
             );
-            let zero_progress = report.progress_status == "incomplete_zero_progress";
-            let zero_progress_streak = if zero_progress {
-                REQUEST_LOGS_GC_ZERO_PROGRESS_STREAK.fetch_add(1, Ordering::Relaxed) + 1
-            } else {
-                REQUEST_LOGS_GC_ZERO_PROGRESS_STREAK.store(0, Ordering::Relaxed);
-                0
-            };
+            let zero_progress_streak = record_request_logs_gc_zero_progress_streak(&report);
             tracing::debug!(
                 component = "request_logs_gc",
                 event = "pass_completed",
                 progress_status = %report.progress_status,
+                waiting_restart = request_logs_gc_waits_for_restart(&report),
+                zero_progress_streak,
                 scanned_body_candidates = report.scanned_body_candidates,
                 unique_retention_users = report.unique_retention_users,
                 retention_context_cache_hits = report.retention_context_cache_hits,
@@ -1095,7 +1216,7 @@ async fn run_request_logs_gc_catchup_claimed_job(
                 write_ms = report.body_write_elapsed_ms,
             );
             if zero_progress_streak == 3
-                || (zero_progress_streak > 0 && zero_progress_streak % 12 == 0)
+                || (zero_progress_streak > 0 && zero_progress_streak.is_multiple_of(12))
             {
                 tracing::warn!(
                     component = "request_logs_gc",
@@ -2228,6 +2349,7 @@ async fn run_manual_claimed_job(
     key_id: Option<String>,
     mut claimed_job: ClaimedScheduledJob,
     reconciliation_turn: Option<ReconciliationTurn>,
+    reconciliation_readiness: ReconciliationChannelReadiness,
     manual_remote_attempt: bool,
 ) -> bool {
     if job_type == "request_logs_gc" {
@@ -2442,7 +2564,12 @@ async fn run_manual_claimed_job(
                     claim_generation,
                     Some(remote_attempt_admission.clone()),
                     reconciliation_turn,
-                    manual_remote_attempt,
+                    ReconciliationRunSchedule {
+                        remote_attempt_admission: None,
+                        reconciliation_turn: None,
+                        research_channel: reconciliation_readiness.research_channel(),
+                        manual_remote_attempt,
+                    },
                 )
                 .await;
             persist_claimed_reconciliation_run(state, job_id, claim_generation, run_result).await

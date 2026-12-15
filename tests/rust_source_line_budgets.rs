@@ -76,8 +76,8 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/tavily_proxy/proxy_quota_sync_and_jobs.rs",
-        3260,
-        "Reconciliation execution and quota synchronization remain together while per-key cooldown, request-scoped admission, and typed Research poll outcomes converge; extracting the remaining run phases is a separate behavior-preserving change.",
+        3340,
+        "Reconciliation execution and quota synchronization remain together while per-key cooldown, request-scoped admission, the research-channel follow-up split, and typed Research poll outcomes converge; extracting the remaining run phases is a separate behavior-preserving change.",
     ),
     (
         "src/tests/upstream_reconciliation.rs",

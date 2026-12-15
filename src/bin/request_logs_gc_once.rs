@@ -208,9 +208,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         let report = run_request_logs_gc_once(&cli.database_url, options).await?;
+        // A body scan parked on a future `restart_at` reports `has_more` so the scheduler re-runs
+        // it, but nothing the CLI can do this second makes it progress. Looping on it would spin
+        // full passes, each opening a fresh pool, until the retention window empties.
+        let parked = report.progress_status == "waiting_restart";
         let completed = report.completed;
         reports.push(report);
-        if completed || !cli.run_until_complete {
+        if completed || parked || !cli.run_until_complete {
             break;
         }
     }
