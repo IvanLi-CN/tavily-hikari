@@ -1009,7 +1009,11 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                 {
                     // Groups spends its slot on one logical stage (many bounded
                     // checkpoints); Catalog commits one bounded slice. This is
-                    // forward progress, not a failed warm attempt.
+                    // forward progress, not a failed warm attempt, and the staged
+                    // build already bounds the work it takes per slot. Resume it
+                    // immediately: the liveness pause below exists for *deferred*
+                    // attempts, and idling here spent most of the wall clock on a
+                    // staged canonical build (2 s of copy per 5 s of pause).
                     cache
                         .lock()
                         .await
@@ -1019,18 +1023,6 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                         state
                             .proxy
                             .set_admin_alerts_cache_warm_liveness(false);
-                    }
-                    if liveness_slot
-                        && wait_for_admin_alerts_shutdown_or(
-                            &cache,
-                            &shutdown_notify,
-                            std::time::Duration::from_secs(5),
-                        )
-                        .await
-                    {
-                        cache.lock().await.finish_admin_alerts_prewarm_owner(owner);
-                        flight_guard.disarm();
-                        return;
                     }
                     tokio::task::yield_now().await;
                 }

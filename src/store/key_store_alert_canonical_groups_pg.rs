@@ -347,7 +347,6 @@ impl KeyStore {
         state: AdminAlertCanonicalGroupsState,
     ) -> Result<(), ProxyError> {
         const READ_SLICE_ROWS: i64 = ADMIN_ALERT_CANONICAL_GROUPS_READ_SLICE_ROWS;
-        const WRITE_SLICE_ROWS: usize = ADMIN_ALERT_CANONICAL_GROUPS_WRITE_SLICE_ROWS;
         let mut session = self.begin_pg_read_session().await?;
         let rows = sqlx::query(
             r#"SELECT current.source_kind AS source_kind,
@@ -400,58 +399,56 @@ impl KeyStore {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let complete = row_count < READ_SLICE_ROWS as usize;
-        let chunk_count = if staged.is_empty() {
-            1
-        } else {
-            staged.len().div_ceil(WRITE_SLICE_ROWS)
-        };
-        let mut expected_cursor = (
+        let prior_cursor = (
             state.build_cursor_occurred_at,
             state.build_cursor_row_sort_id.clone(),
         );
-        for (chunk_index, chunk) in staged
-            .chunks(WRITE_SLICE_ROWS)
-            .chain((staged.is_empty()).then_some(&staged[..]))
-            .enumerate()
-        {
-            let chunk_cursor = chunk
-                .last()
-                .map(|row| (row.2, row.3.clone()))
-                .unwrap_or_else(|| expected_cursor.clone());
-            let chunk_complete = chunk_index + 1 == chunk_count && complete;
-            self.ensure_admin_alerts_cache_warm_write_admitted()?;
-            let chunk = chunk.to_vec();
-            let prior_cursor = expected_cursor.clone();
-            let committed_cursor = chunk_cursor.clone();
-            let mut tx = self.begin_pg_write().await?;
-            let valid: bool = sqlx::query_scalar(
-                r#"SELECT EXISTS(
-                     SELECT 1
-                       FROM observability.admin_alert_canonical_groups_state
-                      WHERE singleton = 1 AND build_generation = $1
-                        AND build_projection_revision = $2
-                        AND build_source_recent_generation = $3
-                        AND build_source_history_generation = $4
-                        AND build_cursor_occurred_at = $5
-                        AND build_cursor_row_sort_id = $6
-                        AND build_phase = 'copying'
-                   )"#,
-            )
-            .bind(snapshot.build_generation)
-            .bind(snapshot.projection_revision)
-            .bind(snapshot.source_fence.0)
-            .bind(snapshot.source_fence.1)
-            .bind(prior_cursor.0)
-            .bind(&prior_cursor.1)
-            .fetch_one(&mut *tx)
-            .await?;
-            if !valid {
-                tx.rollback().await.ok();
-                return Err(ProxyError::Deferred {
-                    operation: "admin_alerts_cache_warm",
-                    reason: "groups_build_replaced".to_string(),
-                });
-            }
+        let committed_cursor = staged
+            .last()
+            .map(|row| (row.2, row.3.clone()))
+            .unwrap_or_else(|| prior_cursor.clone());
+        // One read slice is one transaction. A 250-row slice written as ten 25-row
+        // transactions paid ten commits and ten CAS round trips per 250 rows, which
+        // dominated the copy phase of a production-sized rebuild. The slice stays
+        // bounded at READ_SLICE_ROWS rows, and a projection payload is capped at
+        // ALERT_EVENT_PROJECTION_MAX_BYTES, so one transaction carries at most 16 MiB.
+        self.ensure_admin_alerts_cache_warm_write_admitted()?;
+        let mut tx = self.begin_pg_write().await?;
+        let valid: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS(
+                 SELECT 1
+                   FROM observability.admin_alert_canonical_groups_state
+                  WHERE singleton = 1 AND build_generation = $1
+                    AND build_projection_revision = $2
+                    AND build_source_recent_generation = $3
+                    AND build_source_history_generation = $4
+                    AND build_cursor_occurred_at = $5
+                    AND build_cursor_row_sort_id = $6
+                    AND build_phase = 'copying'
+               )"#,
+        )
+        .bind(snapshot.build_generation)
+        .bind(snapshot.projection_revision)
+        .bind(snapshot.source_fence.0)
+        .bind(snapshot.source_fence.1)
+        .bind(prior_cursor.0)
+        .bind(&prior_cursor.1)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !valid {
+            tx.rollback().await.ok();
+            return Err(ProxyError::Deferred {
+                operation: "admin_alerts_cache_warm",
+                reason: "groups_build_replaced".to_string(),
+            });
+        }
+        if !staged.is_empty() {
+            let mut source_kinds = Vec::with_capacity(staged.len());
+            let mut source_ids = Vec::with_capacity(staged.len());
+            let mut occurred_ats = Vec::with_capacity(staged.len());
+            let mut row_sort_ids = Vec::with_capacity(staged.len());
+            let mut partition_keys = Vec::with_capacity(staged.len());
+            let mut payloads = Vec::with_capacity(staged.len());
             for (
                 source_kind,
                 source_id,
@@ -460,60 +457,66 @@ impl KeyStore {
                 row_sort_id,
                 partition_key,
                 payload_json,
-            ) in chunk
+            ) in staged
             {
-                sqlx::query(
-                    r#"INSERT INTO observability.admin_alert_canonical_group_events
-                           (build_generation, source_kind, source_id, occurred_at, row_sort_id,
-                            partition_key, payload_json)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7)
-                       ON CONFLICT (build_generation, source_kind, source_id)
-                       DO UPDATE SET occurred_at = excluded.occurred_at,
-                                     row_sort_id = excluded.row_sort_id,
-                                     partition_key = excluded.partition_key,
-                                     payload_json = excluded.payload_json"#,
-                )
-                .bind(snapshot.build_generation)
-                .bind(source_kind)
-                .bind(source_id)
-                .bind(occurred_at)
-                .bind(row_sort_id)
-                .bind(partition_key)
-                .bind(payload_json)
-                .execute(&mut *tx)
-                .await?;
+                source_kinds.push(source_kind);
+                source_ids.push(source_id);
+                occurred_ats.push(occurred_at);
+                row_sort_ids.push(row_sort_id);
+                partition_keys.push(partition_key);
+                payloads.push(payload_json);
             }
-            let changed = sqlx::query(
-                r#"UPDATE observability.admin_alert_canonical_groups_state
-                      SET build_cursor_occurred_at = $1,
-                          build_cursor_row_sort_id = $2,
-                          build_phase = CASE WHEN $3 <> 0 THEN 'aggregating' ELSE 'copying' END
-                    WHERE singleton = 1 AND build_generation = $4
-                      AND build_projection_revision = $5
-                      AND build_cursor_occurred_at = $6
-                      AND build_cursor_row_sort_id = $7"#,
+            sqlx::query(
+                r#"INSERT INTO observability.admin_alert_canonical_group_events
+                       (build_generation, source_kind, source_id, occurred_at, row_sort_id,
+                        partition_key, payload_json)
+                   SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::bigint[], $5::text[],
+                                            $6::text[], $7::text[])
+                   ON CONFLICT (build_generation, source_kind, source_id)
+                   DO UPDATE SET occurred_at = excluded.occurred_at,
+                                 row_sort_id = excluded.row_sort_id,
+                                 partition_key = excluded.partition_key,
+                                 payload_json = excluded.payload_json"#,
             )
-            .bind(committed_cursor.0)
-            .bind(&committed_cursor.1)
-            .bind(i64::from(chunk_complete))
             .bind(snapshot.build_generation)
-            .bind(snapshot.projection_revision)
-            .bind(prior_cursor.0)
-            .bind(&prior_cursor.1)
+            .bind(&source_kinds)
+            .bind(&source_ids)
+            .bind(&occurred_ats)
+            .bind(&row_sort_ids)
+            .bind(&partition_keys)
+            .bind(&payloads)
             .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if changed != 1 {
-                tx.rollback().await.ok();
-                return Err(ProxyError::Deferred {
-                    operation: "admin_alerts_cache_warm",
-                    reason: "groups_build_replaced".to_string(),
-                });
-            }
-            tx.commit().await.map_err(ProxyError::Database)?;
-            expected_cursor = chunk_cursor;
-            self.record_admin_alerts_warm_slice();
+            .await?;
         }
+        let changed = sqlx::query(
+            r#"UPDATE observability.admin_alert_canonical_groups_state
+                  SET build_cursor_occurred_at = $1,
+                      build_cursor_row_sort_id = $2,
+                      build_phase = CASE WHEN $3 <> 0 THEN 'aggregating' ELSE 'copying' END
+                WHERE singleton = 1 AND build_generation = $4
+                  AND build_projection_revision = $5
+                  AND build_cursor_occurred_at = $6
+                  AND build_cursor_row_sort_id = $7"#,
+        )
+        .bind(committed_cursor.0)
+        .bind(&committed_cursor.1)
+        .bind(i64::from(complete))
+        .bind(snapshot.build_generation)
+        .bind(snapshot.projection_revision)
+        .bind(prior_cursor.0)
+        .bind(&prior_cursor.1)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed != 1 {
+            tx.rollback().await.ok();
+            return Err(ProxyError::Deferred {
+                operation: "admin_alerts_cache_warm",
+                reason: "groups_build_replaced".to_string(),
+            });
+        }
+        tx.commit().await.map_err(ProxyError::Database)?;
+        self.record_admin_alerts_warm_slice();
         Ok(())
     }
 }
@@ -562,6 +565,21 @@ impl KeyStore {
             .into_iter()
             .filter_map(Self::build_alert_event_from_projection)
             .collect::<Vec<_>>();
+        // A partition that arrives whole in one bounded capture slice needs no
+        // fragment. Staging it anyway wrote a JSON fragment, read it back in a
+        // later slice, stored the reduction in the state row and published in a
+        // third slice: three checkpoints and three transactions for one group,
+        // while production partitions carry a few events each. Reduce such a
+        // partition in memory and publish it in this slice's transaction.
+        if complete
+            && !events.is_empty()
+            && state.build_partition_fragment_next_position == 1
+            && !events.iter().any(is_semantic_alert_event)
+        {
+            return self
+                .publish_admin_alert_canonical_captured_compat_partition_pg(snapshot, state, &events)
+                .await;
+        }
         let fragments = canonical_alert_event_fragment_payloads(events)?;
         let fragment_position = state.build_partition_fragment_next_position;
         let fragment_count = fragments.len();
@@ -676,12 +694,7 @@ impl KeyStore {
                 .publish_admin_alert_canonical_compat_partition_pg(snapshot, state)
                 .await;
         };
-        if events.iter().any(|event| {
-            matches!(
-                event.alert_type.as_str(),
-                ALERT_TYPE_USER_REQUEST_RATE_LIMITED | ALERT_TYPE_USER_QUOTA_EXHAUSTED
-            ) && event.semantic_window.is_some()
-        }) {
+        if events.iter().any(is_semantic_alert_event) {
             return self
                 .finalize_admin_alert_canonical_semantic_partition(snapshot, state)
                 .await;
@@ -1040,47 +1053,15 @@ impl KeyStore {
         group.count = reduction.event_count;
         group.event_count = reduction.event_count;
         group.first_seen = reduction.first_seen;
-        let payload_json = serde_json::to_string(&group).map_err(|error| {
-            ProxyError::Other(format!("serialize canonical alert group: {error}"))
-        })?;
         let position = state.build_next_position;
-        let payload_chunks = canonical_alert_payload_chunks(&payload_json);
         self.ensure_admin_alerts_cache_warm_write_admitted()?;
         let mut tx = self.begin_pg_write().await?;
-        for (chunk_position, payload_chunk) in payload_chunks.into_iter().enumerate() {
-            sqlx::query(
-                r#"INSERT INTO observability.admin_alert_canonical_group_payload_chunks
-                       (build_generation, position, chunk_position, payload_chunk)
-                   VALUES ($1, $2, $3, $4)
-                   ON CONFLICT (build_generation, position, chunk_position)
-                   DO UPDATE SET payload_chunk = excluded.payload_chunk"#,
-            )
-            .bind(snapshot.build_generation)
-            .bind(position)
-            .bind(chunk_position as i64)
-            .bind(payload_chunk)
-            .execute(&mut *tx)
-            .await?;
-        }
-        sqlx::query(
-            r#"INSERT INTO observability.admin_alert_canonical_groups
-                   (build_generation, position, last_seen, total_count,
-                    alert_type, group_id, payload_json)
-               VALUES ($1, $2, $3, $4, $5, $6, '')
-               ON CONFLICT (build_generation, position)
-               DO UPDATE SET last_seen = excluded.last_seen,
-                             total_count = excluded.total_count,
-                             alert_type = excluded.alert_type,
-                             group_id = excluded.group_id,
-                             payload_json = excluded.payload_json"#,
+        self.write_admin_alert_canonical_group_pg(
+            &mut tx,
+            snapshot.build_generation,
+            position,
+            &group,
         )
-        .bind(snapshot.build_generation)
-        .bind(position)
-        .bind(group.last_seen)
-        .bind(group.count)
-        .bind(group.alert_type.clone())
-        .bind(group.id.clone())
-        .execute(&mut *tx)
         .await?;
         let changed = sqlx::query(
             r#"UPDATE observability.admin_alert_canonical_groups_state
@@ -1103,6 +1084,129 @@ impl KeyStore {
         .bind(snapshot.projection_revision)
         .bind(&state.build_partition_key)
         .bind(state.build_partition_finalize_fragment_position)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed != 1 {
+            tx.rollback().await.ok();
+            return Err(ProxyError::Deferred {
+                operation: "admin_alerts_cache_warm",
+                reason: "groups_build_replaced".to_string(),
+            });
+        }
+        tx.commit().await.map_err(ProxyError::Database)?;
+        self.record_admin_alerts_warm_slice();
+        Ok(())
+    }
+
+    /// Writes one canonical group: its chunked payload plus the row the page
+    /// query reads. Both compat publish paths share it, so the payload-chunk
+    /// contract cannot drift between them.
+    async fn write_admin_alert_canonical_group_pg(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        build_generation: i64,
+        position: i64,
+        group: &AlertGroupRecord,
+    ) -> Result<(), ProxyError> {
+        let payload_json = serde_json::to_string(group).map_err(|error| {
+            ProxyError::Other(format!("serialize canonical alert group: {error}"))
+        })?;
+        for (chunk_position, payload_chunk) in
+            canonical_alert_payload_chunks(&payload_json).into_iter().enumerate()
+        {
+            sqlx::query(
+                r#"INSERT INTO observability.admin_alert_canonical_group_payload_chunks
+                       (build_generation, position, chunk_position, payload_chunk)
+                   VALUES ($1, $2, $3, $4)
+                   ON CONFLICT (build_generation, position, chunk_position)
+                   DO UPDATE SET payload_chunk = excluded.payload_chunk"#,
+            )
+            .bind(build_generation)
+            .bind(position)
+            .bind(chunk_position as i64)
+            .bind(payload_chunk)
+            .execute(&mut **tx)
+            .await?;
+        }
+        sqlx::query(
+            r#"INSERT INTO observability.admin_alert_canonical_groups
+                   (build_generation, position, last_seen, total_count,
+                    alert_type, group_id, payload_json)
+               VALUES ($1, $2, $3, $4, $5, $6, '')
+               ON CONFLICT (build_generation, position)
+               DO UPDATE SET last_seen = excluded.last_seen,
+                             total_count = excluded.total_count,
+                             alert_type = excluded.alert_type,
+                             group_id = excluded.group_id,
+                             payload_json = excluded.payload_json"#,
+        )
+        .bind(build_generation)
+        .bind(position)
+        .bind(group.last_seen)
+        .bind(group.count)
+        .bind(group.alert_type.clone())
+        .bind(group.id.clone())
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Publishes a compat partition that one capture slice reduced in memory.
+    ///
+    /// The whole partition is already here, so the group publishes in the
+    /// capture slice's own transaction and the fragment tables never see it.
+    async fn publish_admin_alert_canonical_captured_compat_partition_pg(
+        &self,
+        snapshot: AdminAlertsCanonicalSnapshot,
+        state: AdminAlertCanonicalGroupsState,
+        events: &[AlertEventRecord],
+    ) -> Result<(), ProxyError> {
+        let Some(latest_event) = events.last() else {
+            return Err(ProxyError::Other(
+                "canonical alert captured partition cannot be empty".to_string(),
+            ));
+        };
+        let first_seen = events[0].occurred_at;
+        let mut group = build_compat_group_record(std::slice::from_ref(latest_event)).ok_or_else(
+            || ProxyError::Other("canonical compat partition has no latest event".to_string()),
+        )?;
+        group.count = events.len() as i64;
+        group.event_count = events.len() as i64;
+        group.first_seen = first_seen;
+        let position = state.build_next_position;
+        self.ensure_admin_alerts_cache_warm_write_admitted()?;
+        let mut tx = self.begin_pg_write().await?;
+        self.write_admin_alert_canonical_group_pg(
+            &mut tx,
+            snapshot.build_generation,
+            position,
+            &group,
+        )
+        .await?;
+        let changed = sqlx::query(
+            r#"UPDATE observability.admin_alert_canonical_groups_state
+                  SET build_partition_key = '', build_partition_after_key = $1,
+                      build_partition_cursor_occurred_at = -9223372036854775808,
+                      build_partition_cursor_row_sort_id = '',
+                      build_partition_events_json = '[]',
+                      build_partition_source_complete = 0,
+                      build_partition_fragment_next_position = 1,
+                      build_partition_finalize_fragment_position = 1,
+                      build_next_position = $2
+                WHERE singleton = 1 AND build_generation = $3
+                  AND build_projection_revision = $4 AND build_phase = 'aggregating'
+                  AND build_partition_key = $5
+                  AND build_partition_cursor_occurred_at = $6
+                  AND build_partition_cursor_row_sort_id = $7"#,
+        )
+        .bind(&state.build_partition_key)
+        .bind(position + 1)
+        .bind(snapshot.build_generation)
+        .bind(snapshot.projection_revision)
+        .bind(&state.build_partition_key)
+        .bind(state.build_partition_cursor.0)
+        .bind(&state.build_partition_cursor.1)
         .execute(&mut *tx)
         .await?
         .rows_affected();

@@ -335,3 +335,433 @@ async fn admin_alerts_canonical_groups_compat_partition_publishes_non_semantic_g
     let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
 }
+
+/// One warm slot stages a whole read slice per checkpoint, and the previous
+/// generation keeps serving until the new one publishes.
+///
+/// The copy phase used to write a 250-row read slice as ten 25-row
+/// transactions: ten commits and ten cursor CAS round trips for 250 rows. This
+/// pins the batched checkpoint, and asserts the publish contract on that path:
+/// the active generation and its row count do not move while the build stages,
+/// the swap happens only on publish, and the retired generation is retained.
+#[tokio::test]
+async fn canonical_groups_copy_stages_one_checkpoint_per_read_slice() {
+    let db_path = temp_db_path("alert-canonical-groups-copy-slice");
+    let db_string = db_path.to_string_lossy().to_string();
+    let now = 1_752_555_800;
+    let (backend_time, _) = BackendTime::manual_from_ts(now);
+    let proxy = TavilyProxy::with_options_and_time(
+        vec!["tvly-alert-canonical-groups-copy-slice".to_string()],
+        DEFAULT_UPSTREAM,
+        &db_string,
+        TavilyProxyOptions::from_database_path(&db_string),
+        backend_time,
+    )
+    .await
+    .expect("create proxy");
+    let pool = proxy.key_store.pg().expect("pg pool");
+
+    insert_projected_rate_limit_alert(&proxy, "copy-slice-token", now).await;
+    advance_alert_projection_until(&proxy, 1).await;
+    advance_alert_projection_until_full_coverage(&proxy).await;
+    let payload_json: String = sqlx::query_scalar(
+        "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read a projected event payload");
+    // Every source row joins one compat partition, so the copy is what the slot
+    // is measured on rather than a fan-out of single-event groups.
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&payload_json).expect("parse the projected payload");
+    payload["alert_type"] = serde_json::json!("upstream_error");
+    payload["key_id"] = serde_json::Value::Null;
+    payload["user_id"] = serde_json::Value::Null;
+    let payload_json = serde_json::to_string(&payload).expect("serialize the compat payload");
+    let revision: i64 = sqlx::query_scalar(
+        "SELECT revision FROM observability.dashboard_alert_projection_revision_state \
+         WHERE singleton = 1",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read the projection revision");
+    // 700 source rows plus the projected alert: the copy needs three read slices.
+    sqlx::query("UPDATE observability.dashboard_alert_projection_events SET payload_json = $1")
+        .bind(&payload_json)
+        .execute(pool)
+        .await
+        .expect("rewrite the projected payload as one compat partition");
+    sqlx::query(
+        r#"INSERT INTO observability.dashboard_alert_projection_events
+               (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at,
+                projection_revision)
+           SELECT 'auth_token_log', 'copy-slice-source-' || g, $1 + g,
+                  'copy-slice:' || lpad(g::text, 20, '0'), $2, $1, $3
+             FROM generate_series(1, 700) AS g"#,
+    )
+    .bind(now)
+    .bind(&payload_json)
+    .bind(revision)
+    .execute(pool)
+    .await
+    .expect("seed reusable source rows");
+    // A generation built against a stale source fence keeps serving while the
+    // replacement stages: its captured fence no longer matches the live one.
+    sqlx::query(
+        r#"UPDATE observability.admin_alert_canonical_groups_state
+              SET active_generation = 1, active_row_count = 3, active_projection_revision = $1,
+                  build_generation = 0, build_projection_revision = -1, build_phase = 'idle'
+            WHERE singleton = 1"#,
+    )
+    .bind(revision)
+    .execute(pool)
+    .await
+    .expect("publish a last-good generation");
+    sqlx::query(
+        r#"INSERT INTO observability.admin_alert_canonical_groups
+               (build_generation, position, last_seen, total_count, alert_type, group_id,
+                payload_json)
+           SELECT 1, g, $1, 1, 'upstream_error', 'retained-' || g, ''
+             FROM generate_series(1, 3) AS g"#,
+    )
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("seed the retained generation rows");
+
+    let clearing = proxy
+        .key_store
+        .admin_alert_canonical_groups_page_for_warm()
+        .await;
+    assert!(
+        matches!(
+            clearing,
+            Err(ProxyError::Deferred { ref reason, .. }) if reason == "groups_build_in_progress"
+        ),
+        "the first warm call must stage a build: {clearing:?}"
+    );
+    let (phase, active): (String, (i64, i64)) = sqlx::query_as(
+        "SELECT build_phase, (active_generation, active_row_count) \
+           FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read the staged build state");
+    assert_eq!(phase, "copying");
+    assert_eq!(
+        active,
+        (1, 3),
+        "the last-good generation keeps serving while the build stages"
+    );
+
+    let commits_before: i64 = sqlx::query_scalar(
+        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read the commit counter before the copy slice");
+    let copying = proxy
+        .key_store
+        .admin_alert_canonical_groups_page_for_warm()
+        .await;
+    let commits_after: i64 = sqlx::query_scalar(
+        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read the commit counter after the copy slice");
+    assert!(
+        matches!(
+            copying,
+            Err(ProxyError::Deferred { ref reason, .. }) if reason == "groups_build_in_progress"
+        ),
+        "one copy slice leaves the build in progress: {copying:?}"
+    );
+    let staged: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM observability.admin_alert_canonical_group_events \
+         WHERE build_generation = 2",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("count staged source rows");
+    assert_eq!(staged, 250, "one warm slot stages a whole read slice");
+    // A 250-row slice needs its read, the checkpoint CAS and one write
+    // transaction; the ten 25-row chunks it replaced needed eleven commits plus
+    // ten CAS round trips.
+    let commits = commits_after - commits_before;
+    assert!(
+        commits <= 8,
+        "a 250-row copy slice must commit as one checkpoint, saw {commits} transactions"
+    );
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM observability.admin_alert_canonical_groups \
+         WHERE build_generation = 1",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("count the retained generation rows");
+    assert_eq!(
+        retained, 3,
+        "the served generation is untouched while staging"
+    );
+
+    let groups = warm_canonical_alert_groups_until_published(&proxy).await;
+    assert_eq!(groups.total, 1);
+    let published: (i64, i64, i64) = sqlx::query_as(
+        "SELECT active_generation, active_row_count, build_generation \
+           FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read the published generation");
+    assert_eq!(
+        published,
+        (2, 1, 0),
+        "publish swaps the generation atomically and leaves no build staged"
+    );
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM observability.admin_alert_canonical_groups \
+         WHERE build_generation = 1",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("count the retained generation after publish");
+    assert_eq!(
+        retained, 3,
+        "the retired generation stays until it is reclaimed"
+    );
+
+    drop(proxy);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+}
+
+/// Production-sized throughput harness for the canonical Groups build.
+///
+/// Gated on TAVILY_CANONICAL_THROUGHPUT_ROWS: CI keeps the bounded slot
+/// contract tests, and only a measurement run pays for the large fixture.
+/// Prints source rows, staged rows, published groups and the wall time of the
+/// whole clearing -> copying -> aggregating -> publish pass.
+#[tokio::test]
+async fn canonical_groups_build_throughput_measurement() {
+    let Ok(rows_env) = std::env::var("TAVILY_CANONICAL_THROUGHPUT_ROWS") else {
+        println!("canonical Groups throughput: skipped (TAVILY_CANONICAL_THROUGHPUT_ROWS unset)");
+        return;
+    };
+    let rows: i64 = rows_env.parse().expect("TAVILY_CANONICAL_THROUGHPUT_ROWS");
+    let groups: i64 = std::env::var("TAVILY_CANONICAL_THROUGHPUT_GROUPS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(rows / 4)
+        .max(1);
+    let duty_sleep_ms: u64 = std::env::var("TAVILY_CANONICAL_THROUGHPUT_DUTY_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let slot_budget = std::time::Duration::from_millis(
+        std::env::var("TAVILY_CANONICAL_THROUGHPUT_SLOT_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(2_000),
+    );
+    let report_path = std::env::var("TAVILY_CANONICAL_THROUGHPUT_OUT")
+        .unwrap_or_else(|_| "/tmp/canonical-throughput.log".to_string());
+    let report = |line: String| {
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&report_path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    };
+
+    let db_path = temp_db_path("alert-canonical-groups-throughput");
+    let db_string = db_path.to_string_lossy().to_string();
+    let now = 1_752_555_900;
+    let (backend_time, _) = BackendTime::manual_from_ts(now);
+    let proxy = TavilyProxy::with_options_and_time(
+        vec!["tvly-alert-canonical-groups-throughput".to_string()],
+        DEFAULT_UPSTREAM,
+        &db_string,
+        TavilyProxyOptions::from_database_path(&db_string),
+        backend_time,
+    )
+    .await
+    .expect("create proxy");
+    let pool = proxy.key_store.pg().expect("pg pool");
+
+    insert_projected_rate_limit_alert(&proxy, "throughput-seed", now).await;
+    advance_alert_projection_until(&proxy, 1).await;
+    advance_alert_projection_until_full_coverage(&proxy).await;
+    let base_payload: serde_json::Value = serde_json::from_str(
+        &sqlx::query_scalar::<_, String>(
+            "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read a projected payload"),
+    )
+    .expect("parse a projected payload");
+    let revision: i64 = sqlx::query_scalar(
+        r#"SELECT revision FROM observability.dashboard_alert_projection_revision_state
+            WHERE singleton = 1"#,
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read the projection revision");
+
+    let seed_started = std::time::Instant::now();
+    let mut seeded = 0_i64;
+    const INSERT_BATCH: i64 = 5_000;
+    while seeded < rows {
+        let count = INSERT_BATCH.min(rows - seeded);
+        let mut source_ids = Vec::with_capacity(count as usize);
+        let mut occurred_ats = Vec::with_capacity(count as usize);
+        let mut row_sort_ids = Vec::with_capacity(count as usize);
+        let mut payloads = Vec::with_capacity(count as usize);
+        for offset in 0..count {
+            let sequence = seeded + offset;
+            let row_sort_id = format!("atl:throughput-{sequence:08}");
+            let source_id = format!("throughput-source-{sequence:08}");
+            let occurred_at = now - 3_600 + (sequence % 3_600);
+            let mut payload = base_payload.clone();
+            payload["alert_type"] = serde_json::json!("upstream_error");
+            payload["token_id"] =
+                serde_json::json!(format!("throughput-token-{:06}", sequence % groups));
+            payload["key_id"] = serde_json::Value::Null;
+            payload["user_id"] = serde_json::Value::Null;
+            payload["source_id"] = serde_json::json!(source_id);
+            payload["row_sort_id"] = serde_json::json!(row_sort_id);
+            payload["occurred_at"] = serde_json::json!(occurred_at);
+            payload["error_message"] = serde_json::json!("HTTP 500");
+            source_ids.push(source_id);
+            occurred_ats.push(occurred_at);
+            row_sort_ids.push(row_sort_id);
+            payloads.push(serde_json::to_string(&payload).expect("serialize fixture payload"));
+        }
+        sqlx::query(
+            r#"INSERT INTO observability.dashboard_alert_projection_events
+                   (source_kind, source_id, occurred_at, row_sort_id, payload_json,
+                    projected_at, projection_revision)
+               SELECT * FROM UNNEST($1::text[], $2::text[], $3::bigint[], $4::text[],
+                                    $5::text[], $6::bigint[], $7::bigint[])"#,
+        )
+        .bind(vec!["auth_token_log".to_string(); count as usize])
+        .bind(&source_ids)
+        .bind(&occurred_ats)
+        .bind(&row_sort_ids)
+        .bind(&payloads)
+        .bind(vec![now; count as usize])
+        .bind(vec![revision; count as usize])
+        .execute(pool)
+        .await
+        .expect("seed the projection fixture");
+        seeded += count;
+    }
+    report(format!(
+        "fixture: rows={rows} groups={groups} seeded_in={:?}",
+        seed_started.elapsed()
+    ));
+
+    sqlx::query(
+        r#"UPDATE observability.admin_alert_canonical_groups_state
+              SET active_generation = 0, active_row_count = 0,
+                  active_projection_revision = -1,
+                  build_generation = 0, build_projection_revision = -1, build_phase = 'idle'
+            WHERE singleton = 1"#,
+    )
+    .execute(pool)
+    .await
+    .expect("reset the canonical Groups state");
+
+    let build_started = std::time::Instant::now();
+    let mut slots = 0_u32;
+    let mut resume = false;
+    let mut slot_samples: Vec<std::time::Duration> = Vec::new();
+    let mut stage_totals: std::collections::BTreeMap<&'static str, (u32, std::time::Duration)> =
+        std::collections::BTreeMap::new();
+    let mut copy_done_at = None;
+    let published = loop {
+        slots += 1;
+        let (phase, partition_key, source_complete): (String, String, i64) = sqlx::query_as(
+            "SELECT build_phase, build_partition_key, build_partition_source_complete \
+               FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("sample the canonical build phase");
+        let stage = match phase.as_str() {
+            "clearing" => "clearing",
+            "copying" => "copying",
+            "aggregating" if partition_key.is_empty() => "select",
+            "aggregating" if source_complete == 0 => "capture",
+            "aggregating" => "finalize",
+            _ => "publish",
+        };
+        let slot_started = std::time::Instant::now();
+        let outcome = proxy
+            .advance_admin_alert_canonical_groups_build_for_slot_with_resume(slot_budget, resume)
+            .await;
+        let slot_elapsed = slot_started.elapsed();
+        slot_samples.push(slot_elapsed);
+        let entry = stage_totals
+            .entry(stage)
+            .or_insert((0, std::time::Duration::ZERO));
+        entry.0 += 1;
+        entry.1 += slot_elapsed;
+        if phase != "copying" && copy_done_at.is_none() {
+            copy_done_at = Some(build_started.elapsed());
+        }
+        match outcome {
+            Ok((groups, generation, _, _)) => {
+                report(format!(
+                    "published generation {generation} with {} groups after {slots} slots in {:?}",
+                    groups.total,
+                    build_started.elapsed()
+                ));
+                break groups;
+            }
+            Err(ProxyError::Deferred { reason, .. })
+                if reason == "groups_build_in_progress" || reason == "groups_build_replaced" =>
+            {
+                resume = true;
+            }
+            Err(error) => panic!("canonical Groups build failed: {error}"),
+        }
+        if duty_sleep_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(duty_sleep_ms)).await;
+        }
+    };
+
+    let elapsed = build_started.elapsed();
+    let mut sorted = slot_samples.clone();
+    sorted.sort_unstable();
+    report(format!(
+        "throughput: rows={rows} groups={} slots={slots} wall={:?} rows/min={:.0} groups/min={:.0} copy_phase={:?} slot_ms=[min={} p50={} max={}]",
+        published.total,
+        elapsed,
+        rows as f64 / elapsed.as_secs_f64() * 60.0,
+        published.total as f64 / elapsed.as_secs_f64() * 60.0,
+        copy_done_at,
+        sorted.first().map_or(0, std::time::Duration::as_millis),
+        sorted
+            .get(sorted.len() / 2)
+            .map_or(0, std::time::Duration::as_millis),
+        sorted.last().map_or(0, std::time::Duration::as_millis),
+    ));
+    for (stage, (count, total)) in &stage_totals {
+        report(format!(
+            "stage {stage}: slots={count} wall_ms={} mean_ms={:.1}",
+            total.as_millis(),
+            total.as_secs_f64() * 1000.0 / f64::from(*count)
+        ));
+    }
+
+    drop(proxy);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+}

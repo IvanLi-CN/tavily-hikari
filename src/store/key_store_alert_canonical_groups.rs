@@ -1,10 +1,18 @@
 const ADMIN_ALERT_CANONICAL_GROUPS_READ_SLICE_ROWS: i64 = 250;
-// Reduction output is committed atomically with its cursor CAS. Keep the
-// write-side slice smaller than the source read so a batch of large event
-// payloads cannot turn one owned transaction into an unbounded writer hold.
+// One partition capture commits its fragments atomically with the cursor CAS,
+// so it stays smaller than the source read: a batch of large event payloads
+// cannot turn one owned transaction into an unbounded writer hold.
 const ADMIN_ALERT_CANONICAL_GROUPS_CAPTURE_SLICE_ROWS: i64 = 25;
-const ADMIN_ALERT_CANONICAL_GROUPS_WRITE_SLICE_ROWS: usize = 25;
 const ADMIN_ALERT_CANONICAL_FRAGMENT_MAX_BYTES: usize = 64 * 1024;
+
+/// A partition whose events carry semantic windows is reduced by the semantic
+/// reducer; every other partition is a compat group.
+fn is_semantic_alert_event(event: &AlertEventRecord) -> bool {
+    matches!(
+        event.alert_type.as_str(),
+        ALERT_TYPE_USER_REQUEST_RATE_LIMITED | ALERT_TYPE_USER_QUOTA_EXHAUSTED
+    ) && event.semantic_window.is_some()
+}
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 struct CompatGroupReductionState {
@@ -184,7 +192,6 @@ impl KeyStore {
         &self,
         resume_active: bool,
     ) -> Result<(PaginatedAlertGroups, AdminAlertsCanonicalSnapshot), ProxyError> {
-        let current_fence = self.admin_alerts_canonical_warm_projection_fence().await?;
         let state = self.load_admin_alert_canonical_groups_state().await?;
         // Builds created before the time-keyset cursor existed have a rowid-only
         // cursor and cannot be resumed safely with the new ordering. Discard
@@ -202,19 +209,21 @@ impl KeyStore {
                 reason: "groups_legacy_cursor_reset".to_string(),
             });
         }
-        if state.build_generation == 0
-            && state.active_generation > 0
-            && (resume_active || state.active_source_fence == current_fence)
-        {
-            let snapshot = AdminAlertsCanonicalSnapshot {
-                build_generation: state.active_generation,
-                projection_revision: state.active_projection_revision,
-                source_fence: state.active_source_fence,
-            };
-            return self
-                .read_admin_alert_canonical_groups_model(snapshot)
-                .await
-                .map(|groups| (groups, snapshot));
+        // Only a published generation needs the live fence; a staged build keeps the
+        // fence it captured, so one state load serves the whole slice.
+        if state.build_generation == 0 && state.active_generation > 0 {
+            let current_fence = self.admin_alerts_canonical_warm_projection_fence().await?;
+            if resume_active || state.active_source_fence == current_fence {
+                let snapshot = AdminAlertsCanonicalSnapshot {
+                    build_generation: state.active_generation,
+                    projection_revision: state.active_projection_revision,
+                    source_fence: state.active_source_fence,
+                };
+                return self
+                    .read_admin_alert_canonical_groups_model(snapshot)
+                    .await
+                    .map(|groups| (groups, snapshot));
+            }
         }
 
         // A staged snapshot keeps the fence captured when the build started. The
@@ -241,7 +250,15 @@ impl KeyStore {
             self.prepare_admin_alerts_canonical_warm().await?;
             self.start_admin_alert_canonical_groups_build().await?
         };
-        self.advance_admin_alert_canonical_groups_build(snapshot).await?;
+        // The slice already loaded the state; hand it over instead of reading the
+        // same row again. A newly started build has no loaded state yet.
+        let state = if state.build_generation == snapshot.build_generation {
+            state
+        } else {
+            self.load_admin_alert_canonical_groups_state().await?
+        };
+        self.advance_admin_alert_canonical_groups_build(snapshot, state)
+            .await?;
         let state = self.load_admin_alert_canonical_groups_state().await?;
         if state.build_generation > 0 {
             return Err(ProxyError::Deferred {
@@ -281,6 +298,7 @@ impl KeyStore {
     async fn advance_admin_alert_canonical_groups_build(
         &self,
         snapshot: AdminAlertsCanonicalSnapshot,
+        state: AdminAlertCanonicalGroupsState,
     ) -> Result<(), ProxyError> {
         if let Some(reason) = self.admin_alerts_cache_warm_defer_reason() {
             return Err(ProxyError::Deferred {
@@ -288,7 +306,6 @@ impl KeyStore {
                 reason: reason.to_string(),
             });
         }
-        let state = self.load_admin_alert_canonical_groups_state().await?;
         if state.build_generation != snapshot.build_generation {
             return Err(ProxyError::Deferred {
                 operation: "admin_alerts_cache_warm",
