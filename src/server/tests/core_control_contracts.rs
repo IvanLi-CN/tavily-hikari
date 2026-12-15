@@ -372,6 +372,21 @@ async fn role_surfaces_keep_data_and_control_routes_separated() {
         status_for(&control, Method::GET, "/api/jobs").await,
         StatusCode::FORBIDDEN
     );
+    // The fleet console is the only browser-facing mutation surface over the registry, so
+    // its administrator gate must answer before any handler runs: the internal fleet token
+    // this helper sends is not a session and must never unlock a write.
+    for (method, path) in [
+        (Method::GET, "/api/admin/core"),
+        (Method::GET, "/api/admin/core/traffic"),
+        (Method::POST, "/api/admin/core/deploy"),
+        (Method::POST, "/api/admin/core/instances/prune"),
+    ] {
+        assert_eq!(
+            status_for(&control, method, path).await,
+            StatusCode::FORBIDDEN,
+            "{path} must require an administrator session"
+        );
+    }
     assert_eq!(
         status_for(&control, Method::GET, "/").await,
         StatusCode::OK

@@ -5,6 +5,7 @@ pub struct RebalanceAuditEntry {
     pub method: Method,
     pub path: String,
     pub request_body: Vec<u8>,
+    pub request_kind: Option<String>,
     pub response_status: StatusCode,
     pub tavily_status_code: Option<i64>,
     pub response_body: Vec<u8>,
@@ -19,6 +20,7 @@ impl RebalanceAuditEntry {
     pub(crate) fn payload_len(&self) -> usize {
         self.path.len()
             .saturating_add(self.request_body.len())
+            .saturating_add(self.request_kind.as_deref().map_or(0, str::len))
             .saturating_add(self.response_body.len())
             .saturating_add(self.auth_token_id.as_deref().map_or(0, str::len))
             .saturating_add(self.proxy_session_id.as_deref().map_or(0, str::len))
@@ -103,7 +105,17 @@ impl TavilyProxy {
             method: Some(entry.method.as_str().to_string()),
             path: Some(entry.path.clone()),
             endpoint: Some(entry.path.clone()),
-            request_kind: None,
+            // The control side rebuilds this entry without the request body, so the
+            // classification must travel with the event; an empty body would otherwise
+            // turn every control-plane message into `mcp:keepalive`.
+            request_kind: Some(
+                classify_token_request_kind(
+                    &entry.path,
+                    Some(entry.method.as_str()),
+                    Some(&entry.request_body),
+                )
+                .key,
+            ),
             gateway_mode: None,
             experiment_variant: None,
             proxy_session_id: entry.proxy_session_id.clone(),
@@ -1730,5 +1742,45 @@ impl TavilyProxy {
             return Ok(());
         }
         self.token_quota.charge(token_id, credits).await
+    }
+}
+
+#[cfg(test)]
+mod rebalance_audit_event_tests {
+    use super::*;
+
+    fn entry(path: &str, body: &[u8]) -> RebalanceAuditEntry {
+        RebalanceAuditEntry {
+            auth_token_id: None,
+            method: Method::POST,
+            path: path.to_string(),
+            request_body: body.to_vec(),
+            request_kind: None,
+            response_status: StatusCode::OK,
+            tavily_status_code: None,
+            response_body: Vec::new(),
+            result_status: "success".to_string(),
+            failure_kind: None,
+            proxy_session_id: None,
+            routing_subject_hash: None,
+            fallback_reason: None,
+        }
+    }
+
+    #[test]
+    fn audit_event_carries_control_plane_request_kind() {
+        let ping_body = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let ping = TavilyProxy::core_rebalance_audit_event(&entry("/mcp", ping_body));
+        assert_eq!(ping.request_kind.as_deref(), Some("mcp:ping"));
+        assert_eq!(ping.request_body_bytes, Some(ping_body.len() as u64));
+
+        let initialize = TavilyProxy::core_rebalance_audit_event(&entry(
+            "/mcp",
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        assert_eq!(initialize.request_kind.as_deref(), Some("mcp:initialize"));
+
+        let keepalive = TavilyProxy::core_rebalance_audit_event(&entry("/mcp", b""));
+        assert_eq!(keepalive.request_kind.as_deref(), Some("mcp:keepalive"));
     }
 }
