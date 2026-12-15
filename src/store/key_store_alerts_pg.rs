@@ -291,8 +291,6 @@ impl KeyStore {
         Ok((items, total))
     }
 
-    /// Source totals for the recent-alerts summary, over the caller's snapshot.
-    ///
     /// Source totals for the recent-alerts summary, over the caller's snapshot. Both counts read
     /// the window index directly; the type counter parses each payload once for its single
     /// member, and the filter and GROUP BY repeat the same expression so PostgreSQL evaluates it
