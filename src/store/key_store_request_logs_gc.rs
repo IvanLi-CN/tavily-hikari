@@ -22,7 +22,23 @@ struct RequestLogBodyGcCandidatePage {
 struct RequestLogBodyGcBatch {
     cleaned: i64,
     has_more: bool,
+    /// Earliest time an expired body candidate may appear at the parked cursor. `Some` means the
+    /// persisted cursor is retained until that instant even though nothing is left to clean.
+    restart_at: Option<i64>,
     diagnostics: RequestLogBodyGcDiagnostics,
+}
+
+impl RequestLogBodyGcBatch {
+    /// The body scan parked at the retained-window boundary and only waits for the persisted
+    /// `restart_at`: no body-bearing row is expired yet, so a cursor that does not advance is
+    /// the expected outcome rather than a stall.
+    fn waiting_restart(&self, now: i64) -> bool {
+        !self.has_more
+            && self.cleaned == 0
+            && self
+                .restart_at
+                .is_some_and(|restart_at| restart_at > now)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -983,6 +999,8 @@ impl KeyStore {
                 .await?;
             diagnostics.body_candidate_query_elapsed_ms += query_started.elapsed().as_millis();
             if page.scanned == 0 {
+                // The scan window past the cursor is empty: `after` and `restart_at` keep the
+                // values this batch started with so the parked cursor is still reported below.
                 break;
             }
             scanned += page.scanned;
@@ -1151,6 +1169,7 @@ impl KeyStore {
         Ok(RequestLogBodyGcBatch {
             cleaned,
             has_more,
+            restart_at,
             diagnostics,
         })
     }
@@ -1215,6 +1234,8 @@ impl KeyStore {
         let mut deleted_request_logs = 0_i64;
         let mut deleted_rollups = 0_i64;
         let mut body_batch_has_more = false;
+        // Waiting for the persisted body cursor's `restart_at` is a quiescent state, not a stall.
+        let mut body_batch_parked = false;
         let initial_body_cursor = request_logs_gc_before_deadline(
             deadline,
             self.get_request_log_body_gc_cursor(),
@@ -1246,6 +1267,7 @@ impl KeyStore {
                 break;
             };
             body_batch_has_more = body_batch.has_more;
+            body_batch_parked = body_batch.waiting_restart(self.backend_time.now_ts());
             cleaned_request_log_bodies += body_batch.cleaned;
             body_gc_diagnostics.merge(body_batch.diagnostics);
             if self.backend_time.instant_now() >= deadline {
@@ -1404,8 +1426,33 @@ impl KeyStore {
             )
             .await?
             .unwrap_or(true);
-            blocked_by_integrity || raw_has_more || rollup_has_more || body_batch_has_more
+            blocked_by_integrity
+                || raw_has_more
+                || rollup_has_more
+                || body_batch_has_more
+                // A body scan parked on its cursor `restart_at` is a continuation, not exhaustion:
+                // the persisted cursor already covers the retained window and the next pass re-runs
+                // when it expires, so it reports `has_more` even with every other lane idle.
+                || body_batch_parked
         };
+        // A later batch may clean the bodies an earlier one was waiting on, and a truncated pass
+        // never saw the whole window. Re-derive the wait state from the cursor the pass actually
+        // left behind, and only when the pass had body budget left: otherwise the scheduler must
+        // re-run it immediately instead of waiting for `restart_at`.
+        let body_batch_waiting_restart = !deadline_exhausted
+            && body_batch_parked
+            && cleaned_request_log_bodies == 0
+            && deleted_request_logs == 0
+            && deleted_rollups == 0
+            && request_logs_gc_before_deadline(
+                deadline,
+                self.get_request_log_body_gc_cursor(),
+            )
+            .await?
+            .flatten()
+            .and_then(|cursor| cursor.restart_at)
+            .is_some_and(|restart_at| restart_at > self.backend_time.now_ts());
+
         self.invalidate_request_logs_catalog_cache().await;
         let body_scan_cursor_advanced = request_logs_gc_before_deadline(
             deadline,
@@ -1419,6 +1466,11 @@ impl KeyStore {
             "completed"
         } else if blocked_by_integrity {
             "incomplete_blocked_integrity"
+        } else if body_batch_waiting_restart {
+            // No expired body candidate exists yet: the cursor sits at the retained-window
+            // boundary and the pass re-runs once `restart_at` passes, so a still cursor is the
+            // expected behaviour. Consumers must not count this as zero progress.
+            "waiting_restart"
         } else if cleaned_request_log_bodies + deleted_request_logs + deleted_rollups > 0 {
             "incomplete_progress"
         } else {
@@ -1436,6 +1488,7 @@ impl KeyStore {
             blocked_day_start = ?blocked_day_start,
             blocked_reason = ?blocked_reason,
             body_scan_cursor_advanced,
+            body_batch_waiting_restart,
             progress_status,
             "completed a bounded request-log GC pass"
         );
