@@ -53,6 +53,10 @@ fn scheduled_request_logs_gc_options() -> RequestLogsGcOptions {
 }
 
 const LINUXDO_USER_STATUS_SYNC_JOB_TYPE: &str = "linuxdo_user_status_sync";
+const SCHEDULED_JOB_RETENTION_JOB_TYPE: &str = "scheduled_jobs_retention";
+// Hourly: the pass is bounded, so an hour is far more than one pass needs to keep up with
+// enqueue traffic even while it is still draining a historical backlog.
+const SCHEDULED_JOB_RETENTION_INTERVAL_SECS: u64 = 60 * 60;
 const LINUXDO_USER_TAG_BINDING_REFRESH_JOB_TYPE: &str = "linuxdo_user_tag_binding_refresh";
 const LINUXDO_CREDIT_RECHARGE_LIFECYCLE_JOB_TYPE: &str = "linuxdo_credit_recharge_lifecycle";
 const TRIGGER_SOURCE_SCHEDULER: &str = "scheduler";
@@ -942,6 +946,39 @@ fn spawn_mcp_session_init_backoffs_gc_scheduler(state: Arc<AppState>) {
             };
 
             state.proxy.backend_time().sleep(Duration::from_secs(3600)).await;
+        }
+    });
+}
+
+fn format_scheduled_job_retention_report(report: &ScheduledJobRetentionReport) -> String {
+    format!(
+        "deleted_rows={} batches={} completed={} retention_days={} threshold={}",
+        report.deleted_rows,
+        report.batches,
+        report.completed,
+        report.retention_days,
+        report.threshold,
+    )
+}
+
+fn spawn_scheduled_jobs_retention_scheduler(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        loop {
+            // One enqueue per interval; the unique active identity makes this a liveness check
+            // across restarts. A run that hits its deadline re-enqueues its own continuation.
+            let _ = enqueue_scheduled_job_logged(
+                state.as_ref(),
+                SCHEDULED_JOB_RETENTION_JOB_TYPE,
+                None,
+                TRIGGER_SOURCE_SCHEDULER,
+                "scheduled-jobs-retention",
+            )
+            .await;
+            state
+                .proxy
+                .backend_time()
+                .sleep(Duration::from_secs(SCHEDULED_JOB_RETENTION_INTERVAL_SECS))
+                .await;
         }
     });
 }
@@ -2441,6 +2478,44 @@ async fn run_manual_claimed_job(
                 Err(err) => finish(state, "error", err.to_string()).await,
             }
         },
+        SCHEDULED_JOB_RETENTION_JOB_TYPE => {
+            let _maintenance = acquire_db_maintenance_read_gate().await;
+            match state
+                .proxy
+                .gc_scheduled_jobs_with_options(ScheduledJobRetentionOptions::default())
+                .await
+            {
+                Ok(report) => {
+                    let succeeded = finish(
+                        state.clone(),
+                        "success",
+                        format_scheduled_job_retention_report(&report),
+                    )
+                    .await;
+                    if !report.completed {
+                        tracing::info!(
+                            component = "scheduler",
+                            event = "scheduled_jobs_retention_incomplete",
+                            job_type = SCHEDULED_JOB_RETENTION_JOB_TYPE,
+                            deleted_rows = report.deleted_rows,
+                            batches = report.batches,
+                            elapsed_ms = report.elapsed_ms as u64,
+                            continuation_delay_secs = 1_i64,
+                        );
+                        let _ = enqueue_scheduled_job_at(
+                            state.as_ref(),
+                            SCHEDULED_JOB_RETENTION_JOB_TYPE,
+                            None,
+                            TRIGGER_SOURCE_AUTO,
+                            state.proxy.backend_time().now_ts().saturating_add(1),
+                        )
+                        .await;
+                    }
+                    succeeded
+                }
+                Err(err) => finish(state, "error", err.to_string()).await,
+            }
+        }
         "request_logs_gc" => unreachable!("request_logs_gc handled above"),
         "linuxdo_user_status_sync" => unreachable!("linuxdo_user_status_sync handled above"),
         "linuxdo_user_tag_binding_refresh" => {
