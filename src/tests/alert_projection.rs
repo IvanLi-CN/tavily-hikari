@@ -162,6 +162,22 @@ pub(super) async fn warm_canonical_alert_groups_until_published(
     panic!("canonical Groups build did not publish within its bounded slices");
 }
 
+/// Moves the projection the way a slice that writes rows does.
+///
+/// The canonical Groups gate keys on `dashboard_alert_projection_revision_state`: that counter
+/// only advances when a projection slice writes or prunes rows. The per-lane generation
+/// counters also advance for slices that only move a cursor, so a generation-only bump no
+/// longer schedules a rebuild.
+async fn advance_projection_revision(proxy: &TavilyProxy) {
+    sqlx::query(
+        "UPDATE observability.dashboard_alert_projection_revision_state \
+         SET revision = revision + 1 WHERE singleton = 1",
+    )
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("advance the projection revision");
+}
+
 #[tokio::test]
 async fn admin_alerts_canonical_groups_payload_read_handles_exact_chunk_boundaries() {
     let db_path = temp_db_path("alert-canonical-groups-payload-boundaries");
@@ -887,6 +903,7 @@ async fn admin_alerts_canonical_groups_model_is_generation_fenced() {
         "a published Groups generation must record the exact projection fence"
     );
 
+    advance_projection_revision(&proxy).await;
     sqlx::query(
         "UPDATE observability.dashboard_alert_projection_history_state \
          SET generation = generation + 1",
@@ -1029,6 +1046,7 @@ async fn admin_alerts_canonical_groups_keeps_a_staged_build_when_the_source_fenc
     .await
     .expect("read active generation");
 
+    advance_projection_revision(&proxy).await;
     sqlx::query(
         "UPDATE observability.dashboard_alert_projection_history_state SET generation = generation + 1",
     )
@@ -1293,6 +1311,7 @@ async fn admin_alerts_canonical_groups_resets_legacy_rowid_cursor_before_resume(
     .expect("read discarded legacy build");
     assert_eq!(build_generation, 0);
 
+    advance_projection_revision(&proxy).await;
     sqlx::query(
         "UPDATE observability.dashboard_alert_projection_history_state
             SET generation = generation + 1",
@@ -1448,6 +1467,7 @@ async fn admin_alerts_canonical_groups_reclaimer_preserves_inflight_build_genera
     .await
     .expect("read published Groups generation");
 
+    advance_projection_revision(&proxy).await;
     sqlx::query(
         "UPDATE observability.dashboard_alert_projection_history_state \
          SET generation = generation + 1",
@@ -1952,6 +1972,7 @@ async fn admin_alerts_canonical_groups_model_uses_fenced_generations_without_wai
         .await
         .expect("seed a retired staged generation");
     }
+    advance_projection_revision(&proxy).await;
     sqlx::query(
         "UPDATE observability.dashboard_alert_projection_history_state \
          SET generation = generation + 1",
@@ -1984,6 +2005,7 @@ async fn admin_alerts_canonical_groups_model_uses_fenced_generations_without_wai
             "reused slots must not retain a full backlog of retired snapshots"
         );
         if source_change < 2 {
+            advance_projection_revision(&proxy).await;
             sqlx::query(
                 "UPDATE observability.dashboard_alert_projection_history_state \
                  SET generation = generation + 1",
