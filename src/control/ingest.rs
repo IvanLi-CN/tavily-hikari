@@ -102,9 +102,11 @@ struct PendingSweep {
     last_at: Option<i64>,
     /// Wall clock of the last full-window sweep.
     last_deep_at: Option<i64>,
-    /// Set when the previous sweep filled its batch with progress, so the next request
-    /// drains the rest without waiting for the backstop.
-    backlog: bool,
+    /// Floor of the window the previous sweep was draining. Kept while that sweep filled its
+    /// batch with progress, so the rest of a backlog drains in the window the unapplied events
+    /// actually live in: the clip never reaches them, and a recomputed deep window slides its
+    /// lower bound past the oldest of them on every pass.
+    drain_floor: Option<i64>,
 }
 
 impl PendingSweep {
@@ -113,7 +115,7 @@ impl PendingSweep {
         let deep = self
             .last_deep_at
             .is_none_or(|last| now - last >= PENDING_DEEP_SWEEP_INTERVAL_SECS);
-        let due = self.backlog
+        let due = self.drain_floor.is_some()
             || self
                 .last_at
                 .is_none_or(|last| now - last >= PENDING_SWEEP_MIN_INTERVAL_SECS);
@@ -121,12 +123,14 @@ impl PendingSweep {
             return None;
         }
         self.last_at = Some(now);
-        self.backlog = false;
         if deep {
             self.last_deep_at = Some(now);
+            self.drain_floor = None;
             return Some(now - PENDING_RETRY_WINDOW_SECS);
         }
-        Some(now - PENDING_SWEEP_CLIP_SECS)
+        self.drain_floor
+            .take()
+            .or(Some(now - PENDING_SWEEP_CLIP_SECS))
     }
 
     /// Feeds one sweep result back: a full batch with progress keeps the next request
@@ -135,8 +139,8 @@ impl PendingSweep {
     /// A full batch only stays immediate while the sweep makes progress. A batch of rows
     /// that all defer again would otherwise be re-read on every accepted batch without
     /// ever leaving the head of the window, so it falls back to the backstop interval.
-    fn finish(&mut self, fetched: usize, applied: usize) {
-        self.backlog = fetched >= PENDING_RETRY_BATCH && applied > 0;
+    fn finish(&mut self, fetched: usize, applied: usize, floor: i64) {
+        self.drain_floor = (fetched >= PENDING_RETRY_BATCH && applied > 0).then_some(floor);
     }
 }
 
@@ -539,7 +543,7 @@ impl PostgresMaterializer {
             .pending_sweep
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        sweep.finish(fetched, applied);
+        sweep.finish(fetched, applied, scan_from);
     }
 }
 
@@ -1143,7 +1147,7 @@ mod tests {
             Some(start - PENDING_RETRY_WINDOW_SECS),
             "the first request after startup covers the whole retry window"
         );
-        sweep.finish(0, 0);
+        sweep.finish(0, 0, start - PENDING_RETRY_WINDOW_SECS);
         assert_eq!(
             sweep.begin(start + PENDING_SWEEP_MIN_INTERVAL_SECS - 1),
             None,
@@ -1154,7 +1158,11 @@ mod tests {
             Some(start + PENDING_SWEEP_MIN_INTERVAL_SECS - PENDING_SWEEP_CLIP_SECS),
             "the served request clips the scan to the fresh window"
         );
-        sweep.finish(PENDING_RETRY_BATCH, 1);
+        sweep.finish(
+            PENDING_RETRY_BATCH,
+            1,
+            start + PENDING_SWEEP_MIN_INTERVAL_SECS - PENDING_SWEEP_CLIP_SECS,
+        );
         assert!(
             sweep
                 .begin(start + PENDING_SWEEP_MIN_INTERVAL_SECS + 1)
@@ -1168,7 +1176,7 @@ mod tests {
         let mut sweep = PendingSweep::default();
         let start = 1_800_000_000_i64;
         assert!(sweep.begin(start).is_some());
-        sweep.finish(PENDING_RETRY_BATCH, 0);
+        sweep.finish(PENDING_RETRY_BATCH, 0, start - PENDING_RETRY_WINDOW_SECS);
         assert_eq!(
             sweep.begin(start + 1),
             None,
@@ -1181,12 +1189,36 @@ mod tests {
         let mut sweep = PendingSweep::default();
         let start = 1_800_000_000_i64;
         assert_eq!(sweep.begin(start), Some(start - PENDING_RETRY_WINDOW_SECS));
-        sweep.finish(0, 0);
+        sweep.finish(0, 0, start - PENDING_RETRY_WINDOW_SECS);
         let deep_at = start + PENDING_DEEP_SWEEP_INTERVAL_SECS;
         assert_eq!(
             sweep.begin(deep_at),
             Some(deep_at - PENDING_RETRY_WINDOW_SECS),
             "the deep sweep re-reads the whole retry window"
+        );
+    }
+
+    #[test]
+    fn pending_sweep_drains_a_backlog_inside_the_window_it_was_found_in() {
+        let mut sweep = PendingSweep::default();
+        let start = 1_800_000_000_i64;
+        let floor = start - PENDING_RETRY_WINDOW_SECS;
+        assert_eq!(sweep.begin(start), Some(floor));
+        // A deferred event whose lease never arrived can sit far outside the clip. The deep
+        // sweep finds it; a full batch of progress must keep draining that same window, because
+        // the clip does not reach it and a recomputed deep window drops its oldest rows.
+        sweep.finish(PENDING_RETRY_BATCH, PENDING_RETRY_BATCH, floor);
+        let next = sweep.begin(start + 1);
+        assert_eq!(
+            next,
+            Some(floor),
+            "a deep batch in progress keeps the window the backlog lives in"
+        );
+        sweep.finish(0, 0, floor);
+        assert_eq!(
+            sweep.begin(start + 2),
+            None,
+            "a drained backlog returns to the backstop interval"
         );
     }
 
