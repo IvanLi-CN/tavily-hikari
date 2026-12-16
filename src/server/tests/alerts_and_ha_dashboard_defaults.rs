@@ -59,7 +59,7 @@ async fn admin_alerts_canonical_events_use_bounded_projection_reads() {
     sqlx::query(
         r#"INSERT INTO observability.dashboard_alert_projection_events
                (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at)
-           VALUES ('auth_token_log', 'alert-source-1', $1, 'alert-sort-1', $2, $3)"#,
+           VALUES ('auth_token_log', 'alert-source-1', $1, 'alert-sort-1', $2::jsonb, $3)"#,
     )
     .bind(occurred_at)
     .bind(&payload)

@@ -377,7 +377,12 @@ jobs:
           S2PG_TEST_PG_URL: postgres://th_test:th_test@127.0.0.1:5432/th_test
         run: |
           cargo build -p s2pg --locked
-          cargo test -p s2pg --locked
+          set -o pipefail
+          cargo test -p s2pg --locked -- --nocapture 2>&1 | tee /tmp/s2pg-tests.log
+          if grep -q 'skipped (S2PG_TEST_PG_URL unset)' /tmp/s2pg-tests.log; then
+            echo "migrator database tests skipped despite a configured database"
+            exit 1
+          fi
 
   backend-tests:
     name: Backend Tests

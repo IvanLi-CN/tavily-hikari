@@ -354,7 +354,7 @@ impl KeyStore {
                       current.source_id AS source_id,
                       current.occurred_at AS occurred_at,
                       current.row_sort_id AS row_sort_id,
-                      current.payload_json AS payload_json
+                      current.payload_json::text AS payload_json
                  FROM observability.dashboard_alert_projection_events AS current
                 WHERE current.projection_revision <= $1
                   AND current.occurred_at >= $2

@@ -25,7 +25,19 @@ pub const RESET_SCHEMAS: [&str; 3] = ["core", "observability", "control"];
 pub struct TargetColumn {
     pub name: String,
     pub kind: ColumnKind,
+    /// `information_schema.columns.data_type` as PostgreSQL spells it. `kind` is the affinity the
+    /// snapshot has to agree with; this keeps the target's own type where the difference matters,
+    /// which today is `jsonb` against `text` inside `verify`.
+    pub data_type: String,
     pub is_identity: bool,
+}
+
+impl TargetColumn {
+    /// `jsonb` keeps TEXT affinity for loading, but PostgreSQL re-renders what it stores, so
+    /// `verify` has to compare such a column as a document instead of by bytes.
+    pub fn is_jsonb(&self) -> bool {
+        self.data_type == "jsonb"
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +110,7 @@ pub async fn load_catalog(conn: &mut PgConnection) -> Result<Catalog> {
             .push(TargetColumn {
                 name: column,
                 kind,
+                data_type,
                 is_identity: is_identity == "YES",
             });
     }

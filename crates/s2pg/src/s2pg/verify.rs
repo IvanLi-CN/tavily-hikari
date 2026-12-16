@@ -5,6 +5,10 @@
 //! 3. column aggregates: exact integer sums/extremes, relative-tolerance double sums/extremes,
 //!    text lengths plus an order-independent value digest, bytea byte lengths, exact numerics
 //!
+//! `jsonb` columns keep TEXT affinity (see `types`), but PostgreSQL re-renders a document instead
+//! of storing its source spelling, so both sides are reduced with `canonical_json_text` before the
+//! text aggregate hashes them. Comparing rendered bytes would report spelling as a data difference.
+//!
 //! A single repeatable-read snapshot holds the PostgreSQL view stable for the whole run. Any
 //! mismatch makes the command exit non-zero; the JSON report keeps the evidence.
 
@@ -178,7 +182,7 @@ async fn verify_table(
         });
     }
 
-    let sqlite_scan = match scan_sqlite(sqlite, table).await {
+    let sqlite_scan = match scan_sqlite(sqlite, table, target).await {
         Ok(scan) => scan,
         Err(err) => {
             failures.push(Failure {
@@ -329,7 +333,11 @@ async fn pg_count(pg: &mut PgConnection, target: &TargetTable) -> Result<u64> {
     Ok(count.max(0) as u64)
 }
 
-async fn scan_sqlite(sqlite: &mut SqliteConnection, table: &SqliteTable) -> Result<TableScan> {
+async fn scan_sqlite(
+    sqlite: &mut SqliteConnection,
+    table: &SqliteTable,
+    target: &TargetTable,
+) -> Result<TableScan> {
     let index_by_name: BTreeMap<String, usize> = table
         .columns
         .iter()
@@ -358,8 +366,12 @@ async fn scan_sqlite(sqlite: &mut SqliteConnection, table: &SqliteTable) -> Resu
     {
         rows += 1;
         let mut values = Vec::with_capacity(table.columns.len());
-        for index in 0..table.columns.len() {
-            values.push(sqlite::row_value(&row, index)?);
+        for (index, column) in table.columns.iter().enumerate() {
+            let value = sqlite::row_value(&row, index)?;
+            values.push(match target.column(&column.name) {
+                Some(target_column) if target_column.is_jsonb() => canonical_json_value(value)?,
+                _ => value,
+            });
         }
         let mut key = Vec::new();
         for index in &pk_indexes {
@@ -403,17 +415,26 @@ async fn scan_postgres(pg: &mut PgConnection, target: &TargetTable) -> Result<Ta
     let select_list = target
         .columns
         .iter()
-        .map(|column| match column.kind {
-            ColumnKind::Numeric => format!("{}::text", quote_ident(&column.name)),
-            _ => quote_ident(&column.name),
+        .map(|column| {
+            // `numeric` and `jsonb` are read as text so both databases hand the aggregate the same
+            // shape: numeric renders exactly, and jsonb goes through the canonical form below.
+            if column.kind == ColumnKind::Numeric || column.is_jsonb() {
+                format!("{}::text", quote_ident(&column.name))
+            } else {
+                quote_ident(&column.name)
+            }
         })
         .collect::<Vec<_>>()
         .join(", ");
     let order_list = target
         .primary_key
         .iter()
-        .map(|name| match target.column(name).map(|column| column.kind) {
-            Some(ColumnKind::Text) => format!("{} COLLATE \"C\"", quote_ident(name)),
+        .map(|name| match target.column(name) {
+            // `jsonb` supports no collation, so a key column is ordered through its text rendering.
+            Some(column) if column.is_jsonb() => format!("{}::text", quote_ident(name)),
+            Some(column) if column.kind == ColumnKind::Text => {
+                format!("{} COLLATE \"C\"", quote_ident(name))
+            }
             _ => quote_ident(name),
         })
         .collect::<Vec<_>>()
@@ -434,8 +455,13 @@ async fn scan_postgres(pg: &mut PgConnection, target: &TargetTable) -> Result<Ta
     {
         rows += 1;
         let mut values = Vec::with_capacity(target.columns.len());
-        for index in 0..target.columns.len() {
-            values.push(pg_value(&row, index)?);
+        for (index, column) in target.columns.iter().enumerate() {
+            let value = pg_value(&row, index)?;
+            values.push(if column.is_jsonb() {
+                canonical_json_value(value)?
+            } else {
+                value
+            });
         }
         let mut key = Vec::new();
         for index in &pk_indexes {
@@ -456,6 +482,16 @@ async fn scan_postgres(pg: &mut PgConnection, target: &TargetTable) -> Result<Ta
         pk_digest: digest.finish(),
         columns: states,
     })
+}
+
+/// Reduces a `jsonb` column value to the form both databases can produce.
+fn canonical_json_value(value: SqlValue) -> Result<SqlValue> {
+    match value {
+        SqlValue::Text(text) => crate::types::canonical_json_text(&text)
+            .map(SqlValue::Text)
+            .map_err(|detail| Error::msg(format!("compare a jsonb value: {detail}"))),
+        other => Ok(other),
+    }
 }
 
 fn pg_value(row: &sqlx::postgres::PgRow, index: usize) -> Result<SqlValue> {
@@ -503,7 +539,16 @@ fn canonical_snapshot(path: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::str::FromStr;
+
+    use sqlx::Connection;
+    use sqlx::SqliteConnection;
+    use sqlx::postgres::{PgConnectOptions, PgConnection};
+
     use super::check_column_sets;
+    use crate::cli::{LoadArgs, VerifyArgs};
+    use crate::report::Verdict;
     use crate::sqlite::{SqliteColumn, SqliteTable};
     use crate::types::ColumnKind;
 
@@ -526,6 +571,7 @@ mod tests {
             columns: vec![crate::catalog::TargetColumn {
                 name: "id".to_string(),
                 kind,
+                data_type: "text".to_string(),
                 is_identity: false,
             }],
             primary_key: vec!["id".to_string()],
@@ -569,9 +615,182 @@ mod tests {
         target.columns.push(crate::catalog::TargetColumn {
             name: "status".to_string(),
             kind: ColumnKind::Text,
+            data_type: "text".to_string(),
             is_identity: false,
         });
         target.columns.reverse();
         assert!(check_column_sets(&sqlite, &target).is_ok());
+    }
+
+    /// A `jsonb` target column must load from the snapshot's TEXT column and verify against it,
+    /// even though PostgreSQL never stores a document the way the snapshot spells it.
+    ///
+    /// Runs against `S2PG_TEST_PG_URL` (the crate's CI job sets it) in a scratch database this
+    /// test creates and drops, because `load` only writes into an empty target.
+    #[tokio::test]
+    async fn jsonb_column_loads_and_verifies() {
+        let Ok(base_url) = std::env::var("S2PG_TEST_PG_URL") else {
+            eprintln!("skipped (S2PG_TEST_PG_URL unset)");
+            return;
+        };
+        let base = PgConnectOptions::from_str(&base_url).expect("parse S2PG_TEST_PG_URL");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .subsec_nanos();
+        let database = format!("s2pg_jsonb_{}_{nanos}", std::process::id());
+        let mut server = PgConnection::connect_with(&base)
+            .await
+            .expect("connect to the test server");
+        sqlx::query(&format!(
+            "CREATE DATABASE {}",
+            crate::sqlite::quote_ident(&database)
+        ))
+        .execute(&mut server)
+        .await
+        .expect("create the scratch database");
+        let target_url = database_url_with(&base_url, &database);
+
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let snapshot = dir.path().join("snapshot.db");
+        seed_jsonb_snapshot(&snapshot).await;
+
+        let summary = crate::load::run(&LoadArgs {
+            snapshot: snapshot.clone(),
+            database_url: target_url.clone(),
+            reset: false,
+        })
+        .await
+        .expect("load the snapshot into the scratch database");
+        assert_eq!(summary.tables, 1, "only the seeded table is loaded");
+        assert_eq!(summary.rows, 3);
+
+        // The migration is what makes this a jsonb column; a regression to text would leave the
+        // rest of the test green while the production read path lost its parse-free column.
+        let mut target = PgConnection::connect(&target_url)
+            .await
+            .expect("connect to the scratch database");
+        let data_type: String = sqlx::query_scalar(
+            "SELECT data_type FROM information_schema.columns \
+             WHERE table_schema = 'observability' \
+               AND table_name = 'dashboard_alert_projection_events' \
+               AND column_name = 'payload_json'",
+        )
+        .fetch_one(&mut target)
+        .await
+        .expect("read the loaded column type");
+        assert_eq!(data_type, "jsonb", "migration 0019 must provide jsonb");
+
+        let report = crate::verify::run(&VerifyArgs {
+            snapshot: snapshot.clone(),
+            database_url: target_url.clone(),
+            report: dir.path().join("verify.json"),
+        })
+        .await
+        .expect("verify the loaded snapshot");
+        assert_eq!(report.overall, Verdict::Ok, "{:?}", report.failures);
+
+        // The comparison must not be vacuous: PostgreSQL re-rendering a document is not a
+        // difference, but a changed document is.
+        sqlx::query(
+            "UPDATE observability.dashboard_alert_projection_events \
+                SET payload_json = '{\"b\": 2, \"a\": \"x\"}'::jsonb WHERE source_id = 'jsonb-1'",
+        )
+        .execute(&mut target)
+        .await
+        .expect("mutate one loaded document");
+        let mutated = crate::verify::run(&VerifyArgs {
+            snapshot,
+            database_url: target_url,
+            report: dir.path().join("verify-mutated.json"),
+        })
+        .await
+        .expect("verify the mutated target");
+        assert_eq!(
+            mutated.overall,
+            Verdict::Mismatch,
+            "a changed document must fail verification"
+        );
+        assert!(
+            mutated
+                .failures
+                .iter()
+                .any(|failure| failure.column.as_deref() == Some("payload_json")),
+            "{:?}",
+            mutated.failures
+        );
+
+        target.close().await.ok();
+        sqlx::query(&format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            crate::sqlite::quote_ident(&database)
+        ))
+        .execute(&mut server)
+        .await
+        .expect("drop the scratch database");
+    }
+
+    /// The snapshot keeps the payload as text, spelled the way the application wrote it: no sorted
+    /// keys, no `", "` separators. Loading it into jsonb re-renders all of that.
+    async fn seed_jsonb_snapshot(path: &Path) {
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        let mut snapshot = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true),
+        )
+        .await
+        .expect("create the snapshot database");
+        sqlx::query(
+            "CREATE TABLE dashboard_alert_projection_events (
+                 source_kind TEXT NOT NULL,
+                 source_id TEXT NOT NULL,
+                 occurred_at INTEGER NOT NULL,
+                 row_sort_id TEXT NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 projected_at INTEGER NOT NULL,
+                 projection_revision INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY(source_kind, source_id)
+             )",
+        )
+        .execute(&mut snapshot)
+        .await
+        .expect("create the snapshot table");
+        for (source_id, payload) in [
+            ("jsonb-1", r#"{"b": 1, "a": "x"}"#),
+            (
+                "jsonb-2",
+                r#"{"list":[1,2,{"deep":null}],"unicode":"héllo ✓"}"#,
+            ),
+            ("jsonb-3", r#"{"nested": {"z": 1, "a": 2}}"#),
+        ] {
+            sqlx::query(
+                "INSERT INTO dashboard_alert_projection_events \
+                 (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at, \
+                  projection_revision) \
+                 VALUES ('auth_token_log', ?, 1797000000, ?, ?, 1797000005, 1)",
+            )
+            .bind(source_id)
+            .bind(format!("auth_token_log:{source_id}"))
+            .bind(payload)
+            .execute(&mut snapshot)
+            .await
+            .expect("seed a snapshot row");
+        }
+        snapshot.close().await.ok();
+    }
+
+    /// Replaces the database segment of a connection URL, keeping credentials and query options.
+    fn database_url_with(url: &str, database: &str) -> String {
+        let (head, query) = match url.find('?') {
+            Some(index) => (&url[..index], &url[index..]),
+            None => (url, ""),
+        };
+        let base = match head.rfind('/') {
+            Some(index) => &head[..index],
+            None => head,
+        };
+        format!("{base}/{database}{query}")
     }
 }

@@ -65,6 +65,8 @@ PG 版本替换形态继续存在。
 
 MUST NOT 引入 `boolean`、`jsonb`、`timestamptz` 等语义升级。理由是既有日界、时区与区间比较合同全部建立在整数语义上，升级会把已验证的合同重新变成未验证状态。类型不匹配（例如 `INTEGER` 列出现文本或浮点）MUST 直接失败，禁止静默转换。映射表 MUST 与 DDL 同源，并作为验收产物提供。
 
+目标列本身已是 `jsonb` 时（当前仅 `observability.dashboard_alert_projection_events.payload_json`，由服务端迁移引入），映射工具 MUST 按 `TEXT` 亲和读取并按 JSON 文档比较两侧取值，不得为了匹配而把源列升级为 `jsonb`：谱系上的唯一职责是搬运既有数据，目标库自身的列类型由 DDL 决定。
+
 ### REQ-PG-007 一致性口径
 
 `verify` MUST 逐表比对行数、主键集合与列聚合（计数、数值和/极值、文本长度与校验和分布），并在报告中标明快照标识与工具版本。任一表不一致 MUST 阻断切换。逐行全列比对不属于放行门槛（见 Accepted Risks）。
