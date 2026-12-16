@@ -752,3 +752,184 @@ async fn reconciliation_wake_time_aggregates_key_cooldowns_once() {
     drop(proxy);
     let _ = std::fs::remove_file(db_path);
 }
+
+/// The drain wake is one predicate over four tables: an elapsed usage period, a pending
+/// research row, and the optional key cooldown. Each branch is pinned here so a rewritten
+/// predicate cannot change which value the scheduler sees.
+#[tokio::test]
+async fn reconciliation_research_drain_wake_matches_the_cooling_predicate() {
+    let db_path = reconciliation_test_db_path();
+    let db_string = db_path.to_string_lossy().to_string();
+    let now = local_ts(2026, 7, 15, 12, 0);
+    let (backend_time, _) = BackendTime::manual_from_ts(now);
+    let proxy = TavilyProxy::with_options_and_time(
+        vec!["tvly-reconciliation-research-cooling"],
+        "http://127.0.0.1:9",
+        &db_string,
+        TavilyProxyOptions::from_database_path(&db_string),
+        backend_time,
+    )
+    .await
+    .expect("create proxy");
+    let mut settings = proxy.get_system_settings().await.expect("load settings");
+    settings.upstream_project_id_mode = UpstreamProjectIdMode::AccessToken;
+    settings.api_rebalance_enabled = true;
+    settings.api_rebalance_percent = 100;
+    settings.rebalance_mcp_enabled = true;
+    settings.rebalance_mcp_session_percent = 100;
+    proxy
+        .set_system_settings(&settings)
+        .await
+        .expect("enable reconciliation shadow gate");
+    let key_id = proxy
+        .add_or_undelete_key("tvly-reconciliation-research-cooling-key")
+        .await
+        .expect("create upstream key");
+    sqlx::query(
+        r#"
+        INSERT INTO upstream_reconciliation_usage (
+            token_id, key_id, period_code, project_id, billing_subject, period_start, period_end,
+            request_count, first_used_at, last_used_at, updated_at, settlement_mode
+        ) VALUES ($1, $2, '2026-07-15/S1', 'project-research-cooling', $3, $4, $5, 1, $6, $7, $8, 'shadow')
+        "#,
+    )
+    .bind("research-cooling-token")
+    .bind(&key_id)
+    .bind("token:research-cooling-token")
+    .bind(now - 4_000)
+    .bind(now - 900)
+    .bind(now - 1_000)
+    .bind(now - 900)
+    .bind(now - 900)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("insert elapsed usage");
+    sqlx::query(
+        r#"
+        INSERT INTO upstream_reconciliation_research (
+            request_id, token_id, key_id, period_code, created_at, terminal_at, next_poll_at, updated_at
+        ) VALUES ($1, $2, $3, '2026-07-15/S1', $4, NULL, $5, $6)
+        "#,
+    )
+    .bind("research-cooling-request")
+    .bind("research-cooling-token")
+    .bind(&key_id)
+    .bind(now - 900)
+    .bind(now + 120)
+    .bind(now - 900)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("insert pending research");
+
+    assert_eq!(
+        proxy
+            .key_store
+            .upstream_reconciliation_research_drain_available_at()
+            .await
+            .expect("read wake without a cooldown"),
+        Some(now + 120),
+        "a pending pair with no backoff wakes at its next poll"
+    );
+
+    sqlx::query(
+        r#"
+        INSERT INTO api_key_transient_backoffs (
+            key_id, scope, cooldown_until, retry_after_secs, created_at, updated_at
+        ) VALUES ($1, 'period_reconciliation', $2, 600, $3, $3)
+        "#,
+    )
+    .bind(&key_id)
+    .bind(now + 600)
+    .bind(now - 60)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("insert key cooldown");
+    assert_eq!(
+        proxy
+            .key_store
+            .upstream_reconciliation_research_drain_available_at()
+            .await
+            .expect("read wake under a cooldown"),
+        Some(now + 600),
+        "a cooling key pushes the wake to the end of its cooldown"
+    );
+
+    sqlx::query("UPDATE api_key_transient_backoffs SET cooldown_until = $1 WHERE key_id = $2")
+        .bind(now + 120)
+        .bind(&key_id)
+        .execute(proxy.key_store.pg().expect("pg pool"))
+        .await
+        .expect("align the cooldown with the poll schedule");
+    assert_eq!(
+        proxy
+            .key_store
+            .upstream_reconciliation_research_drain_available_at()
+            .await
+            .expect("read wake at the cooldown boundary"),
+        Some(now + 120),
+        "a cooldown equal to the poll schedule must not move the wake"
+    );
+
+    sqlx::query("UPDATE api_key_transient_backoffs SET cooldown_until = $1 WHERE key_id = $2")
+        .bind(now)
+        .bind(&key_id)
+        .execute(proxy.key_store.pg().expect("pg pool"))
+        .await
+        .expect("expire the cooldown at the current instant");
+    sqlx::query(
+        "UPDATE upstream_reconciliation_research SET next_poll_at = 0 WHERE request_id = $1",
+    )
+    .bind("research-cooling-request")
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("clear the poll schedule");
+    assert_eq!(
+        proxy
+            .key_store
+            .upstream_reconciliation_research_drain_available_at()
+            .await
+            .expect("read wake without a pending poll schedule"),
+        Some(now),
+        "a cooldown that is not strictly in the future contributes the default floor"
+    );
+
+    // Eligibility keeps an inclusive upper bound on the current instant.
+    sqlx::query(
+        "UPDATE upstream_reconciliation_usage SET period_end = $1 \
+         WHERE token_id = 'research-cooling-token'",
+    )
+    .bind(now)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("close the period at the current instant");
+    assert_eq!(
+        proxy
+            .key_store
+            .upstream_reconciliation_research_drain_available_at()
+            .await
+            .expect("read wake for a period that ends now"),
+        Some(now),
+        "a period ending now is already eligible"
+    );
+
+    sqlx::query(
+        "UPDATE upstream_reconciliation_usage SET period_end = $1 \
+         WHERE token_id = 'research-cooling-token'",
+    )
+    .bind(now + 60)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("push the period past the current instant");
+    assert_eq!(
+        proxy
+            .key_store
+            .upstream_reconciliation_research_drain_available_at()
+            .await
+            .expect("read wake for an open period"),
+        None,
+        "a period that has not elapsed leaves no runnable research candidate"
+    );
+
+    drop(proxy);
+    let _ = std::fs::remove_file(db_path);
+}

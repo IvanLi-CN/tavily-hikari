@@ -311,6 +311,20 @@ impl KeyStore {
         .map_err(ProxyError::Database)
     }
 
+    /// Production reaches the retained-window success count through the dashboard summary
+    /// transaction; this entry point keeps the window arithmetic directly testable.
+    #[cfg(test)]
+    pub(crate) async fn fetch_visible_request_log_success_count_for_test(
+        &self,
+        start: i64,
+        end: i64,
+    ) -> Result<i64, ProxyError> {
+        let mut tx = self.pg()?.begin().await?;
+        let count = Self::fetch_visible_request_log_success_count_tx_pg(&mut tx, start, end).await?;
+        tx.commit().await?;
+        Ok(count)
+    }
+
     async fn fetch_dashboard_rollup_month_metrics_tx_pg(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         month_start: i64,

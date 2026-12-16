@@ -6,6 +6,9 @@
 //! `core.account_usage_rollup_buckets`, and the day-seal probe asks
 //! `observability.request_logs` for `MAX(id)` inside a `visibility` + `created_at` window.
 //!
+//! `0020_request_log_and_cooling_indexes.sql` does the same for the two aggregates the hot read
+//! paths re-run on every tick: the retained success window and the research drain wake.
+//!
 //! The query results themselves are covered by their behavior tests. This module pins the index
 //! shapes that keep them cheap, because a reordered or non-covering index still returns correct
 //! rows while putting the heap fetch back on every matched row.
@@ -29,6 +32,14 @@ const EXPECTED_INDEXES: &[(&str, &str)] = &[
     (
         "observability.idx_request_logs_time",
         "(created_at desc, id desc)",
+    ),
+    (
+        "observability.idx_request_logs_success_cover",
+        "(created_at) include (visibility, result_status)",
+    ),
+    (
+        "core.idx_backoffs_cooling_cover",
+        "(scope, cooldown_until, key_id)",
     ),
 ];
 
