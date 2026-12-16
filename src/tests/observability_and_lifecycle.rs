@@ -428,3 +428,77 @@ async fn request_stats_coalescer_waits_for_window_before_background_flush() {
     let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
 }
+
+/// The pending-projection gauge must not scan the whole inbox. It is a marker probe over the
+/// retry window, so a materialized event and any event older than the window stay out of the
+/// count while a fresh unmaterialized one is counted exactly once.
+#[tokio::test]
+async fn usage_ingest_pending_counts_only_unmaterialized_events_in_the_window() {
+    let db_path = temp_db_path("usage-ingest-pending-probe");
+    let db_str = db_path.to_string_lossy().to_string();
+    let store = KeyStore::new(&db_str).await.expect("keystore created");
+    let now = 1_700_000_000_i64;
+    let pool = store.pg().expect("pg pool");
+
+    sqlx::query(
+        "INSERT INTO control.core_usage_batches \
+         (batch_id, message_id, instance_id, core_version, sent_at, event_count, received_at) \
+         VALUES ('pending-batch', 'pending-message', 'pending-core', '0.0.0', '0', 3, $1)",
+    )
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("insert usage batch");
+    sqlx::query(
+        "INSERT INTO control.core_usage_events \
+         (event_id, batch_id, kind, instance_id, payload, received_at) \
+         VALUES ('pending-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $1), \
+                ('materialized-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $1), \
+                ('stale-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $2)",
+    )
+    .bind(now)
+    .bind(now - 48 * 60 * 60)
+    .execute(pool)
+    .await
+    .expect("insert usage events");
+    sqlx::query(
+        "INSERT INTO control.core_usage_materializations \
+         (event_id, kind, batch_id, materialized_at) \
+         VALUES ('materialized-event', 'request_log', 'pending-batch', $1)",
+    )
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("mark the settled event");
+
+    let sample = crate::control::telemetry::ingest_sample(pool, now)
+        .await
+        .expect("sample usage ingest");
+    assert_eq!(
+        sample,
+        (Some(0), 1),
+        "a fresh batch is the lag anchor and only the in-window unmaterialized event is pending"
+    );
+
+    sqlx::query(
+        "INSERT INTO control.core_usage_materializations \
+         (event_id, kind, batch_id, materialized_at) \
+         VALUES ('pending-event', 'request_log', 'pending-batch', $1)",
+    )
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("mark the last pending event");
+
+    let sample = crate::control::telemetry::ingest_sample(pool, now)
+        .await
+        .expect("sample usage ingest after the sweep");
+    assert_eq!(
+        sample,
+        (Some(0), 0),
+        "once every in-window event is materialized nothing is pending"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_file(&db_path);
+}

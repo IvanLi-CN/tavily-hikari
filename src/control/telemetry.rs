@@ -94,7 +94,16 @@ fn instance_sample(row: &InstanceRow) -> CoreInstanceSample {
 ///
 /// The lag is `None` until a batch has ever arrived; from then on it grows while the
 /// ingest path is stalled, which is the alertable signal.
-async fn ingest_sample(pool: &sqlx::PgPool, now: i64) -> Result<(Option<i64>, i64), ControlError> {
+///
+/// The pending count is a marker probe, not an anti-join. Resolving `m.event_id IS NULL` as a
+/// `LEFT JOIN` makes the planner hash the whole inbox before it can count anything, so the
+/// refresh cost scales with `core_usage_events` instead of with the pending window. A
+/// `NOT EXISTS` probe resolves each candidate through the marker primary key, which is the
+/// same shape the ingest path uses in `pending_usage_events`.
+pub(crate) async fn ingest_sample(
+    pool: &sqlx::PgPool,
+    now: i64,
+) -> Result<(Option<i64>, i64), ControlError> {
     let last_received: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(received_at), 0)::bigint FROM control.core_usage_batches",
     )
@@ -105,8 +114,11 @@ async fn ingest_sample(pool: &sqlx::PgPool, now: i64) -> Result<(Option<i64>, i6
     let pending: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM ( \
              SELECT 1 FROM control.core_usage_events e \
-             LEFT JOIN control.core_usage_materializations m ON m.event_id = e.event_id \
-             WHERE m.event_id IS NULL AND e.received_at >= $1 \
+             WHERE e.received_at >= $1 \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM control.core_usage_materializations m \
+                   WHERE m.event_id = e.event_id \
+               ) \
              LIMIT $2 \
          ) pending",
     )

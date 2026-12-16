@@ -724,36 +724,71 @@ impl KeyStore {
         }
         let now = self.backend_time.now_ts();
         let mut session = self.begin_pg_read_session().await?;
-        // Eligibility probes the usage table per candidate pair through its covering index
-        // instead of materializing every elapsed period before the minimum is taken.
-        let available_at: Option<i64> = sqlx::query_scalar(
-            "WITH cooling AS ( \
-                 SELECT key_id, MAX(cooldown_until) AS until \
-                   FROM core.api_key_transient_backoffs \
-                  WHERE scope IN ('period_reconciliation', 'reconciliation_research_credentials') \
-                    AND cooldown_until > $2 \
-                  GROUP BY key_id \
-             ) \
-             SELECT MIN(GREATEST( \
-                        CASE WHEN r.next_poll_at > 0 THEN r.next_poll_at ELSE $1 END, \
-                        COALESCE(c.until, 0)))::bigint \
-               FROM core.upstream_reconciliation_research r \
-               LEFT JOIN cooling c ON c.key_id = r.key_id \
-              WHERE r.terminal_at IS NULL \
-                AND r.poll_resolution = 'pollable' \
-                AND EXISTS ( \
-                    SELECT 1 \
-                      FROM core.upstream_reconciliation_usage u \
-                     WHERE u.token_id = r.token_id \
-                       AND u.period_code = r.period_code \
-                       AND u.period_end <= $3 \
-                )",
+        // A row already clocked at or before `now` contributes exactly `now` to the aggregate
+        // below, and `MIN` cannot land any earlier, so one such row answers the whole question.
+        // Probing for it first keeps the steady state -- a backlog with work due -- on a single
+        // index page instead of an aggregate over every open research row.
+        let due_now: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 \
+                   FROM core.upstream_reconciliation_research r \
+                  WHERE r.terminal_at IS NULL \
+                    AND r.poll_resolution = 'pollable' \
+                    AND r.next_poll_at <= $1 \
+                    AND NOT EXISTS ( \
+                        SELECT 1 \
+                          FROM core.api_key_transient_backoffs b \
+                         WHERE b.key_id = r.key_id \
+                           AND b.scope IN ('period_reconciliation', 'reconciliation_research_credentials') \
+                           AND b.cooldown_until > $1 \
+                    ) \
+                    AND EXISTS ( \
+                        SELECT 1 \
+                          FROM core.upstream_reconciliation_usage u \
+                         WHERE u.token_id = r.token_id \
+                           AND u.period_code = r.period_code \
+                           AND u.period_end <= $1 \
+                    ) \
+                  LIMIT 1 \
+             )",
         )
-        .bind(now)
-        .bind(now)
         .bind(now)
         .fetch_one(&mut *session.connection())
         .await?;
+        // Nothing is due, so the wake is the earliest scheduled poll after `now`, pushed out
+        // further by any active key cooldown. This branch only runs while the drain is caught up.
+        let available_at: Option<i64> = if due_now {
+            Some(now)
+        } else {
+            sqlx::query_scalar(
+                "WITH cooling AS ( \
+                     SELECT key_id, MAX(cooldown_until) AS until \
+                       FROM core.api_key_transient_backoffs \
+                      WHERE scope IN ('period_reconciliation', 'reconciliation_research_credentials') \
+                        AND cooldown_until > $2 \
+                      GROUP BY key_id \
+                 ) \
+                 SELECT MIN(GREATEST( \
+                            CASE WHEN r.next_poll_at > 0 THEN r.next_poll_at ELSE $1 END, \
+                            COALESCE(c.until, 0)))::bigint \
+                   FROM core.upstream_reconciliation_research r \
+                   LEFT JOIN cooling c ON c.key_id = r.key_id \
+                  WHERE r.terminal_at IS NULL \
+                    AND r.poll_resolution = 'pollable' \
+                    AND EXISTS ( \
+                        SELECT 1 \
+                          FROM core.upstream_reconciliation_usage u \
+                         WHERE u.token_id = r.token_id \
+                           AND u.period_code = r.period_code \
+                           AND u.period_end <= $3 \
+                    )",
+            )
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .fetch_one(&mut *session.connection())
+            .await?
+        };
         session.finish().await?;
         Ok(available_at.map(|value| value.max(now)))
     }
