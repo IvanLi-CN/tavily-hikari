@@ -104,12 +104,12 @@ async fn admin_alerts_canonical_groups_warm_slot_publishes_multiple_compat_parti
         "a zero-budget slot must return the typed in-progress defer"
     );
 
-    let (groups, build_generation, _, _) = proxy
+    let slot = proxy
         .advance_admin_alert_canonical_groups_build_for_slot(std::time::Duration::from_secs(30))
         .await
         .expect("one warm slot publishes both seeded compat partitions");
-    assert_eq!(groups.total, 2);
-    assert_eq!(build_generation, 2);
+    assert_eq!(slot.groups.total, 2);
+    assert_eq!(slot.build_generation, 2);
     let state: (i64, i64, i64) = sqlx::query_as(
         "SELECT active_generation, build_generation, active_row_count \
            FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
@@ -148,8 +148,8 @@ async fn admin_alerts_canonical_groups_warm_slot_publishes_multiple_compat_parti
         )
         .await
         .expect("a resumed slot must serve the published model after the fence moves");
-    assert_eq!(resumed.0.total, 2);
-    assert_eq!(resumed.1, 2);
+    assert_eq!(resumed.groups.total, 2);
+    assert_eq!(resumed.build_generation, 2);
 
     drop(proxy);
     let _ = std::fs::remove_file(&db_path);
@@ -411,7 +411,8 @@ async fn canonical_groups_copy_stages_one_checkpoint_per_read_slice() {
     // replacement stages: its captured fence no longer matches the live one.
     sqlx::query(
         r#"UPDATE observability.admin_alert_canonical_groups_state
-              SET active_generation = 1, active_row_count = 3, active_projection_revision = $1,
+              SET active_generation = 1, active_row_count = 3,
+                  active_projection_revision = $1 - 1,
                   build_generation = 0, build_projection_revision = -1, build_phase = 'idle'
             WHERE singleton = 1"#,
     )
@@ -757,13 +758,14 @@ async fn canonical_groups_build_throughput_measurement() {
             copy_done_at = Some(build_started.elapsed());
         }
         match outcome {
-            Ok((groups, generation, _, _)) => {
+            Ok(slot) => {
                 report(format!(
-                    "published generation {generation} with {} groups after {slots} slots in {:?}",
-                    groups.total,
+                    "published generation {} with {} groups after {slots} slots in {:?}",
+                    slot.build_generation,
+                    slot.groups.total,
                     build_started.elapsed()
                 ));
-                break groups;
+                break slot.groups;
             }
             Err(ProxyError::Deferred { reason, .. })
                 if reason == "groups_build_in_progress" || reason == "groups_build_replaced" =>
@@ -800,6 +802,99 @@ async fn canonical_groups_build_throughput_measurement() {
             total.as_secs_f64() * 1000.0 / f64::from(*count)
         ));
     }
+
+    drop(proxy);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+}
+
+/// Reads the canonical Groups build row as one comparable value: a slot that
+/// serves the published snapshot must leave every fence, cursor, and checkpoint
+/// identical.
+async fn canonical_groups_build_row(proxy: &TavilyProxy) -> String {
+    sqlx::query_scalar(
+        "SELECT ROW(active_generation, active_row_count, active_projection_revision,
+                    source_recent_generation, source_history_generation,
+                    build_generation, build_projection_revision,
+                    build_cursor_occurred_at, build_cursor_row_sort_id, build_phase,
+                    build_partition_key, payload_read_position)::text
+           FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read the canonical Groups build row")
+}
+
+#[tokio::test]
+async fn admin_alerts_canonical_groups_slot_serves_the_published_snapshot_while_the_fence_holds() {
+    let db_path = temp_db_path("alert-canonical-groups-unchanged-fence");
+    let db_string = db_path.to_string_lossy().to_string();
+    let now = 1_752_555_900;
+    let (backend_time, _) = BackendTime::manual_from_ts(now);
+    let proxy = TavilyProxy::with_options_and_time(
+        vec!["tvly-alert-canonical-groups-unchanged-fence".to_string()],
+        DEFAULT_UPSTREAM,
+        &db_string,
+        TavilyProxyOptions::from_database_path(&db_string),
+        backend_time,
+    )
+    .await
+    .expect("create proxy");
+
+    insert_projected_rate_limit_alert(&proxy, "canonical-groups-fence-seed", now).await;
+    advance_alert_projection_until(&proxy, 1).await;
+    advance_alert_projection_until_full_coverage(&proxy).await;
+
+    let published = proxy
+        .advance_admin_alert_canonical_groups_build_for_slot(std::time::Duration::from_secs(30))
+        .await
+        .expect("one warm slot publishes the seeded canonical groups");
+    assert_eq!(published.groups.total, 1);
+    assert!(
+        !published.source_fence_current,
+        "the slot that stages the build cannot report a current source fence"
+    );
+
+    let published_row = canonical_groups_build_row(&proxy).await;
+    for attempt in 0..2 {
+        let slot = proxy
+            .advance_admin_alert_canonical_groups_build_for_slot(std::time::Duration::from_secs(30))
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "slot {attempt} over a current fence must serve the published snapshot: {error}"
+                )
+            });
+        assert!(slot.source_fence_current);
+        assert_eq!(slot.groups.total, 1);
+        assert_eq!(slot.build_generation, published.build_generation);
+        assert_eq!(slot.source_fence, published.source_fence);
+    }
+    assert_eq!(
+        canonical_groups_build_row(&proxy).await,
+        published_row,
+        "a slot over an unchanged source fence must not stage, checkpoint, or publish a build"
+    );
+
+    sqlx::query(
+        "UPDATE observability.dashboard_alert_projection_revision_state \
+            SET revision = revision + 1 WHERE singleton = 1",
+    )
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("move the projection revision");
+
+    let rebuilt = proxy
+        .advance_admin_alert_canonical_groups_build_for_slot(std::time::Duration::from_secs(30))
+        .await
+        .expect("an advanced projection revision republishes the canonical groups");
+    assert!(!rebuilt.source_fence_current);
+    assert_ne!(
+        rebuilt.build_generation, published.build_generation,
+        "an advanced fence must build a fresh generation"
+    );
+    assert_eq!(rebuilt.groups.total, 1);
 
     drop(proxy);
     let _ = std::fs::remove_file(&db_path);

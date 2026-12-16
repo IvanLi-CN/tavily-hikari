@@ -4,6 +4,16 @@
 const ADMIN_ALERTS_GROUPS_BUILD_SLOT_BUDGET: std::time::Duration =
     std::time::Duration::from_secs(2);
 
+/// One canonical Groups warm slot result.
+pub struct AdminAlertsCanonicalGroupsSlot {
+    pub groups: PaginatedAlertGroups,
+    pub build_generation: i64,
+    pub source_fence: (i64, i64),
+    /// The slot served the published snapshot because the projection wrote no row
+    /// after that snapshot was built, so the slot staged and wrote nothing.
+    pub source_fence_current: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlertProjectionSchedulerStep {
     pub dashboard_dirty: bool,
@@ -397,7 +407,7 @@ impl TavilyProxy {
     pub async fn admin_alert_canonical_groups_page_for_warm_with_resume(
         &self,
         resume_active: bool,
-    ) -> Result<(PaginatedAlertGroups, i64, i64, i64), ProxyError> {
+    ) -> Result<AdminAlertsCanonicalGroupsSlot, ProxyError> {
         self.advance_admin_alert_canonical_groups_build_for_slot_with_resume(
             ADMIN_ALERTS_GROUPS_BUILD_SLOT_BUDGET,
             resume_active,
@@ -414,7 +424,7 @@ impl TavilyProxy {
     pub async fn advance_admin_alert_canonical_groups_build_for_slot(
         &self,
         budget: std::time::Duration,
-    ) -> Result<(PaginatedAlertGroups, i64, i64, i64), ProxyError> {
+    ) -> Result<AdminAlertsCanonicalGroupsSlot, ProxyError> {
         self.advance_admin_alert_canonical_groups_build_for_slot_with_resume(budget, false)
             .await
     }
@@ -424,7 +434,7 @@ impl TavilyProxy {
         &self,
         budget: std::time::Duration,
         mut resume_active: bool,
-    ) -> Result<(PaginatedAlertGroups, i64, i64, i64), ProxyError> {
+    ) -> Result<AdminAlertsCanonicalGroupsSlot, ProxyError> {
         let deadline = std::time::Instant::now() + budget;
         loop {
             let result = self
@@ -441,13 +451,13 @@ impl TavilyProxy {
                 resume_active = true;
             }
             if !in_progress || std::time::Instant::now() >= deadline {
-                return result.map(|(groups, snapshot)| {
-                    (
+                return result.map(|(groups, snapshot, source_fence_current)| {
+                    AdminAlertsCanonicalGroupsSlot {
                         groups,
-                        snapshot.build_generation,
-                        snapshot.source_fence.0,
-                        snapshot.source_fence.1,
-                    )
+                        build_generation: snapshot.build_generation,
+                        source_fence: snapshot.source_fence,
+                        source_fence_current,
+                    }
                 });
             }
         }
