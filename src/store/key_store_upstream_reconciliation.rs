@@ -724,10 +724,12 @@ impl KeyStore {
         }
         let now = self.backend_time.now_ts();
         let mut session = self.begin_pg_read_session().await?;
-        // A row already clocked at or before `now` contributes exactly `now` to the aggregate
-        // below, and `MIN` cannot land any earlier, so one such row answers the whole question.
-        // Probing for it first keeps the steady state -- a backlog with work due -- on a single
-        // index page instead of an aggregate over every open research row.
+        // Any row this probe matches puts the aggregate below at `<= now`: the row is inside the
+        // aggregate's candidate set, and with no active cooldown its `GREATEST` term is either
+        // `next_poll_at` (positive and already due) or `now`. The caller clamps the result to
+        // `now`, so a single match settles the answer and the aggregate never has to run.
+        // Probing first keeps the steady state -- a backlog with work due -- on one index page
+        // instead of an aggregate over every open research row.
         let due_now: bool = sqlx::query_scalar(
             "SELECT EXISTS ( \
                  SELECT 1 \
