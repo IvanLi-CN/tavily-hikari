@@ -31,7 +31,7 @@ instead of creating a host database.
 Fixture-specific preconditions (`--pg-url`, schema reset, `psql`) are documented in
 `scripts/pg-parity/README.md`.
 
-Run the test database container with `--shm-size=1g`. Docker's default 64 MiB `/dev/shm` can prevent PostgreSQL parallel plans from allocating dynamic shared memory, making queries fall back to serial execution or fail and often surfacing as slow tests rather than setup errors.
+Run the test database container with `--shm-size=1g`. Docker's default 64 MiB `/dev/shm` can prevent PostgreSQL parallel plans from allocating dynamic shared memory, causing statements that need more than that to fail; serial plans on the same server can still succeed.
 
 ## GitHub Actions Performance Recovery A/B
 

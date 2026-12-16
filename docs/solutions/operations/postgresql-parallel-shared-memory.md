@@ -16,7 +16,7 @@ related_files:
 
 ## Failure mode
 
-Docker containers default to a 64 MiB `/dev/shm`, independent of the host's available memory. PostgreSQL's `dynamic_shared_memory_type=posix` uses this filesystem for parallel-query coordination; a parallel worker may need a 16 MiB segment. When the container cannot allocate it, the query reports `could not resize shared memory segment ... to 16777216 bytes: No space left on device`. Depending on the plan and query path, it can fail or lose parallel execution and run serially, so tests may appear slow while still returning correct rows.
+Docker containers default to a 64 MiB `/dev/shm`, independent of the host's available memory. PostgreSQL's `dynamic_shared_memory_type=posix` uses this filesystem for parallel-query coordination; a parallel worker may need a 16 MiB segment. When a parallel plan cannot allocate the required segment, the statement fails with `could not resize shared memory segment ... to 16777216 bytes: No space left on device`. The failure depends on whether the planner chooses a parallel plan and how much dynamic shared memory it allocates; serial plans on the same server can succeed, while a 64 MiB `/dev/shm` cannot satisfy a plan that needs more than that.
 
 ## Measurement
 
