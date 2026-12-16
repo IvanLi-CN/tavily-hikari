@@ -411,7 +411,8 @@ async fn canonical_groups_copy_stages_one_checkpoint_per_read_slice() {
     // replacement stages: its captured fence no longer matches the live one.
     sqlx::query(
         r#"UPDATE observability.admin_alert_canonical_groups_state
-              SET active_generation = 1, active_row_count = 3, active_projection_revision = $1,
+              SET active_generation = 1, active_row_count = 3,
+                  active_projection_revision = $1 - 1,
                   build_generation = 0, build_projection_revision = -1, build_phase = 'idle'
             WHERE singleton = 1"#,
     )
