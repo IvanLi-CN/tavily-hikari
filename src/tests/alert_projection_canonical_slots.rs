@@ -365,7 +365,7 @@ async fn canonical_groups_copy_stages_one_checkpoint_per_read_slice() {
     advance_alert_projection_until(&proxy, 1).await;
     advance_alert_projection_until_full_coverage(&proxy).await;
     let payload_json: String = sqlx::query_scalar(
-        "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
+        "SELECT payload_json::text FROM observability.dashboard_alert_projection_events LIMIT 1",
     )
     .fetch_one(pool)
     .await
@@ -386,17 +386,19 @@ async fn canonical_groups_copy_stages_one_checkpoint_per_read_slice() {
     .await
     .expect("read the projection revision");
     // 700 source rows plus the projected alert: the copy needs three read slices.
-    sqlx::query("UPDATE observability.dashboard_alert_projection_events SET payload_json = $1")
-        .bind(&payload_json)
-        .execute(pool)
-        .await
-        .expect("rewrite the projected payload as one compat partition");
+    sqlx::query(
+        "UPDATE observability.dashboard_alert_projection_events SET payload_json = $1::jsonb",
+    )
+    .bind(&payload_json)
+    .execute(pool)
+    .await
+    .expect("rewrite the projected payload as one compat partition");
     sqlx::query(
         r#"INSERT INTO observability.dashboard_alert_projection_events
                (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at,
                 projection_revision)
            SELECT 'auth_token_log', 'copy-slice-source-' || g, $1 + g,
-                  'copy-slice:' || lpad(g::text, 20, '0'), $2, $1, $3
+                  'copy-slice:' || lpad(g::text, 20, '0'), $2::jsonb, $1, $3
              FROM generate_series(1, 700) AS g"#,
     )
     .bind(now)
@@ -633,7 +635,7 @@ async fn canonical_groups_build_throughput_measurement() {
     advance_alert_projection_until_full_coverage(&proxy).await;
     let base_payload: serde_json::Value = serde_json::from_str(
         &sqlx::query_scalar::<_, String>(
-            "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
+            "SELECT payload_json::text FROM observability.dashboard_alert_projection_events LIMIT 1",
         )
         .fetch_one(pool)
         .await
@@ -681,8 +683,12 @@ async fn canonical_groups_build_throughput_measurement() {
             r#"INSERT INTO observability.dashboard_alert_projection_events
                    (source_kind, source_id, occurred_at, row_sort_id, payload_json,
                     projected_at, projection_revision)
-               SELECT * FROM UNNEST($1::text[], $2::text[], $3::bigint[], $4::text[],
-                                    $5::text[], $6::bigint[], $7::bigint[])"#,
+               SELECT source_kind, source_id, occurred_at, row_sort_id, payload_json::jsonb,
+                      projected_at, projection_revision
+                 FROM UNNEST($1::text[], $2::text[], $3::bigint[], $4::text[],
+                                    $5::text[], $6::bigint[], $7::bigint[])
+                 AS t(source_kind, source_id, occurred_at, row_sort_id, payload_json,
+                      projected_at, projection_revision)"#,
         )
         .bind(vec!["auth_token_log".to_string(); count as usize])
         .bind(&source_ids)
