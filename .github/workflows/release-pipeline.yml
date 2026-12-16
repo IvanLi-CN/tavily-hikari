@@ -298,7 +298,7 @@ jobs:
       packages: write
     services:
       postgres:
-        image: postgres:18
+        image: mirror.gcr.io/library/postgres:18
         env:
           POSTGRES_USER: s2pg_smoke
           POSTGRES_PASSWORD: s2pg_smoke
@@ -406,6 +406,9 @@ jobs:
 
       - name: Build smoke helpers
         run: cargo build --locked --bin mock_tavily
+
+      - name: Prime the PostgreSQL fixture image
+        run: bash scripts/prime-pg-fixture-image.sh
 
       - name: MCP billing smoke gate
         shell: bash
@@ -534,7 +537,7 @@ jobs:
       contents: read
     services:
       postgres:
-        image: postgres:18
+        image: mirror.gcr.io/library/postgres:18
         env:
           POSTGRES_USER: smoke
           POSTGRES_PASSWORD: smoke
@@ -716,7 +719,7 @@ jobs:
       contents: read
     services:
       postgres:
-        image: postgres:18
+        image: mirror.gcr.io/library/postgres:18
         env:
           POSTGRES_USER: smoke
           POSTGRES_PASSWORD: smoke
