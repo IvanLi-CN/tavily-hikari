@@ -292,14 +292,13 @@ impl KeyStore {
     }
 
     /// Source totals for the recent-alerts summary, over the caller's snapshot. Both counts read
-    /// the window index directly; the type counter parses each payload once for its single
-    /// member, and the filter and GROUP BY repeat the same expression so PostgreSQL evaluates it
-    /// once per row.
+    /// the window index directly; the type counter reads the projection's `jsonb` payload, and the
+    /// filter and GROUP BY repeat the same expression so PostgreSQL evaluates it once per row.
     async fn fetch_recent_alert_source_counts_pg(
         session: &mut sqlx::PgConnection,
         filters: AlertEventFilters<'_>,
     ) -> Result<(i64, Vec<(String, i64)>), ProxyError> {
-        const ALERT_TYPE: &str = "jsonb_extract_path_text(payload_json::jsonb, 'alert_type')";
+        const ALERT_TYPE: &str = "jsonb_extract_path_text(payload_json, 'alert_type')";
         let since = filters.since.ok_or_else(|| {
             ProxyError::Other("recent alert summary needs a lower window bound".to_string())
         })?;

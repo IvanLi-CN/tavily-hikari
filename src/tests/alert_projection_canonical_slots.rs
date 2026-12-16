@@ -30,7 +30,7 @@ async fn admin_alerts_canonical_groups_warm_slot_publishes_multiple_compat_parti
     advance_alert_projection_until(&proxy, 1).await;
     advance_alert_projection_until_full_coverage(&proxy).await;
     let payload_json: String = sqlx::query_scalar(
-        "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
+        "SELECT payload_json::text FROM observability.dashboard_alert_projection_events LIMIT 1",
     )
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await
@@ -177,7 +177,7 @@ async fn admin_alerts_canonical_groups_compat_partition_publishes_non_semantic_g
     advance_alert_projection_until(&proxy, 1).await;
     advance_alert_projection_until_full_coverage(&proxy).await;
     let payload_json: String = sqlx::query_scalar(
-        "SELECT payload_json FROM observability.dashboard_alert_projection_events LIMIT 1",
+        "SELECT payload_json::text FROM observability.dashboard_alert_projection_events LIMIT 1",
     )
     .fetch_one(proxy.key_store.pg().expect("pg pool"))
     .await

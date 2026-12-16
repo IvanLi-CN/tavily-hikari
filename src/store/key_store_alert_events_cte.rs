@@ -15,11 +15,11 @@ struct AlertSql<'a> {
 fn postgres_alert_sql(sql: &str) -> String {
     sql.replace(
         "json_extract(payload_json, '$.alert_type')",
-        "(payload_json::jsonb) ->> 'alert_type'",
+        "(payload_json ->> 'alert_type')",
     )
     .replace(
         "json_extract(payload_json, '$.occurred_at')",
-        "(payload_json::jsonb ->> 'occurred_at')::bigint",
+        "(payload_json ->> 'occurred_at')::bigint",
     )
     .replace("NULL AS job_attempt", "CAST(NULL AS bigint) AS job_attempt")
     .replace("NULL AS job_queued_at", "CAST(NULL AS bigint) AS job_queued_at")
@@ -60,8 +60,9 @@ fn postgres_alert_sql(sql: &str) -> String {
 }
 
 /// Rewrites `json_extract(payload_json, '$.x')` into the PostgreSQL extraction, typing the
-/// members the projection decoder reads as integers. A regex pass avoids depending on how the
-/// surrounding statement is split across `push` calls.
+/// members the projection decoder reads as integers. The projection stores the payload as `jsonb`,
+/// so each member is a lookup in the parsed document rather than a reparse of a text column. A
+/// regex pass avoids depending on how the surrounding statement is split across `push` calls.
 fn rewrite_json_members(sql: &str) -> String {
     const INT_MEMBERS: [&str; 8] = [
         "occurred_at",
@@ -87,9 +88,9 @@ fn rewrite_json_members(sql: &str) -> String {
             consumed += 1;
         }
         if INT_MEMBERS.contains(&member) {
-            out.push_str(&format!("(payload_json::jsonb ->> '{member}')::bigint"));
+            out.push_str(&format!("(payload_json ->> '{member}')::bigint"));
         } else {
-            out.push_str(&format!("(payload_json::jsonb ->> '{member}')"));
+            out.push_str(&format!("(payload_json ->> '{member}')"));
         }
         rest = &rest[consumed..];
     }
@@ -765,18 +766,17 @@ impl KeyStore {
     /// Grouping source for the projected alert events, restricted to the payload members the
     /// classification and the window keys read.
     ///
-    /// The projection stores its payload as text, so every `payload_json::jsonb` cast reparses the
-    /// document. The full projection above extracts 33 members, which meant 33 parses per event
-    /// and made the Groups count scan the whole retention window at seconds per thousand rows.
-    /// Parsing once and extracting the seven grouping members from that value keeps the read
-    /// proportional to the window instead of the member count.
+    /// The projection stores the payload as `jsonb`, so the seven grouping members are lookups in
+    /// the parsed document instead of a reparse of a text column per member. When the column held
+    /// text, the full projection above extracted 33 members, which meant 33 parses per event and
+    /// made the Groups count scan the whole retention window at seconds per thousand rows.
     ///
     /// The source CTE stays inline (`NOT MATERIALIZED`). Inlining is what lets PostgreSQL push the
     /// `occurred_at` window into the scan, where it becomes an index or bitmap condition;
     /// `MATERIALIZED` evaluates the CTE as a standalone subplan into a tuplestore first, so an
     /// unbounded caller materialised the entire table before the grouping ever looked at it, and a
-    /// bounded one still spilled its whole window to disk. The parse stays a single column of the
-    /// CTE, so inlining duplicates the extraction, not the parse.
+    /// bounded one still spilled its whole window to disk. Inlining duplicates the extraction, not
+    /// the parse: the document was parsed once when the row was written.
     fn push_projected_alert_groups_source_cte_any<'a>(
         query: &mut AlertSql<'a>,
         filters: AlertEventFilters<'a>,
@@ -785,7 +785,7 @@ impl KeyStore {
             r#"WITH alert_rows AS NOT MATERIALIZED (
                 SELECT row_sort_id,
                        occurred_at,
-                       payload_json::jsonb AS payload
+                       payload_json AS payload
                   FROM observability.dashboard_alert_projection_events
                  WHERE 1 = 1"#,
         );
@@ -1348,8 +1348,8 @@ impl KeyStore {
     }
 
     /// Rewrites the SQLite `json_extract(payload_json, '$.field')` projection for PostgreSQL.
-    /// The payload column is text on both engines, so the PostgreSQL form needs an explicit
-    /// `jsonb` cast; the SQLite statement itself stays untouched.
+    /// The projection stores the payload as `jsonb`, so the PostgreSQL form is a member lookup
+    /// with no text cast; the statement text itself stays untouched.
     pub(crate) fn alert_payload_projection_sql(sql: &str) -> String {
         let marker = "json_extract(payload_json, '$.";
         let mut out = String::with_capacity(sql.len());
@@ -1376,13 +1376,13 @@ impl KeyStore {
             if field == "counts_business_quota" {
                 // The payload stores this member as a JSON boolean; SQLite returns 1/0 while
                 // PostgreSQL would reject the text `true` for a bigint column.
-                out.push_str("(CASE WHEN (payload_json::jsonb ->> 'counts_business_quota') = 'true' THEN 1 ELSE 0 END)::bigint");
+                out.push_str("(CASE WHEN (payload_json ->> 'counts_business_quota') = 'true' THEN 1 ELSE 0 END)::bigint");
             } else if INT_MEMBERS.contains(&field) {
-                out.push_str("((payload_json::jsonb ->> '");
+                out.push_str("((payload_json ->> '");
                 out.push_str(field);
                 out.push_str("'))::bigint");
             } else {
-                out.push_str("(payload_json::jsonb ->> '");
+                out.push_str("(payload_json ->> '");
                 out.push_str(field);
                 out.push_str("')");
             }

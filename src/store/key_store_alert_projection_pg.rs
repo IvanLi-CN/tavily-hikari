@@ -571,7 +571,7 @@ impl KeyStore {
                 sqlx::query(
                     r#"INSERT INTO observability.admin_alert_canonical_group_overrides
                            (build_generation, source_kind, source_id, occurred_at, row_sort_id, payload_json)
-                       SELECT $1, source_kind, source_id, occurred_at, row_sort_id, payload_json
+                       SELECT $1, source_kind, source_id, occurred_at, row_sort_id, payload_json::text
                          FROM observability.dashboard_alert_projection_events
                         WHERE source_kind = $2 AND source_id = $3 AND projection_revision <= $4
                        ON CONFLICT DO NOTHING"#,
@@ -587,7 +587,7 @@ impl KeyStore {
                 r#"INSERT INTO observability.dashboard_alert_projection_events
                     (source_kind, source_id, occurred_at, row_sort_id, payload_json, projected_at,
                      projection_revision)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7)
+                   VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)
                    ON CONFLICT (source_kind, source_id) DO UPDATE SET
                      occurred_at = excluded.occurred_at,
                      row_sort_id = excluded.row_sort_id,

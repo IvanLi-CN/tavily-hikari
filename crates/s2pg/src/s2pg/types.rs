@@ -4,6 +4,11 @@
 //! `bigint`, REAL becomes `double precision`, TEXT becomes `text`, BLOB becomes `bytea` and
 //! NUMERIC becomes `numeric`. Time columns keep integer epoch values. Anything that cannot be
 //! represented exactly by the target column fails instead of being coerced silently.
+//!
+//! A `jsonb` target reads as TEXT, its only affinity-preserving SQLite class: the snapshot keeps
+//! the document as text, and a COPY into `jsonb` parses that text back into the same document.
+//! PostgreSQL never preserves the source spelling of a document, so `verify` compares `jsonb`
+//! columns through [`canonical_json_text`] instead of by bytes.
 
 use crate::decimal::Decimal;
 
@@ -71,6 +76,10 @@ impl ColumnKind {
             "bigint" | "integer" => Ok(Self::Integer),
             "double precision" => Ok(Self::Double),
             "text" => Ok(Self::Text),
+            // `jsonb` takes TEXT affinity rather than a kind of its own: `load` matches the target
+            // kind against the snapshot's TEXT kind, and only `verify` has to know that the two
+            // sides spell the same document differently.
+            "jsonb" => Ok(Self::Text),
             "bytea" => Ok(Self::Bytes),
             "numeric" => Ok(Self::Numeric),
             other => Err(format!(
@@ -169,6 +178,25 @@ pub fn format_float(value: f64) -> String {
     }
 }
 
+/// Renders JSON text in the one form both sides of a `jsonb` comparison can produce.
+///
+/// PostgreSQL does not store the source spelling of a document: `jsonb::text` re-renders it with
+/// `", "` and `": "` separators, keys ordered by length then bytes, and numbers in their numeric
+/// form. The snapshot still holds the original text, so comparing the two as bytes reports a
+/// difference that is not a data difference. Parsing and re-serialising both sides compares the
+/// documents instead of their spelling; duplicate keys collapse to the last value, as `jsonb`
+/// already does on input.
+///
+/// Numbers are compared through their `serde_json` rendering, so a document whose only difference
+/// is a number spelling `serde_json` normalises (`1e2` against `100`) still matches, while a
+/// genuinely different value does not.
+pub fn canonical_json_text(text: &str) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|err| {
+        format!("value is not valid JSON, so it cannot be compared as jsonb: {err}")
+    })?;
+    serde_json::to_string(&value).map_err(|err| format!("re-serialise a JSON value: {err}"))
+}
+
 fn escape_copy_text(value: &str) -> Result<String, String> {
     if value.contains('\0') {
         return Err("text value contains NUL, which PostgreSQL text cannot store".to_string());
@@ -201,7 +229,7 @@ fn render_bytea(value: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ColumnKind, SqlValue, copy_field};
+    use super::{ColumnKind, SqlValue, canonical_json_text, copy_field};
 
     #[test]
     fn maps_declared_sqlite_types() {
@@ -242,7 +270,11 @@ mod tests {
             ColumnKind::from_pg_data_type("bytea").unwrap(),
             ColumnKind::Bytes
         );
-        assert!(ColumnKind::from_pg_data_type("jsonb").is_err());
+        assert_eq!(
+            ColumnKind::from_pg_data_type("jsonb").unwrap(),
+            ColumnKind::Text,
+            "jsonb keeps TEXT affinity: the snapshot stores the document as text"
+        );
         assert!(ColumnKind::from_pg_data_type("real").is_err());
         assert!(ColumnKind::from_pg_data_type("character varying").is_err());
         assert!(ColumnKind::from_pg_data_type("character").is_err());
@@ -258,6 +290,24 @@ mod tests {
         assert!(copy_field(ColumnKind::Text, &bytes).is_err());
         let too_large = SqlValue::Integer(9_007_199_254_740_993);
         assert!(copy_field(ColumnKind::Double, &too_large).is_err());
+    }
+
+    #[test]
+    fn canonical_json_text_ignores_spelling() {
+        // PostgreSQL re-renders what it stores, so the same document reaches verify spelled
+        // differently on the two sides; both go through this form before they are compared.
+        let snapshot = r#"{"b" : 1,   "a": [2, 3], "c": {"z": null, "y": true}}"#;
+        let target = r#"{"a": [2, 3], "b": 1, "c": {"y": true, "z": null}}"#;
+        assert_eq!(
+            canonical_json_text(snapshot).unwrap(),
+            canonical_json_text(target).unwrap()
+        );
+        assert_ne!(
+            canonical_json_text(snapshot).unwrap(),
+            canonical_json_text(r#"{"a": [2, 4], "b": 1, "c": {"y": true, "z": null}}"#).unwrap()
+        );
+        let error = canonical_json_text("not json").unwrap_err();
+        assert!(error.contains("not valid JSON"), "{error}");
     }
 
     #[test]
