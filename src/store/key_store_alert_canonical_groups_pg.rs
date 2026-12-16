@@ -32,7 +32,10 @@ impl KeyStore {
                       build_partition_finalize_fragment_position,
                       build_next_position,
                       payload_read_generation, payload_read_position,
-                      payload_read_chunk_position, payload_read_json
+                      payload_read_chunk_position, payload_read_json,
+                      (SELECT revision
+                           FROM observability.dashboard_alert_projection_revision_state
+                          WHERE singleton = 1) AS live_projection_revision
                  FROM observability.admin_alert_canonical_groups_state
                 WHERE singleton = 1"#,
         )
@@ -80,6 +83,7 @@ impl KeyStore {
             payload_read_position: row.try_get("payload_read_position")?,
             payload_read_chunk_position: row.try_get("payload_read_chunk_position")?,
             payload_read_json: row.try_get("payload_read_json")?,
+            live_projection_revision: row.try_get("live_projection_revision")?,
         })
     }
 

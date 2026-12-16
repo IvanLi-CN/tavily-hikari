@@ -137,11 +137,52 @@ pub(crate) struct AdminAlertsCanonicalSnapshot {
     pub(crate) source_fence: (i64, i64),
 }
 
+/// What the warm slot does with the canonical Groups snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdminAlertsCanonicalSlotAction {
+    /// The published snapshot already covers the projection, so the slot serves
+    /// it without staging a build, copying events, or aggregating groups.
+    ServePublished,
+    /// The projection wrote rows the published snapshot does not cover.
+    StartBuild,
+    /// A staged build owns the slot and resumes regardless of the live fence.
+    ResumeBuild,
+}
+
+/// Decides the warm slot action for the canonical Groups snapshot.
+///
+/// The published snapshot is fenced by the projection revision its build
+/// captured: every copied row has a projection revision at or below that bound.
+/// A projection slice that only advances a source cursor writes no row and does
+/// not bump the revision, so the bound still covers every projected row and the
+/// snapshot stays current. The per-source generation counters are a projection
+/// progress fence instead: they also advance for those cursor-only slices, so
+/// comparing them rebuilds a full generation that cannot differ from the
+/// published one.
+pub(crate) fn admin_alert_canonical_groups_slot_action(
+    build_generation: i64,
+    active_generation: i64,
+    published_projection_revision: i64,
+    live_projection_revision: i64,
+    resume_active: bool,
+) -> AdminAlertsCanonicalSlotAction {
+    if build_generation > 0 {
+        return AdminAlertsCanonicalSlotAction::ResumeBuild;
+    }
+    if active_generation > 0
+        && (resume_active || published_projection_revision == live_projection_revision)
+    {
+        return AdminAlertsCanonicalSlotAction::ServePublished;
+    }
+    AdminAlertsCanonicalSlotAction::StartBuild
+}
+
 #[derive(Debug, Clone)]
 struct AdminAlertCanonicalGroupsState {
     active_generation: i64,
     active_projection_revision: i64,
     active_source_fence: (i64, i64),
+    live_projection_revision: i64,
     build_generation: i64,
     build_projection_revision: i64,
     build_source_fence: (i64, i64),
@@ -180,6 +221,7 @@ impl KeyStore {
     ) -> Result<(PaginatedAlertGroups, AdminAlertsCanonicalSnapshot), ProxyError> {
         self.admin_alert_canonical_groups_page_for_warm_with_resume(false)
             .await
+            .map(|(groups, snapshot, _)| (groups, snapshot))
     }
 
     /// Advances the canonical Groups build for one warm attempt.
@@ -188,10 +230,14 @@ impl KeyStore {
     /// publishes after the projection advanced keeps its captured fence; the
     /// caller must still receive its model so the triple can be published as
     /// stale. Without the flag the next attempt starts a fresh build instead.
+    ///
+    /// Returns the served model, its snapshot, and whether the slot served a
+    /// published snapshot whose source fence had not advanced. Such a slot stages
+    /// no build: it writes no build state and copies no events.
     pub(crate) async fn admin_alert_canonical_groups_page_for_warm_with_resume(
         &self,
         resume_active: bool,
-    ) -> Result<(PaginatedAlertGroups, AdminAlertsCanonicalSnapshot), ProxyError> {
+    ) -> Result<(PaginatedAlertGroups, AdminAlertsCanonicalSnapshot, bool), ProxyError> {
         let state = self.load_admin_alert_canonical_groups_state().await?;
         // Builds created before the time-keyset cursor existed have a rowid-only
         // cursor and cannot be resumed safely with the new ordering. Discard
@@ -209,21 +255,25 @@ impl KeyStore {
                 reason: "groups_legacy_cursor_reset".to_string(),
             });
         }
-        // Only a published generation needs the live fence; a staged build keeps the
-        // fence it captured, so one state load serves the whole slice.
-        if state.build_generation == 0 && state.active_generation > 0 {
-            let current_fence = self.admin_alerts_canonical_warm_projection_fence().await?;
-            if resume_active || state.active_source_fence == current_fence {
-                let snapshot = AdminAlertsCanonicalSnapshot {
-                    build_generation: state.active_generation,
-                    projection_revision: state.active_projection_revision,
-                    source_fence: state.active_source_fence,
-                };
-                return self
-                    .read_admin_alert_canonical_groups_model(snapshot)
-                    .await
-                    .map(|groups| (groups, snapshot));
-            }
+        // Only a published generation is compared with the live fence; a staged build
+        // keeps the fence it captured, so one state load serves the whole slice.
+        if admin_alert_canonical_groups_slot_action(
+            state.build_generation,
+            state.active_generation,
+            state.active_projection_revision,
+            state.live_projection_revision,
+            resume_active,
+        ) == AdminAlertsCanonicalSlotAction::ServePublished
+        {
+            let snapshot = AdminAlertsCanonicalSnapshot {
+                build_generation: state.active_generation,
+                projection_revision: state.active_projection_revision,
+                source_fence: state.active_source_fence,
+            };
+            let groups = self
+                .read_admin_alert_canonical_groups_model(snapshot)
+                .await?;
+            return Ok((groups, snapshot, !resume_active));
         }
 
         // A staged snapshot keeps the fence captured when the build started. The
@@ -271,9 +321,10 @@ impl KeyStore {
             projection_revision: state.active_projection_revision,
             source_fence: state.active_source_fence,
         };
-        self.read_admin_alert_canonical_groups_model(published)
-            .await
-            .map(|groups| (groups, published))
+        let groups = self
+            .read_admin_alert_canonical_groups_model(published)
+            .await?;
+        Ok((groups, published, false))
     }
 
     async fn load_admin_alert_canonical_groups_state(

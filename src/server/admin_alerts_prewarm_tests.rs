@@ -71,6 +71,31 @@ fn admin_alerts_prewarm_backoff_is_bounded_and_recovers() {
 }
 
 #[test]
+fn admin_alerts_prewarm_unchanged_fence_backs_off_to_the_slot_interval() {
+    let mut cache = DashboardOverviewCacheState::default();
+    let now = tokio::time::Instant::now();
+
+    for expected_secs in [5, 10, 20, 40, 60, 60] {
+        assert_eq!(
+            cache.defer_admin_alerts_prewarm_unchanged_fence(now),
+            std::time::Duration::from_secs(expected_secs)
+        );
+    }
+    assert_eq!(
+        cache.admin_alerts_prewarm_not_before,
+        Some(now + std::time::Duration::from_secs(60)),
+        "an idle projection must poll the source fence at most once per slot interval"
+    );
+
+    cache.record_admin_alerts_prewarm_build_progress();
+    assert_eq!(
+        cache.defer_admin_alerts_prewarm_unchanged_fence(now),
+        std::time::Duration::from_secs(5),
+        "a slot that advanced a build restores the fast probe"
+    );
+}
+
+#[test]
 fn initial_admin_alerts_prewarm_defer_keeps_the_worker_retryable() {
     let mut cache = DashboardOverviewCacheState::default();
     let now = tokio::time::Instant::now();

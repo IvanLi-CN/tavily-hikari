@@ -99,6 +99,7 @@ struct DashboardOverviewCacheState {
     admin_alerts_prewarm_owner: u64,
     admin_alerts_prewarm_not_before: Option<tokio::time::Instant>,
     admin_alerts_prewarm_defers: u8,
+    admin_alerts_prewarm_unchanged_fence_streak: u8,
     admin_alerts_prewarm_last_progress_at: Option<tokio::time::Instant>,
     admin_alerts_groups_reclaimer_in_flight: bool,
     admin_alerts_groups_reclaimer_owner: u64,
@@ -146,6 +147,7 @@ impl Default for DashboardOverviewCacheState {
             admin_alerts_prewarm_owner: 0,
             admin_alerts_prewarm_not_before: None,
             admin_alerts_prewarm_defers: 0,
+            admin_alerts_prewarm_unchanged_fence_streak: 0,
             admin_alerts_prewarm_last_progress_at: None,
             admin_alerts_groups_reclaimer_in_flight: false,
             admin_alerts_groups_reclaimer_owner: 0,
@@ -181,6 +183,22 @@ const ADMIN_ALERTS_CACHE_TTL: std::time::Duration = std::time::Duration::from_se
 const ADMIN_ALERTS_PREWARM_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const ADMIN_ALERTS_PREWARM_LIVENESS_AFTER: std::time::Duration =
     std::time::Duration::from_secs(120);
+
+/// First delay before the next canonical Alerts slot after one that served a
+/// published snapshot with an unchanged source fence.
+const ADMIN_ALERTS_PREWARM_UNCHANGED_FENCE_BASE: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Delay before the next canonical Alerts slot after `streak` consecutive slots
+/// served a published snapshot with an unchanged source fence. The delay doubles
+/// per slot up to `ADMIN_ALERTS_PREWARM_MIN_INTERVAL`, so a freshly published
+/// triple is re-checked soon while an idle projection costs one state read per
+/// interval.
+fn admin_alerts_prewarm_unchanged_fence_delay(streak: u8) -> std::time::Duration {
+    let doublings = streak.saturating_sub(1).min(4);
+    (ADMIN_ALERTS_PREWARM_UNCHANGED_FENCE_BASE * (1_u32 << doublings))
+        .min(ADMIN_ALERTS_PREWARM_MIN_INTERVAL)
+}
 
 async fn wait_for_admin_alerts_shutdown_or(
     cache: &Arc<Mutex<DashboardOverviewCacheState>>,
@@ -346,6 +364,27 @@ impl DashboardOverviewCacheState {
         };
         self.admin_alerts_prewarm_not_before = Some(now + delay);
         delay
+    }
+
+    /// Delays the next slot after it served a published snapshot whose source
+    /// fence had not advanced, so consecutive no-op slots back off to
+    /// `ADMIN_ALERTS_PREWARM_MIN_INTERVAL` instead of rebuilding a generation that
+    /// cannot differ from the published one.
+    fn defer_admin_alerts_prewarm_unchanged_fence(
+        &mut self,
+        now: tokio::time::Instant,
+    ) -> std::time::Duration {
+        self.admin_alerts_prewarm_unchanged_fence_streak = self
+            .admin_alerts_prewarm_unchanged_fence_streak
+            .saturating_add(1);
+        let delay =
+            admin_alerts_prewarm_unchanged_fence_delay(self.admin_alerts_prewarm_unchanged_fence_streak);
+        self.admin_alerts_prewarm_not_before = Some(now + delay);
+        delay
+    }
+
+    fn record_admin_alerts_prewarm_build_progress(&mut self) {
+        self.admin_alerts_prewarm_unchanged_fence_streak = 0;
     }
 
     fn admin_alerts_prewarm_liveness_due(&self, now: tokio::time::Instant) -> bool {
@@ -865,6 +904,7 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                 Some(generation) => generation,
                 None => current_admin_alerts_generation(state.as_ref()).await,
             };
+            let mut source_fence_current = false;
             let result = async {
                 if liveness_slot {
                     state
@@ -884,8 +924,14 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                         .proxy
                         .finish_admin_alerts_cache_warm_liveness_stage();
                 }
-                let (groups, build_generation, recent_generation, history_generation) =
-                    groups_result?;
+                let slot = groups_result?;
+                source_fence_current = slot.source_fence_current;
+                let (groups, build_generation, recent_generation, history_generation) = (
+                    slot.groups,
+                    slot.build_generation,
+                    slot.source_fence.0,
+                    slot.source_fence.1,
+                );
                 cache
                     .lock()
                     .await
@@ -999,6 +1045,16 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                         event = "alerts_canonical_warm_published",
                         "published canonical administrator Alerts cache"
                     );
+                    {
+                        let mut cache_state = cache.lock().await;
+                        if source_fence_current {
+                            cache_state.defer_admin_alerts_prewarm_unchanged_fence(
+                                tokio::time::Instant::now(),
+                            );
+                        } else {
+                            cache_state.record_admin_alerts_prewarm_build_progress();
+                        }
+                    }
                     spawn_admin_alerts_canonical_groups_reclaimer(state.clone()).await;
                     break;
                 }
@@ -1014,10 +1070,11 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
                     // immediately: the liveness pause below exists for *deferred*
                     // attempts, and idling here spent most of the wall clock on a
                     // staged canonical build (2 s of copy per 5 s of pause).
-                    cache
-                        .lock()
-                        .await
-                        .record_admin_alerts_prewarm_slice(tokio::time::Instant::now());
+                    {
+                        let mut cache_state = cache.lock().await;
+                        cache_state.record_admin_alerts_prewarm_slice(tokio::time::Instant::now());
+                        cache_state.record_admin_alerts_prewarm_build_progress();
+                    }
                     snapshot_cache_generation.get_or_insert(generation);
                     if liveness_slot {
                         state
@@ -1107,15 +1164,7 @@ pub(crate) async fn prewarm_admin_alerts(state: Arc<AppState>) {
 async fn admin_alerts_canonical_groups_for_warm(
     state: &AppState,
     resume_active: bool,
-) -> Result<
-    (
-        PaginatedAlertGroups,
-        i64,
-        i64,
-        i64,
-    ),
-    tavily_hikari::ProxyError,
-> {
+) -> Result<tavily_hikari::AdminAlertsCanonicalGroupsSlot, tavily_hikari::ProxyError> {
     let cache = dashboard_overview_cache_for_state(state);
     let owner = {
         let mut cache_state = cache.lock().await;
