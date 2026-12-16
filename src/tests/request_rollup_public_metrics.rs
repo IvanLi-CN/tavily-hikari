@@ -856,3 +856,100 @@ async fn admitted_flush_drains_followup_batches_before_reporting_fresh() {
     let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
 }
+
+async fn seed_visible_request_log(
+    proxy: &TavilyProxy,
+    created_at: i64,
+    result_status: &str,
+    visibility: &str,
+) {
+    sqlx::query(
+        r#"
+        INSERT INTO request_logs (method, path, result_status, visibility, created_at)
+        VALUES ('GET', '/api/tavily/search', $1, $2, $3)
+        "#,
+    )
+    .bind(result_status)
+    .bind(visibility)
+    .bind(created_at)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("insert retained request log");
+}
+
+/// The retained-window success count feeds every partially covered dashboard window, so its
+/// result must not depend on how the aggregate is spelled. The empty, all-success and mixed
+/// windows are pinned against the same visibility and created_at bounds the covering index is
+/// built for.
+#[tokio::test]
+async fn visible_request_log_success_count_matches_the_window_predicate() {
+    let db_path = temp_db_path("visible-request-log-success-window");
+    let db_str = db_path.to_string_lossy().to_string();
+    let proxy = public_metrics_proxy(&db_str, "tvly-visible-success-window").await;
+    let now = proxy.backend_time().now_ts();
+    let start = now.saturating_sub(300);
+    let end = now.saturating_add(60);
+
+    let empty_window = proxy
+        .key_store
+        .fetch_visible_request_log_success_count_for_test(start, end)
+        .await
+        .expect("count an empty window");
+    assert_eq!(
+        empty_window, 0,
+        "an empty window returns the COALESCE default instead of a null sum"
+    );
+
+    seed_visible_request_log(
+        &proxy,
+        start,
+        OUTCOME_SUCCESS,
+        REQUEST_LOG_VISIBILITY_VISIBLE,
+    )
+    .await;
+    seed_visible_request_log(
+        &proxy,
+        now.saturating_sub(120),
+        OUTCOME_SUCCESS,
+        REQUEST_LOG_VISIBILITY_VISIBLE,
+    )
+    .await;
+    let all_success = proxy
+        .key_store
+        .fetch_visible_request_log_success_count_for_test(start, end)
+        .await
+        .expect("count an all-success window");
+    assert_eq!(
+        all_success, 2,
+        "the window start is inclusive and every counted log succeeded"
+    );
+
+    seed_visible_request_log(
+        &proxy,
+        now.saturating_sub(60),
+        OUTCOME_ERROR,
+        REQUEST_LOG_VISIBILITY_VISIBLE,
+    )
+    .await;
+    seed_visible_request_log(
+        &proxy,
+        now.saturating_sub(30),
+        OUTCOME_SUCCESS,
+        REQUEST_LOG_VISIBILITY_SUPPRESSED_RETRY_SHADOW,
+    )
+    .await;
+    seed_visible_request_log(&proxy, end, OUTCOME_SUCCESS, REQUEST_LOG_VISIBILITY_VISIBLE).await;
+    let mixed = proxy
+        .key_store
+        .fetch_visible_request_log_success_count_for_test(start, end)
+        .await
+        .expect("count a mixed window");
+    assert_eq!(
+        mixed, 2,
+        "the window end is exclusive and only visible successes count"
+    );
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+}
