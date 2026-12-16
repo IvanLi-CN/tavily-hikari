@@ -1222,3 +1222,206 @@ async fn admin_alerts_canonical_build_advances_through_a_retention_prune() {
 
     let _ = std::fs::remove_file(db_path);
 }
+
+#[tokio::test]
+async fn admin_alerts_warm_slot_drives_a_staged_build_without_idling() {
+    let db_path = temp_db_path("admin-alerts-canonical-warm-continuous");
+    let db_str = db_path.to_string_lossy().to_string();
+    let proxy = TavilyProxy::with_endpoint(
+        vec!["tvly-admin-alerts-canonical-warm-continuous".to_string()],
+        DEFAULT_UPSTREAM,
+        &db_str,
+    )
+    .await
+    .expect("proxy created");
+    let pool = connect_test_pool(&db_str).await;
+    let now = chrono::Utc::now().timestamp();
+    // Enough staged partitions that the build cannot finish inside one warm slot.
+    const PARTITIONS: i64 = 600;
+    let source_fence = proxy
+        .admin_alerts_canonical_warm_projection_fence()
+        .await
+        .expect("read source fence");
+    sqlx::query(
+        r#"UPDATE observability.admin_alert_canonical_groups_state
+              SET active_generation = 1, active_row_count = 3, active_projection_revision = 1,
+                  build_generation = 2, build_projection_revision = 1,
+                  build_source_recent_generation = $1, build_source_history_generation = $2,
+                  build_phase = 'aggregating', build_partition_key = '',
+                  build_partition_after_key = '',
+                  build_partition_cursor_occurred_at = -9223372036854775808,
+                  build_partition_cursor_row_sort_id = '',
+                  build_partition_events_json = '[]',
+                  build_partition_source_complete = 0,
+                  build_partition_fragment_next_position = 1,
+                  build_partition_finalize_fragment_position = 1,
+                  build_next_position = 1
+            WHERE singleton = 1"#,
+    )
+    .bind(source_fence.0)
+    .bind(source_fence.1)
+    .execute(&pool)
+    .await
+    .expect("seed a staged canonical build");
+    sqlx::query(
+        r#"INSERT INTO observability.admin_alert_canonical_groups
+               (build_generation, position, last_seen, total_count, alert_type, group_id,
+                payload_json)
+           SELECT 1, g, $1, 1, 'upstream_error', 'served-' || g, ''
+             FROM generate_series(1, 3) AS g"#,
+    )
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("seed the served generation");
+
+    let mut source_ids = Vec::with_capacity(PARTITIONS as usize);
+    let mut occurred_ats = Vec::with_capacity(PARTITIONS as usize);
+    let mut row_sort_ids = Vec::with_capacity(PARTITIONS as usize);
+    let mut partition_keys = Vec::with_capacity(PARTITIONS as usize);
+    let mut payloads = Vec::with_capacity(PARTITIONS as usize);
+    for index in 0..PARTITIONS {
+        let source_id = format!("warm-continuous-source-{index:04}");
+        let row_sort_id = format!("atl:warm-continuous-{index:04}");
+        let token_id = format!("warm-continuous-token-{index:04}");
+        let occurred_at = now + index;
+        partition_keys.push(format!("upstream_error:token:{token_id}:mcp_call"));
+        payloads.push(
+            serde_json::json!({
+                "source_kind": "auth_token_log",
+                "source_id": source_id,
+                "row_sort_id": row_sort_id,
+                "alert_type": "upstream_error",
+                "occurred_at": occurred_at,
+                "token_id": token_id,
+                "key_id": null,
+                "request_log_id": null,
+                "method": "POST",
+                "path": "/mcp",
+                "query": null,
+                "request_kind_key": "mcp_call",
+                "request_kind_label": "MCP call",
+                "request_kind_detail": "POST /mcp",
+                "result_status": "error",
+                "failure_kind": "other",
+                "error_message": "HTTP 500",
+                "counts_business_quota": false,
+                "user_id": null,
+                "user_display_name": null,
+                "user_username": null,
+                "reason_code": null,
+                "reason_summary": null,
+                "reason_detail": null,
+                "job_id": null,
+                "job_type": null,
+                "job_trigger_source": null,
+                "job_status": null,
+                "job_attempt": null,
+                "job_message": null,
+                "job_queued_at": null,
+                "job_started_at": null,
+                "job_finished_at": null
+            })
+            .to_string(),
+        );
+        source_ids.push(source_id);
+        occurred_ats.push(occurred_at);
+        row_sort_ids.push(row_sort_id);
+    }
+    sqlx::query(
+        r#"INSERT INTO observability.admin_alert_canonical_group_events
+               (build_generation, source_kind, source_id, occurred_at, row_sort_id,
+                partition_key, payload_json)
+           SELECT 2, 'auth_token_log', seeded.source_id, seeded.occurred_at,
+                  seeded.row_sort_id, seeded.partition_key, seeded.payload_json
+             FROM UNNEST($1::text[], $2::bigint[], $3::text[], $4::text[], $5::text[])
+                  AS seeded(source_id, occurred_at, row_sort_id, partition_key, payload_json)"#,
+    )
+    .bind(&source_ids)
+    .bind(&occurred_ats)
+    .bind(&row_sort_ids)
+    .bind(&partition_keys)
+    .bind(&payloads)
+    .execute(&pool)
+    .await
+    .expect("seed one staged partition per source row");
+
+    let state = Arc::new(AppState {
+        proxy,
+        static_dir: None,
+        forward_auth: ForwardAuthConfig::new(None, None, None, None),
+        forward_auth_enabled: false,
+        builtin_admin: BuiltinAdminAuth::new(false, None, None),
+        admin_passkey: AdminPasskeyOptions::disabled(),
+        linuxdo_oauth: LinuxDoOAuthOptions::disabled(),
+        linuxdo_credit: LinuxDoCreditOptions::disabled(),
+        node_id: "canonical-warm-continuous".to_string(),
+        dev_open_admin: false,
+        usage_base: "http://127.0.0.1:58088".to_string(),
+        api_key_ip_geo_origin: "https://api.country.is".to_string(),
+        dashboard_overview_cache: new_dashboard_overview_cache(),
+        remote_attempt_admission: new_remote_attempt_admission(),
+    });
+    // An aged generation is what production runs: the warm loop takes a
+    // liveness slot for every staged build slot, which is the state the removed
+    // inter-slot pause used to idle in.
+    age_admin_alerts_prewarm_progress_for_test(state.as_ref(), std::time::Duration::from_secs(130))
+        .await;
+    prewarm_admin_alerts(state.clone()).await;
+
+    // The controller owns the build, so watch what a reader sees: the staged
+    // generation must keep being served, and the replacement must not stall
+    // between slots. A slot that passed its budget and then idled would show up
+    // as a multi-second gap without a published group.
+    let started = tokio::time::Instant::now();
+    let mut last_progress_at = started;
+    let mut longest_stall = std::time::Duration::ZERO;
+    let mut staged_groups = 0_i64;
+    let published = loop {
+        let (build_generation, active_generation, active_row_count, next_position): (
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT build_generation, active_generation, active_row_count, build_next_position \
+               FROM observability.admin_alert_canonical_groups_state WHERE singleton = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the canonical build state");
+        let observed_at = tokio::time::Instant::now();
+        if build_generation == 0 && active_generation == 2 {
+            break active_row_count;
+        }
+        assert_eq!(
+            (active_generation, active_row_count),
+            (1, 3),
+            "the served generation must keep answering reads while the replacement stages"
+        );
+        if next_position > staged_groups {
+            staged_groups = next_position;
+            last_progress_at = observed_at;
+        } else {
+            longest_stall = longest_stall.max(observed_at.duration_since(last_progress_at));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(120),
+            "the staged canonical build did not publish within 120 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        published, PARTITIONS,
+        "every staged partition publishes in the swapped generation"
+    );
+    assert!(
+        longest_stall < std::time::Duration::from_secs(3),
+        "a warm controller slot must keep driving a staged build; the longest gap without a \
+         published group was {longest_stall:?}"
+    );
+
+    stop_admin_alerts_prewarm_for_test(state.as_ref()).await;
+    let _ = std::fs::remove_file(db_path);
+}
+
