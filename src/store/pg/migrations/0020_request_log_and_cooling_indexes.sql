@@ -19,6 +19,12 @@
 -- aggregate visited the heap for every log in the window. Including them makes the whole window
 -- read index-only.
 --
+-- `visibility` leads rather than `created_at`. Both are index conditions, but a bare
+-- `(created_at)` index is also a valid access path for the created_at-ordered GC existence
+-- probes (`ORDER BY created_at DESC, id DESC`), and PostgreSQL then prefers it and pays an
+-- incremental sort on `id` where `idx_request_logs_time` already delivers that order. Leading
+-- with the equality keeps this index out of competition with the ordered walk.
+--
 -- A separate index rather than extra `INCLUDE` columns on `idx_request_logs_visibility_time`:
 -- widening that one means dropping and rebuilding a live index non-concurrently on the highest
 -- insert-rate table. A new index leaves the existing shapes untouched and can be pre-built with
@@ -36,5 +42,5 @@ CREATE INDEX IF NOT EXISTS idx_backoffs_cooling_cover
     ON core.api_key_transient_backoffs (scope, cooldown_until, key_id);
 
 CREATE INDEX IF NOT EXISTS idx_request_logs_success_cover
-    ON observability.request_logs (created_at)
-    INCLUDE (visibility, result_status);
+    ON observability.request_logs (visibility, created_at)
+    INCLUDE (result_status);
