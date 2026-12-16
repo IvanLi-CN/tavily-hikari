@@ -9,6 +9,12 @@
 //! `0020_request_log_and_cooling_indexes.sql` does the same for the two aggregates the hot read
 //! paths re-run on every tick: the retained success window and the research drain wake.
 //!
+//! `0021_usage_materialization_probe_index.sql` does the same for the pending-projection
+//! sweep: `control.core_usage_events` had no index leading on `received_at`, so the probe
+//! read the whole retry window from the heap and hash anti-joined every materialization
+//! marker. The index gives the range predicate an access path and the plan a tiebreaker for
+//! its ORDER BY.
+//!
 //! The query results themselves are covered by their behavior tests. This module pins the index
 //! shapes that keep them cheap, because a reordered or non-covering index still returns correct
 //! rows while putting the heap fetch back on every matched row.
@@ -36,6 +42,10 @@ const EXPECTED_INDEXES: &[(&str, &str)] = &[
     (
         "core.idx_backoffs_cooling_cover",
         "(scope, cooldown_until, key_id)",
+    ),
+    (
+        "control.core_usage_events_received_idx",
+        "(received_at, event_id)",
     ),
 ];
 

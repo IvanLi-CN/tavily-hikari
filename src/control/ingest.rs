@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
@@ -36,6 +36,28 @@ const PENDING_RETRY_BATCH: usize = 16;
 
 /// Pending events older than this are retained but no longer retried.
 const PENDING_RETRY_WINDOW_SECS: i64 = 24 * 60 * 60;
+
+/// Window of the sweep that runs after an accepted batch.
+///
+/// The clip is what keeps the sweep off the inbox history: an event the batch path could not
+/// project is retried while it is still fresh, and anything older is left to the deep sweep.
+/// The lag is fixed rather than a moving watermark because `received_at` is stamped before
+/// the ingest transaction commits, so a row that commits late can carry a stamp below a
+/// point another connection already observed.
+const PENDING_SWEEP_CLIP_SECS: i64 = 5 * 60;
+
+/// Minimum spacing between two clipped sweeps.
+///
+/// Every accepted batch asks for a sweep, but the request is served only when this backstop
+/// elapsed. A sweep that filled its batch keeps the next request immediate, so an active
+/// backlog drains back to back and only idle polling is throttled.
+const PENDING_SWEEP_MIN_INTERVAL_SECS: i64 = 60;
+
+/// Interval of the sweep that re-reads the whole retry window.
+///
+/// Only this one carries the events that outlived the clip, so it stays infrequent: the
+/// window is the full retention span and reading it costs a scan of every retained event.
+const PENDING_DEEP_SWEEP_INTERVAL_SECS: i64 = 10 * 60;
 
 /// Result of the materialization step after the durable commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,14 +95,67 @@ impl UsageMaterializer for DeferredMaterializer {
     }
 }
 
+/// Bounded pending-projection sweep state.
+#[derive(Default)]
+struct PendingSweep {
+    /// Wall clock of the last served sweep.
+    last_at: Option<i64>,
+    /// Wall clock of the last full-window sweep.
+    last_deep_at: Option<i64>,
+    /// Floor of the window the previous sweep was draining. Kept while that sweep filled its
+    /// batch with progress, so the rest of a backlog drains in the window the unapplied events
+    /// actually live in: the clip never reaches them, and a recomputed deep window slides its
+    /// lower bound past the oldest of them on every pass.
+    drain_floor: Option<i64>,
+}
+
+impl PendingSweep {
+    /// Serves one sweep request and returns the `received_at` floor to scan from.
+    fn begin(&mut self, now: i64) -> Option<i64> {
+        let deep = self
+            .last_deep_at
+            .is_none_or(|last| now - last >= PENDING_DEEP_SWEEP_INTERVAL_SECS);
+        let due = self.drain_floor.is_some()
+            || self
+                .last_at
+                .is_none_or(|last| now - last >= PENDING_SWEEP_MIN_INTERVAL_SECS);
+        if !deep && !due {
+            return None;
+        }
+        self.last_at = Some(now);
+        if deep {
+            self.last_deep_at = Some(now);
+            self.drain_floor = None;
+            return Some(now - PENDING_RETRY_WINDOW_SECS);
+        }
+        self.drain_floor
+            .take()
+            .or(Some(now - PENDING_SWEEP_CLIP_SECS))
+    }
+
+    /// Feeds one sweep result back: a full batch with progress keeps the next request
+    /// immediate.
+    ///
+    /// A full batch only stays immediate while the sweep makes progress. A batch of rows
+    /// that all defer again would otherwise be re-read on every accepted batch without
+    /// ever leaving the head of the window, so it falls back to the backstop interval.
+    fn finish(&mut self, fetched: usize, applied: usize, floor: i64) {
+        self.drain_floor = (fetched >= PENDING_RETRY_BATCH && applied > 0).then_some(floor);
+    }
+}
+
 /// Projects usage events into the PostgreSQL business tables.
 pub(crate) struct PostgresMaterializer {
     store: Arc<KeyStore>,
+    pending_sweep: Mutex<PendingSweep>,
 }
 
 impl PostgresMaterializer {
     pub(crate) fn new(store: Arc<KeyStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            pending_sweep: Mutex::new(PendingSweep::default()),
+        }
     }
 
     async fn materialize_event(
@@ -400,10 +475,20 @@ impl PostgresMaterializer {
 
     /// Retries a bounded slice of events that were durable but not projected yet.
     async fn sweep_pending(&self, report: &mut MaterializeReport) {
-        let cutoff = self.store.backend_time.now_ts() - PENDING_RETRY_WINDOW_SECS;
+        let now = self.store.backend_time.now_ts();
+        let scan_from = {
+            let mut sweep = self
+                .pending_sweep
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            sweep.begin(now)
+        };
+        let Some(scan_from) = scan_from else {
+            return;
+        };
         let rows = match self
             .store
-            .pending_usage_events(PENDING_RETRY_BATCH, cutoff)
+            .pending_usage_events(PENDING_RETRY_BATCH, scan_from)
             .await
         {
             Ok(rows) => rows,
@@ -417,6 +502,8 @@ impl PostgresMaterializer {
                 return;
             }
         };
+        let fetched = rows.len();
+        let mut applied = 0_usize;
         for (event_id, batch_id, kind, payload) in rows {
             let event = match serde_json::from_value::<UsageEvent>(payload) {
                 Ok(event) => event,
@@ -433,7 +520,10 @@ impl PostgresMaterializer {
                 }
             };
             match self.materialize_event(&batch_id, &event).await {
-                Ok(MaterializeOutcome::Applied) => report.materialized += 1,
+                Ok(MaterializeOutcome::Applied) => {
+                    report.materialized += 1;
+                    applied += 1;
+                }
                 Ok(MaterializeOutcome::AlreadyApplied) => {}
                 Ok(MaterializeOutcome::Pending(_)) => report.deferred += 1,
                 Err(error) => {
@@ -449,6 +539,11 @@ impl PostgresMaterializer {
                 }
             }
         }
+        let mut sweep = self
+            .pending_sweep
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        sweep.finish(fetched, applied, scan_from);
     }
 }
 
@@ -1041,6 +1136,90 @@ mod tests {
         .await
         .expect("request logs");
         assert_eq!(logs, 0, "debt is not a request log");
+    }
+
+    #[test]
+    fn pending_sweep_throttles_idle_requests_and_drains_a_backlog() {
+        let mut sweep = PendingSweep::default();
+        let start = 1_800_000_000_i64;
+        assert_eq!(
+            sweep.begin(start),
+            Some(start - PENDING_RETRY_WINDOW_SECS),
+            "the first request after startup covers the whole retry window"
+        );
+        sweep.finish(0, 0, start - PENDING_RETRY_WINDOW_SECS);
+        assert_eq!(
+            sweep.begin(start + PENDING_SWEEP_MIN_INTERVAL_SECS - 1),
+            None,
+            "an empty sweep holds the next request back to the backstop"
+        );
+        assert_eq!(
+            sweep.begin(start + PENDING_SWEEP_MIN_INTERVAL_SECS),
+            Some(start + PENDING_SWEEP_MIN_INTERVAL_SECS - PENDING_SWEEP_CLIP_SECS),
+            "the served request clips the scan to the fresh window"
+        );
+        sweep.finish(
+            PENDING_RETRY_BATCH,
+            1,
+            start + PENDING_SWEEP_MIN_INTERVAL_SECS - PENDING_SWEEP_CLIP_SECS,
+        );
+        assert!(
+            sweep
+                .begin(start + PENDING_SWEEP_MIN_INTERVAL_SECS + 1)
+                .is_some(),
+            "a full batch drains back to back"
+        );
+    }
+
+    #[test]
+    fn pending_sweep_backs_off_when_a_full_batch_makes_no_progress() {
+        let mut sweep = PendingSweep::default();
+        let start = 1_800_000_000_i64;
+        assert!(sweep.begin(start).is_some());
+        sweep.finish(PENDING_RETRY_BATCH, 0, start - PENDING_RETRY_WINDOW_SECS);
+        assert_eq!(
+            sweep.begin(start + 1),
+            None,
+            "rows that defer again must not be re-read on every accepted batch"
+        );
+    }
+
+    #[test]
+    fn pending_deep_sweep_rereads_the_whole_retry_window() {
+        let mut sweep = PendingSweep::default();
+        let start = 1_800_000_000_i64;
+        assert_eq!(sweep.begin(start), Some(start - PENDING_RETRY_WINDOW_SECS));
+        sweep.finish(0, 0, start - PENDING_RETRY_WINDOW_SECS);
+        let deep_at = start + PENDING_DEEP_SWEEP_INTERVAL_SECS;
+        assert_eq!(
+            sweep.begin(deep_at),
+            Some(deep_at - PENDING_RETRY_WINDOW_SECS),
+            "the deep sweep re-reads the whole retry window"
+        );
+    }
+
+    #[test]
+    fn pending_sweep_drains_a_backlog_inside_the_window_it_was_found_in() {
+        let mut sweep = PendingSweep::default();
+        let start = 1_800_000_000_i64;
+        let floor = start - PENDING_RETRY_WINDOW_SECS;
+        assert_eq!(sweep.begin(start), Some(floor));
+        // A deferred event whose lease never arrived can sit far outside the clip. The deep
+        // sweep finds it; a full batch of progress must keep draining that same window, because
+        // the clip does not reach it and a recomputed deep window drops its oldest rows.
+        sweep.finish(PENDING_RETRY_BATCH, PENDING_RETRY_BATCH, floor);
+        let next = sweep.begin(start + 1);
+        assert_eq!(
+            next,
+            Some(floor),
+            "a deep batch in progress keeps the window the backlog lives in"
+        );
+        sweep.finish(0, 0, floor);
+        assert_eq!(
+            sweep.begin(start + 2),
+            None,
+            "a drained backlog returns to the backstop interval"
+        );
     }
 
     #[test]

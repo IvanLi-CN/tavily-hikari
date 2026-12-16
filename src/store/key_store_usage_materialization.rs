@@ -534,6 +534,15 @@ impl KeyStore {
     }
 
     /// Pending usage events (no marker yet), oldest first, bounded by `limit`.
+    ///
+    /// The marker check is a `NOT EXISTS` probe instead of an outer join. Together with
+    /// `core_usage_events_received_idx` that lets the planner take the range as a bitmap
+    /// index scan and resolve each candidate through the marker primary key, so an empty
+    /// range costs a scan of the window's index entries instead of a heap read of the whole
+    /// inbox plus a hash anti-join against every marker.
+    ///
+    /// The window is the caller's, and it has to stay narrow: the plan degrades back to the
+    /// hash anti-join as soon as the range covers most of the inbox.
     pub(crate) async fn pending_usage_events(
         &self,
         limit: usize,
@@ -542,8 +551,11 @@ impl KeyStore {
         let rows = sqlx::query_as::<_, (String, String, String, serde_json::Value)>(
             "SELECT e.event_id, e.batch_id, e.kind, e.payload \
              FROM control.core_usage_events e \
-             LEFT JOIN control.core_usage_materializations m ON m.event_id = e.event_id \
-             WHERE m.event_id IS NULL AND e.received_at >= $1 \
+             WHERE e.received_at >= $1 \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM control.core_usage_materializations m \
+                   WHERE m.event_id = e.event_id \
+               ) \
              ORDER BY e.received_at, e.event_id LIMIT $2",
         )
         .bind(received_after)
