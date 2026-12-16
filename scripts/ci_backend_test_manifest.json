@@ -111,7 +111,8 @@
         "tests::request_kind_and_core::operational_",
         "store::alert_sql_tests::emits_postgres_placeholders",
         "observability::fleet_metrics_tests::",
-        "tests::storage_governance::"
+        "tests::storage_governance::",
+        "tests::observability_and_lifecycle::usage_ingest_pending_"
       ]
     },
     {

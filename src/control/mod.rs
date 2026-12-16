@@ -23,7 +23,7 @@ mod error;
 pub(crate) mod fleet;
 mod ingest;
 mod lease;
-mod telemetry;
+pub(crate) mod telemetry;
 mod transport;
 
 pub use api::router as internal_router;
