@@ -429,9 +429,10 @@ async fn request_stats_coalescer_waits_for_window_before_background_flush() {
     let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
 }
 
-/// The pending-projection gauge must not scan the whole inbox. It is a marker probe over the
-/// retry window, so a materialized event and any event older than the window stay out of the
-/// count while a fresh unmaterialized one is counted exactly once.
+/// The pending-projection gauge counts unmaterialized events inside its retry window and
+/// nothing else: a materialized event stays out, an event one second older than the window
+/// start stays out, and one exactly at that start stays in. This pins the counting semantics,
+/// not the plan shape -- the marker probe is not asserted here.
 #[tokio::test]
 async fn usage_ingest_pending_counts_only_unmaterialized_events_in_the_window() {
     let db_path = temp_db_path("usage-ingest-pending-probe");
@@ -440,10 +441,14 @@ async fn usage_ingest_pending_counts_only_unmaterialized_events_in_the_window() 
     let now = 1_700_000_000_i64;
     let pool = store.pg().expect("pg pool");
 
+    // A literal 24h puts the window width under this test's control: shrinking the constant
+    // drops `boundary-event` out of the count.
+    const PENDING_WINDOW_HOURS: i64 = 24;
+
     sqlx::query(
         "INSERT INTO control.core_usage_batches \
          (batch_id, message_id, instance_id, core_version, sent_at, event_count, received_at) \
-         VALUES ('pending-batch', 'pending-message', 'pending-core', '0.0.0', '0', 3, $1)",
+         VALUES ('pending-batch', 'pending-message', 'pending-core', '0.0.0', '0', 5, $1)",
     )
     .bind(now)
     .execute(pool)
@@ -454,9 +459,13 @@ async fn usage_ingest_pending_counts_only_unmaterialized_events_in_the_window() 
          (event_id, batch_id, kind, instance_id, payload, received_at) \
          VALUES ('pending-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $1), \
                 ('materialized-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $1), \
-                ('stale-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $2)",
+                ('boundary-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $2), \
+                ('outside-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $3), \
+                ('stale-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $4)",
     )
     .bind(now)
+    .bind(now - PENDING_WINDOW_HOURS * 60 * 60)
+    .bind(now - PENDING_WINDOW_HOURS * 60 * 60 - 1)
     .bind(now - 48 * 60 * 60)
     .execute(pool)
     .await
@@ -476,14 +485,15 @@ async fn usage_ingest_pending_counts_only_unmaterialized_events_in_the_window() 
         .expect("sample usage ingest");
     assert_eq!(
         sample,
-        (Some(0), 1),
-        "a fresh batch is the lag anchor and only the in-window unmaterialized event is pending"
+        (Some(0), 2),
+        "the lag anchor is the fresh batch and only the two in-window unmaterialized events count"
     );
 
     sqlx::query(
         "INSERT INTO control.core_usage_materializations \
          (event_id, kind, batch_id, materialized_at) \
-         VALUES ('pending-event', 'request_log', 'pending-batch', $1)",
+         VALUES ('pending-event', 'request_log', 'pending-batch', $1), \
+                ('boundary-event', 'request_log', 'pending-batch', $1)",
     )
     .bind(now)
     .execute(pool)

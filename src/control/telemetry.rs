@@ -95,11 +95,11 @@ fn instance_sample(row: &InstanceRow) -> CoreInstanceSample {
 /// The lag is `None` until a batch has ever arrived; from then on it grows while the
 /// ingest path is stalled, which is the alertable signal.
 ///
-/// The pending count is a marker probe, not an anti-join. Resolving `m.event_id IS NULL` as a
-/// `LEFT JOIN` makes the planner hash the whole inbox before it can count anything, so the
-/// refresh cost scales with `core_usage_events` instead of with the pending window. A
-/// `NOT EXISTS` probe resolves each candidate through the marker primary key, which is the
-/// same shape the ingest path uses in `pending_usage_events`.
+/// The pending count is a marker probe, not an anti-join. `m.event_id IS NULL` cannot be
+/// decided until the join is built, so the cost grows with the marker table and the event
+/// window together instead of with the answer. A `NOT EXISTS` probe resolves each candidate
+/// in the window through the marker primary key, which is the same shape the ingest path uses
+/// in `pending_usage_events`.
 pub(crate) async fn ingest_sample(
     pool: &sqlx::PgPool,
     now: i64,
