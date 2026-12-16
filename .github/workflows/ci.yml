@@ -90,9 +90,18 @@ jobs:
       - name: Prime the Docker fixture images
         run: bash scripts/prime-docker-fixture-images.sh postgres:18
 
+      - name: Set up Buildx with the registry mirror
+        uses: docker/setup-buildx-action@v4
+        with:
+          name: ci-mirror
+          config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+
       - name: Build and verify version layers
         env:
           CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BUILDX_BUILDER: ci-mirror
           IMAGE_B_ARCHIVE: ${{ runner.temp }}/version-layer-image-b.tar.gz
           IMAGE_B_TAG_FILE: ${{ runner.temp }}/version-layer-image-b.tag
           LAYER_ACCEPTANCE_REPORT: ${{ runner.temp }}/version-layer-acceptance.md
