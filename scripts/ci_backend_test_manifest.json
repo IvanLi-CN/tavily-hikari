@@ -557,6 +557,7 @@
       "include_prefixes": [
         "tests::alert_projection::",
         "tests::alert_projection_canonical_slots::",
+        "tests::alert_canonical_fence_gate::",
         "store::key_store_alert_event_projection::tests::alert_projection_redacts_"
       ]
     },
