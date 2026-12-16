@@ -1,7 +1,7 @@
-# syntax=mirror.gcr.io/docker/dockerfile:1.7.1@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+# syntax=docker/dockerfile:1.7.1
 
 ########## Stage 1: compile the Rust binary ##########
-FROM mirror.gcr.io/library/rust:1.91-bookworm@sha256:c1e5f19e773b7878c3f7a805dd00a495e747acbdc76fb2337a4ebf0418896b33 AS builder
+FROM rust:1.91-bookworm@sha256:c1e5f19e773b7878c3f7a805dd00a495e747acbdc76fb2337a4ebf0418896b33 AS builder
 WORKDIR /app
 
 RUN apt-get update \
@@ -124,7 +124,7 @@ RUN set -eux; \
 # linked statically: sqlx-sqlite enables libsqlite3-sys/bundled, so the binary needs
 # no libsqlite3.so at runtime (verified with ldd on the built image). No web payload,
 # no runtime scripts, no release label.
-FROM mirror.gcr.io/library/debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241 AS migrate
+FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241 AS migrate
 ARG SOURCE_DATE_EPOCH=0
 
 RUN apt-get update \
@@ -139,7 +139,7 @@ ENTRYPOINT ["/usr/local/bin/s2pg"]
 CMD ["--help"]
 
 ########## Stage 5: final runtime image ##########
-FROM mirror.gcr.io/library/debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241 AS runtime
+FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241 AS runtime
 ARG SOURCE_DATE_EPOCH=0
 
 RUN apt-get update \
