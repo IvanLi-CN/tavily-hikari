@@ -27,15 +27,11 @@ const EXPECTED_INDEXES: &[(&str, &str)] = &[
     ),
     (
         "observability.idx_request_logs_visibility_time",
-        "(visibility, created_at desc, id desc)",
+        "(visibility, created_at desc, id desc) include (result_status)",
     ),
     (
         "observability.idx_request_logs_time",
         "(created_at desc, id desc)",
-    ),
-    (
-        "observability.idx_request_logs_success_cover",
-        "(visibility, created_at) include (result_status)",
     ),
     (
         "core.idx_backoffs_cooling_cover",
