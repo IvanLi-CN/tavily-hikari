@@ -407,8 +407,8 @@ jobs:
       - name: Build smoke helpers
         run: cargo build --locked --bin mock_tavily
 
-      - name: Prime the PostgreSQL fixture image
-        run: bash scripts/prime-pg-fixture-image.sh
+      - name: Prime the Docker fixture images
+        run: bash scripts/prime-docker-fixture-images.sh postgres:18
 
       - name: MCP billing smoke gate
         shell: bash

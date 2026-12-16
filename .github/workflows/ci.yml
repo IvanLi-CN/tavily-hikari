@@ -87,8 +87,8 @@ jobs:
       - name: Install PWA asset dependencies
         run: python3 -m pip install --user Pillow
 
-      - name: Prime the PostgreSQL fixture image
-        run: bash scripts/prime-pg-fixture-image.sh
+      - name: Prime the Docker fixture images
+        run: bash scripts/prime-docker-fixture-images.sh postgres:18
 
       - name: Build and verify version layers
         env:
@@ -474,8 +474,8 @@ jobs:
           printf 'IMAGE_TAG=%s\n' "$IMAGE_TAG" >> "$GITHUB_ENV"
           printf 'IMAGE_VERSION=%s\n' "${IMAGE_VERSION}" >> "$GITHUB_ENV"
 
-      - name: Prime the PostgreSQL fixture image
-        run: bash scripts/prime-pg-fixture-image.sh
+      - name: Prime the Docker fixture images
+        run: bash scripts/prime-docker-fixture-images.sh postgres:18 caddy:2 python:3.12-slim
 
       - name: Start compose stack
         shell: bash
