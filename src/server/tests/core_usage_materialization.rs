@@ -388,25 +388,34 @@ async fn request_events_materialize_token_and_request_logs_idempotently() {
     }));
     let app = tavily_hikari::control::internal_router(plane);
 
-    let batch = envelope(
-        &format!("batch-mat-{}", uuid::Uuid::new_v4().simple()),
-        vec![
-            UsageEvent::RequestEvent(request_event(
-                &format!("evt-attempt-{}", uuid::Uuid::new_v4().simple()),
-                Some(&token_id),
-                vec![attempt("key-mat-attempt")],
-            )),
-            UsageEvent::RequestEvent(token_event(
-                &format!("evt-token-{}", uuid::Uuid::new_v4().simple()),
-                &token_id,
-            )),
-        ],
-    );
+    let events = vec![
+        UsageEvent::RequestEvent(request_event(
+            &format!("evt-attempt-{}", uuid::Uuid::new_v4().simple()),
+            Some(&token_id),
+            vec![attempt("key-mat-attempt")],
+        )),
+        UsageEvent::RequestEvent(token_event(
+            &format!("evt-token-{}", uuid::Uuid::new_v4().simple()),
+            &token_id,
+        )),
+    ];
+    let batch_id = format!("batch-mat-{}", uuid::Uuid::new_v4().simple());
+    let batch = envelope(&batch_id, events.clone());
 
     let (status, body) = post_batch(&app, &batch).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["accepted_events"], 2, "{body}");
     assert_eq!(body["materialization"], "applied", "{body}");
+    let created_event_count: i32 =
+        sqlx::query_scalar("SELECT event_count FROM control.core_usage_batches WHERE batch_id = $1")
+            .bind(&batch_id)
+            .fetch_one(&pool)
+            .await
+            .expect("created batch row");
+    assert_eq!(
+        created_event_count, 2,
+        "the batch owes one projection per accepted event"
+    );
     assert_eq!(
         count(
             &pool,
@@ -431,6 +440,16 @@ async fn request_events_materialize_token_and_request_logs_idempotently() {
     assert_eq!(body["accepted_events"], 0, "{body}");
     assert_eq!(body["duplicate_events"], 2, "{body}");
     assert_eq!(body["materialization"], "applied", "{body}");
+    let redelivered_event_count: i32 =
+        sqlx::query_scalar("SELECT event_count FROM control.core_usage_batches WHERE batch_id = $1")
+            .bind(&batch_id)
+            .fetch_one(&pool)
+            .await
+            .expect("redelivered batch row");
+    assert_eq!(
+        redelivered_event_count, 2,
+        "a redelivery must not rewrite the accepted count"
+    );
     assert_eq!(
         count(
             &pool,
@@ -448,6 +467,26 @@ async fn request_events_materialize_token_and_request_logs_idempotently() {
         )
         .await,
         1
+    );
+
+    // A retry sends a fresh batch id with the same events. None of them insert under it, so
+    // the batch must declare zero accepted events: the pending gauge sums
+    // `event_count - materialized_count`, and a payload count left on this empty batch would
+    // read as permanently unmaterialized work until it left the 24h window.
+    let retry_id = format!("batch-retry-{}", uuid::Uuid::new_v4().simple());
+    let (status, body) = post_batch(&app, &envelope(&retry_id, events)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["accepted_events"], 0, "{body}");
+    assert_eq!(body["duplicate_events"], 2, "{body}");
+    let retry_event_count: i32 =
+        sqlx::query_scalar("SELECT event_count FROM control.core_usage_batches WHERE batch_id = $1")
+            .bind(&retry_id)
+            .fetch_one(&pool)
+            .await
+            .expect("retry batch row");
+    assert_eq!(
+        retry_event_count, 0,
+        "a batch that accepted no events owes no projections"
     );
 }
 
