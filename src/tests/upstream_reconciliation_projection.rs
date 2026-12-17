@@ -452,6 +452,102 @@ async fn reconciliation_research_selects_inside_the_settlement_window_and_expire
 }
 
 #[tokio::test]
+async fn reconciliation_research_selector_skips_open_window_rows() {
+    let db_path = reconciliation_test_db_path();
+    let db_string = db_path.to_string_lossy().to_string();
+    let now = local_ts(2026, 8, 5, 12, 0);
+    let (backend_time, _) = BackendTime::manual_from_ts(now);
+    let proxy = TavilyProxy::with_options_and_time(
+        vec!["tvly-reconciliation-research-open"],
+        "http://127.0.0.1:9",
+        &db_string,
+        TavilyProxyOptions::from_database_path(&db_string),
+        backend_time,
+    )
+    .await
+    .expect("create proxy");
+    let key_id = proxy
+        .add_or_undelete_key("tvly-reconciliation-research-open")
+        .await
+        .expect("create open-window key");
+    // Open-window rows are due (next_poll_at 0) but their period has not ended, so settlement
+    // cannot use a poll yet. They sort ahead of the in-window row, and 120 of them exceed the
+    // 80-row raw page: without a window predicate in the preselect the page stays empty.
+    sqlx::query(
+        r#"INSERT INTO upstream_reconciliation_usage (
+             token_id, key_id, period_code, project_id, billing_subject,
+             period_start, period_end, request_count, first_used_at, last_used_at,
+             updated_at, settlement_mode
+           ) SELECT 'open-window-token-' || g, $1, '2026-08-05/S2', 'open-project-' || g,
+                    'token:open-window-' || g, $2, $3, 1, $2, $3, $3, 'shadow'
+             FROM generate_series(0, 119) AS g"#,
+    )
+    .bind(&key_id)
+    .bind(now - 60)
+    .bind(now + 3_600)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("seed open-window usage");
+    sqlx::query(
+        r#"INSERT INTO upstream_reconciliation_research (
+             request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
+           ) SELECT 'aa-open-window-request-' || g, 'open-window-token-' || g, $1,
+                    '2026-08-05/S2', $2, NULL, $3
+             FROM generate_series(0, 119) AS g"#,
+    )
+    .bind(&key_id)
+    .bind(now - 60)
+    .bind(now - 60)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("seed open-window research");
+    sqlx::query(
+        r#"INSERT INTO upstream_reconciliation_usage (
+             token_id, key_id, period_code, project_id, billing_subject,
+             period_start, period_end, request_count, first_used_at, last_used_at,
+             updated_at, settlement_mode
+           ) VALUES ('closed-window-token', $1, '2026-08-05/S1', 'closed-project',
+                    'token:closed-window', $2, $3, 1, $2, $3, $3, 'shadow')"#,
+    )
+    .bind(&key_id)
+    .bind(now - 4_000)
+    .bind(now - 900)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("seed closed-window usage");
+    sqlx::query(
+        r#"INSERT INTO upstream_reconciliation_research (
+             request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
+           ) VALUES ('zz-closed-window-request', 'closed-window-token', $1, '2026-08-05/S1',
+                    $2, NULL, $3)"#,
+    )
+    .bind(&key_id)
+    .bind(now - 900)
+    .bind(now - 900)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("seed closed-window research");
+
+    let page = proxy
+        .key_store
+        .next_upstream_reconciliation_research_candidates(10)
+        .await
+        .expect("read research page with open-window rows");
+    let ids = page
+        .candidates
+        .iter()
+        .map(|candidate| candidate.request_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        vec!["zz-closed-window-request"],
+        "open-window rows must not fill the page ahead of an in-window row"
+    );
+    drop(proxy);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
 async fn reconciliation_reaches_two_candidates_inside_one_remote_window() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();

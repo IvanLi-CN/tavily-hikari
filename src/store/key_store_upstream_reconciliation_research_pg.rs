@@ -127,6 +127,13 @@ impl KeyStore {
                  WHERE r.terminal_at IS NULL
                    AND r.poll_resolution = 'pollable'
                    AND r.next_poll_at <= $1
+                   AND EXISTS (
+                       SELECT 1 FROM core.upstream_reconciliation_usage window_u
+                        WHERE window_u.token_id = r.token_id
+                          AND window_u.period_code = r.period_code
+                          AND window_u.period_end <= $1
+                          AND window_u.period_end + 86400 > $1
+                   )
                    AND (r.next_poll_at, r.key_id, r.request_id) > ($2, $3, $4)
                  ORDER BY r.next_poll_at, r.key_id, r.request_id
                  LIMIT $5
