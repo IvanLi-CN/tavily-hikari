@@ -8,27 +8,38 @@
 -- claims. Counting attempt markers would saturate a multi-attempt batch at `event_count`
 -- while its events were still pending and hide a stuck projection backlog.
 --
+-- The backfill also reconciles `event_count` to the events each batch actually owns: older
+-- batches recorded the payload length, so a retried batch whose events already lived under
+-- another batch declared events it never owned and would owe phantom projections for its
+-- whole gauge window.
+--
 -- The marker table is locked before the backfill so no marker can commit between the
 -- aggregate snapshot and the trigger's activation. The lock, the backfill and the partial
 -- index build share one transaction and hold writers off `core_usage_materializations` and
 -- `core_usage_batches` for its length (seconds at current production size). sqlx applies
 -- migrations during control startup, before the router accepts ingest, so no writer competes
--- there; on a large instance that must migrate while serving, pre-build
--- `core_usage_batches_pending_idx` with `CREATE INDEX CONCURRENTLY` first (the `IF NOT EXISTS`
--- below then skips it) and accept the briefly blocked backfill.
+-- there. There is no shipped online path: pre-building `core_usage_batches_pending_idx` needs
+-- `materialized_count`, which the previous migration adds in the same startup run.
 
 LOCK TABLE control.core_usage_materializations IN SHARE ROW EXCLUSIVE MODE;
 
 UPDATE control.core_usage_batches b
-SET materialized_count = backfill.materialized
+SET event_count = backfill.events,
+    materialized_count = backfill.materialized
 FROM (
-    SELECT e.batch_id, count(*)::integer AS materialized
-    FROM control.core_usage_materializations m
-    JOIN control.core_usage_events e ON e.event_id = m.event_id
-    GROUP BY e.batch_id
+    SELECT b2.batch_id,
+           count(e.event_id)::integer AS events,
+           count(m.event_id)::integer AS materialized
+    FROM control.core_usage_batches b2
+    LEFT JOIN control.core_usage_events e ON e.batch_id = b2.batch_id
+    LEFT JOIN control.core_usage_materializations m ON m.event_id = e.event_id
+    GROUP BY b2.batch_id
 ) backfill
 WHERE backfill.batch_id = b.batch_id
-  AND b.materialized_count <> backfill.materialized;
+  AND (
+      b.event_count <> backfill.events
+      OR b.materialized_count <> backfill.materialized
+  );
 
 -- `ON CONFLICT DO NOTHING` inserts fire no trigger, attempt markers have no inbox row and
 -- therefore no batch to bump, and the cap keeps a batch whose declared `event_count` is

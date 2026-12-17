@@ -511,6 +511,12 @@ async fn usage_ingest_pending_counts_only_unmaterialized_events_in_the_window() 
             .expect("sample usage ingest")
     }
 
+    assert_eq!(
+        sample(pool, now).await,
+        (None, 0),
+        "an empty batch table owes nothing and has no lag anchor"
+    );
+
     // A batch is the ingest unit and every event carries its batch's received_at, so the
     // window applies to the batch: inside, exactly at the start, and one second older.
     insert_batch(pool, "pending-batch", 5, now).await;

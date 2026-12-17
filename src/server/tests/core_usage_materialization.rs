@@ -406,6 +406,16 @@ async fn request_events_materialize_token_and_request_logs_idempotently() {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["accepted_events"], 2, "{body}");
     assert_eq!(body["materialization"], "applied", "{body}");
+    let created_event_count: i32 =
+        sqlx::query_scalar("SELECT event_count FROM control.core_usage_batches WHERE batch_id = $1")
+            .bind(&batch_id)
+            .fetch_one(&pool)
+            .await
+            .expect("created batch row");
+    assert_eq!(
+        created_event_count, 2,
+        "the batch owes one projection per accepted event"
+    );
     assert_eq!(
         count(
             &pool,
@@ -430,6 +440,16 @@ async fn request_events_materialize_token_and_request_logs_idempotently() {
     assert_eq!(body["accepted_events"], 0, "{body}");
     assert_eq!(body["duplicate_events"], 2, "{body}");
     assert_eq!(body["materialization"], "applied", "{body}");
+    let redelivered_event_count: i32 =
+        sqlx::query_scalar("SELECT event_count FROM control.core_usage_batches WHERE batch_id = $1")
+            .bind(&batch_id)
+            .fetch_one(&pool)
+            .await
+            .expect("redelivered batch row");
+    assert_eq!(
+        redelivered_event_count, 2,
+        "a redelivery must not rewrite the accepted count"
+    );
     assert_eq!(
         count(
             &pool,
