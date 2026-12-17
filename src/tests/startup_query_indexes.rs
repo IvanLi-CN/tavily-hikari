@@ -15,9 +15,10 @@
 //! marker. The index gives the range predicate an access path and the plan a tiebreaker for
 //! its ORDER BY.
 //!
-//! `0022_usage_batch_materialized_count.sql` moves the pending-projection gauge off the inbox:
-//! the marker trigger keeps `materialized_count` exact per batch, and the partial index holds
-//! only batches that still owe projections, so an idle gauge answers from an empty index.
+//! `0022_usage_batch_materialized_count.sql` / `0023_usage_batch_materialized_backfill.sql`
+//! move the pending-projection gauge off the inbox: the marker trigger keeps
+//! `materialized_count` exact per batch, and the partial index holds only batches that still
+//! owe projections, so an idle gauge answers from an empty index.
 //!
 //! The query results themselves are covered by their behavior tests. This module pins the index
 //! shapes that keep them cheap, because a reordered or non-covering index still returns correct
@@ -110,20 +111,24 @@ async fn startup_query_indexes_exist_with_expected_shape() {
     );
 
     for (name, fragment) in EXPECTED_PARTIAL_INDEXES {
-        let row: Option<(String, bool, bool)> = sqlx::query_as(
-            "SELECT pg_get_indexdef(indexrelid), indisvalid, indpred IS NOT NULL \
+        let row: Option<(String, bool, bool, bool)> = sqlx::query_as(
+            "SELECT pg_get_indexdef(indexrelid), indisvalid, indpred IS NOT NULL, indisunique \
              FROM pg_index WHERE indexrelid = to_regclass($1)",
         )
         .bind(name)
         .fetch_optional(&pool)
         .await
         .expect("read partial index definition");
-        let (definition, valid, partial) =
+        let (definition, valid, partial, unique) =
             row.unwrap_or_else(|| panic!("migrations must create {name}"));
         assert!(valid, "{name} must be a valid index, not a failed build");
         assert!(
             partial,
             "{name} must be partial: it holds only the rows its probe selects"
+        );
+        assert!(
+            !unique,
+            "{name} must not be unique; several batches share a received_at second"
         );
         assert!(
             definition.to_lowercase().contains(fragment),
