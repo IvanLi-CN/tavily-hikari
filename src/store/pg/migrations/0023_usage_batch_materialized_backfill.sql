@@ -2,24 +2,30 @@
 --
 -- `materialized_count` counts the batch's own event markers, not marker rows. One request
 -- event writes a marker per attempt (`<event_id>#<attempt>`) plus one for the event itself,
--- so a marker settles an event only when `core_usage_events` carries that `(event_id,
--- batch_id)` row. Counting the attempt markers would saturate a multi-attempt batch at
--- `event_count` while its events were still pending and hide a stuck projection backlog.
+-- and a retried batch claims its markers under a fresh batch id while the event still belongs
+-- to the original batch. A marker therefore settles the event its `event_id` names in
+-- `core_usage_events`, and it bumps the batch that owns that row, not the batch the marker
+-- claims. Counting attempt markers would saturate a multi-attempt batch at `event_count`
+-- while its events were still pending and hide a stuck projection backlog.
 --
 -- The marker table is locked before the backfill so no marker can commit between the
--- aggregate snapshot and the trigger's activation.
+-- aggregate snapshot and the trigger's activation. The lock, the backfill and the partial
+-- index build share one transaction and hold writers off `core_usage_materializations` and
+-- `core_usage_batches` for its length (seconds at current production size). sqlx applies
+-- migrations during control startup, before the router accepts ingest, so no writer competes
+-- there; on a large instance that must migrate while serving, pre-build
+-- `core_usage_batches_pending_idx` with `CREATE INDEX CONCURRENTLY` first (the `IF NOT EXISTS`
+-- below then skips it) and accept the briefly blocked backfill.
 
 LOCK TABLE control.core_usage_materializations IN SHARE ROW EXCLUSIVE MODE;
 
 UPDATE control.core_usage_batches b
 SET materialized_count = backfill.materialized
 FROM (
-    SELECT m.batch_id, count(*)::integer AS materialized
+    SELECT e.batch_id, count(*)::integer AS materialized
     FROM control.core_usage_materializations m
-    JOIN control.core_usage_events e
-      ON e.event_id = m.event_id
-     AND e.batch_id = m.batch_id
-    GROUP BY m.batch_id
+    JOIN control.core_usage_events e ON e.event_id = m.event_id
+    GROUP BY e.batch_id
 ) backfill
 WHERE backfill.batch_id = b.batch_id
   AND b.materialized_count <> backfill.materialized;
@@ -32,13 +38,9 @@ LANGUAGE plpgsql AS $$
 BEGIN
     UPDATE control.core_usage_batches b
     SET materialized_count = LEAST(b.materialized_count + 1, b.event_count)
-    WHERE b.batch_id = NEW.batch_id
-      AND EXISTS (
-          SELECT 1
-          FROM control.core_usage_events e
-          WHERE e.event_id = NEW.event_id
-            AND e.batch_id = NEW.batch_id
-      );
+    FROM control.core_usage_events e
+    WHERE e.event_id = NEW.event_id
+      AND b.batch_id = e.batch_id;
     RETURN NULL;
 END;
 $$;

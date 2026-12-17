@@ -669,7 +669,7 @@ pub(crate) async fn accept(
     .bind(batch.instance_id.trim())
     .bind(&batch.payload.core_version)
     .bind(&batch.sent_at)
-    .bind(batch.payload.events.len() as i32)
+    .bind(0_i32)
     .bind(now)
     .execute(&mut *tx)
     .await
@@ -701,6 +701,19 @@ pub(crate) async fn accept(
         if inserted {
             accepted_events += 1;
         }
+    }
+
+    // The batch row exists before its events so their foreign key holds, then `event_count`
+    // records what this batch actually inserted. A retried batch carries a fresh id while its
+    // events already live under the earlier batch and conflict here; keeping the payload count
+    // would leave the empty batch owing projections until it leaves the gauge window.
+    if batch_created {
+        sqlx::query("UPDATE control.core_usage_batches SET event_count = $1 WHERE batch_id = $2")
+            .bind(accepted_events as i32)
+            .bind(batch.payload.batch_id.trim())
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| ControlError::database("count accepted usage events", error))?;
     }
 
     tx.commit()

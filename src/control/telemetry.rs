@@ -100,10 +100,11 @@ fn instance_sample(row: &InstanceRow) -> CoreInstanceSample {
 /// refresh, ~400 ms per sample on a production-sized window. Every marker insert bumps
 /// `core_usage_batches.materialized_count` through its trigger, so when nothing is stuck no
 /// batch satisfies `materialized_count < event_count` and the partial index on that predicate
-/// answers the window instantly. The trigger bumps only for an event's own marker, the one
-/// whose `(event_id, batch_id)` is an inbox row: a request event's per-attempt markers
-/// (`<event_id>#<attempt>`) stay out, so multi-attempt batches cannot saturate early.
-/// `materialized_count` saturates at `event_count`.
+/// answers the window instantly. The trigger resolves each marker's `event_id` against
+/// `core_usage_events` and bumps the batch that owns that event, whatever batch id the marker
+/// claims; a request event's per-attempt markers (`<event_id>#<attempt>`) have no inbox row and
+/// stay out, so multi-attempt batches cannot saturate early. `materialized_count` saturates at
+/// `event_count`.
 pub(crate) async fn ingest_sample(
     pool: &sqlx::PgPool,
     now: i64,

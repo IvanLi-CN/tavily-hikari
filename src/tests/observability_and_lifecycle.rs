@@ -430,11 +430,12 @@ async fn request_stats_coalescer_waits_for_window_before_background_flush() {
 }
 
 /// The pending-projection gauge sums each batch's shortfall inside its retry window and
-/// nothing else. The marker trigger keeps `materialized_count` exact per batch: an event's own
-/// marker counts, a per-attempt marker or a marker for another batch's event does not, a
-/// replayed marker conflicts and does not count twice. A batch one second older than the
-/// window start stays out, one exactly at that start stays in, and the count saturates at the
-/// sample limit. This pins the counting semantics, not the plan shape.
+/// nothing else. The marker trigger keeps `materialized_count` exact per batch: a marker
+/// settles the inbox event it names and bumps the batch that owns that event, a per-attempt
+/// marker has no inbox event and stays out, and a replayed marker conflicts and does not count
+/// twice. A batch one second older than the window start stays out, one exactly at that start
+/// stays in, and the count saturates at the sample limit. This pins the counting semantics,
+/// not the plan shape.
 #[tokio::test]
 async fn usage_ingest_pending_counts_only_unmaterialized_events_in_the_window() {
     use sqlx::PgPool;
@@ -609,8 +610,9 @@ async fn usage_ingest_pending_counts_only_unmaterialized_events_in_the_window() 
     assert_eq!(counter(pool, "boundary-batch").await, 2);
     assert_eq!(counter(pool, "outside-batch").await, 0);
 
-    // A marker only settles the event's own batch, not another batch that names the same
-    // event id.
+    // A marker settles the event its id names and bumps the batch that owns that inbox row,
+    // whatever batch id the marker claims: a retried batch claims its markers under a fresh
+    // batch id while the event still belongs to the earlier batch.
     insert_batch(pool, "owner-batch", 1, now).await;
     insert_batch(pool, "other-batch", 1, now).await;
     insert_event(pool, "owner-event", "owner-batch", now).await;
@@ -622,8 +624,8 @@ async fn usage_ingest_pending_counts_only_unmaterialized_events_in_the_window() 
     );
     assert_eq!(
         counter(pool, "owner-batch").await,
-        0,
-        "the event's own batch was not named by the marker"
+        1,
+        "the event's own batch is settled even when the marker claims another batch"
     );
 
     // The counter stops at the batch event count even if an inconsistent batch carries more
@@ -639,8 +641,8 @@ async fn usage_ingest_pending_counts_only_unmaterialized_events_in_the_window() 
         "the counter saturates at the batch event count"
     );
 
-    // A backlog larger than the sample limit reports the limit. The two probe batches above
-    // still owe their single event, so the raw shortfall is 1001 + 2.
+    // A backlog larger than the sample limit reports the limit. `other-batch` still owes its
+    // declared event, so the raw shortfall is 1001 + 1.
     insert_batch(
         pool,
         "saturated-batch",
