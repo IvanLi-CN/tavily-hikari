@@ -250,7 +250,10 @@ class MigratorImageContractTests(unittest.TestCase):
 
     def test_docker_native_builds_and_smokes_both_images(self):
         block = job_block(self.workflow, "docker-native")
-        self.assertIn("    services:\n      postgres:\n        image: postgres:18", block)
+        self.assertIn(
+            "    services:\n      postgres:\n        image: mirror.gcr.io/library/postgres:18",
+            block,
+        )
         self.assertIn("LOCAL_MIGRATOR_IMAGE=tavily-hikari-s2pg-release-smoke", block)
         self.assertEqual(block.count("          target: migrate\n"), 2)
         for step in (
