@@ -299,6 +299,8 @@ fn request_event(id: &str, token_id: Option<&str>, attempts: Vec<RequestAttempt>
         path: Some("/api/tavily/search".to_string()),
         endpoint: Some("search".to_string()),
         request_kind: Some("api:search".to_string()),
+        upstream_operation: None,
+        counts_business_quota: None,
         gateway_mode: None,
         experiment_variant: None,
         proxy_session_id: None,
@@ -488,6 +490,147 @@ async fn request_events_materialize_token_and_request_logs_idempotently() {
         retry_event_count, 0,
         "a batch that accepted no events owes no projections"
     );
+}
+
+#[tokio::test]
+async fn request_and_rebalance_events_feed_observability_derived_tables() {
+    if !pg_configured() {
+        return;
+    }
+    let (proxy, _temp_dir) = materializer_proxy().await;
+    let pool = materializer_pool().await;
+    let now = chrono::Utc::now().timestamp();
+    let bucket_start = now - now.rem_euclid(300);
+    let first_ts = bucket_start + 30;
+    let audit_ts = bucket_start + 90;
+    let event_time = |ts: i64| {
+        chrono::DateTime::from_timestamp(ts, 0)
+            .expect("timestamp")
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    let user_id = format!("usr-obs-{}", uuid::Uuid::new_v4().simple());
+    let token_id = format!("tok-obs-{}", uuid::Uuid::new_v4().simple());
+    let key_id = format!("key-obs-{}", uuid::Uuid::new_v4().simple());
+    seed_account_user(&pool, &user_id, now - 3600, 1000, 1000).await;
+    seed_token(&pool, &token_id).await;
+    seed_key(&pool, &key_id).await;
+    sqlx::query(
+        "INSERT INTO core.user_token_bindings (user_id, token_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $3)",
+    )
+    .bind(&user_id)
+    .bind(&token_id)
+    .bind(now - 3600)
+    .execute(&pool)
+    .await
+    .expect("bind token to user");
+    sqlx::query("UPDATE core.api_keys SET last_used_at = 1 WHERE id = $1")
+        .bind(&key_id)
+        .execute(&pool)
+        .await
+        .expect("age key last_used_at");
+    let plane = Arc::new(token_env(|| {
+        tavily_hikari::control::ControlPlane::from_proxy(&proxy)
+    }));
+    let app = tavily_hikari::control::internal_router(plane);
+
+    let mut request = request_event(
+        &format!("evt-obs-{}", uuid::Uuid::new_v4().simple()),
+        Some(&token_id),
+        vec![attempt(&key_id)],
+    );
+    request.occurred_at = Some(event_time(first_ts));
+    request.credits = Some(2);
+    request.upstream_operation = Some("http_search".to_string());
+    request.counts_business_quota = Some(true);
+    let (status, body) = post_batch(
+        &app,
+        &envelope(
+            &format!("batch-obs-{}", uuid::Uuid::new_v4().simple()),
+            vec![UsageEvent::RequestEvent(request)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["materialization"], "applied", "{body}");
+
+    let row = sqlx::query_as::<_, (Option<String>, Option<i64>, i64, Option<String>, i64)>(
+        "SELECT upstream_operation, business_credits, counts_business_quota, \
+                request_user_id, created_at \
+         FROM observability.request_logs WHERE auth_token_id = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&token_id)
+    .fetch_one(&pool)
+    .await
+    .expect("materialized request log");
+    assert_eq!(row.0.as_deref(), Some("http_search"));
+    assert_eq!(row.1, Some(2));
+    assert_eq!(row.2, 1);
+    assert_eq!(row.3.as_deref(), Some(user_id.as_str()));
+    assert_eq!(row.4, first_ts);
+    let last_used_at: Option<i64> =
+        sqlx::query_scalar("SELECT last_used_at FROM core.api_keys WHERE id = $1")
+            .bind(&key_id)
+            .fetch_one(&pool)
+            .await
+            .expect("key last_used_at");
+    assert_eq!(last_used_at, Some(first_ts));
+
+    proxy
+        .flush_request_stats_writes_for_test()
+        .await
+        .expect("flush request rollups");
+    let rollup_credits: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(local_estimated_credits), 0)::bigint \
+         FROM observability.dashboard_request_rollup_buckets WHERE bucket_secs = 86400",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("dashboard credit rollup");
+    assert_eq!(rollup_credits, 2);
+
+    let mut audit = request_event(
+        &format!("evt-obs-audit-{}", uuid::Uuid::new_v4().simple()),
+        Some(&token_id),
+        Vec::new(),
+    );
+    audit.occurred_at = Some(event_time(audit_ts));
+    audit.operational_class = Some("rebalance_audit".to_string());
+    audit.path = Some("/mcp".to_string());
+    audit.request_kind = Some("mcp:ping".to_string());
+    audit.outcome = "success".to_string();
+    let (status, body) = post_batch(
+        &app,
+        &envelope(
+            &format!("batch-obs-audit-{}", uuid::Uuid::new_v4().simple()),
+            vec![UsageEvent::RequestEvent(audit)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["materialization"], "applied", "{body}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let (success, failure): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(success_count), 0)::bigint, \
+                    COALESCE(SUM(failure_count), 0)::bigint \
+             FROM observability.server_pressure_buckets \
+             WHERE bucket_kind = 'five_minute' AND bucket_start = $1",
+        )
+        .bind(bucket_start)
+        .fetch_one(&pool)
+        .await
+        .expect("pressure bucket");
+        if success >= 2 && failure == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pressure bridge did not materialize both events: success={success} failure={failure}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]

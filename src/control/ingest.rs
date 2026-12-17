@@ -147,6 +147,7 @@ impl PendingSweep {
 /// Projects usage events into the PostgreSQL business tables.
 pub(crate) struct PostgresMaterializer {
     store: Arc<KeyStore>,
+    proxy: Option<crate::TavilyProxy>,
     pending_sweep: Mutex<PendingSweep>,
 }
 
@@ -154,6 +155,15 @@ impl PostgresMaterializer {
     pub(crate) fn new(store: Arc<KeyStore>) -> Self {
         Self {
             store,
+            proxy: None,
+            pending_sweep: Mutex::new(PendingSweep::default()),
+        }
+    }
+
+    pub(crate) fn with_proxy(store: Arc<KeyStore>, proxy: crate::TavilyProxy) -> Self {
+        Self {
+            store,
+            proxy: Some(proxy),
             pending_sweep: Mutex::new(PendingSweep::default()),
         }
     }
@@ -221,10 +231,34 @@ impl PostgresMaterializer {
     ) -> Result<MaterializeOutcome, ControlError> {
         for (index, attempt) in event.attempts.iter().enumerate() {
             let attempt_event_id = format!("{}#{index}", event.event_id);
-            self.store
-                .materialize_request_log(&attempt_event_id, batch_id, event, Some(attempt))
+            let billing_credits = (index + 1 == event.attempts.len())
+                .then_some(event.credits)
+                .flatten()
+                .filter(|credits| *credits > 0);
+            let (_outcome, request_log_id) = self
+                .store
+                .materialize_request_log(
+                    &attempt_event_id,
+                    batch_id,
+                    event,
+                    Some(attempt),
+                    billing_credits,
+                )
                 .await
                 .map_err(|error| store_error("materialize request log", error))?;
+            if let (Some(proxy), Some(request_log_id)) = (&self.proxy, request_log_id)
+                && let Err(error) = proxy
+                    .record_control_materialized_request_log_pressure_event(request_log_id)
+                    .await
+            {
+                warn!(
+                    component = "control",
+                    event = "usage_pressure_bridge_failed",
+                    request_log_id,
+                    err = %error,
+                    "request log materialized but its pressure event was not recorded"
+                );
+            }
         }
         let inserted = self
             .store
@@ -356,7 +390,8 @@ impl PostgresMaterializer {
             .http_status
             .and_then(|status| StatusCode::from_u16(status).ok())
             .unwrap_or(StatusCode::OK);
-        self.store
+        let receipts = self
+            .store
             .log_rebalance_audit_entries(vec![crate::RebalanceAuditEntry {
                 auth_token_id: event.token_id.clone(),
                 method,
@@ -374,6 +409,24 @@ impl PostgresMaterializer {
             }])
             .await
             .map_err(|error| store_error("materialize rebalance audit", error))?;
+        if let Some(proxy) = &self.proxy {
+            for (_request_log_id, created_at) in receipts {
+                if let Err(error) = proxy
+                    .record_control_materialized_rebalance_audit_pressure_event(
+                        created_at,
+                        &event.outcome,
+                    )
+                    .await
+                {
+                    warn!(
+                        component = "control",
+                        event = "rebalance_audit_pressure_bridge_failed",
+                        err = %error,
+                        "rebalance audit materialized but its pressure event was not recorded"
+                    );
+                }
+            }
+        }
         self.record_projection(batch_id, event, "rebalance_audit")
             .await
     }
@@ -925,6 +978,8 @@ mod tests {
             path: Some("/api/tavily/search".to_string()),
             endpoint: Some("search".to_string()),
             request_kind: Some("api:search".to_string()),
+            upstream_operation: None,
+            counts_business_quota: None,
             gateway_mode: None,
             experiment_variant: None,
             proxy_session_id: None,

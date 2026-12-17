@@ -161,6 +161,56 @@ impl KeyStore {
         .map_err(ProxyError::from)
     }
 
+    /// Returns true when the active pressure generation has no recent bucket for the
+    /// latest eligible request log, for example after a control restart following a
+    /// period where materialization did not feed pressure.
+    pub(crate) async fn server_pressure_buckets_need_rebuild(
+        &self,
+        now: i64,
+    ) -> Result<bool, ProxyError> {
+        let hour_since = now.saturating_sub(8 * SECS_PER_DAY);
+        let latest_source: Option<i64> = sqlx::query_scalar(
+            r#"
+            SELECT MAX(created_at)
+            FROM observability.request_logs
+            WHERE created_at >= $1
+              AND visibility = $2
+              AND request_user_id IS NOT NULL
+              AND counts_business_quota = 1
+              AND upstream_operation IS NOT NULL
+              AND result_status != $3
+            "#,
+        )
+        .bind(hour_since)
+        .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
+        .bind(OUTCOME_QUOTA_EXHAUSTED)
+        .fetch_one(self.pg()?)
+        .await?;
+        let Some(latest_source) = latest_source else {
+            return Ok(false);
+        };
+        let state: Option<(i64, Option<i64>)> = sqlx::query_as(
+            r#"
+            SELECT s.active_generation,
+                   (SELECT MAX(b.bucket_start)
+                    FROM observability.server_pressure_buckets b
+                    WHERE b.generation = s.active_generation
+                      AND b.bucket_kind = 'five_minute')
+            FROM observability.server_pressure_rebuild_state s
+            WHERE s.singleton = 1
+            "#,
+        )
+        .fetch_optional(self.pg()?)
+        .await?;
+        let Some((active_generation, latest_bucket)) = state else {
+            return Ok(true);
+        };
+        Ok(active_generation <= 0
+            || latest_bucket.is_none_or(|bucket_start| {
+                latest_source >= bucket_start.saturating_add(SECS_PER_FIVE_MINUTES)
+            }))
+    }
+
     pub(crate) async fn ensure_server_pressure_bucket_schema(&self) -> Result<(), ProxyError> {
         self.ensure_server_pressure_bucket_schema_pg().await
     }
@@ -269,102 +319,88 @@ impl KeyStore {
         .await?;
         generation_tx.commit().await?;
 
-        // Advance in the same order as the time index. The source fence still
-        // excludes rows inserted after the upper id was captured, while the
-        // time predicate prevents a historical id scan on long-lived nodes.
-        let mut cursor_created_at = hour_since;
-        let mut cursor_id = 0_i64;
-        loop {
+        // Read the eligible source rows once in storage order. Ordering by time
+        // forced an index scan with random heap lookups per slice; the fence on
+        // the captured upper id already keeps the generation consistent, and the
+        // aggregation only needs the bucket totals. Streaming keeps memory bounded
+        // to the bucket maps while allowing cancellation between rows.
+        let mut buckets = std::collections::BTreeMap::<
+            (&'static str, i64, i64),
+            (i64, i64),
+        >::new();
+        let mut rows = sqlx::query_as::<_, (i64, String)>(
+            r#"
+            SELECT created_at, result_status
+            FROM observability.request_logs
+            WHERE created_at >= $1
+              AND id <= $2
+              AND visibility = $3
+              AND request_user_id IS NOT NULL
+              AND counts_business_quota = 1
+              AND upstream_operation IS NOT NULL
+              AND result_status != $4
+            "#,
+        )
+        .bind(hour_since)
+        .bind(upper_bound_request_log_id)
+        .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
+        .bind(OUTCOME_QUOTA_EXHAUSTED)
+        .fetch(self.pg()?);
+        while let Some((created_at, result_status)) = rows.try_next().await? {
             if !should_continue() {
                 return Ok(ServerPressureBucketsRebuildOutcome::Cancelled);
             }
-            // Keyset slices bound source work and fence every read to the
-            // generation's observed upper request-log id.
-            let rows = sqlx::query_as::<_, (i64, i64, String)>(
-                r#"
-                SELECT id, created_at, result_status
-                FROM observability.request_logs
-                WHERE created_at >= $1
-                  AND (created_at > $2 OR (created_at = $3 AND id > $4))
-                  AND id <= $5
-                  AND visibility = $6
-                  AND request_user_id IS NOT NULL
-                  AND counts_business_quota = 1
-                  AND upstream_operation IS NOT NULL
-                  AND result_status != $7
-                ORDER BY created_at ASC, id ASC
-                LIMIT 500
-                "#,
-            )
-            .bind(hour_since)
-            .bind(cursor_created_at)
-            .bind(cursor_created_at)
-            .bind(cursor_id)
-            .bind(upper_bound_request_log_id)
-            .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-            .bind(OUTCOME_QUOTA_EXHAUSTED)
-            .fetch_all(self.pg()?)
-            .await?;
-            if rows.is_empty() {
-                break;
-            }
-            if let Some((id, created_at, _)) = rows.last() {
-                cursor_created_at = *created_at;
-                cursor_id = *id;
-            }
-            let mut buckets = std::collections::BTreeMap::<
-                (&'static str, i64, i64),
-                (i64, i64),
-            >::new();
-            for (_, created_at, result_status) in rows {
-                let (success, failure) = if result_status == OUTCOME_SUCCESS {
-                    (1, 0)
-                } else {
-                    (0, 1)
-                };
-                if created_at >= five_minute_since {
-                    let bucket_start = created_at - created_at.rem_euclid(SECS_PER_FIVE_MINUTES);
-                    let counts = buckets
-                        .entry(("five_minute", bucket_start, SECS_PER_FIVE_MINUTES))
-                        .or_default();
-                    counts.0 += success;
-                    counts.1 += failure;
-                }
-                let Some(utc_dt) = chrono::Utc.timestamp_opt(created_at, 0).single() else {
-                    continue;
-                };
-                let bucket_start = start_of_local_hour_utc_ts(utc_dt.with_timezone(&chrono::Local));
-                let counts = buckets.entry(("hour", bucket_start, SECS_PER_HOUR)).or_default();
+            let (success, failure) = if result_status == OUTCOME_SUCCESS {
+                (1, 0)
+            } else {
+                (0, 1)
+            };
+            if created_at >= five_minute_since {
+                let bucket_start = created_at - created_at.rem_euclid(SECS_PER_FIVE_MINUTES);
+                let counts = buckets
+                    .entry(("five_minute", bucket_start, SECS_PER_FIVE_MINUTES))
+                    .or_default();
                 counts.0 += success;
                 counts.1 += failure;
             }
-            let mut stage_tx = self.pg()?.begin().await?;
-            Self::lock_server_pressure_lane_pg(&mut stage_tx).await?;
-            for ((bucket_kind, bucket_start, bucket_secs), (success_count, failure_count)) in buckets {
-                sqlx::query(
-                    r#"
-                    INSERT INTO observability.server_pressure_bucket_staging (
-                        generation, bucket_kind, bucket_start, bucket_secs,
-                        success_count, failure_count, updated_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-                    ON CONFLICT(generation, bucket_kind, bucket_start) DO UPDATE SET
-                        success_count = server_pressure_bucket_staging.success_count + excluded.success_count,
-                        failure_count = server_pressure_bucket_staging.failure_count + excluded.failure_count,
-                        updated_at = excluded.updated_at
-                    "#,
-                )
-                .bind(generation)
-                .bind(bucket_kind)
-                .bind(bucket_start)
-                .bind(bucket_secs)
-                .bind(success_count)
-                .bind(failure_count)
-                .bind(updated_at)
-                .execute(&mut *stage_tx)
-                .await?;
-            }
-            stage_tx.commit().await?;
+            let Some(utc_dt) = chrono::Utc.timestamp_opt(created_at, 0).single() else {
+                continue;
+            };
+            let bucket_start = start_of_local_hour_utc_ts(utc_dt.with_timezone(&chrono::Local));
+            let counts = buckets.entry(("hour", bucket_start, SECS_PER_HOUR)).or_default();
+            counts.0 += success;
+            counts.1 += failure;
         }
+
+        if !should_continue() {
+            return Ok(ServerPressureBucketsRebuildOutcome::Cancelled);
+        }
+        let mut stage_tx = self.pg()?.begin().await?;
+        Self::lock_server_pressure_lane_pg(&mut stage_tx).await?;
+        for ((bucket_kind, bucket_start, bucket_secs), (success_count, failure_count)) in buckets {
+            sqlx::query(
+                r#"
+                INSERT INTO observability.server_pressure_bucket_staging (
+                    generation, bucket_kind, bucket_start, bucket_secs,
+                    success_count, failure_count, updated_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT(generation, bucket_kind, bucket_start) DO UPDATE SET
+                    success_count = server_pressure_bucket_staging.success_count + excluded.success_count,
+                    failure_count = server_pressure_bucket_staging.failure_count + excluded.failure_count,
+                    updated_at = excluded.updated_at
+                "#,
+            )
+            .bind(generation)
+            .bind(bucket_kind)
+            .bind(bucket_start)
+            .bind(bucket_secs)
+            .bind(success_count)
+            .bind(failure_count)
+            .bind(updated_at)
+            .execute(&mut *stage_tx)
+            .await?;
+        }
+        stage_tx.commit().await?;
 
         if !should_continue() {
             return Ok(ServerPressureBucketsRebuildOutcome::Cancelled);

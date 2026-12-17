@@ -68,6 +68,38 @@ const REQUEST_LOGS_GC_CONTINUATION_DELAY_SECS: i64 = 5 * 60;
 const SQLITE_MAINTENANCE_ADMISSION_RETRY_DELAY_SECS: i64 = 5;
 const RECONCILIATION_SQLITE_ADMISSION_RETRY_DELAY_SECS: i64 = 5;
 const REQUEST_LOGS_GC_PROGRESS_CONTINUATION_DELAY_SECS: i64 = 1;
+const HOT_QUOTA_SYNC_CATCH_UP_STALE_SECS: i64 = 4 * 60 * 60;
+const HOT_QUOTA_SYNC_MAX_RUNNABLE_JOBS: i64 = 2;
+const QUOTA_SYNC_CATCH_UP_POLL_SECS: u64 = 1;
+
+async fn hot_quota_sync_runnable_jobs(state: &Arc<AppState>) -> i64 {
+    let _maintenance = acquire_db_maintenance_read_gate().await;
+    match state.proxy.count_runnable_quota_sync_jobs().await {
+        Ok(count) => count,
+        Err(err) => {
+            tracing::warn!(
+                component = "quota_sync",
+                event = "count_runnable_failed",
+                scope = "hot",
+                err = %err,
+            );
+            0
+        }
+    }
+}
+
+async fn wait_for_hot_quota_sync_slot(state: &Arc<AppState>) {
+    loop {
+        if hot_quota_sync_runnable_jobs(state).await < HOT_QUOTA_SYNC_MAX_RUNNABLE_JOBS {
+            return;
+        }
+        state
+            .proxy
+            .backend_time()
+            .sleep(Duration::from_secs(QUOTA_SYNC_CATCH_UP_POLL_SECS))
+            .await;
+    }
+}
 
 fn request_logs_gc_continuation_delay(report: &RequestLogsGcReport) -> i64 {
     if request_logs_gc_waits_for_restart(report) {
@@ -938,6 +970,68 @@ fn spawn_quota_sync_scheduler(state: Arc<AppState>) {
     let hot_state = state;
     tokio::spawn(async move {
         loop {
+            let catch_up_keys = {
+                let _maintenance = acquire_db_maintenance_read_gate().await;
+                match hot_state
+                    .proxy
+                    .list_keys_pending_hot_quota_sync(
+                        two_hours_secs(),
+                        HOT_QUOTA_SYNC_CATCH_UP_STALE_SECS,
+                    )
+                    .await
+                {
+                    Ok(list) => list,
+                    Err(err) => {
+                        tracing::warn!(
+                            component = "quota_sync",
+                            event = "list_pending_failed",
+                            scope = "hot_catch_up",
+                            err = %err,
+                        );
+                        vec![]
+                    }
+                }
+            };
+            if !catch_up_keys.is_empty() {
+                tracing::info!(
+                    component = "quota_sync",
+                    event = "catch_up_started",
+                    scope = "hot",
+                    pending_keys = catch_up_keys.len(),
+                    max_runnable = HOT_QUOTA_SYNC_MAX_RUNNABLE_JOBS,
+                    "draining overdue hot quota-sync keys with bounded queue"
+                );
+                for key_id in catch_up_keys {
+                    wait_for_hot_quota_sync_slot(&hot_state).await;
+                    let Some(_) = enqueue_scheduled_job_logged(
+                        hot_state.as_ref(),
+                        "quota_sync/hot",
+                        Some(&key_id),
+                        TRIGGER_SOURCE_SCHEDULER,
+                        "quota-sync-hot-catch-up",
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                }
+                let mut polls = 0_u32;
+                while polls < 1800 && hot_quota_sync_runnable_jobs(&hot_state).await > 0 {
+                    hot_state
+                        .proxy
+                        .backend_time()
+                        .sleep(Duration::from_secs(QUOTA_SYNC_CATCH_UP_POLL_SECS))
+                        .await;
+                    polls += 1;
+                }
+                hot_state
+                    .proxy
+                    .backend_time()
+                    .sleep(Duration::from_secs(300))
+                    .await;
+                continue;
+            }
+
             let keys = {
                 let _maintenance = acquire_db_maintenance_read_gate().await;
                 match hot_state

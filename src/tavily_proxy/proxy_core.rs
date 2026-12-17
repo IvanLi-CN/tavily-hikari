@@ -1074,7 +1074,7 @@ impl TavilyProxy {
         }
     }
 
-    async fn record_server_pressure_event_from_deferred_audit(
+    pub(crate) async fn record_server_pressure_event_from_deferred_audit(
         &self,
         created_at: i64,
         result_status: &str,
@@ -1110,6 +1110,28 @@ impl TavilyProxy {
                 return Ok(());
             }
         }
+    }
+
+    pub(crate) async fn record_control_materialized_rebalance_audit_pressure_event(
+        &self,
+        created_at: i64,
+        result_status: &str,
+    ) -> Result<(), ProxyError> {
+        let result = self
+            .record_server_pressure_event_from_deferred_audit(created_at, result_status)
+            .await;
+        if result.is_err() {
+            self.mark_server_pressure_rebuild_needed().await;
+        }
+        result
+    }
+
+    pub(crate) async fn mark_server_pressure_rebuild_needed(&self) {
+        let now = self.backend_time.now_ts();
+        let mut writer = self.observability_deferred_writer.lock().await;
+        writer.pressure_stale = true;
+        writer.pressure_stale_since.get_or_insert(now);
+        writer.pressure_rebuild_requested = true;
     }
 
     async fn enqueue_server_pressure_event(
@@ -1658,6 +1680,35 @@ impl TavilyProxy {
         self.start_server_pressure_buckets_rebuild_once()
     }
 
+    #[doc(hidden)]
+    pub async fn spawn_server_pressure_buckets_rebuild_if_stale_on_startup(&self) -> bool {
+        let Some(store) = self.key_store.get().cloned() else {
+            return false;
+        };
+        let now = self.backend_time.now_ts();
+        match store.server_pressure_buckets_need_rebuild(now).await {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(err) => {
+                tracing::warn!(
+                    component = "analysis_pressure",
+                    event = "server_pressure_buckets_startup_check_failed",
+                    err = %err,
+                    "could not determine whether pressure buckets need a startup rebuild"
+                );
+                return false;
+            }
+        }
+        {
+            let mut writer = self.observability_deferred_writer.lock().await;
+            writer.pressure_stale = true;
+            writer.pressure_stale_since = Some(now);
+            writer.pressure_rebuild_requested = true;
+            writer.last_pressure_rebuild_started_at = None;
+        }
+        self.spawn_server_pressure_buckets_rebuild_once()
+    }
+
     #[cfg(test)]
     pub(crate) fn force_server_pressure_buckets_rebuild_once_for_test(&self) -> bool {
         self.start_server_pressure_buckets_rebuild_once()
@@ -2162,7 +2213,9 @@ impl TavilyProxy {
             .failure_kind
             .map(str::to_string)
             .or_else(|| entry.error.map(str::to_string));
-        let credits = extract_usage_credits_from_json_bytes(entry.response_body);
+        let credits = extract_usage_credits_total_from_json_bytes(entry.response_body);
+        let counts_business_quota =
+            request_log_counts_business_quota(&request_kind.key, Some(entry.request_body));
         let account_id = entry
             .auth_token_id
             .and_then(|token_id| core.token_account_id(token_id));
@@ -2187,6 +2240,8 @@ impl TavilyProxy {
             path: Some(entry.path.to_string()),
             endpoint: Some(entry.path.to_string()),
             request_kind: Some(request_kind.key),
+            upstream_operation: entry.upstream_operation.map(str::to_string),
+            counts_business_quota: Some(counts_business_quota),
             gateway_mode: entry.gateway_mode.map(str::to_string),
             experiment_variant: entry.experiment_variant.map(str::to_string),
             proxy_session_id: entry.proxy_session_id.map(str::to_string),

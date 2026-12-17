@@ -957,6 +957,8 @@ mod tests {
             path: Some("/mcp".to_string()),
             endpoint: None,
             request_kind: None,
+            upstream_operation: None,
+            counts_business_quota: None,
             gateway_mode: None,
             experiment_variant: None,
             proxy_session_id: None,

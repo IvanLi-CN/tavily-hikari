@@ -32,6 +32,8 @@ impl TavilyProxy {
             path: None,
             endpoint: Some(billing_subject.to_string()),
             request_kind: None,
+            upstream_operation: None,
+            counts_business_quota: None,
             gateway_mode: None,
             experiment_variant: None,
             proxy_session_id: None,
@@ -91,6 +93,8 @@ impl TavilyProxy {
             path: None,
             endpoint: None,
             request_kind: None,
+            upstream_operation: None,
+            counts_business_quota: None,
             gateway_mode: None,
             experiment_variant: None,
             proxy_session_id: None,
@@ -2509,6 +2513,10 @@ impl TavilyProxy {
         self.store()?
             .list_keys_pending_hot_quota_sync(active_within_secs, stale_after_secs)
             .await
+    }
+
+    pub async fn count_runnable_quota_sync_jobs(&self) -> Result<i64, ProxyError> {
+        self.store()?.count_runnable_quota_sync_jobs().await
     }
 
     pub async fn record_quota_sync_usage_error(

@@ -203,6 +203,8 @@ fn usage_batch_fixture_roundtrips() {
         UsageEvent::RequestEvent(event) => {
             assert_eq!(event.endpoint.as_deref(), Some("/api/tavily/search"));
             assert_eq!(event.credits, Some(2));
+            assert_eq!(event.upstream_operation.as_deref(), Some("http_search"));
+            assert_eq!(event.counts_business_quota, Some(true));
             assert_eq!(event.quota_leases.len(), 1);
         }
         other => panic!("expected request_event, got {other:?}"),

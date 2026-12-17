@@ -59,6 +59,10 @@ impl TavilyProxy {
             path: Some(path.to_string()),
             endpoint: Some(path.to_string()),
             request_kind: Some(request_kind.key.clone()),
+            upstream_operation:
+                default_upstream_operation_for_request(path, &request_kind.key)
+                    .map(str::to_string),
+            counts_business_quota: None,
             gateway_mode: None,
             experiment_variant: None,
             proxy_session_id: None,
@@ -116,6 +120,16 @@ impl TavilyProxy {
                 )
                 .key,
             ),
+            upstream_operation: Some("mcp".to_string()),
+            counts_business_quota: Some(request_log_counts_business_quota(
+                &classify_token_request_kind(
+                    &entry.path,
+                    Some(entry.method.as_str()),
+                    Some(&entry.request_body),
+                )
+                .key,
+                Some(&entry.request_body),
+            )),
             gateway_mode: None,
             experiment_variant: None,
             proxy_session_id: entry.proxy_session_id.clone(),
@@ -442,7 +456,7 @@ impl TavilyProxy {
         Ok(request_log_id)
     }
 
-    async fn record_local_request_log_pressure_event(
+    pub(crate) async fn record_local_request_log_pressure_event(
         &self,
         request_log_id: i64,
     ) -> Result<(), ProxyError> {
@@ -467,6 +481,19 @@ impl TavilyProxy {
                 .await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn record_control_materialized_request_log_pressure_event(
+        &self,
+        request_log_id: i64,
+    ) -> Result<(), ProxyError> {
+        let result = self
+            .record_local_request_log_pressure_event(request_log_id)
+            .await;
+        if result.is_err() {
+            self.mark_server_pressure_rebuild_needed().await;
+        }
+        result
     }
 
     pub async fn create_or_replace_mcp_session_binding(

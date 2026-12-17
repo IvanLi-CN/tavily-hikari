@@ -1748,6 +1748,26 @@ pub(crate) fn request_log_counts_business_quota(
     normalized != "mcp:batch" || !mcp_request_body_all_non_billable(body)
 }
 
+/// Derives the upstream operation used by request-log filters from the request path and
+/// canonical request kind. The core sends the observed value when available; control uses
+/// this fallback for older cores and events that never carried the field.
+pub(crate) fn default_upstream_operation_for_request(
+    path: &str,
+    request_kind_key: &str,
+) -> Option<&'static str> {
+    let normalized = request_kind_key.trim();
+    if path == "/mcp" || path.starts_with("/mcp/") || normalized.starts_with("mcp:") {
+        return Some("mcp");
+    }
+    match normalized {
+        "api:search" => Some("http_search"),
+        "api:extract" => Some("http_extract"),
+        "api:crawl" => Some("http_crawl"),
+        "api:map" => Some("http_map"),
+        _ => None,
+    }
+}
+
 pub fn token_request_kind_billing_group_for_request_log(
     request_kind_key: &str,
     body: Option<&[u8]>,

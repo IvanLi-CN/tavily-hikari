@@ -2110,7 +2110,7 @@ impl UserBusinessCalls1hWindow {
                   AND (created_at > $3 OR (created_at = $4 AND id > $5))
                   AND id <= $6
                 ORDER BY created_at ASC, id ASC
-                LIMIT 500
+                LIMIT 5000
                 "#,
             )
             .bind(since_ts)

@@ -396,6 +396,10 @@ pub struct RequestEvent {
     #[serde(default)]
     pub request_kind: Option<String>,
     #[serde(default)]
+    pub upstream_operation: Option<String>,
+    #[serde(default)]
+    pub counts_business_quota: Option<bool>,
+    #[serde(default)]
     pub gateway_mode: Option<String>,
     #[serde(default)]
     pub experiment_variant: Option<String>,

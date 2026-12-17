@@ -126,6 +126,8 @@ fn request_event(id: &str) -> UsageEvent {
         path: Some("/api/tavily/search".to_string()),
         endpoint: None,
         request_kind: Some("api:search".to_string()),
+        upstream_operation: None,
+        counts_business_quota: None,
         gateway_mode: None,
         experiment_variant: None,
         proxy_session_id: None,

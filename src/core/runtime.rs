@@ -2542,6 +2542,8 @@ fn quota_excess_debt_event(
         path: None,
         endpoint: None,
         request_kind: None,
+        upstream_operation: None,
+        counts_business_quota: None,
         gateway_mode: None,
         experiment_variant: None,
         proxy_session_id: None,
