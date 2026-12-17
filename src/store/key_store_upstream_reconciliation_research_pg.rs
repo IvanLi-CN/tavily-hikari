@@ -167,6 +167,8 @@ impl KeyStore {
             query.push_bind(now);
             query.push(") GROUP BY r.request_id, r.token_id, r.key_id, r.period_code, r.poll_attempt_count HAVING MAX(u.period_end) <= ");
             query.push_bind(now);
+            query.push(" AND MAX(u.period_end) + 86400 > ");
+            query.push_bind(now);
             query.push(
                 r#")
                 SELECT h.request_id, h.token_id, h.key_id, h.period_code,
@@ -204,7 +206,8 @@ impl KeyStore {
                          AND EXISTS (SELECT 1 FROM core.upstream_reconciliation_usage eligible_u
                                      WHERE eligible_u.token_id = r.token_id
                                        AND eligible_u.period_code = r.period_code
-                                       AND eligible_u.period_end <= $3)
+                                       AND eligible_u.period_end <= $3
+                                       AND eligible_u.period_end + 86400 > $3)
                          AND NOT EXISTS (SELECT 1 FROM core.upstream_reconciliation_usage future_u
                                          WHERE future_u.token_id = r.token_id
                                            AND future_u.period_code = r.period_code

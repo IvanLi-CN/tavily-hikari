@@ -18,6 +18,8 @@ static RESEARCH_DRAIN_BACKLOG_OPEN: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
 static RESEARCH_DRAIN_UNAVAILABLE: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
+static RESEARCH_DRAIN_EXPIRED: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
 static RESEARCH_DRAIN_CREDENTIALS: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
 static RESEARCH_DRAIN_FOREGROUND_PRESSURE_DEFERS: std::sync::atomic::AtomicI64 =
@@ -64,6 +66,11 @@ pub enum ClaimedResearchDrainOutcome {
 impl TavilyProxy {
     const RESEARCH_DRAIN_INTERVAL_SECS: i64 = 5;
     const RESEARCH_DRAIN_DEFER_SECS: i64 = 30;
+    const RESEARCH_EXPIRED_SWEEP_LIMIT: i64 = 5_000;
+    /// One drain run clears up to `LIMIT * MAX_BATCHES` past-window rows in small
+    /// transactions. The candidate page and the sweep share the due order, so a backlog
+    /// larger than one batch would otherwise keep the page empty for minutes.
+    const RESEARCH_EXPIRED_SWEEP_MAX_BATCHES: usize = 40;
     const RESEARCH_DRAIN_REMOTE_LEASE_DEFER_SECS: i64 = 5;
     const RESEARCH_CREDENTIALS_BACKOFF_SCOPE: &'static str =
         "reconciliation_research_credentials";
@@ -150,6 +157,7 @@ impl TavilyProxy {
                 retries = RESEARCH_DRAIN_RETRIES.swap(0, Ordering::Relaxed),
                 cooldown_skips = RESEARCH_DRAIN_COOLDOWN_SKIPS.swap(0, Ordering::Relaxed),
                 unavailable = RESEARCH_DRAIN_UNAVAILABLE.swap(0, Ordering::Relaxed),
+                expired = RESEARCH_DRAIN_EXPIRED.swap(0, Ordering::Relaxed),
                 credentials_cooling = RESEARCH_DRAIN_CREDENTIALS.swap(0, Ordering::Relaxed),
                 defers = RESEARCH_DRAIN_DEFERS.swap(0, Ordering::Relaxed),
                 resumes = RESEARCH_DRAIN_RESUMES.swap(0, Ordering::Relaxed),
@@ -226,6 +234,26 @@ impl TavilyProxy {
         reconciliation_turn: Option<&crate::ReconciliationTurn>,
     ) -> Result<ClaimedResearchDrainOutcome, ProxyError> {
         let now = self.backend_time.now_ts();
+        // Settlement stops waiting for Research 24 hours after the period ends, so a
+        // pollable row past that boundary can no longer change any outcome. Expire those
+        // rows in bounded batches before selecting a candidate: the historical backlog
+        // leaves the due index without spending one upstream request per row.
+        let mut expired = 0;
+        for _ in 0..Self::RESEARCH_EXPIRED_SWEEP_MAX_BATCHES {
+            let batch = self
+                .store()?
+                .expire_upstream_reconciliation_research_past_window(
+                    Self::RESEARCH_EXPIRED_SWEEP_LIMIT,
+                )
+                .await?;
+            expired += batch;
+            if batch < Self::RESEARCH_EXPIRED_SWEEP_LIMIT as u64 {
+                break;
+            }
+        }
+        if expired > 0 {
+            RESEARCH_DRAIN_EXPIRED.fetch_add(expired as i64, std::sync::atomic::Ordering::Relaxed);
+        }
         // The SQLite maintenance-run lease and bulk admission are writer-fairness
         // gates for a single-writer file database. PostgreSQL serialises through
         // its own locking, so the drain proceeds without them.
