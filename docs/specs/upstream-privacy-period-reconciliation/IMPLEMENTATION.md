@@ -36,7 +36,8 @@
   只清除凭据 scope，不覆盖 `period_reconciliation` 429 状态。
 - Research drain 只在 `period_end <= now < period_end + 86400` 的 degraded 结算窗口内发起远端
   请求；每次 drain 先以有界批量把窗口外 `pollable` 行记为 `poll_resolution=expired`（保持
-  `terminal_at=NULL`），不再为历史积压消耗上游请求或持续唤醒。
+  `terminal_at=NULL`），每次运行最多扫 40 批 × 5,000 行，不再为历史积压消耗上游请求或持续
+  唤醒。
 - 对账限流已改用 `period_reconciliation` 独立 Key cooldown：429 不再扇出写入同 Key 的全部窗口，其他 Key 可继续结算；状态 API/页面提供今日账号与账期覆盖、Research 收敛和 per-Key cooldown 进度。
 - `/api/users` compare-only 项新增 observed/standard-settled/degraded period count，用户列表和用量页在 hybrid 值旁展示标准对账覆盖及降级数。
 - reconciliation keeps a one-at-a-time remote attempt lease only while an outbound HTTP request is

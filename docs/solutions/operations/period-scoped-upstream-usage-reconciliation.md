@@ -53,10 +53,12 @@ transitions are claim-fenced and keep raw upstream details out of durable observ
 
 Settlement stops waiting for Research 24 hours after `period_end`, so the drain only polls rows whose
 usage window satisfies `period_end <= now < period_end + 86400`. A `pollable` row past that boundary
-is rewritten to `poll_resolution=expired` in a bounded batch at the start of each drain run, with
-`terminal_at` left unset and `next_poll_at=0`. Expiry makes no upstream request, drops the row out of
-the due index, and keeps the drain wake quiet, so a historical backlog cannot spend one upstream
-request per row or keep the representative scheduled forever.
+is rewritten to `poll_resolution=expired` at the start of each drain run, with `terminal_at` left
+unset and `next_poll_at=0`. Each run sweeps up to 40 batches of 5,000 rows, because the candidate
+page and the sweep share the due order: a single batch would keep the page filled with historical
+rows until the sweep catches up. Expiry makes no upstream request, drops the row out of the due
+index, and keeps the drain wake quiet, so a historical backlog cannot spend one upstream request per
+row or keep the representative scheduled forever.
 
 For a period that maps to more than one eligible upstream key, persist each successful key observation
 with the candidate-global, complete Key-set, and that Key's logical request-count/first-use/last-use

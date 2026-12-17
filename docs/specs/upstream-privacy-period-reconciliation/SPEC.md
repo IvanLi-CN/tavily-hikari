@@ -71,8 +71,9 @@
   一个实际请求、正常间隔至少 5 秒，并沿用 v21 的 80 行索引页、每 Key 4 条和 20 条选择边界。
 - Research 只在 `period_end + 24h` 的 degraded 结算窗口内发起远端轮询：选择页只接受
   `period_end <= now < period_end + 86400` 的行；超过 `period_end + 86400` 的 `pollable` 行由
-  drain 以有界批量直接记为 `poll_resolution=expired`（`terminal_at=NULL`），不消耗上游请求，
-  也不再唤醒 drain。
+  drain 以有界批量（每次运行最多 40 批 × 5,000 行）直接记为 `poll_resolution=expired`
+  （`terminal_at=NULL`），不消耗上游请求，也不再唤醒 drain。选择页与失效扫描共用同一 due
+  顺序，所以一次运行必须能跨过积压，避免页被历史行占满直到扫描追平。
 - Research drain 为每行保存 `poll_resolution`。默认 `pollable` 行才进入索引页；404 写入
   `unavailable`、保留 `terminal_at=NULL` 并停止该请求的后续轮询，不解除 24 小时 degraded
   保护，也不产生 billing 结果。401/403 或空本地 secret 只建立对应 Key 的六小时

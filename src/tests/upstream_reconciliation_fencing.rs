@@ -860,6 +860,154 @@ async fn reconciliation_research_drain_expires_past_window_rows_without_http() {
 }
 
 #[tokio::test]
+async fn reconciliation_research_drain_sweeps_a_past_window_backlog_in_one_run() {
+    let db_path = reconciliation_test_db_path();
+    let db_string = db_path.to_string_lossy().to_string();
+    let now = local_ts(2026, 8, 4, 12, 0);
+    let (backend_time, _) = BackendTime::manual_from_ts(now);
+    let proxy = TavilyProxy::with_options_and_time(
+        vec!["tvly-research-backlog"],
+        "http://127.0.0.1:9",
+        &db_string,
+        TavilyProxyOptions::from_database_path(&db_string),
+        backend_time,
+    )
+    .await
+    .expect("create proxy");
+    let mut settings = proxy.get_system_settings().await.expect("load settings");
+    settings.upstream_project_id_mode = UpstreamProjectIdMode::AccessToken;
+    settings.api_rebalance_enabled = true;
+    settings.api_rebalance_percent = 100;
+    settings.rebalance_mcp_enabled = true;
+    settings.rebalance_mcp_session_percent = 100;
+    proxy
+        .set_system_settings(&settings)
+        .await
+        .expect("enable compare reconciliation");
+    let key_id = proxy
+        .add_or_undelete_key("tvly-research-backlog")
+        .await
+        .expect("create research backlog key");
+    // 5,050 past-window rows fill more than one sweep batch. They share the due order with the
+    // candidate page, so a single-batch sweep would leave the in-window row unreachable.
+    sqlx::query(
+        "INSERT INTO upstream_reconciliation_usage (token_id, key_id, period_code, project_id, \
+         billing_subject, period_start, period_end, request_count, first_used_at, last_used_at, \
+         updated_at, settlement_mode) SELECT 'stale-backlog-token-' || g, $1, '2026-08-02/R1', \
+         'stale-project-' || g, 'token:stale-backlog-' || g, $2, $3, 1, $2, $3, $3, 'shadow' \
+         FROM generate_series(0, 5049) AS g",
+    )
+    .bind(&key_id)
+    .bind(now - 90_600)
+    .bind(now - 86_400)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("seed past-window backlog usage");
+    sqlx::query(
+        "INSERT INTO upstream_reconciliation_research (request_id, token_id, key_id, \
+         period_code, created_at, terminal_at, updated_at) SELECT 'stale-backlog-request-' || g, \
+         'stale-backlog-token-' || g, $1, '2026-08-02/R1', $2, NULL, $3 \
+         FROM generate_series(0, 5049) AS g",
+    )
+    .bind(&key_id)
+    .bind(now - 86_400)
+    .bind(now - 86_400)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("seed past-window backlog research");
+    sqlx::query(
+        "INSERT INTO upstream_reconciliation_usage (token_id, key_id, period_code, project_id, \
+         billing_subject, period_start, period_end, request_count, first_used_at, last_used_at, \
+         updated_at, settlement_mode) VALUES ('research-in-window-token', $1, '2026-08-04/R1', \
+         'research-in-window-project', 'token:research-in-window-token', $2, $3, 1, $2, $3, $3, \
+         'shadow')",
+    )
+    .bind(&key_id)
+    .bind(now - 4_000)
+    .bind(now - 900)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("seed in-window usage");
+    sqlx::query(
+        "INSERT INTO upstream_reconciliation_research (request_id, token_id, key_id, \
+         period_code, created_at, terminal_at, updated_at) VALUES ('zz-research-in-window', \
+         'research-in-window-token', $1, '2026-08-04/R1', $2, NULL, $3)",
+    )
+    .bind(&key_id)
+    .bind(now - 900)
+    .bind(now - 900)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("seed in-window research");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let route_hits: Arc<AtomicUsize> = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/research/zz-research-in-window",
+        get(move || {
+            let route_hits = Arc::clone(&route_hits);
+            async move {
+                route_hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::NOT_FOUND.into_response()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let address = listener.local_addr().expect("read upstream address");
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .await
+            .expect("serve backlog upstream");
+    });
+    let queued = proxy
+        .scheduled_job_enqueue("upstream_reconciliation_research_drain", "auto", None, now)
+        .await
+        .expect("enqueue Research drain");
+    let claim = proxy
+        .scheduled_job_mark_running(queued.job_id)
+        .await
+        .expect("claim Research drain")
+        .expect("Research drain becomes running");
+    let outcome = proxy
+        .run_upstream_reconciliation_research_drain_claimed(
+            &format!("http://{address}"),
+            claim.id,
+            claim.claim_generation,
+            Arc::new(RemoteAttemptAdmissionController::default()),
+        )
+        .await
+        .expect("sweep the past-window backlog");
+    assert!(
+        matches!(
+            outcome,
+            ClaimedResearchDrainOutcome::Persisted {
+                polled: 1,
+                unavailable: 1,
+                ..
+            }
+        ),
+        "the in-window row must be polled in the same run that clears the backlog: {outcome:?}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let (expired, pollable): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE poll_resolution = 'expired'), \
+                COUNT(*) FILTER (WHERE poll_resolution = 'pollable') \
+         FROM upstream_reconciliation_research",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read backlog resolution counts");
+    assert_eq!(expired, 5_050, "every past-window row must expire");
+    assert_eq!(
+        pollable, 0,
+        "the polled in-window row must leave the pollable set"
+    );
+    drop(proxy);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
 async fn reconciliation_research_missing_secret_uses_key_scoped_cooldown_without_http() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();
