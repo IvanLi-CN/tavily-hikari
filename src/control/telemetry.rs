@@ -21,7 +21,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 /// Look-back for the pending-projection gauge, matching the ingest retry window.
 const PENDING_WINDOW_SECS: i64 = 24 * 60 * 60;
 
-/// Upper bound on the pending-projection count, so the sample query stays cheap.
+/// Upper bound on the pending-projection count; a large backlog stays a bounded number.
 const PENDING_SAMPLE_LIMIT: i64 = 1000;
 
 /// Starts the periodic core fleet metrics refresher.
@@ -95,11 +95,13 @@ fn instance_sample(row: &InstanceRow) -> CoreInstanceSample {
 /// The lag is `None` until a batch has ever arrived; from then on it grows while the
 /// ingest path is stalled, which is the alertable signal.
 ///
-/// The pending count is a marker probe, not an anti-join. `m.event_id IS NULL` cannot be
-/// decided until the join is built, so the cost grows with the marker table and the event
-/// window together instead of with the answer. A `NOT EXISTS` probe resolves each candidate
-/// in the window through the marker primary key, which is the same shape the ingest path uses
-/// in `pending_usage_events`.
+/// The pending count comes from the per-batch shortfall, not from the inbox: an inbox anti-join
+/// had to prove absence by resolving the whole window through the marker primary key on every
+/// refresh, ~400 ms per sample on a production-sized window. Every marker insert bumps
+/// `core_usage_batches.materialized_count` through its trigger, so when nothing is stuck no
+/// batch satisfies `materialized_count < event_count` and the partial index on that predicate
+/// answers the window instantly. `materialized_count` saturates at `event_count`, so a
+/// duplicate marker cannot make the shortfall negative.
 pub(crate) async fn ingest_sample(
     pool: &sqlx::PgPool,
     now: i64,
@@ -112,15 +114,9 @@ pub(crate) async fn ingest_sample(
     .map_err(|error| ControlError::database("core_usage_ingest_lag", error))?;
     let lag = (last_received > 0).then(|| now.saturating_sub(last_received).max(0));
     let pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM ( \
-             SELECT 1 FROM control.core_usage_events e \
-             WHERE e.received_at >= $1 \
-               AND NOT EXISTS ( \
-                   SELECT 1 FROM control.core_usage_materializations m \
-                   WHERE m.event_id = e.event_id \
-               ) \
-             LIMIT $2 \
-         ) pending",
+        "SELECT LEAST(COALESCE(SUM(event_count - materialized_count), 0), $2)::bigint \
+         FROM control.core_usage_batches \
+         WHERE received_at >= $1 AND materialized_count < event_count",
     )
     .bind(now.saturating_sub(PENDING_WINDOW_SECS))
     .bind(PENDING_SAMPLE_LIMIT)

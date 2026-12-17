@@ -15,6 +15,10 @@
 //! marker. The index gives the range predicate an access path and the plan a tiebreaker for
 //! its ORDER BY.
 //!
+//! `0022_usage_batch_materialized_count.sql` moves the pending-projection gauge off the inbox:
+//! the marker trigger keeps `materialized_count` exact per batch, and the partial index holds
+//! only batches that still owe projections, so an idle gauge answers from an empty index.
+//!
 //! The query results themselves are covered by their behavior tests. This module pins the index
 //! shapes that keep them cheap, because a reordered or non-covering index still returns correct
 //! rows while putting the heap fetch back on every matched row.
@@ -52,6 +56,14 @@ const EXPECTED_INDEXES: &[(&str, &str)] = &[
 /// The covering metric index makes this one redundant: same key columns in the same order plus
 /// the included column. Keeping both would pay a fourth index write on every rollup flush upsert.
 const SUPERSEDED_INDEX: &str = "core.idx_account_usage_rollup_metric_lookup";
+
+/// `(qualified index name, fragment the stored definition must keep)` for indexes that only
+/// serve one probe: the predicate and the range key must survive together, or the planner
+/// falls back to scanning the full table.
+const EXPECTED_PARTIAL_INDEXES: &[(&str, &str)] = &[(
+    "control.core_usage_batches_pending_idx",
+    "(received_at) where (materialized_count < event_count)",
+)];
 
 #[tokio::test]
 async fn startup_query_indexes_exist_with_expected_shape() {
@@ -96,4 +108,26 @@ async fn startup_query_indexes_exist_with_expected_shape() {
         superseded.is_none(),
         "{SUPERSEDED_INDEX} must be dropped once the covering index exists"
     );
+
+    for (name, fragment) in EXPECTED_PARTIAL_INDEXES {
+        let row: Option<(String, bool, bool)> = sqlx::query_as(
+            "SELECT pg_get_indexdef(indexrelid), indisvalid, indpred IS NOT NULL \
+             FROM pg_index WHERE indexrelid = to_regclass($1)",
+        )
+        .bind(name)
+        .fetch_optional(&pool)
+        .await
+        .expect("read partial index definition");
+        let (definition, valid, partial) =
+            row.unwrap_or_else(|| panic!("migrations must create {name}"));
+        assert!(valid, "{name} must be a valid index, not a failed build");
+        assert!(
+            partial,
+            "{name} must be partial: it holds only the rows its probe selects"
+        );
+        assert!(
+            definition.to_lowercase().contains(fragment),
+            "{name} must keep the predicate its query carries, found: {definition}"
+        );
+    }
 }

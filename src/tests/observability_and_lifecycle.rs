@@ -429,10 +429,10 @@ async fn request_stats_coalescer_waits_for_window_before_background_flush() {
     let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
 }
 
-/// The pending-projection gauge counts unmaterialized events inside its retry window and
-/// nothing else: a materialized event stays out, an event one second older than the window
-/// start stays out, and one exactly at that start stays in. This pins the counting semantics,
-/// not the plan shape -- the marker probe is not asserted here.
+/// The pending-projection gauge sums each batch's shortfall inside its retry window and
+/// nothing else: the marker trigger keeps `materialized_count` exact, a batch one second older
+/// than the window start stays out, one exactly at that start stays in, and the count saturates
+/// at the sample limit. This pins the counting semantics, not the plan shape.
 #[tokio::test]
 async fn usage_ingest_pending_counts_only_unmaterialized_events_in_the_window() {
     let db_path = temp_db_path("usage-ingest-pending-probe");
@@ -442,63 +442,64 @@ async fn usage_ingest_pending_counts_only_unmaterialized_events_in_the_window() 
     let pool = store.pg().expect("pg pool");
 
     // A literal 24h puts the window width under this test's control: shrinking the constant
-    // drops `boundary-event` out of the count.
+    // drops `boundary-batch` out of the count.
     const PENDING_WINDOW_HOURS: i64 = 24;
+    // Mirrors the telemetry cap; a backlog beyond it reports the cap, not its own size.
+    const PENDING_SAMPLE_LIMIT: i64 = 1000;
 
-    sqlx::query(
-        "INSERT INTO control.core_usage_batches \
-         (batch_id, message_id, instance_id, core_version, sent_at, event_count, received_at) \
-         VALUES ('pending-batch', 'pending-message', 'pending-core', '0.0.0', '0', 5, $1)",
-    )
-    .bind(now)
-    .execute(pool)
-    .await
-    .expect("insert usage batch");
-    sqlx::query(
-        "INSERT INTO control.core_usage_events \
-         (event_id, batch_id, kind, instance_id, payload, received_at) \
-         VALUES ('pending-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $1), \
-                ('materialized-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $1), \
-                ('boundary-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $2), \
-                ('outside-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $3), \
-                ('stale-event', 'pending-batch', 'request_log', 'pending-core', '{}'::jsonb, $4)",
-    )
-    .bind(now)
-    .bind(now - PENDING_WINDOW_HOURS * 60 * 60)
-    .bind(now - PENDING_WINDOW_HOURS * 60 * 60 - 1)
-    .bind(now - 48 * 60 * 60)
-    .execute(pool)
-    .await
-    .expect("insert usage events");
-    sqlx::query(
-        "INSERT INTO control.core_usage_materializations \
-         (event_id, kind, batch_id, materialized_at) \
-         VALUES ('materialized-event', 'request_log', 'pending-batch', $1)",
-    )
-    .bind(now)
-    .execute(pool)
-    .await
-    .expect("mark the settled event");
+    // A batch is the ingest unit and every event carries its batch's received_at, so the
+    // window applies to the batch: inside, exactly at the start, and one second older.
+    for (batch_id, event_count, received_at) in [
+        ("pending-batch", 5_i32, now),
+        (
+            "boundary-batch",
+            2_i32,
+            now - PENDING_WINDOW_HOURS * 60 * 60,
+        ),
+        (
+            "outside-batch",
+            7_i32,
+            now - PENDING_WINDOW_HOURS * 60 * 60 - 1,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO control.core_usage_batches \
+             (batch_id, message_id, instance_id, core_version, sent_at, event_count, received_at) \
+             VALUES ($1, $1 || '-message', 'pending-core', '0.0.0', '0', $2, $3)",
+        )
+        .bind(batch_id)
+        .bind(event_count)
+        .bind(received_at)
+        .execute(pool)
+        .await
+        .expect("insert usage batch");
+    }
 
     let sample = crate::control::telemetry::ingest_sample(pool, now)
         .await
         .expect("sample usage ingest");
     assert_eq!(
         sample,
-        (Some(0), 2),
-        "the lag anchor is the fresh batch and only the two in-window unmaterialized events count"
+        (Some(0), 7),
+        "the lag anchor is the fresh batch and only the two in-window batches owe projections"
     );
 
-    sqlx::query(
-        "INSERT INTO control.core_usage_materializations \
-         (event_id, kind, batch_id, materialized_at) \
-         VALUES ('pending-event', 'request_log', 'pending-batch', $1), \
-                ('boundary-event', 'request_log', 'pending-batch', $1)",
-    )
-    .bind(now)
-    .execute(pool)
-    .await
-    .expect("mark the last pending event");
+    // Every marker insert bumps its batch's counter through the trigger.
+    for (batch_id, events) in [("pending-batch", 5_i32), ("boundary-batch", 2_i32)] {
+        for index in 0..events {
+            sqlx::query(
+                "INSERT INTO control.core_usage_materializations \
+                 (event_id, kind, batch_id, materialized_at) \
+                 VALUES ($1, 'request_log', $2, $3)",
+            )
+            .bind(format!("{batch_id}-event-{index}"))
+            .bind(batch_id)
+            .bind(now)
+            .execute(pool)
+            .await
+            .expect("mark the settled event");
+        }
+    }
 
     let sample = crate::control::telemetry::ingest_sample(pool, now)
         .await
@@ -506,7 +507,56 @@ async fn usage_ingest_pending_counts_only_unmaterialized_events_in_the_window() 
     assert_eq!(
         sample,
         (Some(0), 0),
-        "once every in-window event is materialized nothing is pending"
+        "once every in-window batch is fully materialized nothing is pending"
+    );
+
+    // A duplicate marker cannot make a batch's shortfall negative.
+    sqlx::query(
+        "INSERT INTO control.core_usage_batches \
+         (batch_id, message_id, instance_id, core_version, sent_at, event_count, received_at) \
+         VALUES ('capped-batch', 'capped-message', 'pending-core', '0.0.0', '0', 1, $1)",
+    )
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("insert capped batch");
+    sqlx::query(
+        "INSERT INTO control.core_usage_materializations \
+         (event_id, kind, batch_id, materialized_at) \
+         VALUES ('capped-event', 'request_log', 'capped-batch', $1), \
+                ('capped-duplicate', 'request_log', 'capped-batch', $1)",
+    )
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("mark the capped batch twice");
+    let sample = crate::control::telemetry::ingest_sample(pool, now)
+        .await
+        .expect("sample usage ingest after a duplicate marker");
+    assert_eq!(
+        sample,
+        (Some(0), 0),
+        "the materialized counter saturates at the batch event count"
+    );
+
+    // A backlog larger than the sample limit reports the limit.
+    sqlx::query(
+        "INSERT INTO control.core_usage_batches \
+         (batch_id, message_id, instance_id, core_version, sent_at, event_count, received_at) \
+         VALUES ('saturated-batch', 'saturated-message', 'pending-core', '0.0.0', '0', $1, $2)",
+    )
+    .bind(PENDING_SAMPLE_LIMIT as i32 + 1)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("insert backlog batch");
+    let sample = crate::control::telemetry::ingest_sample(pool, now)
+        .await
+        .expect("sample usage ingest with a large backlog");
+    assert_eq!(
+        sample,
+        (Some(0), PENDING_SAMPLE_LIMIT),
+        "a backlog larger than the sample limit saturates the gauge"
     );
 
     drop(store);
