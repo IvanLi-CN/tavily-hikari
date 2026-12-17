@@ -719,6 +719,147 @@ async fn reconciliation_research_not_found_is_unavailable_without_repoll_wake() 
 }
 
 #[tokio::test]
+async fn reconciliation_research_drain_expires_past_window_rows_without_http() {
+    let db_path = reconciliation_test_db_path();
+    let db_string = db_path.to_string_lossy().to_string();
+    let now = local_ts(2026, 8, 2, 12, 0);
+    let (backend_time, _) = BackendTime::manual_from_ts(now);
+    let proxy = TavilyProxy::with_options_and_time(
+        vec!["tvly-research-expired-window"],
+        "http://127.0.0.1:9",
+        &db_string,
+        TavilyProxyOptions::from_database_path(&db_string),
+        backend_time,
+    )
+    .await
+    .expect("create proxy");
+    let mut settings = proxy.get_system_settings().await.expect("load settings");
+    settings.upstream_project_id_mode = UpstreamProjectIdMode::AccessToken;
+    settings.api_rebalance_enabled = true;
+    settings.api_rebalance_percent = 100;
+    settings.rebalance_mcp_enabled = true;
+    settings.rebalance_mcp_session_percent = 100;
+    proxy
+        .set_system_settings(&settings)
+        .await
+        .expect("enable compare reconciliation");
+    let key_id = proxy
+        .add_or_undelete_key("tvly-research-expired-window")
+        .await
+        .expect("create research key");
+    sqlx::query(
+        "INSERT INTO upstream_reconciliation_usage (token_id, key_id, period_code, \
+         project_id, billing_subject, period_start, period_end, request_count, first_used_at, \
+         last_used_at, updated_at, settlement_mode) VALUES ($1, $2, '2026-08-01/R1', $3, $4, \
+         $5, $6, 1, $7, $8, $9, 'shadow')",
+    )
+    .bind("research-expired-token")
+    .bind(&key_id)
+    .bind("research-expired-project")
+    .bind("token:research-expired-token")
+    .bind(now - 90_600)
+    .bind(now - 86_400)
+    .bind(now - 90_600)
+    .bind(now - 86_400)
+    .bind(now - 86_400)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("seed expired research usage");
+    sqlx::query(
+        "INSERT INTO upstream_reconciliation_research (request_id, token_id, key_id, \
+         period_code, created_at, terminal_at, updated_at) VALUES ($1, $2, $3, '2026-08-01/R1', $4, NULL, $5)",
+    )
+    .bind("research-expired-request")
+    .bind("research-expired-token")
+    .bind(&key_id)
+    .bind(now - 86_400)
+    .bind(now - 86_400)
+    .execute(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("seed expired research");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let route_hits: Arc<AtomicUsize> = Arc::clone(&hits);
+    let app = Router::new().fallback(get(move || {
+        let route_hits = Arc::clone(&route_hits);
+        async move {
+            route_hits.fetch_add(1, Ordering::SeqCst);
+            StatusCode::NOT_FOUND.into_response()
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let address = listener.local_addr().expect("read upstream address");
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .await
+            .expect("serve expired-window upstream");
+    });
+    let queued = proxy
+        .scheduled_job_enqueue("upstream_reconciliation_research_drain", "auto", None, now)
+        .await
+        .expect("enqueue Research drain");
+    let claim = proxy
+        .scheduled_job_mark_running(queued.job_id)
+        .await
+        .expect("claim Research drain")
+        .expect("Research drain becomes running");
+    let outcome = proxy
+        .run_upstream_reconciliation_research_drain_claimed(
+            &format!("http://{address}"),
+            claim.id,
+            claim.claim_generation,
+            Arc::new(RemoteAttemptAdmissionController::default()),
+        )
+        .await
+        .expect("expire past-window Research without HTTP");
+    assert!(
+        matches!(
+            outcome,
+            ClaimedResearchDrainOutcome::Completed {
+                polled: 0,
+                terminal: 0,
+                pending: 0,
+                retries: 0,
+                next_at: None,
+            }
+        ),
+        "no past-window row may be polled or rescheduled: {outcome:?}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "a row past the settlement window must not reach the upstream"
+    );
+    let row: (Option<i64>, String, String) = sqlx::query_as(
+        "SELECT terminal_at, poll_resolution, last_poll_outcome \
+         FROM upstream_reconciliation_research WHERE request_id = 'research-expired-request'",
+    )
+    .fetch_one(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read expired Research row");
+    assert_eq!(row, (None, "expired".to_string(), "expired".to_string()));
+    assert!(
+        !proxy
+            .key_store
+            .has_due_upstream_reconciliation_research()
+            .await
+            .expect("read expired Research due state")
+    );
+    assert_eq!(
+        proxy
+            .key_store
+            .upstream_reconciliation_research_drain_available_at()
+            .await
+            .expect("read expired Research wake"),
+        None,
+        "expired rows must not schedule another poll"
+    );
+    drop(proxy);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
 async fn reconciliation_research_missing_secret_uses_key_scoped_cooldown_without_http() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();

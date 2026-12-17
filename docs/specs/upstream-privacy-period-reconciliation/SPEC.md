@@ -69,6 +69,10 @@
 - 无 Research 在窗口结束 10 分钟后结算；有 Research 在全部终态后 10 分钟结算，最长等待 24 小时后 degraded 结算。
 - 独立 `upstream_reconciliation_research_drain` 轮询已关闭窗口中未终态的 Research；每次最多
   一个实际请求、正常间隔至少 5 秒，并沿用 v21 的 80 行索引页、每 Key 4 条和 20 条选择边界。
+- Research 只在 `period_end + 24h` 的 degraded 结算窗口内发起远端轮询：选择页只接受
+  `period_end <= now < period_end + 86400` 的行；超过 `period_end + 86400` 的 `pollable` 行由
+  drain 以有界批量直接记为 `poll_resolution=expired`（`terminal_at=NULL`），不消耗上游请求，
+  也不再唤醒 drain。
 - Research drain 为每行保存 `poll_resolution`。默认 `pollable` 行才进入索引页；404 写入
   `unavailable`、保留 `terminal_at=NULL` 并停止该请求的后续轮询，不解除 24 小时 degraded
   保护，也不产生 billing 结果。401/403 或空本地 secret 只建立对应 Key 的六小时
@@ -317,6 +321,10 @@
   the additive progress diagnostics; main reconciliation keeps its pre-existing 24-hour degraded
   gate. Given a 401/403 or missing local secret, Then only that Key enters the six-hour credentials
   cooldown and another healthy Key remains selectable.
+- Given a `pollable` Research row whose usage period ended more than 24 hours ago, When the drain
+  runs, Then it is marked `expired` without an upstream request and without `terminal_at`, and it
+  neither wakes the drain again nor enters the candidate page; rows inside the 24-hour window keep
+  their existing selection and polling behavior.
 - The additive `reconciliationResearchProgressWindow` diagnostic reports the most recently completed
   ten-minute window, including terminal and pending deltas. An incomplete window is explicitly not
   healthy; a completed window is healthy only when `terminalRatePositive` and `pendingNonGrowing`

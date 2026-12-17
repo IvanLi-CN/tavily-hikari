@@ -286,6 +286,172 @@ async fn reconciliation_research_selector_rotates_with_a_claim_fenced_cursor() {
 }
 
 #[tokio::test]
+async fn reconciliation_research_selects_inside_the_settlement_window_and_expires_the_rest() {
+    let db_path = reconciliation_test_db_path();
+    let db_string = db_path.to_string_lossy().to_string();
+    let now = local_ts(2026, 7, 15, 12, 0);
+    let (backend_time, _) = BackendTime::manual_from_ts(now);
+    let proxy = TavilyProxy::with_options_and_time(
+        vec!["tvly-reconciliation-research-window"],
+        "http://127.0.0.1:9",
+        &db_string,
+        TavilyProxyOptions::from_database_path(&db_string),
+        backend_time,
+    )
+    .await
+    .expect("create proxy");
+    let key_id = proxy
+        .add_or_undelete_key("tvly-reconciliation-research-window")
+        .await
+        .expect("create research window key");
+    for (token_id, period_code, period_start, period_end, request_id) in [
+        (
+            "research-window-in-token",
+            "2026-07-15/S1",
+            now - 4_000,
+            now - 900,
+            "research-window-in-request",
+        ),
+        (
+            "research-window-out-token",
+            "2026-07-14/S1",
+            now - 90_000,
+            now - 90_000,
+            "research-window-out-request",
+        ),
+    ] {
+        sqlx::query(
+            r#"INSERT INTO upstream_reconciliation_usage (
+                 token_id, key_id, period_code, project_id, billing_subject,
+                 period_start, period_end, request_count, first_used_at, last_used_at,
+                 updated_at, settlement_mode
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, 'shadow')"#,
+        )
+        .bind(token_id)
+        .bind(&key_id)
+        .bind(period_code)
+        .bind(format!("project-{token_id}"))
+        .bind(format!("token:{token_id}"))
+        .bind(period_start)
+        .bind(period_end)
+        .bind(period_start)
+        .bind(period_end)
+        .bind(period_end)
+        .execute(proxy.key_store.pg().expect("pg pool"))
+        .await
+        .expect("seed research window usage");
+        sqlx::query(
+            r#"INSERT INTO upstream_reconciliation_research (
+                 request_id, token_id, key_id, period_code, created_at, terminal_at, updated_at
+               ) VALUES ($1, $2, $3, $4, $5, NULL, $6)"#,
+        )
+        .bind(request_id)
+        .bind(token_id)
+        .bind(&key_id)
+        .bind(period_code)
+        .bind(period_end)
+        .bind(period_end)
+        .execute(proxy.key_store.pg().expect("pg pool"))
+        .await
+        .expect("seed research window row");
+    }
+
+    let page = proxy
+        .key_store
+        .next_upstream_reconciliation_research_candidates(10)
+        .await
+        .expect("read research window page");
+    let ids = page
+        .candidates
+        .iter()
+        .map(|candidate| candidate.request_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        vec!["research-window-in-request"],
+        "only rows inside the 24h settlement window may be polled"
+    );
+
+    assert_eq!(
+        proxy
+            .key_store
+            .expire_upstream_reconciliation_research_past_window(10)
+            .await
+            .expect("expire past-window research"),
+        1
+    );
+    assert_eq!(
+        proxy
+            .key_store
+            .expire_upstream_reconciliation_research_past_window(10)
+            .await
+            .expect("repeat past-window expiry"),
+        0,
+        "expired rows must leave the pollable set"
+    );
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        String,
+        Option<i64>,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT request_id, terminal_at, next_poll_at, poll_resolution, \
+                    last_poll_outcome, last_poll_error_kind \
+             FROM upstream_reconciliation_research ORDER BY request_id",
+    )
+    .fetch_all(proxy.key_store.pg().expect("pg pool"))
+    .await
+    .expect("read research window rows");
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "research-window-in-request".to_string(),
+                None,
+                0,
+                "pollable".to_string(),
+                None,
+                None,
+            ),
+            (
+                "research-window-out-request".to_string(),
+                None,
+                0,
+                "expired".to_string(),
+                Some("expired".to_string()),
+                None,
+            ),
+        ]
+    );
+    assert!(
+        proxy
+            .key_store
+            .has_due_upstream_reconciliation_research()
+            .await
+            .expect("read research due state"),
+        "the in-window row must stay due"
+    );
+    proxy
+        .key_store
+        .mark_upstream_reconciliation_research_terminal("research-window-in-request")
+        .await
+        .expect("settle the in-window research row");
+    assert!(
+        !proxy
+            .key_store
+            .has_due_upstream_reconciliation_research()
+            .await
+            .expect("read research due state after terminal"),
+        "expired and terminal rows must not keep Research due"
+    );
+    drop(proxy);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
 async fn reconciliation_reaches_two_candidates_inside_one_remote_window() {
     let db_path = reconciliation_test_db_path();
     let db_string = db_path.to_string_lossy().to_string();

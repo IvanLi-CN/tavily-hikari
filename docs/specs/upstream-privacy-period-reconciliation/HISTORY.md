@@ -4,6 +4,9 @@
 
 ## Decision Trace
 
+- 2026-12-17: Research drain 只在 `period_end + 24h` 的 degraded 结算窗口内轮询；窗口外的
+  `pollable` 行在有界批量中记为 `expired`（保持 `terminal_at=NULL`），不再消耗上游请求或持续
+  唤醒 drain。
 - 2026-08-02: 候选选择改为有界索引分页；管理员状态采用 observation unknown/null 合同；全局本地
   429 压力按 `2/5/10/30` 分钟持久化退避，并与 delayed representative job 复用。
 

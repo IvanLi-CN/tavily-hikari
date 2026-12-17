@@ -105,6 +105,57 @@ impl KeyStore {
             .await
     }
 
+    /// Close pollable Research rows whose settlement window has already elapsed.
+    ///
+    /// Settlement stops waiting for Research at `period_end + 24h`, so a row past that
+    /// boundary can no longer change any outcome. Expiring it keeps the due index limited to
+    /// the current window without spending an upstream request per historical row.
+    /// `terminal_at` stays unset, matching `unavailable`: the row remains visible to the
+    /// additive diagnostics but never re-enters the pollable page.
+    pub(crate) async fn expire_upstream_reconciliation_research_past_window(
+        &self,
+        limit: i64,
+    ) -> Result<u64, ProxyError> {
+        let now = self.backend_time.now_ts();
+        let mut tx = self.begin_pg_write().await?;
+        let expired = sqlx::query(
+            r#"
+            WITH expired AS (
+                SELECT r.request_id
+                  FROM core.upstream_reconciliation_research r
+                 WHERE r.terminal_at IS NULL
+                   AND r.poll_resolution = 'pollable'
+                   AND EXISTS (
+                       SELECT 1
+                         FROM core.upstream_reconciliation_usage u
+                        WHERE u.token_id = r.token_id
+                          AND u.period_code = r.period_code
+                          AND u.period_end + 86400 <= $1
+                   )
+                 ORDER BY r.next_poll_at, r.key_id, r.request_id
+                 LIMIT $2
+            )
+            UPDATE core.upstream_reconciliation_research r
+               SET poll_resolution = 'expired',
+                   last_poll_outcome = 'expired',
+                   last_poll_error_kind = NULL,
+                   next_poll_at = 0,
+                   updated_at = $1
+              FROM expired e
+             WHERE r.request_id = e.request_id
+               AND r.terminal_at IS NULL
+               AND r.poll_resolution = 'pollable'
+            "#,
+        )
+        .bind(now)
+        .bind(limit)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await.map_err(ProxyError::Database)?;
+        Ok(expired)
+    }
+
     pub(crate) async fn commit_upstream_reconciliation_research_drain(
         &self,
         commit: UpstreamReconciliationResearchDrainCommit<'_>,
