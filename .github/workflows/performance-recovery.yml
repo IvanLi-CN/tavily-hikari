@@ -61,7 +61,7 @@ jobs:
     timeout-minutes: 180
     services:
       postgres:
-        image: postgres:18
+        image: mirror.gcr.io/library/postgres:18
         env:
           POSTGRES_USER: th_test
           POSTGRES_PASSWORD: th_test
