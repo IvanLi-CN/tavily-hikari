@@ -118,13 +118,23 @@ async fn scheduled_job_retention_threshold_follows_retention_days() {
     insert_terminal_job(&pool, &job_type, "success", Some(now - 40 * day)).await;
     insert_terminal_job(&pool, &job_type, "success", Some(now - 10 * day)).await;
 
+    let before = proxy_now();
     let report = proxy
         .gc_scheduled_jobs_with_options(options(100, 10))
         .await
         .expect("retention pass");
+    let after = proxy_now();
     let default_days = SCHEDULED_JOB_RETENTION_DAYS_DEFAULT;
     assert_eq!(report.retention_days, default_days);
-    assert!(report.threshold <= now - default_days * day);
+    // The pass reads its own clock, so a second may tick between the fixture timestamp and the
+    // call. Compare against the same window the pass could have observed.
+    assert!(
+        (before - default_days * day..=after - default_days * day).contains(&report.threshold),
+        "threshold {} must stay inside [{}, {}]",
+        report.threshold,
+        before - default_days * day,
+        after - default_days * day
+    );
 
     let remaining = count_jobs_of_type(&pool, &job_type).await;
     if default_days >= 40 {
