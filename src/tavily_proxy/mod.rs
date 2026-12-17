@@ -1210,6 +1210,7 @@ fn low_quota_depletion_threshold_from_env() -> i64 {
 }
 
 include!("proxy_core.rs");
+include!("proxy_pressure_startup.rs");
 include!("proxy_affinity.rs");
 include!("proxy_http_and_logs.rs");
 include!("proxy_auth_and_oauth.rs");

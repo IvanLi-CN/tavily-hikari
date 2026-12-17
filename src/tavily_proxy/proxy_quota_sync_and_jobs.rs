@@ -2515,10 +2515,6 @@ impl TavilyProxy {
             .await
     }
 
-    pub async fn count_runnable_quota_sync_jobs(&self) -> Result<i64, ProxyError> {
-        self.store()?.count_runnable_quota_sync_jobs().await
-    }
-
     pub async fn record_quota_sync_usage_error(
         &self,
         key_id: &str,
