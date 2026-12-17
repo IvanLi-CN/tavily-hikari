@@ -73,7 +73,8 @@
   `period_end <= now < period_end + 86400` 的行；超过 `period_end + 86400` 的 `pollable` 行由
   drain 以有界批量（每次运行最多 40 批 × 5,000 行）直接记为 `poll_resolution=expired`
   （`terminal_at=NULL`），不消耗上游请求，也不再唤醒 drain。选择页与失效扫描共用同一 due
-  顺序，所以一次运行必须能跨过积压，避免页被历史行占满直到扫描追平。
+  顺序，所以选择页的原始索引页本身也要求 usage 满足窗口，窗口外的行（包括尚未关闭的开放
+  窗口行）不得占满页；一次运行还需能跨过历史积压，避免页被占满直到扫描追平。
 - Research drain 为每行保存 `poll_resolution`。默认 `pollable` 行才进入索引页；404 写入
   `unavailable`、保留 `terminal_at=NULL` 并停止该请求的后续轮询，不解除 24 小时 degraded
   保护，也不产生 billing 结果。401/403 或空本地 secret 只建立对应 Key 的六小时
