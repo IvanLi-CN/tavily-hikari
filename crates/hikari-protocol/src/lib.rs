@@ -395,9 +395,9 @@ pub struct RequestEvent {
     pub endpoint: Option<String>,
     #[serde(default)]
     pub request_kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_operation: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counts_business_quota: Option<bool>,
     #[serde(default)]
     pub gateway_mode: Option<String>,

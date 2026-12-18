@@ -219,6 +219,19 @@ fn usage_batch_fixture_roundtrips() {
 }
 
 #[test]
+fn request_event_omits_absent_observability_fields_from_wire() {
+    let mut batch: UsageBatch = serde_json::from_str(USAGE_BATCH).expect("usage fixture");
+    let UsageEvent::RequestEvent(event) = &mut batch.payload.events[0] else {
+        panic!("expected request_event");
+    };
+    event.upstream_operation = None;
+    event.counts_business_quota = None;
+    let encoded = serde_json::to_string(&batch.payload.events[0]).expect("serialize event");
+    assert!(!encoded.contains("\"upstream_operation\""));
+    assert!(!encoded.contains("\"counts_business_quota\""));
+}
+
+#[test]
 fn usage_batch_mixed_event_kinds_roundtrip() {
     let raw = r#"{
         "protocol_version": 1,

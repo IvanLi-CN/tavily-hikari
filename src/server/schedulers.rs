@@ -1030,25 +1030,6 @@ fn spawn_quota_sync_scheduler(state: Arc<AppState>) {
                         continue;
                     };
                 }
-                let mut polls = 0_u32;
-                while polls < 1800
-                    && matches!(
-                        hot_quota_sync_runnable_jobs(&hot_state).await,
-                        Some(count) if count > 0
-                    )
-                {
-                    hot_state
-                        .proxy
-                        .backend_time()
-                        .sleep(Duration::from_secs(QUOTA_SYNC_CATCH_UP_POLL_SECS))
-                        .await;
-                    polls += 1;
-                }
-                hot_state
-                    .proxy
-                    .backend_time()
-                    .sleep(Duration::from_secs(300))
-                    .await;
             }
 
             let keys = {

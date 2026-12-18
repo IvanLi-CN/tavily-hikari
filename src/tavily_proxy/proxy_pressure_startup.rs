@@ -92,7 +92,11 @@ impl TavilyProxy {
             writer.pressure_rebuild_required = true;
             writer.last_pressure_rebuild_started_at = None;
         }
-        self.spawn_server_pressure_buckets_rebuild_once()
+        let started = self.spawn_server_pressure_buckets_rebuild_once();
+        if !started {
+            self.ensure_server_pressure_rebuild_retry().await;
+        }
+        started
     }
 
     pub async fn count_runnable_quota_sync_jobs(&self) -> Result<i64, ProxyError> {

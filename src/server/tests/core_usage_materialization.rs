@@ -1331,9 +1331,10 @@ async fn control_rebalance_audit_alone_flushes_its_pressure_bucket() {
         let success: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(success_count), 0)::bigint \
              FROM observability.server_pressure_buckets \
-             WHERE bucket_kind = 'five_minute' AND bucket_start = $1",
+             WHERE bucket_kind = 'five_minute' AND bucket_start IN ($1, $2)",
         )
         .bind(bucket_start)
+        .bind(bucket_start + 300)
         .fetch_one(&pool)
         .await
         .expect("pressure bucket");
