@@ -162,53 +162,57 @@ impl KeyStore {
     }
 
     /// Returns true when the active pressure generation has no recent bucket for the
-    /// latest eligible request log, for example after a control restart following a
-    /// period where materialization did not feed pressure.
+    /// eligible source rows, for example after a control restart following a period where
+    /// materialization did not feed pressure. Comparing the source bucket set, rather than
+    /// only the newest bucket, also detects an interior gap below the latest bucket.
     pub(crate) async fn server_pressure_buckets_need_rebuild(
         &self,
         now: i64,
     ) -> Result<bool, ProxyError> {
-        let hour_since = now.saturating_sub(8 * SECS_PER_DAY);
-        let latest_source: Option<i64> = sqlx::query_scalar(
+        let state: Option<i64> = sqlx::query_scalar(
             r#"
-            SELECT MAX(created_at)
-            FROM observability.request_logs
-            WHERE created_at >= $1
-              AND visibility = $2
-              AND request_user_id IS NOT NULL
-              AND counts_business_quota = 1
-              AND upstream_operation IS NOT NULL
-              AND result_status != $3
-            "#,
-        )
-        .bind(hour_since)
-        .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
-        .bind(OUTCOME_QUOTA_EXHAUSTED)
-        .fetch_one(self.pg()?)
-        .await?;
-        let Some(latest_source) = latest_source else {
-            return Ok(false);
-        };
-        let state: Option<(i64, Option<i64>)> = sqlx::query_as(
-            r#"
-            SELECT s.active_generation,
-                   (SELECT MAX(b.bucket_start)
-                    FROM observability.server_pressure_buckets b
-                    WHERE b.generation = s.active_generation
-                      AND b.bucket_kind = 'five_minute')
+            SELECT s.active_generation
             FROM observability.server_pressure_rebuild_state s
             WHERE s.singleton = 1
             "#,
         )
         .fetch_optional(self.pg()?)
         .await?;
-        let Some((active_generation, latest_bucket)) = state else {
+        let Some(active_generation) = state else {
             return Ok(true);
         };
-        Ok(active_generation <= 0
-            || latest_bucket.is_none_or(|bucket_start| {
-                latest_source >= bucket_start.saturating_add(SECS_PER_FIVE_MINUTES)
-            }))
+        let missing = sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM (
+                    SELECT DISTINCT created_at - (created_at % $2) AS bucket_start
+                    FROM observability.request_logs
+                    WHERE created_at >= $1
+                      AND visibility = $4
+                      AND request_user_id IS NOT NULL
+                      AND counts_business_quota = 1
+                      AND upstream_operation IS NOT NULL
+                      AND result_status != $5
+                ) AS source_buckets
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM observability.server_pressure_buckets b
+                    WHERE b.generation = $3
+                      AND b.bucket_kind = 'five_minute'
+                      AND b.bucket_start = source_buckets.bucket_start
+                )
+            )
+            "#,
+        )
+        .bind(now.saturating_sub(48 * SECS_PER_HOUR))
+        .bind(SECS_PER_FIVE_MINUTES)
+        .bind(active_generation)
+        .bind(REQUEST_LOG_VISIBILITY_VISIBLE)
+        .bind(OUTCOME_QUOTA_EXHAUSTED)
+        .fetch_one(self.pg()?)
+        .await?;
+        Ok(missing)
     }
 
     pub(crate) async fn ensure_server_pressure_bucket_schema(&self) -> Result<(), ProxyError> {

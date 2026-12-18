@@ -1283,3 +1283,67 @@ async fn config_snapshot_projects_key_quarantine_and_depletion() {
     assert_eq!(status_of(&quarantined), "quarantined");
     assert_eq!(status_of(&depleted), "low_quota_depleted");
 }
+
+#[tokio::test]
+async fn control_rebalance_audit_alone_flushes_its_pressure_bucket() {
+    if !pg_configured() {
+        return;
+    }
+    let (proxy, _temp_dir) = materializer_proxy().await;
+    let pool = materializer_pool().await;
+    let plane = Arc::new(token_env(|| {
+        tavily_hikari::control::ControlPlane::from_proxy(&proxy)
+    }));
+    let app = tavily_hikari::control::internal_router(plane);
+    let now = chrono::Utc::now().timestamp();
+    let bucket_start = now - now.rem_euclid(300);
+    let audit = RequestEvent {
+        occurred_at: Some(
+            chrono::DateTime::from_timestamp(now, 0)
+                .expect("timestamp")
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        ),
+        path: Some("/mcp".to_string()),
+        endpoint: Some("/mcp".to_string()),
+        request_kind: Some("mcp:ping".to_string()),
+        upstream_operation: Some("mcp".to_string()),
+        counts_business_quota: Some(true),
+        operational_class: Some("rebalance_audit".to_string()),
+        credits: None,
+        ..request_event(
+            &format!("evt-audit-only-{}", uuid::Uuid::new_v4().simple()),
+            None,
+            Vec::new(),
+        )
+    };
+    let (status, body) = post_batch(
+        &app,
+        &envelope(
+            &format!("batch-audit-only-{}", uuid::Uuid::new_v4().simple()),
+            vec![UsageEvent::RequestEvent(audit)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let success: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(success_count), 0)::bigint \
+             FROM observability.server_pressure_buckets \
+             WHERE bucket_kind = 'five_minute' AND bucket_start = $1",
+        )
+        .bind(bucket_start)
+        .fetch_one(&pool)
+        .await
+        .expect("pressure bucket");
+        if success == 1 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "an audit-only batch must schedule its own pressure flush"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}

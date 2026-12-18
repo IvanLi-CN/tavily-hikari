@@ -188,10 +188,10 @@ impl KeyStore {
         .await?;
         if let Some(key_id) = key_id.filter(|key_id| !key_id.is_empty()) {
             sqlx::query(
-                "UPDATE core.api_keys SET last_used_at = CASE \
-                    WHEN last_used_at IS NULL OR last_used_at < $2 THEN $2 \
-                    ELSE last_used_at END \
-                 WHERE id = $1 AND deleted_at IS NULL",
+                "UPDATE core.api_keys SET last_used_at = $2 \
+                 WHERE id = $1 \
+                   AND deleted_at IS NULL \
+                   AND (last_used_at IS NULL OR last_used_at < $2)",
             )
             .bind(key_id)
             .bind(created_at)

@@ -167,6 +167,8 @@ struct ObservabilityDeferredWriter {
     pressure_stale_since: Option<i64>,
     pressure_unrecoverable_overflow: bool,
     pressure_rebuild_requested: bool,
+    pressure_rebuild_required: bool,
+    pressure_rebuild_retry_running: bool,
     last_pressure_rebuild_started_at: Option<i64>,
     consecutive_defers: u8,
     rebalance_audits: VecDeque<RebalanceAuditEntry>,

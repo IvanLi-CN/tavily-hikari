@@ -1272,7 +1272,10 @@ impl TavilyProxy {
             Ok(()) => {
                 let mut writer = self.observability_deferred_writer.lock().await;
                 writer.consecutive_defers = 0;
-                if writer.pressure_deltas.is_empty() && !writer.pressure_unrecoverable_overflow {
+                if writer.pressure_deltas.is_empty()
+                    && !writer.pressure_unrecoverable_overflow
+                    && !writer.pressure_rebuild_required
+                {
                     writer.pressure_stale = false;
                     writer.pressure_stale_since = None;
                     writer.pressure_rebuild_requested = false;
@@ -1389,6 +1392,9 @@ impl TavilyProxy {
             .pressure_stale_since
             .get_or_insert_with(|| self.backend_time.now_ts());
         writer.pressure_rebuild_requested = true;
+        writer.pressure_rebuild_required = true;
+        drop(writer);
+        self.ensure_server_pressure_rebuild_retry().await;
     }
 
     #[cfg(test)]
@@ -1642,8 +1648,9 @@ impl TavilyProxy {
         let stale_long_enough = writer.pressure_stale_since.is_some_and(|since| {
             now.saturating_sub(since) >= Self::SERVER_PRESSURE_REBUILD_MIN_INTERVAL.as_secs() as i64
         });
-        let due_to_overflow_or_coverage_loss =
-            writer.pressure_rebuild_requested || writer.pressure_unrecoverable_overflow;
+        let due_to_overflow_or_coverage_loss = writer.pressure_rebuild_requested
+            || writer.pressure_rebuild_required
+            || writer.pressure_unrecoverable_overflow;
         (due_to_overflow_or_coverage_loss || stale_long_enough)
             && writer.last_pressure_rebuild_started_at.is_none_or(|started| {
                 now.saturating_sub(started)
@@ -1695,6 +1702,7 @@ impl TavilyProxy {
         if let Ok(mut writer) = self.observability_deferred_writer.try_lock() {
             writer.last_pressure_rebuild_started_at = Some(rebuild_started_at);
             writer.pressure_rebuild_requested = false;
+            writer.pressure_rebuild_required = false;
             writer.pressure_stale_since = None;
         }
 

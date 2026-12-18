@@ -11,6 +11,15 @@
 -- quickly inside sqlx's migration transaction.
 
 UPDATE observability.request_logs
+SET upstream_operation = 'mcp'
+WHERE upstream_operation IS NULL
+  AND (
+    path = '/mcp'
+    OR path LIKE '/mcp/%'
+    OR request_kind_key LIKE 'mcp:%'
+  );
+
+UPDATE observability.request_logs
 SET upstream_operation = CASE request_kind_key
     WHEN 'api:search' THEN 'http_search'
     WHEN 'api:extract' THEN 'http_extract'
@@ -19,15 +28,6 @@ SET upstream_operation = CASE request_kind_key
 END
 WHERE upstream_operation IS NULL
   AND request_kind_key IN ('api:search', 'api:extract', 'api:crawl', 'api:map');
-
-UPDATE observability.request_logs
-SET upstream_operation = 'mcp'
-WHERE upstream_operation IS NULL
-  AND (
-    path = '/mcp'
-    OR path LIKE '/mcp/%'
-    OR request_kind_key LIKE 'mcp:%'
-  );
 
 -- The split materializer stopped touching core.api_keys.last_used_at on ordinary requests,
 -- which stopped hot quota sync from selecting active keys and froze summary.last_activity.

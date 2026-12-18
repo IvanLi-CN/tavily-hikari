@@ -7,10 +7,14 @@ impl TavilyProxy {
         let result = self
             .record_server_pressure_event_from_deferred_audit(created_at, result_status)
             .await;
-        if result.is_err() {
-            self.mark_server_pressure_rebuild_needed().await;
+        match result {
+            Ok(()) => self.schedule_observability_deferred_writer().await,
+            Err(error) => {
+                self.mark_server_pressure_rebuild_needed().await;
+                return Err(error);
+            }
         }
-        result
+        Ok(())
     }
 
     pub(crate) async fn mark_server_pressure_rebuild_needed(&self) {
@@ -19,6 +23,46 @@ impl TavilyProxy {
         writer.pressure_stale = true;
         writer.pressure_stale_since.get_or_insert(now);
         writer.pressure_rebuild_requested = true;
+        writer.pressure_rebuild_required = true;
+        drop(writer);
+        self.ensure_server_pressure_rebuild_retry().await;
+    }
+
+    async fn ensure_server_pressure_rebuild_retry(&self) {
+        let start = {
+            let mut writer = self.observability_deferred_writer.lock().await;
+            if writer.pressure_rebuild_retry_running {
+                false
+            } else {
+                writer.pressure_rebuild_retry_running = true;
+                true
+            }
+        };
+        if !start {
+            return;
+        }
+        let proxy = self.clone();
+        tokio::spawn(async move {
+            loop {
+                proxy.spawn_server_pressure_buckets_rebuild_once();
+                let pending = {
+                    let mut writer = proxy.observability_deferred_writer.lock().await;
+                    let pending = writer.pressure_rebuild_required
+                        || writer.pressure_rebuild_requested;
+                    if !pending {
+                        writer.pressure_rebuild_retry_running = false;
+                    }
+                    pending
+                };
+                if !pending {
+                    return;
+                }
+                proxy
+                    .backend_time
+                    .sleep(std::time::Duration::from_secs(1))
+                    .await;
+            }
+        });
     }
 
     #[doc(hidden)]
@@ -45,6 +89,7 @@ impl TavilyProxy {
             writer.pressure_stale = true;
             writer.pressure_stale_since = Some(now);
             writer.pressure_rebuild_requested = true;
+            writer.pressure_rebuild_required = true;
             writer.last_pressure_rebuild_started_at = None;
         }
         self.spawn_server_pressure_buckets_rebuild_once()

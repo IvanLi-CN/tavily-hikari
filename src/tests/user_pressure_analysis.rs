@@ -1917,3 +1917,92 @@ async fn analysis_pressure_snapshot_warms_up_24h_rolling_window_edges() {
 
     let _ = std::fs::remove_file(db_path);
 }
+
+#[tokio::test]
+async fn analysis_pressure_startup_check_detects_an_interior_bucket_gap() {
+    if std::env::var("TAVILY_TEST_PG_URL").is_err() {
+        return;
+    }
+    let db_path = temp_db_path("analysis-pressure-interior-gap");
+    let db_str = db_path.to_string_lossy().to_string();
+    let proxy = TavilyProxy::with_options(
+        Vec::<String>::new(),
+        DEFAULT_UPSTREAM,
+        &db_str,
+        TavilyProxyOptions::from_database_path(&db_str),
+    )
+    .await
+    .expect("create proxy");
+    let pool = proxy.key_store.pg().expect("pg pool");
+    let now = proxy.backend_time.now_ts();
+    let latest_start = now - now.rem_euclid(300);
+    let previous_start = latest_start - 300;
+    proxy
+        .key_store
+        .ensure_server_pressure_bucket_schema()
+        .await
+        .expect("pressure schema");
+
+    for created_at in [previous_start + 10, latest_start + 10] {
+        sqlx::query(
+            "INSERT INTO observability.request_logs (\
+                method, path, status_code, tavily_status_code, result_status, \
+                request_kind_key, request_kind_label, counts_business_quota, \
+                request_user_id, upstream_operation, created_at\
+             ) VALUES ('POST', '/api/tavily/search', 200, 200, 'success', \
+                       'api:search', 'API | search', 1, 'usr-pressure-gap', \
+                       'http_search', $1)",
+        )
+        .bind(created_at)
+        .execute(pool)
+        .await
+        .expect("insert pressure source");
+    }
+    sqlx::query(
+        "UPDATE observability.server_pressure_rebuild_state \
+         SET active_generation = 1, last_allocated_generation = GREATEST(last_allocated_generation, 1) \
+         WHERE singleton = 1",
+    )
+    .execute(pool)
+    .await
+    .expect("activate pressure generation");
+    sqlx::query(
+        "INSERT INTO observability.server_pressure_buckets \
+             (bucket_kind, bucket_start, bucket_secs, success_count, failure_count, updated_at, generation) \
+         VALUES ('five_minute', $1, 300, 1, 0, $2, 1)",
+    )
+    .bind(latest_start)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("insert latest pressure bucket");
+
+    assert!(
+        proxy
+            .key_store
+            .server_pressure_buckets_need_rebuild(now)
+            .await
+            .expect("check pressure coverage"),
+        "a missing interior source bucket must request a rebuild"
+    );
+    sqlx::query(
+        "INSERT INTO observability.server_pressure_buckets \
+             (bucket_kind, bucket_start, bucket_secs, success_count, failure_count, updated_at, generation) \
+         VALUES ('five_minute', $1, 300, 1, 0, $2, 1)",
+    )
+    .bind(previous_start)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("insert previous pressure bucket");
+    assert!(
+        !proxy
+            .key_store
+            .server_pressure_buckets_need_rebuild(now)
+            .await
+            .expect("check complete pressure coverage"),
+        "complete source coverage must not request a rebuild"
+    );
+
+    let _ = std::fs::remove_file(db_path);
+}
