@@ -374,7 +374,10 @@ async fn serve_with_shutdown(
 
     if role.runs_schedulers() {
         spawn_background_tasks_for_current_role(role, state.clone()).await;
-        let _ = spawn_post_ready_serving_tasks(state.clone()).await;
+        let post_ready_state = state.clone();
+        tokio::spawn(async move {
+            let _ = spawn_post_ready_serving_tasks(post_ready_state).await;
+        });
     } else {
         tracing::info!(
             component = "startup",

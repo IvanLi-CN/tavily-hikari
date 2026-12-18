@@ -1,11 +1,45 @@
 impl TavilyProxy {
+    pub(crate) async fn record_server_pressure_event_without_schedule(
+        &self,
+        request_log_id: Option<i64>,
+        created_at: i64,
+        result_status: &str,
+    ) -> Result<(), ProxyError> {
+        self.record_server_pressure_event_inner(request_log_id, created_at, result_status)
+            .await
+    }
+
+    pub(crate) async fn record_rebalance_audit_pressure_event(
+        &self,
+        request_log_id: i64,
+        created_at: i64,
+        result_status: &str,
+    ) -> Result<(), ProxyError> {
+        let source_event = self
+            .store()?
+            .fetch_server_pressure_event_for_request_log(request_log_id)
+            .await?;
+        if let Some(event) = source_event {
+            self.record_server_pressure_event_without_schedule(
+                Some(request_log_id),
+                event.created_at,
+                &event.result_status,
+            )
+            .await
+        } else {
+            self.record_server_pressure_event_from_deferred_audit(created_at, result_status)
+                .await
+        }
+    }
+
     pub(crate) async fn record_control_materialized_rebalance_audit_pressure_event(
         &self,
+        request_log_id: i64,
         created_at: i64,
         result_status: &str,
     ) -> Result<(), ProxyError> {
         let result = self
-            .record_server_pressure_event_from_deferred_audit(created_at, result_status)
+            .record_rebalance_audit_pressure_event(request_log_id, created_at, result_status)
             .await;
         match result {
             Ok(()) => self.schedule_observability_deferred_writer().await,

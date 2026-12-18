@@ -410,9 +410,10 @@ impl PostgresMaterializer {
             .await
             .map_err(|error| store_error("materialize rebalance audit", error))?;
         if let Some(proxy) = &self.proxy {
-            for (_request_log_id, created_at) in receipts {
+            for (request_log_id, created_at) in receipts {
                 if let Err(error) = proxy
                     .record_control_materialized_rebalance_audit_pressure_event(
+                        request_log_id,
                         created_at,
                         &event.outcome,
                     )

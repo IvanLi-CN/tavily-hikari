@@ -1017,7 +1017,6 @@ fn spawn_quota_sync_scheduler(state: Arc<AppState>) {
                     if !wait_for_hot_quota_sync_slot(&hot_state).await {
                         break;
                     }
-                    catch_up_ids.insert(key_id.clone());
                     let Some(_) = enqueue_scheduled_job_logged(
                         hot_state.as_ref(),
                         "quota_sync/hot",
@@ -1029,6 +1028,7 @@ fn spawn_quota_sync_scheduler(state: Arc<AppState>) {
                     else {
                         continue;
                     };
+                    catch_up_ids.insert(key_id);
                 }
             }
 

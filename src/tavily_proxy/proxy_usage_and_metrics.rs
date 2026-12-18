@@ -255,12 +255,10 @@ impl TavilyProxy {
                 return Err(delay);
             }
         };
-        for (entry, (_request_log_id, created_at)) in batch.into_iter().zip(receipts) {
+        for (entry, (request_log_id, created_at)) in batch.into_iter().zip(receipts) {
             if self
-                .record_server_pressure_event_from_deferred_audit(
-                    // Rebalance audit rows intentionally do not carry the
-                    // request-log fields used as rebuild source facts. Keep
-                    // their derived delta through a source-fenced rebuild.
+                .record_rebalance_audit_pressure_event(
+                    request_log_id,
                     created_at,
                     &entry.result_status,
                 )

@@ -2006,3 +2006,133 @@ async fn analysis_pressure_startup_check_detects_an_interior_bucket_gap() {
 
     let _ = std::fs::remove_file(db_path);
 }
+
+#[tokio::test]
+async fn rebalance_audit_pressure_is_source_backed_and_rebuilds_once() {
+    if std::env::var("TAVILY_TEST_PG_URL").is_err() {
+        return;
+    }
+    let db_path = temp_db_path("rebalance-audit-source-backed-pressure");
+    let db_str = db_path.to_string_lossy().to_string();
+    let proxy = TavilyProxy::with_options(
+        Vec::<String>::new(),
+        DEFAULT_UPSTREAM,
+        &db_str,
+        TavilyProxyOptions::from_database_path(&db_str),
+    )
+    .await
+    .expect("create proxy");
+    let pool = proxy.key_store.pg().expect("pg pool");
+    let now = proxy.backend_time.now_ts();
+    let unique = format!("{}-{now}", std::process::id());
+    let user_id = format!("usr-audit-{unique}");
+    let token_id = format!("tok-audit-{unique}");
+    sqlx::query(
+        "INSERT INTO core.users (id, active, created_at, updated_at) \
+         VALUES ($1, 1, $2, $2)",
+    )
+    .bind(&user_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("seed user");
+    sqlx::query(
+        "INSERT INTO core.auth_tokens (id, secret, enabled, created_at) \
+         VALUES ($1, $2, 1, $3)",
+    )
+    .bind(&token_id)
+    .bind(format!("secret-{token_id}"))
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("seed token");
+    sqlx::query(
+        "INSERT INTO core.user_token_bindings (user_id, token_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $3)",
+    )
+    .bind(&user_id)
+    .bind(&token_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("bind token");
+
+    let entry = RebalanceAuditEntry {
+        auth_token_id: Some(token_id.clone()),
+        method: Method::POST,
+        path: "/mcp".to_string(),
+        request_body: br#"{"jsonrpc":"2.0","method":"ping"}"#.to_vec(),
+        request_kind: Some("mcp:ping".to_string()),
+        response_status: StatusCode::OK,
+        tavily_status_code: Some(200),
+        response_body: br#"{"result":{}}"#.to_vec(),
+        result_status: OUTCOME_SUCCESS.to_string(),
+        failure_kind: None,
+        proxy_session_id: Some("audit-pressure-test".to_string()),
+        routing_subject_hash: None,
+        fallback_reason: Some("affinity_rebalanced".to_string()),
+    };
+    assert!(proxy.enqueue_rebalance_audit(entry).await);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let source_eligible: bool = sqlx::query_scalar(
+                "SELECT EXISTS (\
+                    SELECT 1 FROM observability.request_logs \
+                    WHERE auth_token_id = $1 \
+                      AND request_user_id = $2 \
+                      AND counts_business_quota = 1 \
+                      AND upstream_operation = 'mcp'\
+                )",
+            )
+            .bind(&token_id)
+            .bind(&user_id)
+            .fetch_one(pool)
+            .await
+            .expect("read audit request log");
+            if source_eligible {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("audit request log should be pressure rebuild source eligible");
+    wait_for_server_pressure_totals(&proxy, 1, 0).await;
+
+    assert!(
+        proxy.force_server_pressure_buckets_rebuild_once_for_test(),
+        "proxy should start one forced pressure rebuild"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while proxy.server_pressure_rebuild_is_active_for_test() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pressure rebuild should finish");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (success, failure): (i64, i64) = sqlx::query_as(
+                "SELECT COALESCE(SUM(success_count), 0)::bigint, \
+                        COALESCE(SUM(failure_count), 0)::bigint \
+                 FROM observability.server_pressure_buckets \
+                 WHERE bucket_kind = 'five_minute'",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("read rebuilt pressure totals");
+            assert!(
+                success <= 1,
+                "audit pressure must not be double counted after rebuild: success={success}"
+            );
+            if success == 1 && failure == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("rebuilt pressure should converge to one source-backed audit event");
+
+    let _ = std::fs::remove_file(db_path);
+}

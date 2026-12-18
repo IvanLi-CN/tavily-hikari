@@ -1002,6 +1002,11 @@ impl TavilyProxy {
         // A demotion creates a new serving generation. Its first qualifying
         // rebuild is not throttled by the previous tenure.
         writer.last_pressure_rebuild_started_at = None;
+        writer.pressure_stale = false;
+        writer.pressure_stale_since = None;
+        writer.pressure_unrecoverable_overflow = false;
+        writer.pressure_rebuild_requested = false;
+        writer.pressure_rebuild_required = false;
     }
 
     #[cfg(test)]
@@ -1029,6 +1034,18 @@ impl TavilyProxy {
         created_at: i64,
         result_status: &str,
     ) -> Result<(), ProxyError> {
+        self.record_server_pressure_event_inner(request_log_id, created_at, result_status)
+            .await?;
+        self.schedule_observability_deferred_writer().await;
+        Ok(())
+    }
+
+    async fn record_server_pressure_event_inner(
+        &self,
+        request_log_id: Option<i64>,
+        created_at: i64,
+        result_status: &str,
+    ) -> Result<(), ProxyError> {
         loop {
             let generation = {
                 // Multiple direct writers may pass together. The rebuild takes
@@ -1046,7 +1063,7 @@ impl TavilyProxy {
                         .load(Ordering::SeqCst)
                         != generation
                 {
-                    self.enqueue_server_pressure_event(
+                    self.enqueue_server_pressure_event_without_schedule(
                         request_log_id.is_some(),
                         created_at,
                         result_status,
@@ -1110,17 +1127,6 @@ impl TavilyProxy {
                 return Ok(());
             }
         }
-    }
-
-    async fn enqueue_server_pressure_event(
-        &self,
-        source_backed: bool,
-        created_at: i64,
-        result_status: &str,
-    ) {
-        self.enqueue_server_pressure_event_without_schedule(source_backed, created_at, result_status)
-            .await;
-        self.schedule_observability_deferred_writer().await;
     }
 
     async fn enqueue_server_pressure_event_without_schedule(
