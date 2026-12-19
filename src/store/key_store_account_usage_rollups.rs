@@ -277,6 +277,30 @@ async fn replace_account_usage_rollup_records(
     Ok(())
 }
 
+/// Clears one metric/bucket family from `start_at` on, so a rebuild is a snapshot of its
+/// source instead of an increment on top of whatever the table already held.
+async fn reset_account_usage_rollup_window_pg(
+    tx: &mut Transaction<'_, sqlx::Postgres>,
+    metric_kind: AccountUsageRollupMetricKind,
+    bucket_kind: AccountUsageRollupBucketKind,
+    start_at: i64,
+) -> Result<(), ProxyError> {
+    sqlx::query(
+        r#"
+        DELETE FROM core.account_usage_rollup_buckets
+        WHERE metric_kind = $1
+          AND bucket_kind = $2
+          AND bucket_start >= $3
+        "#,
+    )
+    .bind(metric_kind.as_str())
+    .bind(bucket_kind.as_str())
+    .bind(start_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn replace_account_usage_rollup_records_pg(
     tx: &mut Transaction<'_, sqlx::Postgres>,
     metric_kind: AccountUsageRollupMetricKind,
@@ -515,6 +539,15 @@ impl KeyStore {
             request_day_source_start.unwrap_or(request_day_backfill_start);
         let business_backfill_start =
             now_ts.saturating_sub(ACCOUNT_USAGE_ROLLUP_BUSINESS_BACKFILL_SECS);
+        // The split history starts at the migration that backfilled the cutover gap, so a
+        // rebuild never summarizes split rows that the migration has not written yet.
+        let split_business_source_start = business_backfill_start
+            .max(ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT)
+            .max(
+                self.get_meta_i64(META_KEY_ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_SOURCE_START)
+                    .await?
+                    .unwrap_or_default(),
+            );
         let monthly_coverage_start = shift_month_start_utc_ts(
             start_of_month(now).timestamp(),
             -(ACCOUNT_USAGE_ROLLUP_MONTH_CHART_MONTHS - 1),
@@ -612,6 +645,11 @@ impl KeyStore {
 
         let business_rows = sqlx::query_as::<_, (String, i64, i64)>(
             r#"
+            -- Credits have two disjoint histories. The legacy data plane charged through
+            -- `billing_ledger` with a synthetic `account:<id>` subject; the split writes
+            -- `observability.request_logs.business_credits` from the usage spool and is the
+            -- only source after `ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT`. The two
+            -- ranges never overlap, so a UNION ALL cannot double count a charge.
             WITH charged_rows AS (
                 SELECT
                     bl.auth_token_log_id AS source_log_id,
@@ -623,6 +661,7 @@ impl KeyStore {
                   AND COALESCE(bl.business_credits, 0) > 0
                   AND bl.billing_subject LIKE 'account:%'
                   AND bl.created_at >= $2
+                  AND bl.created_at < $5
                 UNION ALL
                 SELECT
                     atl.id AS source_log_id,
@@ -636,6 +675,17 @@ impl KeyStore {
                   AND COALESCE(atl.business_credits, 0) > 0
                   AND atl.billing_subject LIKE 'account:%'
                   AND atl.created_at >= $4
+                  AND atl.created_at < $6
+                UNION ALL
+                SELECT
+                    rl.id AS source_log_id,
+                    'account:' || rl.request_user_id AS billing_subject,
+                    rl.created_at,
+                    rl.business_credits
+                FROM observability.request_logs rl
+                JOIN core.users u ON u.id = rl.request_user_id
+                WHERE rl.business_credits > 0
+                  AND rl.created_at >= $7
             )
             SELECT billing_subject, created_at, business_credits
             FROM charged_rows
@@ -646,6 +696,9 @@ impl KeyStore {
         .bind(monthly_coverage_start.min(business_backfill_start))
         .bind(BILLING_STATE_CHARGED)
         .bind(monthly_coverage_start.min(business_backfill_start))
+        .bind(ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT)
+        .bind(ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT)
+        .bind(split_business_source_start)
         .fetch_all(self.pg()?)
         .await?;
 
@@ -839,39 +892,30 @@ impl KeyStore {
             }
         }
 
+        // A rebuild is the full aggregate of both credit histories, so its window is
+        // cleared first. Leaving the split rows in place would add the recomputed totals
+        // on top of the previous rebuild and double count every charge.
         for bucket_kind in [
             AccountUsageRollupBucketKind::FiveMinute,
             AccountUsageRollupBucketKind::Hour,
             AccountUsageRollupBucketKind::Day,
             AccountUsageRollupBucketKind::UtcDay,
         ] {
-            sqlx::query(
-                r#"
-                DELETE FROM core.account_usage_rollup_buckets
-                WHERE metric_kind = $1
-                  AND bucket_kind = $2
-                  AND bucket_start >= $3
-                "#,
+            reset_account_usage_rollup_window_pg(
+                &mut tx,
+                AccountUsageRollupMetricKind::BusinessCredits,
+                bucket_kind,
+                business_backfill_start.min(split_business_source_start),
             )
-            .bind(AccountUsageRollupMetricKind::BusinessCredits.as_str())
-            .bind(bucket_kind.as_str())
-            .bind(business_backfill_start)
-            .execute(&mut *tx)
             .await?;
         }
 
-        sqlx::query(
-            r#"
-            DELETE FROM core.account_usage_rollup_buckets
-            WHERE metric_kind = $1
-              AND bucket_kind = $2
-              AND bucket_start >= $3
-            "#,
+        reset_account_usage_rollup_window_pg(
+            &mut tx,
+            AccountUsageRollupMetricKind::BusinessCredits,
+            AccountUsageRollupBucketKind::Month,
+            monthly_coverage_start.min(split_business_source_start),
         )
-        .bind(AccountUsageRollupMetricKind::BusinessCredits.as_str())
-        .bind(AccountUsageRollupBucketKind::Month.as_str())
-        .bind(monthly_coverage_start)
-        .execute(&mut *tx)
         .await?;
 
         replace_account_usage_rollup_records_pg(
@@ -1010,6 +1054,12 @@ impl KeyStore {
             &mut *tx,
             META_KEY_ACCOUNT_USAGE_ROLLUP_QUOTA_MONTH_COVERAGE_START,
             quota_month_coverage,
+        )
+        .await?;
+        set_meta_i64_executor_pg(
+            &mut *tx,
+            META_KEY_ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_SOURCE_START,
+            split_business_source_start,
         )
         .await?;
         set_meta_i64_executor_pg(&mut *tx, META_KEY_ACCOUNT_USAGE_ROLLUP_V1_DONE, now_ts).await?;
