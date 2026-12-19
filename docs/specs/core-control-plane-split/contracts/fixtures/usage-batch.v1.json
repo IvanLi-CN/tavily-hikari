@@ -24,6 +24,8 @@
         ],
         "endpoint": "/api/tavily/search",
         "request_kind": "api:search",
+        "upstream_operation": "http_search",
+        "counts_business_quota": true,
         "outcome": "success",
         "http_status": 200,
         "credits": 2,

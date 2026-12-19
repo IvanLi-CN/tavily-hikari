@@ -167,6 +167,8 @@ struct ObservabilityDeferredWriter {
     pressure_stale_since: Option<i64>,
     pressure_unrecoverable_overflow: bool,
     pressure_rebuild_requested: bool,
+    pressure_rebuild_required: bool,
+    pressure_rebuild_retry_running: bool,
     last_pressure_rebuild_started_at: Option<i64>,
     consecutive_defers: u8,
     rebalance_audits: VecDeque<RebalanceAuditEntry>,
@@ -1210,6 +1212,7 @@ fn low_quota_depletion_threshold_from_env() -> i64 {
 }
 
 include!("proxy_core.rs");
+include!("proxy_pressure_startup.rs");
 include!("proxy_affinity.rs");
 include!("proxy_http_and_logs.rs");
 include!("proxy_auth_and_oauth.rs");
@@ -2110,7 +2113,7 @@ impl UserBusinessCalls1hWindow {
                   AND (created_at > $3 OR (created_at = $4 AND id > $5))
                   AND id <= $6
                 ORDER BY created_at ASC, id ASC
-                LIMIT 500
+                LIMIT 5000
                 "#,
             )
             .bind(since_ts)

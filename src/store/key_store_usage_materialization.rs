@@ -30,7 +30,8 @@ impl KeyStore {
         batch_id: &str,
         event: &hikari_protocol::RequestEvent,
         attempt: Option<&hikari_protocol::RequestAttempt>,
-    ) -> Result<MaterializeOutcome, ProxyError> {
+        billing_credits: Option<i64>,
+    ) -> Result<(MaterializeOutcome, Option<i64>), ProxyError> {
         let now = self.backend_time.now_ts();
         let created_at = event
             .occurred_at
@@ -46,7 +47,20 @@ impl KeyStore {
         }
         let outcome = event.outcome.as_str();
         let failure_kind = event.failure_kind.as_deref();
-        let counts_business_quota = request_log_counts_business_quota(&request_kind.key, None);
+        let counts_business_quota = event
+            .counts_business_quota
+            .unwrap_or_else(|| request_log_counts_business_quota(&request_kind.key, None));
+        let upstream_operation = event
+            .upstream_operation
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                default_upstream_operation_for_request(path, &request_kind.key)
+                    .map(str::to_string)
+            });
+        let business_credits = billing_credits.filter(|credits| *credits > 0);
         let request_user_id = match event.token_id.as_deref() {
             Some(token_id) => self.resolve_request_rollup_user_id(token_id, None).await?,
             None => event.account_id.clone(),
@@ -107,9 +121,9 @@ impl KeyStore {
         let mut tx = self.begin_pg_write().await?;
         if !claim_materialization(&mut tx, event_id, "request_event", batch_id, now).await? {
             tx.rollback().await?;
-            return Ok(MaterializeOutcome::AlreadyApplied);
+            return Ok((MaterializeOutcome::AlreadyApplied, None));
         }
-        sqlx::query(
+        let request_log_id: i64 = sqlx::query_scalar(
             r#"
             INSERT INTO observability.request_logs (
                 api_key_id, auth_token_id, request_user_id, method, path, query,
@@ -128,7 +142,7 @@ impl KeyStore {
                 client_ip, client_ip_source, client_ip_trusted, ip_headers, created_at
             ) VALUES (
                 $1, $2, $3, $4, $5, NULL, $6, $7, NULL, $8, $9, $10, $11, $12, $13, $14,
-                $15, NULL, $16, NULL, $17, NULL, $18, $19, $20, $21, NULL, $22,
+                $15, NULL, $16, NULL, $17, NULL, $18, $19, $20, $21, $35, $22,
                 NULL, NULL, $23, $24, $25, $26, NULL, NULL, NULL, NULL, $27, $28, $29,
                 $30, $31, $32, $33, $34
             )
@@ -147,7 +161,7 @@ impl KeyStore {
         .bind(&request_kind.label)
         .bind(request_kind.detail.as_deref())
         .bind(i64::from(counts_business_quota))
-        .bind(None::<i64>)
+        .bind(business_credits)
         .bind(attempt_failure_kind)
         .bind(KEY_EFFECT_NONE)
         .bind(KEY_EFFECT_NONE)
@@ -169,21 +183,43 @@ impl KeyStore {
         .bind(i64::from(event.client_ip_trusted.unwrap_or(false)))
         .bind(ip_headers_json)
         .bind(created_at)
+        .bind(upstream_operation.as_deref())
         .fetch_one(&mut *tx)
         .await?;
+        if let Some(key_id) = key_id.filter(|key_id| !key_id.is_empty()) {
+            sqlx::query(
+                "UPDATE core.api_keys SET last_used_at = $2 \
+                 WHERE id = $1 \
+                   AND deleted_at IS NULL \
+                   AND (last_used_at IS NULL OR last_used_at < $2)",
+            )
+            .bind(key_id)
+            .bind(created_at)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         self.request_stats_coalescer
             .enqueue_request_log_rollups(RequestLogRollupInput {
                 api_key_id: key_id,
                 auth_token_id: event.token_id.as_deref().unwrap_or_default(),
                 request_user_id: request_user_id.as_deref(),
-                request_log_id: None,
+                request_log_id: Some(request_log_id),
                 created_at,
                 dashboard_counts,
                 request_log_catalog_key,
             })
             .await;
-        Ok(MaterializeOutcome::Applied)
+        if let Some(credits) = business_credits {
+            self.request_stats_coalescer
+                .enqueue_dashboard_credit_rollups_for_request_log(
+                    created_at,
+                    credits,
+                    Some(request_log_id),
+                )
+                .await;
+        }
+        Ok((MaterializeOutcome::Applied, Some(request_log_id)))
     }
 
     /// Writes one `core.auth_token_logs` row and claims the event marker in one transaction.
@@ -222,10 +258,19 @@ impl KeyStore {
         {
             request_kind.key = key.to_string();
         }
-        let counts_business_quota = i64::from(request_log_counts_business_quota(
-            &request_kind.key,
-            None,
-        ));
+        let counts_business_quota = i64::from(event.counts_business_quota.unwrap_or_else(|| {
+            request_log_counts_business_quota(&request_kind.key, None)
+        }));
+        let upstream_operation = event
+            .upstream_operation
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                default_upstream_operation_for_request(path, &request_kind.key)
+                    .map(str::to_string)
+            });
         let request_user_id = self
             .resolve_request_rollup_user_id(token_id, None)
             .await?
@@ -250,7 +295,7 @@ impl KeyStore {
             ) VALUES (
                 $1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, NULL, $10,
                 $11, NULL, $12, NULL, $13, NULL,
-                $14, $15, $16, $17, NULL, $18, $19, $20, $21
+                $14, $15, $16, $17, $22, $18, $19, $20, $21
             )
             "#,
         )
@@ -275,6 +320,7 @@ impl KeyStore {
         .bind(counts_business_quota)
         .bind(request_user_id.as_deref())
         .bind(created_at)
+        .bind(upstream_operation.as_deref())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

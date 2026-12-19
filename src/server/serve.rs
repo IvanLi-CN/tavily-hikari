@@ -374,7 +374,10 @@ async fn serve_with_shutdown(
 
     if role.runs_schedulers() {
         spawn_background_tasks_for_current_role(role, state.clone()).await;
-        let _ = spawn_post_ready_serving_tasks(state.clone());
+        let post_ready_state = state.clone();
+        tokio::spawn(async move {
+            let _ = spawn_post_ready_serving_tasks(post_ready_state).await;
+        });
     } else {
         tracing::info!(
             component = "startup",
@@ -1119,7 +1122,7 @@ async fn spawn_background_tasks_for_current_role(role: Role, state: Arc<AppState
     true
 }
 
-fn spawn_post_ready_serving_tasks(state: Arc<AppState>) -> bool {
+async fn spawn_post_ready_serving_tasks(state: Arc<AppState>) -> bool {
     if background_tasks_disabled_via_env() {
         state.proxy.stop_maintenance_runtime_for_writable_tenure();
         tracing::info!(
@@ -1154,7 +1157,10 @@ fn spawn_post_ready_serving_tasks(state: Arc<AppState>) -> bool {
         .start_maintenance_runtime_for_writable_tenure(maintenance_worker_wake_for_state(
             state.as_ref(),
         ));
-    let pressure = state.proxy.spawn_server_pressure_buckets_rebuild_once();
+    let pressure = state
+        .proxy
+        .spawn_server_pressure_buckets_rebuild_if_stale_on_startup()
+        .await;
     let business_calls = state.proxy.spawn_user_business_calls_1h_backfill_once();
     tracing::info!(
         component = "startup",

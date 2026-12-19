@@ -59,6 +59,10 @@ impl TavilyProxy {
             path: Some(path.to_string()),
             endpoint: Some(path.to_string()),
             request_kind: Some(request_kind.key.clone()),
+            upstream_operation:
+                default_upstream_operation_for_request(path, &request_kind.key)
+                    .map(str::to_string),
+            counts_business_quota: None,
             gateway_mode: None,
             experiment_variant: None,
             proxy_session_id: None,
@@ -93,6 +97,16 @@ impl TavilyProxy {
 
     /// Builds the rebalance-audit event for the core usage spool.
     fn core_rebalance_audit_event(entry: &RebalanceAuditEntry) -> hikari_protocol::RequestEvent {
+        let request_kind = classify_token_request_kind(
+            &entry.path,
+            Some(entry.method.as_str()),
+            Some(&entry.request_body),
+        );
+        let upstream_operation =
+            default_upstream_operation_for_request(&entry.path, &request_kind.key)
+                .map(str::to_string);
+        let counts_business_quota =
+            request_log_counts_business_quota(&request_kind.key, Some(&entry.request_body));
         hikari_protocol::RequestEvent {
             event_id: uuid::Uuid::new_v4().to_string(),
             request_id: None,
@@ -108,14 +122,9 @@ impl TavilyProxy {
             // The control side rebuilds this entry without the request body, so the
             // classification must travel with the event; an empty body would otherwise
             // turn every control-plane message into `mcp:keepalive`.
-            request_kind: Some(
-                classify_token_request_kind(
-                    &entry.path,
-                    Some(entry.method.as_str()),
-                    Some(&entry.request_body),
-                )
-                .key,
-            ),
+            request_kind: Some(request_kind.key),
+            upstream_operation,
+            counts_business_quota: Some(counts_business_quota),
             gateway_mode: None,
             experiment_variant: None,
             proxy_session_id: entry.proxy_session_id.clone(),
@@ -246,12 +255,10 @@ impl TavilyProxy {
                 return Err(delay);
             }
         };
-        for (entry, (_request_log_id, created_at)) in batch.into_iter().zip(receipts) {
+        for (entry, (request_log_id, created_at)) in batch.into_iter().zip(receipts) {
             if self
-                .record_server_pressure_event_from_deferred_audit(
-                    // Rebalance audit rows intentionally do not carry the
-                    // request-log fields used as rebuild source facts. Keep
-                    // their derived delta through a source-fenced rebuild.
+                .record_rebalance_audit_pressure_event(
+                    request_log_id,
                     created_at,
                     &entry.result_status,
                 )
@@ -442,7 +449,7 @@ impl TavilyProxy {
         Ok(request_log_id)
     }
 
-    async fn record_local_request_log_pressure_event(
+    pub(crate) async fn record_local_request_log_pressure_event(
         &self,
         request_log_id: i64,
     ) -> Result<(), ProxyError> {
@@ -467,6 +474,19 @@ impl TavilyProxy {
                 .await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn record_control_materialized_request_log_pressure_event(
+        &self,
+        request_log_id: i64,
+    ) -> Result<(), ProxyError> {
+        let result = self
+            .record_local_request_log_pressure_event(request_log_id)
+            .await;
+        if result.is_err() {
+            self.mark_server_pressure_rebuild_needed().await;
+        }
+        result
     }
 
     pub async fn create_or_replace_mcp_session_binding(
@@ -1782,5 +1802,10 @@ mod rebalance_audit_event_tests {
 
         let keepalive = TavilyProxy::core_rebalance_audit_event(&entry("/mcp", b""));
         assert_eq!(keepalive.request_kind.as_deref(), Some("mcp:keepalive"));
+        assert_eq!(keepalive.upstream_operation.as_deref(), Some("mcp"));
+
+        let http = TavilyProxy::core_rebalance_audit_event(&entry("/api/tavily/search", b""));
+        assert_eq!(http.request_kind.as_deref(), Some("api:search"));
+        assert_eq!(http.upstream_operation.as_deref(), Some("http_search"));
     }
 }

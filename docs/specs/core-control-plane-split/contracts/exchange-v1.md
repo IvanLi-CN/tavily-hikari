@@ -310,6 +310,7 @@ sequenceDiagram
 
 - 标识/归属：`event_id`、`request_id`、`instance_id`、`core_version`、`token_id`、`account_id`、`quota_leases[]`（每项含 `scope`、`subject_id`、`lease_id`）。
 - 请求：`method`、`path`、`endpoint`、`request_kind`、`gateway_mode`、`experiment_variant`、`proxy_session_id`、`routing_subject_hash`。
+- 观测派生字段（可选，旧核心可省略）：`upstream_operation` 与 `counts_business_quota`。控制面物化请求日志时用它们恢复上游操作筛选与业务额度计数；缺失时按 `path`/`request_kind` 推导。
 - 结果：`outcome`、`http_status`、`tavily_status`、`failure_kind`、`credits`、`latency_ms`、`ttfb_ms`、`request_bytes`、`response_bytes`。
 - 分类：`key_effect_*`、`binding_effect_*`、`selection_effect_*`、`fallback_reason`、`operational_class`。
 - 客户端：`remote_addr`、`client_ip`、`client_ip_source`、`client_ip_trusted`、`ip_headers[]`、`forwarded_headers[]`、`dropped_headers[]`。

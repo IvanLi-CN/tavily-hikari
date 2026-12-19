@@ -1002,6 +1002,11 @@ impl TavilyProxy {
         // A demotion creates a new serving generation. Its first qualifying
         // rebuild is not throttled by the previous tenure.
         writer.last_pressure_rebuild_started_at = None;
+        writer.pressure_stale = false;
+        writer.pressure_stale_since = None;
+        writer.pressure_unrecoverable_overflow = false;
+        writer.pressure_rebuild_requested = false;
+        writer.pressure_rebuild_required = false;
     }
 
     #[cfg(test)]
@@ -1029,6 +1034,18 @@ impl TavilyProxy {
         created_at: i64,
         result_status: &str,
     ) -> Result<(), ProxyError> {
+        self.record_server_pressure_event_inner(request_log_id, created_at, result_status)
+            .await?;
+        self.schedule_observability_deferred_writer().await;
+        Ok(())
+    }
+
+    async fn record_server_pressure_event_inner(
+        &self,
+        request_log_id: Option<i64>,
+        created_at: i64,
+        result_status: &str,
+    ) -> Result<(), ProxyError> {
         loop {
             let generation = {
                 // Multiple direct writers may pass together. The rebuild takes
@@ -1046,7 +1063,7 @@ impl TavilyProxy {
                         .load(Ordering::SeqCst)
                         != generation
                 {
-                    self.enqueue_server_pressure_event(
+                    self.enqueue_server_pressure_event_without_schedule(
                         request_log_id.is_some(),
                         created_at,
                         result_status,
@@ -1074,7 +1091,7 @@ impl TavilyProxy {
         }
     }
 
-    async fn record_server_pressure_event_from_deferred_audit(
+    pub(crate) async fn record_server_pressure_event_from_deferred_audit(
         &self,
         created_at: i64,
         result_status: &str,
@@ -1110,17 +1127,6 @@ impl TavilyProxy {
                 return Ok(());
             }
         }
-    }
-
-    async fn enqueue_server_pressure_event(
-        &self,
-        source_backed: bool,
-        created_at: i64,
-        result_status: &str,
-    ) {
-        self.enqueue_server_pressure_event_without_schedule(source_backed, created_at, result_status)
-            .await;
-        self.schedule_observability_deferred_writer().await;
     }
 
     async fn enqueue_server_pressure_event_without_schedule(
@@ -1272,7 +1278,10 @@ impl TavilyProxy {
             Ok(()) => {
                 let mut writer = self.observability_deferred_writer.lock().await;
                 writer.consecutive_defers = 0;
-                if writer.pressure_deltas.is_empty() && !writer.pressure_unrecoverable_overflow {
+                if writer.pressure_deltas.is_empty()
+                    && !writer.pressure_unrecoverable_overflow
+                    && !writer.pressure_rebuild_required
+                {
                     writer.pressure_stale = false;
                     writer.pressure_stale_since = None;
                     writer.pressure_rebuild_requested = false;
@@ -1389,6 +1398,9 @@ impl TavilyProxy {
             .pressure_stale_since
             .get_or_insert_with(|| self.backend_time.now_ts());
         writer.pressure_rebuild_requested = true;
+        writer.pressure_rebuild_required = true;
+        drop(writer);
+        self.ensure_server_pressure_rebuild_retry().await;
     }
 
     #[cfg(test)]
@@ -1642,8 +1654,9 @@ impl TavilyProxy {
         let stale_long_enough = writer.pressure_stale_since.is_some_and(|since| {
             now.saturating_sub(since) >= Self::SERVER_PRESSURE_REBUILD_MIN_INTERVAL.as_secs() as i64
         });
-        let due_to_overflow_or_coverage_loss =
-            writer.pressure_rebuild_requested || writer.pressure_unrecoverable_overflow;
+        let due_to_overflow_or_coverage_loss = writer.pressure_rebuild_requested
+            || writer.pressure_rebuild_required
+            || writer.pressure_unrecoverable_overflow;
         (due_to_overflow_or_coverage_loss || stale_long_enough)
             && writer.last_pressure_rebuild_started_at.is_none_or(|started| {
                 now.saturating_sub(started)
@@ -1695,6 +1708,7 @@ impl TavilyProxy {
         if let Ok(mut writer) = self.observability_deferred_writer.try_lock() {
             writer.last_pressure_rebuild_started_at = Some(rebuild_started_at);
             writer.pressure_rebuild_requested = false;
+            writer.pressure_rebuild_required = false;
             writer.pressure_stale_since = None;
         }
 
@@ -2162,7 +2176,9 @@ impl TavilyProxy {
             .failure_kind
             .map(str::to_string)
             .or_else(|| entry.error.map(str::to_string));
-        let credits = extract_usage_credits_from_json_bytes(entry.response_body);
+        let credits = extract_usage_credits_total_from_json_bytes(entry.response_body);
+        let counts_business_quota =
+            request_log_counts_business_quota(&request_kind.key, Some(entry.request_body));
         let account_id = entry
             .auth_token_id
             .and_then(|token_id| core.token_account_id(token_id));
@@ -2187,6 +2203,8 @@ impl TavilyProxy {
             path: Some(entry.path.to_string()),
             endpoint: Some(entry.path.to_string()),
             request_kind: Some(request_kind.key),
+            upstream_operation: entry.upstream_operation.map(str::to_string),
+            counts_business_quota: Some(counts_business_quota),
             gateway_mode: entry.gateway_mode.map(str::to_string),
             experiment_variant: entry.experiment_variant.map(str::to_string),
             proxy_session_id: entry.proxy_session_id.map(str::to_string),

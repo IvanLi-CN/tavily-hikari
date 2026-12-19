@@ -78,6 +78,28 @@ impl KeyStore {
         Ok(rows)
     }
 
+    /// Counts quota-sync jobs that are running or immediately runnable. The hot
+    /// scheduler uses this to keep a catch-up backlog bounded while the global remote
+    /// attempt lease stays the single outbound concurrency limit.
+    pub(crate) async fn count_runnable_quota_sync_jobs(&self) -> Result<i64, ProxyError> {
+        let now = self.backend_time.now_ts();
+        sqlx::query_scalar::<_, i64>(
+            r#"
+            SELECT COUNT(*)
+            FROM core.scheduled_jobs
+            WHERE job_type IN ('quota_sync', 'quota_sync/hot', 'quota_sync/manual')
+              AND (
+                status = 'running'
+                OR (status = 'queued' AND available_at <= $1)
+              )
+            "#,
+        )
+        .bind(now)
+        .fetch_one(self.pg()?)
+        .await
+        .map_err(ProxyError::from)
+    }
+
     pub(crate) async fn list_recent_jobs(&self, limit: usize) -> Result<Vec<JobLog>, ProxyError> {
         self.list_recent_jobs_pg(limit).await
     }

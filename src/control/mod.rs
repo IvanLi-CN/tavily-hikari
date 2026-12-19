@@ -85,8 +85,9 @@ impl ControlPlane {
             .expect("control plane requires an attached key store")
             .clone();
         let pg = store.pg_pool.clone();
-        let materializer: Arc<dyn UsageMaterializer> =
-            Arc::new(ingest::PostgresMaterializer::new(store.clone()));
+        let materializer: Arc<dyn UsageMaterializer> = Arc::new(
+            ingest::PostgresMaterializer::with_proxy(store.clone(), proxy.clone()),
+        );
         let fleet = match fleet::Fleet::from_env(pg.clone()) {
             Ok(fleet) => fleet,
             Err(error) => {
