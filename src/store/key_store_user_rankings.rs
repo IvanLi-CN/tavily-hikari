@@ -370,9 +370,13 @@ impl KeyStore {
             AccountUsageRollupMetricKind::BusinessCredits => {
                 let rows = sqlx::query_as::<_, (String, i64)>(
                     r#"
+                    -- The window edges fall in partial buckets that the rollup does not
+                    -- cover. Legacy charges live in the ledger; split charges live in the
+                    -- materialized core lease settlements, and the two eras meet at the
+                    -- cutover instant so the UNION ALL cannot count one charge twice.
                     WITH charged_rows AS (
                         SELECT
-                            bl.billing_subject,
+                            SUBSTR(bl.billing_subject, 9) AS user_id,
                             bl.created_at,
                             COALESCE(bl.business_credits, 0) AS business_credits
                         FROM core.billing_ledger bl
@@ -381,9 +385,10 @@ impl KeyStore {
                           AND bl.billing_subject LIKE 'account:%'
                           AND bl.created_at >= $2
                           AND bl.created_at < $3
+                          AND bl.created_at < $10
                         UNION ALL
                         SELECT
-                            atl.billing_subject,
+                            SUBSTR(atl.billing_subject, 9) AS user_id,
                             atl.created_at,
                             COALESCE(atl.business_credits, 0) AS business_credits
                         FROM core.auth_token_logs atl
@@ -394,8 +399,38 @@ impl KeyStore {
                           AND atl.billing_subject LIKE 'account:%'
                           AND atl.created_at >= $5
                           AND atl.created_at < $6
+                          AND atl.created_at < $11
+                        UNION ALL
+                        SELECT
+                            e.payload->>'subject_id' AS user_id,
+                            m.materialized_at AS created_at,
+                            (e.payload->'consumed'->>'credits')::bigint AS business_credits
+                        FROM control.core_usage_events e
+                        JOIN control.core_usage_materializations m ON m.event_id = e.event_id
+                        JOIN core.users u ON u.id = (e.payload->>'subject_id')
+                        WHERE e.kind = 'lease_settlement'
+                          AND e.payload->>'scope' = 'user'
+                          AND COALESCE((e.payload->'consumed'->>'credits')::bigint, 0) > 0
+                          AND m.materialized_at >= $7
+                          AND m.materialized_at >= $8
+                          AND m.materialized_at < $9
+                        UNION ALL
+                        SELECT
+                            e.payload->>'account_id' AS user_id,
+                            m.materialized_at AS created_at,
+                            (e.payload->>'credits')::bigint AS business_credits
+                        FROM control.core_usage_events e
+                        JOIN control.core_usage_materializations m ON m.event_id = e.event_id
+                        JOIN core.users u ON u.id = (e.payload->>'account_id')
+                        WHERE e.kind = 'request_event'
+                          AND e.payload->>'operational_class' = 'quota_excess_debt'
+                          AND e.payload->>'account_id' IS NOT NULL
+                          AND COALESCE((e.payload->>'credits')::bigint, 0) > 0
+                          AND m.materialized_at >= $7
+                          AND m.materialized_at >= $8
+                          AND m.materialized_at < $9
                     )
-                    SELECT SUBSTR(billing_subject, 9) AS user_id, SUM(business_credits)::bigint AS total
+                    SELECT user_id, SUM(business_credits)::bigint AS total
                     FROM charged_rows
                     GROUP BY 1
                     HAVING SUM(business_credits) > 0
@@ -407,6 +442,11 @@ impl KeyStore {
                 .bind(BILLING_STATE_CHARGED)
                 .bind(start_at)
                 .bind(end_at)
+                .bind(ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT)
+                .bind(start_at)
+                .bind(end_at)
+                .bind(ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT)
+                .bind(ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT)
                 .fetch_all(self.pg()?)
                 .await?;
 

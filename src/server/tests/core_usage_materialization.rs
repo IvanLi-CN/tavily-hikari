@@ -809,6 +809,30 @@ async fn lease_settlement_applies_once_and_stays_pending_without_a_lease() {
     .expect("day usage");
     assert_eq!(usage, 2, "the settlement credits reach quota usage once");
 
+    // The account credit rollup behind the admin `积分` ranking and the dashboard charts
+    // follows the same lease settlement, exactly once in every bucket kind.
+    let account_rollup: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT bucket_kind, SUM(value)::bigint \
+         FROM core.account_usage_rollup_buckets \
+         WHERE user_id = $1 AND metric_kind = 'business_credits' \
+         GROUP BY bucket_kind ORDER BY bucket_kind",
+    )
+    .bind(&subject_id)
+    .fetch_all(&pool)
+    .await
+    .expect("account credit rollup");
+    assert_eq!(
+        account_rollup,
+        vec![
+            ("day".to_string(), 2),
+            ("five_minute".to_string(), 2),
+            ("hour".to_string(), 2),
+            ("month".to_string(), 2),
+            ("utc_day".to_string(), 2),
+        ],
+        "a lease settlement must land in every account credit bucket exactly once"
+    );
+
     let (status, body) = post_batch(&app, &batch).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let ledger = sqlx::query_as::<_, (i64, i64)>(
