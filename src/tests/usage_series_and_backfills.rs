@@ -582,11 +582,6 @@ async fn user_dashboard_overview_quota_progress_preserves_future_slots_and_utc_m
         })
         .await
         .expect("upsert user");
-    let token = proxy
-        .ensure_user_token_binding(&user.user_id, Some("overview-quota-progress"))
-        .await
-        .expect("bind token");
-
     proxy
         .update_account_business_quota_limits(&user.user_id, 120, 900, 9_000)
         .await
@@ -607,37 +602,65 @@ async fn user_dashboard_overview_quota_progress_preserves_future_slots_and_utc_m
         .await
         .expect("backdate user creation");
 
-    for (created_at, credits) in [(first_charge_at, 2_i64), (latest_charge_at, 3_i64)] {
+    // Split-era charges arrive as materialized lease settlements in the usage inbox;
+    // the rebuild summarizes those instead of the legacy request tables.
+    let pool = proxy.key_store.pg().expect("pg pool");
+    let batch_id = format!("batch-overview-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO control.core_usage_batches \
+         (batch_id, message_id, instance_id, core_version, sent_at, event_count, received_at) \
+         VALUES ($1, $1 || '-message', 'core-test', '0.0.0', '0', 2, $2)",
+    )
+    .bind(&batch_id)
+    .bind(first_charge_at)
+    .execute(pool)
+    .await
+    .expect("insert usage batch");
+    for (index, (created_at, credits)) in [(first_charge_at, 2_i64), (latest_charge_at, 3_i64)]
+        .into_iter()
+        .enumerate()
+    {
+        let event_id = format!("evt-overview-{index}-{}", uuid::Uuid::new_v4().simple());
+        let payload = serde_json::json!({
+            "event_id": &event_id,
+            "lease_id": format!("lease-overview-{index}"),
+            "scope": "user",
+            "subject_id": &user.user_id,
+            "consumed": {
+                "credits": credits,
+                "raw_requests": 1,
+                "business_calls": 1,
+            },
+            "released": {
+                "credits": 0,
+                "raw_requests": 0,
+                "business_calls": 0,
+            },
+            "reason": "request_charge",
+        });
         sqlx::query(
-            r#"
-            INSERT INTO auth_token_logs (
-                token_id,
-                method,
-                path,
-                query,
-                http_status,
-                mcp_status,
-                result_status,
-                error_message,
-                created_at,
-                counts_business_quota,
-                business_credits,
-                billing_subject,
-                billing_state,
-                request_user_id
-            ) VALUES ($1, 'POST', '/api/tavily/search', NULL, 200, 200, $2, NULL, $3, 1, $4, $5, $6, $7)
-            "#,
+            "INSERT INTO control.core_usage_events \
+             (event_id, batch_id, kind, instance_id, payload, received_at) \
+             VALUES ($1, $2, 'lease_settlement', 'core-test', $3, $4)",
         )
-        .bind(&token.id)
-        .bind(OUTCOME_SUCCESS)
+        .bind(&event_id)
+        .bind(&batch_id)
+        .bind(&payload)
         .bind(created_at)
-        .bind(credits)
-        .bind(format!("account:{}", user.user_id))
-        .bind(BILLING_STATE_CHARGED)
-        .bind(&user.user_id)
-        .execute(proxy.key_store.pg().expect("pg pool"))
+        .execute(pool)
         .await
-        .expect("insert charged quota log");
+        .expect("insert lease settlement");
+        sqlx::query(
+            "INSERT INTO control.core_usage_materializations \
+             (event_id, kind, batch_id, materialized_at) \
+             VALUES ($1, 'lease_settlement', $2, $3)",
+        )
+        .bind(&event_id)
+        .bind(&batch_id)
+        .bind(created_at)
+        .execute(pool)
+        .await
+        .expect("mark lease settlement materialized");
     }
 
     proxy

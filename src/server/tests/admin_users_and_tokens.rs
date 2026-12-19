@@ -2393,7 +2393,7 @@ use super::upstream_support_and_manual_jobs::*;
         let now = Utc::now().timestamp();
         let recent = now - 600;
         let week_recent = now - 2 * 86_400;
-        let month_recent = now - 12 * 86_400;
+        let month_recent = now - 8 * 86_400;
 
         for created_at in [recent, week_recent, month_recent] {
             sqlx::query(
@@ -2441,6 +2441,73 @@ use super::upstream_support_and_manual_jobs::*;
             .execute(&pool)
             .await
             .expect("insert ranking auth logs");
+        }
+
+        // Split-era business credits come from materialized lease settlements, not
+        // the legacy auth_token_logs rows above.
+        let batch_id = format!("batch-rankings-{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO control.core_usage_batches \
+             (batch_id, message_id, instance_id, core_version, sent_at, event_count, received_at) \
+             VALUES ($1, $1 || '-message', 'core-test', '0.0.0', '0', 6, $2)",
+        )
+        .bind(&batch_id)
+        .bind(recent)
+        .execute(&pool)
+        .await
+        .expect("insert ranking usage batch");
+        for (index, (user_id, created_at, credits)) in [
+            (&alice.user_id, recent, 7_i64),
+            (&alice.user_id, week_recent, 7_i64),
+            (&alice.user_id, month_recent, 7_i64),
+            (&bob.user_id, recent + 1, 3_i64),
+            (&bob.user_id, week_recent + 1, 3_i64),
+            (&bob.user_id, month_recent + 1, 3_i64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let event_id = format!("evt-rankings-{index}-{}", uuid::Uuid::new_v4().simple());
+            let payload = serde_json::json!({
+                "event_id": &event_id,
+                "lease_id": format!("lease-rankings-{index}"),
+                "scope": "user",
+                "subject_id": user_id,
+                "consumed": {
+                    "credits": credits,
+                    "raw_requests": 1,
+                    "business_calls": 1,
+                },
+                "released": {
+                    "credits": 0,
+                    "raw_requests": 0,
+                    "business_calls": 0,
+                },
+                "reason": "request_charge",
+            });
+            sqlx::query(
+                "INSERT INTO control.core_usage_events \
+                 (event_id, batch_id, kind, instance_id, payload, received_at) \
+                 VALUES ($1, $2, 'lease_settlement', 'core-test', $3, $4)",
+            )
+            .bind(&event_id)
+            .bind(&batch_id)
+            .bind(&payload)
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .expect("insert ranking lease settlement");
+            sqlx::query(
+                "INSERT INTO control.core_usage_materializations \
+                 (event_id, kind, batch_id, materialized_at) \
+                 VALUES ($1, 'lease_settlement', $2, $3)",
+            )
+            .bind(&event_id)
+            .bind(&batch_id)
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .expect("mark ranking lease settlement materialized");
         }
 
         for (user_id, client_ip, created_at) in [

@@ -8,28 +8,60 @@
 -- the cutover therefore has no row after `2026-12-09T16:36:49Z`, so the `积分` ranking is
 -- empty while `主要调用` and `IP` keep working.
 --
--- `0024` already populated `observability.request_logs.business_credits` for the same
--- history, so this migration only rebuilds the rollup from that source. The five bucket
--- kinds use the same definitions the live writer uses: five-minute and hour are epoch
--- aligned, `day` is the server local day from `app.local_timezone` (set on every pooled
--- connection from the same zone Rust uses), `utc_day` is the UTC day, and `month` is the
--- UTC calendar month. `value` is replaced for the bucket kinds with no legacy overlap;
--- the cutover month adds the split tail to the legacy month total because both eras share
--- the same UTC month bucket. The source row set is fixed history, and sqlx applies the
--- migration once.
+-- Split charges are authoritative in `control.core_usage_events`: a materialized
+-- `lease_settlement` event carries the consumed credits core actually charged, and a
+-- user-scoped `quota_excess_debt` request event carries credits the local lease journal
+-- could not meter. Request logs are not a complete ledger (retention prunes old split days
+-- and some charged paths report no response-body credits), so this migration rebuilds the
+-- rollup from those materialized events. The five bucket kinds use the same definitions
+-- the live writer uses: five-minute and hour are epoch aligned, `day` is the server local
+-- day from `app.local_timezone` (set on every pooled connection from the same zone Rust
+-- uses), `utc_day` is the UTC day, and `month` is the UTC calendar month.
 --
 -- Range: the newest legacy bucket is `2026-12-09T16:35:00Z` and the newest legacy
 -- `auth_token_logs.business_credits` row is `2026-12-09T16:36:49Z` (epoch second
--- 1796834209). Starting at 1796834210 keeps every legacy bucket untouched, so the rollup
--- stays the union of the legacy ledger history and the split history.
--- The legacy `billing_ledger`/`auth_token_logs` rows carry `billing_subject = account:<id>`
--- while the split rows carry the already-resolved `request_user_id`; the rollup foreign key
--- requires `core.users`, so rows whose user was deleted after the fact are skipped.
+-- 1796834209). Starting at 1796834210 keeps every legacy charge intact. The cutover
+-- five-minute/hour/day/utc_day/month buckets overlap between the two eras, so every bucket
+-- adds the split tail to any existing legacy value; buckets with no legacy row are plain
+-- inserts. The legacy `billing_ledger`/`auth_token_logs` rows carry
+-- `billing_subject = account:<id>` while split event payloads carry the resolved user id;
+-- the rollup foreign key requires `core.users`, so rows whose user was deleted after the
+-- fact are skipped.
 --
--- Production size at the time of writing: 31,327 source rows, 467 users, 14,212 buckets,
--- and one dry run of exactly these five statements completed in 3.5 s. sqlx applies the
--- migration inside its startup transaction, before the router accepts ingest, so the only
--- concurrent writers are the control projections this statement summarizes.
+-- Production size at the time of writing: about 62.9k credits across 60.4k materialized
+-- settlement events for 467 users. The events are aggregated once into a temporary table
+-- so the five statements do not scan the inbox five times; sqlx applies the migration
+-- inside its startup transaction, before the router accepts ingest.
+
+CREATE TEMP TABLE split_business_credit_charges ON COMMIT DROP AS
+SELECT
+    split_charges.user_id,
+    split_charges.created_at,
+    split_charges.credits
+FROM (
+    SELECT
+        e.payload->>'subject_id' AS user_id,
+        m.materialized_at AS created_at,
+        (e.payload->'consumed'->>'credits')::bigint AS credits
+    FROM control.core_usage_events e
+    JOIN control.core_usage_materializations m ON m.event_id = e.event_id
+    WHERE e.kind = 'lease_settlement'
+      AND e.payload->>'scope' = 'user'
+      AND COALESCE((e.payload->'consumed'->>'credits')::bigint, 0) > 0
+      AND m.materialized_at >= 1796834210
+    UNION ALL
+    SELECT
+        e.payload->>'account_id' AS user_id,
+        m.materialized_at AS created_at,
+        (e.payload->>'credits')::bigint AS credits
+    FROM control.core_usage_events e
+    JOIN control.core_usage_materializations m ON m.event_id = e.event_id
+    WHERE e.kind = 'request_event'
+      AND e.payload->>'operational_class' = 'quota_excess_debt'
+      AND e.payload->>'account_id' IS NOT NULL
+      AND COALESCE((e.payload->>'credits')::bigint, 0) > 0
+      AND m.materialized_at >= 1796834210
+) AS split_charges;
 
 INSERT INTO core.account_usage_rollup_buckets
     (user_id, metric_kind, bucket_kind, bucket_start, value, updated_at)
@@ -42,17 +74,17 @@ SELECT
     EXTRACT(EPOCH FROM now())::bigint
 FROM (
     SELECT
-        rl.request_user_id AS user_id,
-        (rl.created_at / 300) * 300 AS bucket_start,
-        SUM(rl.business_credits) AS credits
-    FROM observability.request_logs rl
-    JOIN core.users u ON u.id = rl.request_user_id
-    WHERE rl.business_credits > 0
-      AND rl.created_at >= 1796834210
+        c.user_id,
+        (c.created_at / 300) * 300 AS bucket_start,
+        SUM(c.credits) AS credits
+    FROM split_business_credit_charges c
+    JOIN core.users u ON u.id = c.user_id
     GROUP BY 1, 2
 ) AS src
 ON CONFLICT (user_id, metric_kind, bucket_kind, bucket_start)
-DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+DO UPDATE SET
+    value = account_usage_rollup_buckets.value + excluded.value,
+    updated_at = excluded.updated_at;
 
 INSERT INTO core.account_usage_rollup_buckets
     (user_id, metric_kind, bucket_kind, bucket_start, value, updated_at)
@@ -65,17 +97,17 @@ SELECT
     EXTRACT(EPOCH FROM now())::bigint
 FROM (
     SELECT
-        rl.request_user_id AS user_id,
-        (rl.created_at / 3600) * 3600 AS bucket_start,
-        SUM(rl.business_credits) AS credits
-    FROM observability.request_logs rl
-    JOIN core.users u ON u.id = rl.request_user_id
-    WHERE rl.business_credits > 0
-      AND rl.created_at >= 1796834210
+        c.user_id,
+        (c.created_at / 3600) * 3600 AS bucket_start,
+        SUM(c.credits) AS credits
+    FROM split_business_credit_charges c
+    JOIN core.users u ON u.id = c.user_id
     GROUP BY 1, 2
 ) AS src
 ON CONFLICT (user_id, metric_kind, bucket_kind, bucket_start)
-DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+DO UPDATE SET
+    value = account_usage_rollup_buckets.value + excluded.value,
+    updated_at = excluded.updated_at;
 
 INSERT INTO core.account_usage_rollup_buckets
     (user_id, metric_kind, bucket_kind, bucket_start, value, updated_at)
@@ -88,23 +120,29 @@ SELECT
     EXTRACT(EPOCH FROM now())::bigint
 FROM (
     SELECT
-        rl.request_user_id AS user_id,
+        c.user_id,
         EXTRACT(EPOCH FROM (
             date_trunc(
                 'day',
-                to_timestamp(rl.created_at)
-                    AT TIME ZONE current_setting('app.local_timezone')
-            ) AT TIME ZONE current_setting('app.local_timezone')
+                to_timestamp(c.created_at)
+                    AT TIME ZONE coalesce(
+                        nullif(current_setting('app.local_timezone', true), ''),
+                        current_setting('TimeZone')
+                    )
+            ) AT TIME ZONE coalesce(
+                nullif(current_setting('app.local_timezone', true), ''),
+                current_setting('TimeZone')
+            )
         ))::bigint AS bucket_start,
-        SUM(rl.business_credits) AS credits
-    FROM observability.request_logs rl
-    JOIN core.users u ON u.id = rl.request_user_id
-    WHERE rl.business_credits > 0
-      AND rl.created_at >= 1796834210
+        SUM(c.credits) AS credits
+    FROM split_business_credit_charges c
+    JOIN core.users u ON u.id = c.user_id
     GROUP BY 1, 2
 ) AS src
 ON CONFLICT (user_id, metric_kind, bucket_kind, bucket_start)
-DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+DO UPDATE SET
+    value = account_usage_rollup_buckets.value + excluded.value,
+    updated_at = excluded.updated_at;
 
 INSERT INTO core.account_usage_rollup_buckets
     (user_id, metric_kind, bucket_kind, bucket_start, value, updated_at)
@@ -117,18 +155,18 @@ SELECT
     EXTRACT(EPOCH FROM now())::bigint
 FROM (
     SELECT
-        rl.request_user_id AS user_id,
-        EXTRACT(EPOCH FROM date_trunc('day', to_timestamp(rl.created_at)))::bigint
+        c.user_id,
+        EXTRACT(EPOCH FROM date_trunc('day', to_timestamp(c.created_at)))::bigint
             AS bucket_start,
-        SUM(rl.business_credits) AS credits
-    FROM observability.request_logs rl
-    JOIN core.users u ON u.id = rl.request_user_id
-    WHERE rl.business_credits > 0
-      AND rl.created_at >= 1796834210
+        SUM(c.credits) AS credits
+    FROM split_business_credit_charges c
+    JOIN core.users u ON u.id = c.user_id
     GROUP BY 1, 2
 ) AS src
 ON CONFLICT (user_id, metric_kind, bucket_kind, bucket_start)
-DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+DO UPDATE SET
+    value = account_usage_rollup_buckets.value + excluded.value,
+    updated_at = excluded.updated_at;
 
 INSERT INTO core.account_usage_rollup_buckets
     (user_id, metric_kind, bucket_kind, bucket_start, value, updated_at)
@@ -141,19 +179,15 @@ SELECT
     EXTRACT(EPOCH FROM now())::bigint
 FROM (
     SELECT
-        rl.request_user_id AS user_id,
-        EXTRACT(EPOCH FROM date_trunc('month', to_timestamp(rl.created_at)))::bigint
+        c.user_id,
+        EXTRACT(EPOCH FROM date_trunc('month', to_timestamp(c.created_at)))::bigint
             AS bucket_start,
-        SUM(rl.business_credits) AS credits
-    FROM observability.request_logs rl
-    JOIN core.users u ON u.id = rl.request_user_id
-    WHERE rl.business_credits > 0
-      AND rl.created_at >= 1796834210
+        SUM(c.credits) AS credits
+    FROM split_business_credit_charges c
+    JOIN core.users u ON u.id = c.user_id
     GROUP BY 1, 2
 ) AS src
 ON CONFLICT (user_id, metric_kind, bucket_kind, bucket_start)
--- The cutover month already holds the legacy charges before 2026-12-09T16:36:49Z; the
--- split tail must be added to it, not replace it. Every other bucket kind has no overlap.
 DO UPDATE SET
     value = account_usage_rollup_buckets.value + excluded.value,
     updated_at = excluded.updated_at;

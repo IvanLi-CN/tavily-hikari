@@ -1332,11 +1332,6 @@ const META_KEY_ACCOUNT_QUOTA_ZERO_BASE_CUTOVER_V1: &str = "account_quota_zero_ba
 const META_KEY_ACCOUNT_BASE_ENTITLEMENT_BACKFILL_V1: &str = "account_base_entitlement_backfill_v1";
 const META_KEY_FORCE_USER_RELOGIN_V1: &str = "force_user_relogin_v1";
 const META_KEY_ACCOUNT_USAGE_ROLLUP_V1_DONE: &str = "account_usage_rollup_v1_done";
-/// First epoch second of split-era `observability.request_logs.business_credits`
-/// that a rebuild has summarized. A rebuild never summarizes split rows older than
-/// this, so it cannot report credits the migration backfill has not written yet.
-const META_KEY_ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_SOURCE_START: &str =
-    "account_usage_rollup_business_split_source_start";
 const META_KEY_ACCOUNT_USAGE_ROLLUP_RATE5M_COVERAGE_START: &str =
     "account_usage_rollup_rate5m_coverage_start";
 const META_KEY_ACCOUNT_USAGE_ROLLUP_REQUEST_DAY_COVERAGE_START: &str =
@@ -1506,7 +1501,7 @@ const ACCOUNT_USAGE_ROLLUP_REQUEST_BACKFILL_SECS: i64 = 35 * SECS_PER_DAY;
 const ACCOUNT_USAGE_ROLLUP_REQUEST_DAY_BACKFILL_SECS: i64 = 92 * SECS_PER_DAY;
 const ACCOUNT_USAGE_ROLLUP_BUSINESS_BACKFILL_SECS: i64 = 90 * SECS_PER_DAY;
 /// Newest legacy `auth_token_logs`/`billing_ledger` credit (2026-12-09T16:36:49Z).
-/// Legacy credits end strictly before this instant; split request logs own the rest.
+/// Legacy credits end strictly before this instant; split lease settlements own the rest.
 const ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT: i64 = 1_796_834_210;
 const ACCOUNT_USAGE_ROLLUP_MONTH_CHART_MONTHS: i32 = 12;
 const ACCOUNT_USAGE_ROLLUP_FIVE_MINUTE_RETENTION_SECS: i64 = 35 * SECS_PER_DAY;

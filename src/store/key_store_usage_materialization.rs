@@ -198,13 +198,6 @@ impl KeyStore {
             .execute(&mut *tx)
             .await?;
         }
-        // Rankings and the account credit charts read this rollup, not request_logs. The
-        // split materializer owns the write now that the data plane no longer charges
-        // through `TavilyProxy::charge_token_quota`; the event marker makes it exactly once.
-        if let (Some(user_id), Some(credits)) = (request_user_id.as_deref(), business_credits) {
-            self.record_account_business_credit_rollups_pg(&mut tx, user_id, created_at, credits)
-                .await?;
-        }
         tx.commit().await?;
         self.request_stats_coalescer
             .enqueue_request_log_rollups(RequestLogRollupInput {
@@ -394,6 +387,19 @@ impl KeyStore {
             now,
         )
         .await?;
+        // The lease settlement carries the actual credits charged by core, so it is the
+        // single split-era source for the per-user credit rollups behind rankings and the
+        // dashboard charts. Request events may omit credits a failed or batched path still
+        // charged, so summarizing them would undercount the account ledger.
+        if matches!(settlement.scope, hikari_protocol::LeaseScope::User) {
+            self.record_account_business_credit_rollups_pg(
+                &mut tx,
+                &settlement.subject_id,
+                now,
+                settlement.consumed.credits,
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(MaterializeOutcome::Applied)
     }
@@ -419,6 +425,10 @@ impl KeyStore {
             return Ok(MaterializeOutcome::AlreadyApplied);
         }
         add_consumed_credits_to_usage(&mut tx, scope, subject_id, credits, now).await?;
+        if matches!(scope, hikari_protocol::LeaseScope::User) {
+            self.record_account_business_credit_rollups_pg(&mut tx, subject_id, now, credits)
+                .await?;
+        }
         tx.commit().await?;
         Ok(MaterializeOutcome::Applied)
     }

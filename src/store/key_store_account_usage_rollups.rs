@@ -539,15 +539,6 @@ impl KeyStore {
             request_day_source_start.unwrap_or(request_day_backfill_start);
         let business_backfill_start =
             now_ts.saturating_sub(ACCOUNT_USAGE_ROLLUP_BUSINESS_BACKFILL_SECS);
-        // The split history starts at the migration that backfilled the cutover gap, so a
-        // rebuild never summarizes split rows that the migration has not written yet.
-        let split_business_source_start = business_backfill_start
-            .max(ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT)
-            .max(
-                self.get_meta_i64(META_KEY_ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_SOURCE_START)
-                    .await?
-                    .unwrap_or_default(),
-            );
         let monthly_coverage_start = shift_month_start_utc_ts(
             start_of_month(now).timestamp(),
             -(ACCOUNT_USAGE_ROLLUP_MONTH_CHART_MONTHS - 1),
@@ -646,10 +637,10 @@ impl KeyStore {
         let business_rows = sqlx::query_as::<_, (String, i64, i64)>(
             r#"
             -- Credits have two disjoint histories. The legacy data plane charged through
-            -- `billing_ledger` with a synthetic `account:<id>` subject; the split writes
-            -- `observability.request_logs.business_credits` from the usage spool and is the
-            -- only source after `ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT`. The two
-            -- ranges never overlap, so a UNION ALL cannot double count a charge.
+            -- `billing_ledger` with a synthetic `account:<id>` subject; the split charges
+            -- through core lease settlements, which land in `control.core_usage_events`
+            -- and are the only source after `ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT`.
+            -- The two ranges never overlap, so a UNION ALL cannot double count a charge.
             WITH charged_rows AS (
                 SELECT
                     bl.auth_token_log_id AS source_log_id,
@@ -678,14 +669,31 @@ impl KeyStore {
                   AND atl.created_at < $6
                 UNION ALL
                 SELECT
-                    rl.id AS source_log_id,
-                    'account:' || rl.request_user_id AS billing_subject,
-                    rl.created_at,
-                    rl.business_credits
-                FROM observability.request_logs rl
-                JOIN core.users u ON u.id = rl.request_user_id
-                WHERE rl.business_credits > 0
-                  AND rl.created_at >= $7
+                    e.received_at AS source_log_id,
+                    'account:' || (e.payload->>'subject_id') AS billing_subject,
+                    m.materialized_at AS created_at,
+                    (e.payload->'consumed'->>'credits')::bigint AS business_credits
+                FROM control.core_usage_events e
+                JOIN control.core_usage_materializations m ON m.event_id = e.event_id
+                JOIN core.users u ON u.id = (e.payload->>'subject_id')
+                WHERE e.kind = 'lease_settlement'
+                  AND e.payload->>'scope' = 'user'
+                  AND COALESCE((e.payload->'consumed'->>'credits')::bigint, 0) > 0
+                  AND m.materialized_at >= $7
+                UNION ALL
+                SELECT
+                    e.received_at AS source_log_id,
+                    'account:' || (e.payload->>'account_id') AS billing_subject,
+                    m.materialized_at AS created_at,
+                    (e.payload->>'credits')::bigint AS business_credits
+                FROM control.core_usage_events e
+                JOIN control.core_usage_materializations m ON m.event_id = e.event_id
+                JOIN core.users u ON u.id = (e.payload->>'account_id')
+                WHERE e.kind = 'request_event'
+                  AND e.payload->>'operational_class' = 'quota_excess_debt'
+                  AND e.payload->>'account_id' IS NOT NULL
+                  AND COALESCE((e.payload->>'credits')::bigint, 0) > 0
+                  AND m.materialized_at >= $7
             )
             SELECT billing_subject, created_at, business_credits
             FROM charged_rows
@@ -698,7 +706,7 @@ impl KeyStore {
         .bind(monthly_coverage_start.min(business_backfill_start))
         .bind(ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT)
         .bind(ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT)
-        .bind(split_business_source_start)
+        .bind(monthly_coverage_start.max(ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT))
         .fetch_all(self.pg()?)
         .await?;
 
@@ -905,7 +913,7 @@ impl KeyStore {
                 &mut tx,
                 AccountUsageRollupMetricKind::BusinessCredits,
                 bucket_kind,
-                business_backfill_start.min(split_business_source_start),
+                business_backfill_start,
             )
             .await?;
         }
@@ -914,7 +922,7 @@ impl KeyStore {
             &mut tx,
             AccountUsageRollupMetricKind::BusinessCredits,
             AccountUsageRollupBucketKind::Month,
-            monthly_coverage_start.min(split_business_source_start),
+            monthly_coverage_start,
         )
         .await?;
 
@@ -1054,12 +1062,6 @@ impl KeyStore {
             &mut *tx,
             META_KEY_ACCOUNT_USAGE_ROLLUP_QUOTA_MONTH_COVERAGE_START,
             quota_month_coverage,
-        )
-        .await?;
-        set_meta_i64_executor_pg(
-            &mut *tx,
-            META_KEY_ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_SOURCE_START,
-            split_business_source_start,
         )
         .await?;
         set_meta_i64_executor_pg(&mut *tx, META_KEY_ACCOUNT_USAGE_ROLLUP_V1_DONE, now_ts).await?;

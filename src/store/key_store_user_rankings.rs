@@ -371,9 +371,9 @@ impl KeyStore {
                 let rows = sqlx::query_as::<_, (String, i64)>(
                     r#"
                     -- The window edges fall in partial buckets that the rollup does not
-                    -- cover. Legacy charges live in the ledger; split charges live only in
-                    -- `observability.request_logs`, and the two eras meet at the cutover
-                    -- instant so the UNION ALL cannot count one charge twice.
+                    -- cover. Legacy charges live in the ledger; split charges live in the
+                    -- materialized core lease settlements, and the two eras meet at the
+                    -- cutover instant so the UNION ALL cannot count one charge twice.
                     WITH charged_rows AS (
                         SELECT
                             SUBSTR(bl.billing_subject, 9) AS user_id,
@@ -402,15 +402,33 @@ impl KeyStore {
                           AND atl.created_at < $11
                         UNION ALL
                         SELECT
-                            rl.request_user_id AS user_id,
-                            rl.created_at,
-                            rl.business_credits
-                        FROM observability.request_logs rl
-                        JOIN core.users u ON u.id = rl.request_user_id
-                        WHERE rl.business_credits > 0
-                          AND rl.created_at >= $7
-                          AND rl.created_at >= $8
-                          AND rl.created_at < $9
+                            e.payload->>'subject_id' AS user_id,
+                            m.materialized_at AS created_at,
+                            (e.payload->'consumed'->>'credits')::bigint AS business_credits
+                        FROM control.core_usage_events e
+                        JOIN control.core_usage_materializations m ON m.event_id = e.event_id
+                        JOIN core.users u ON u.id = (e.payload->>'subject_id')
+                        WHERE e.kind = 'lease_settlement'
+                          AND e.payload->>'scope' = 'user'
+                          AND COALESCE((e.payload->'consumed'->>'credits')::bigint, 0) > 0
+                          AND m.materialized_at >= $7
+                          AND m.materialized_at >= $8
+                          AND m.materialized_at < $9
+                        UNION ALL
+                        SELECT
+                            e.payload->>'account_id' AS user_id,
+                            m.materialized_at AS created_at,
+                            (e.payload->>'credits')::bigint AS business_credits
+                        FROM control.core_usage_events e
+                        JOIN control.core_usage_materializations m ON m.event_id = e.event_id
+                        JOIN core.users u ON u.id = (e.payload->>'account_id')
+                        WHERE e.kind = 'request_event'
+                          AND e.payload->>'operational_class' = 'quota_excess_debt'
+                          AND e.payload->>'account_id' IS NOT NULL
+                          AND COALESCE((e.payload->>'credits')::bigint, 0) > 0
+                          AND m.materialized_at >= $7
+                          AND m.materialized_at >= $8
+                          AND m.materialized_at < $9
                     )
                     SELECT user_id, SUM(business_credits)::bigint AS total
                     FROM charged_rows
