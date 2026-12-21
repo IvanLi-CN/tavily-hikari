@@ -277,6 +277,30 @@ async fn replace_account_usage_rollup_records(
     Ok(())
 }
 
+/// Clears one metric/bucket family from `start_at` on, so a rebuild is a snapshot of its
+/// source instead of an increment on top of whatever the table already held.
+async fn reset_account_usage_rollup_window_pg(
+    tx: &mut Transaction<'_, sqlx::Postgres>,
+    metric_kind: AccountUsageRollupMetricKind,
+    bucket_kind: AccountUsageRollupBucketKind,
+    start_at: i64,
+) -> Result<(), ProxyError> {
+    sqlx::query(
+        r#"
+        DELETE FROM core.account_usage_rollup_buckets
+        WHERE metric_kind = $1
+          AND bucket_kind = $2
+          AND bucket_start >= $3
+        "#,
+    )
+    .bind(metric_kind.as_str())
+    .bind(bucket_kind.as_str())
+    .bind(start_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn replace_account_usage_rollup_records_pg(
     tx: &mut Transaction<'_, sqlx::Postgres>,
     metric_kind: AccountUsageRollupMetricKind,
@@ -612,6 +636,11 @@ impl KeyStore {
 
         let business_rows = sqlx::query_as::<_, (String, i64, i64)>(
             r#"
+            -- Credits have two disjoint histories. The legacy data plane charged through
+            -- `billing_ledger` with a synthetic `account:<id>` subject; the split charges
+            -- through core lease settlements, which land in `control.core_usage_events`
+            -- and are the only source after `ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT`.
+            -- The two ranges never overlap, so a UNION ALL cannot double count a charge.
             WITH charged_rows AS (
                 SELECT
                     bl.auth_token_log_id AS source_log_id,
@@ -623,6 +652,7 @@ impl KeyStore {
                   AND COALESCE(bl.business_credits, 0) > 0
                   AND bl.billing_subject LIKE 'account:%'
                   AND bl.created_at >= $2
+                  AND bl.created_at < $5
                 UNION ALL
                 SELECT
                     atl.id AS source_log_id,
@@ -636,6 +666,34 @@ impl KeyStore {
                   AND COALESCE(atl.business_credits, 0) > 0
                   AND atl.billing_subject LIKE 'account:%'
                   AND atl.created_at >= $4
+                  AND atl.created_at < $6
+                UNION ALL
+                SELECT
+                    e.received_at AS source_log_id,
+                    'account:' || (e.payload->>'subject_id') AS billing_subject,
+                    m.materialized_at AS created_at,
+                    (e.payload->'consumed'->>'credits')::bigint AS business_credits
+                FROM control.core_usage_events e
+                JOIN control.core_usage_materializations m ON m.event_id = e.event_id
+                JOIN core.users u ON u.id = (e.payload->>'subject_id')
+                WHERE e.kind = 'lease_settlement'
+                  AND e.payload->>'scope' = 'user'
+                  AND COALESCE((e.payload->'consumed'->>'credits')::bigint, 0) > 0
+                  AND m.materialized_at >= $7
+                UNION ALL
+                SELECT
+                    e.received_at AS source_log_id,
+                    'account:' || (e.payload->>'account_id') AS billing_subject,
+                    m.materialized_at AS created_at,
+                    (e.payload->>'credits')::bigint AS business_credits
+                FROM control.core_usage_events e
+                JOIN control.core_usage_materializations m ON m.event_id = e.event_id
+                JOIN core.users u ON u.id = (e.payload->>'account_id')
+                WHERE e.kind = 'request_event'
+                  AND e.payload->>'operational_class' = 'quota_excess_debt'
+                  AND e.payload->>'account_id' IS NOT NULL
+                  AND COALESCE((e.payload->>'credits')::bigint, 0) > 0
+                  AND m.materialized_at >= $7
             )
             SELECT billing_subject, created_at, business_credits
             FROM charged_rows
@@ -646,6 +704,9 @@ impl KeyStore {
         .bind(monthly_coverage_start.min(business_backfill_start))
         .bind(BILLING_STATE_CHARGED)
         .bind(monthly_coverage_start.min(business_backfill_start))
+        .bind(ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT)
+        .bind(ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT)
+        .bind(monthly_coverage_start.max(ACCOUNT_USAGE_ROLLUP_BUSINESS_SPLIT_CUTOVER_AT))
         .fetch_all(self.pg()?)
         .await?;
 
@@ -839,39 +900,30 @@ impl KeyStore {
             }
         }
 
+        // A rebuild is the full aggregate of both credit histories, so its window is
+        // cleared first. Leaving the split rows in place would add the recomputed totals
+        // on top of the previous rebuild and double count every charge.
         for bucket_kind in [
             AccountUsageRollupBucketKind::FiveMinute,
             AccountUsageRollupBucketKind::Hour,
             AccountUsageRollupBucketKind::Day,
             AccountUsageRollupBucketKind::UtcDay,
         ] {
-            sqlx::query(
-                r#"
-                DELETE FROM core.account_usage_rollup_buckets
-                WHERE metric_kind = $1
-                  AND bucket_kind = $2
-                  AND bucket_start >= $3
-                "#,
+            reset_account_usage_rollup_window_pg(
+                &mut tx,
+                AccountUsageRollupMetricKind::BusinessCredits,
+                bucket_kind,
+                business_backfill_start,
             )
-            .bind(AccountUsageRollupMetricKind::BusinessCredits.as_str())
-            .bind(bucket_kind.as_str())
-            .bind(business_backfill_start)
-            .execute(&mut *tx)
             .await?;
         }
 
-        sqlx::query(
-            r#"
-            DELETE FROM core.account_usage_rollup_buckets
-            WHERE metric_kind = $1
-              AND bucket_kind = $2
-              AND bucket_start >= $3
-            "#,
+        reset_account_usage_rollup_window_pg(
+            &mut tx,
+            AccountUsageRollupMetricKind::BusinessCredits,
+            AccountUsageRollupBucketKind::Month,
+            monthly_coverage_start,
         )
-        .bind(AccountUsageRollupMetricKind::BusinessCredits.as_str())
-        .bind(AccountUsageRollupBucketKind::Month.as_str())
-        .bind(monthly_coverage_start)
-        .execute(&mut *tx)
         .await?;
 
         replace_account_usage_rollup_records_pg(

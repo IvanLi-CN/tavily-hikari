@@ -1197,6 +1197,20 @@ mod tests {
             20,
             "the debt is charged exactly once"
         );
+        let account_rollup: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(value), 0)::bigint \
+             FROM core.account_usage_rollup_buckets \
+             WHERE user_id = $1 AND metric_kind = 'business_credits' \
+               AND bucket_kind = 'utc_day'",
+        )
+        .bind(&user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("account credit rollup");
+        assert_eq!(
+            account_rollup, 20,
+            "the debt reaches the credit rollup once"
+        );
         let logs: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM observability.request_logs WHERE request_user_id = $1",
         )

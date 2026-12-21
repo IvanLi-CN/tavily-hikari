@@ -387,6 +387,19 @@ impl KeyStore {
             now,
         )
         .await?;
+        // The lease settlement carries the actual credits charged by core, so it is the
+        // single split-era source for the per-user credit rollups behind rankings and the
+        // dashboard charts. Request events may omit credits a failed or batched path still
+        // charged, so summarizing them would undercount the account ledger.
+        if matches!(settlement.scope, hikari_protocol::LeaseScope::User) {
+            self.record_account_business_credit_rollups_pg(
+                &mut tx,
+                &settlement.subject_id,
+                now,
+                settlement.consumed.credits,
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(MaterializeOutcome::Applied)
     }
@@ -412,6 +425,10 @@ impl KeyStore {
             return Ok(MaterializeOutcome::AlreadyApplied);
         }
         add_consumed_credits_to_usage(&mut tx, scope, subject_id, credits, now).await?;
+        if matches!(scope, hikari_protocol::LeaseScope::User) {
+            self.record_account_business_credit_rollups_pg(&mut tx, subject_id, now, credits)
+                .await?;
+        }
         tx.commit().await?;
         Ok(MaterializeOutcome::Applied)
     }
