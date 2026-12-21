@@ -3821,6 +3821,11 @@
           "actor": "github:IvanLi-CN",
           "at": "2026-12-21T09:15:41.436664Z",
           "event": "claimed"
+        },
+        {
+          "actor": "github:IvanLi-CN",
+          "at": "2026-12-21T09:15:50.796057Z",
+          "event": "prepared"
         }
       ],
       "merge_commit_verified": null,
@@ -3830,20 +3835,20 @@
       "policy_sha256": "cbccef3af9c37ad5c16d9dab1ccd714a8617c567a86c34503405f377e789c7e6",
       "policy_version": 1,
       "preparation_branch": "release/v0.93.15",
-      "preparation_head_sha": null,
-      "preparation_pr": null,
+      "preparation_head_sha": "377cb6f3ec7dadb87872e8675d209464daa9de3c",
+      "preparation_pr": 769,
       "release_url": null,
       "reservation_id": "rel-0.93.15-8dead071af18",
       "source_archive_digest": null,
       "source_sha": "8dead071af18802162e7de5918e40777a0343f59",
-      "state": "claimed",
+      "state": "prepared",
       "tag": "v0.93.15",
       "target": "patch",
       "target_kind": "symbolic",
-      "updated_at": "2026-12-21T09:15:41.436664Z",
+      "updated_at": "2026-12-21T09:15:50.796057Z",
       "witness_check_run_id": null
     }
   ],
-  "revision": 152,
+  "revision": 153,
   "schema_version": 1
 }
